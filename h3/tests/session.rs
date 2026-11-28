@@ -3811,8 +3811,8 @@ fn allocations_of_a_fixed_response_from_accept_to_retire() {
         Some(allocations) => {
             eprintln!("{allocations} allocations from accept to retire");
             // The wake path also makes the stream waker it fires and the waker the driver polls
-            // with: 30 allocations.
-            assert_eq!(allocations, 28);
+            // with: 28 allocations.
+            assert_eq!(allocations, 26);
         }
         None => eprintln!("the allocation count needs a statically linked std"),
     }
@@ -4165,7 +4165,7 @@ fn a_request_complete_at_its_headers_builds_no_ingress_body() {
         assert!(body.source().is_none(), "the body holds no source");
     }
     // An ingress body would add 3: its credit cell, its signals and its source state.
-    assert_allocations(allocations, 13, "a GET with its FIN");
+    assert_allocations(allocations, 11, "a GET with its FIN");
 
     h.pull_all(id, 1 << 20);
     assert_eq!(body_of(&h.response(id)), b"hello");
@@ -4191,7 +4191,7 @@ fn an_application_that_takes_the_completion_keeps_the_eager_body() {
     }
     // The ingress body's credit cell, signals and source state, and the completion's handle, are
     // among these.
-    assert_allocations(allocations, 17, "a GET with its FIN, completion taken");
+    assert_allocations(allocations, 15, "a GET with its FIN, completion taken");
 
     h.pull_all(id, 1 << 20);
     assert_eq!(body_of(&h.response(id)), b"hello");
@@ -5297,7 +5297,7 @@ fn a_cached_head_allocates_nothing_on_a_hit() {
             // The first response also makes the connection's first exchange and frame buffer, and
             // the cache's copy of the encoded section. The first hit promotes that copy's handle to
             // a shared one, and later hits allocate nothing for the head.
-            assert_eq!(counts, [107, 14, 13, 13, 13, 13, 13, 13]);
+            assert_eq!(counts, [105, 12, 11, 11, 11, 11, 11, 11]);
         }
         None => eprintln!("the allocation count needs a statically linked std"),
     }
