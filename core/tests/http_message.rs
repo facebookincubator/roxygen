@@ -451,6 +451,210 @@ fn httpmessage_set_absolute_urlno_path() {
     assert_eq!(message.path().unwrap(), b"/");
 }
 
+fn first_question_mark(target: &[u8]) -> Option<usize> {
+    target.iter().position(|&byte| byte == b'?')
+}
+
+/// Checks that two request messages hold the same target, in their debug forms and through
+/// every target accessor, before and after their query parameters are parsed.
+fn assert_same_target(parsed: &mut HttpMessage, checked: &mut HttpMessage, target: &[u8]) {
+    assert_eq!(
+        format!("{checked:?}"),
+        format!("{parsed:?}"),
+        "{target:02x?}"
+    );
+    assert_eq!(checked.request_url(), parsed.request_url(), "{target:02x?}");
+    assert_eq!(
+        checked.url().unwrap(),
+        parsed.url().unwrap(),
+        "{target:02x?}"
+    );
+    assert_eq!(
+        checked.path().unwrap(),
+        parsed.path().unwrap(),
+        "{target:02x?}"
+    );
+    assert_eq!(
+        checked.query_string().unwrap(),
+        parsed.query_string().unwrap(),
+        "{target:02x?}"
+    );
+    assert_eq!(
+        checked.query_params().unwrap(),
+        parsed.query_params().unwrap(),
+        "{target:02x?}"
+    );
+    assert_eq!(
+        format!("{checked:?}"),
+        format!("{parsed:?}"),
+        "{target:02x?}"
+    );
+}
+
+/// Sets `target` on a new message with `set_url` and on another with `set_origin_form_target`,
+/// and checks that both hold the same fields.
+fn assert_origin_form_matches_set_url(target: &[u8]) {
+    let start = Instant::now();
+    let mut parsed = HttpMessage::with_start_time(start);
+    let mut checked = HttpMessage::with_start_time(start);
+    assert!(
+        parsed.set_url(target, false).unwrap().valid(),
+        "{target:02x?}"
+    );
+    checked
+        .set_origin_form_target(target, first_question_mark(target))
+        .unwrap();
+    assert_same_target(&mut parsed, &mut checked, target);
+}
+
+#[test]
+fn origin_form_targets_set_the_same_fields_as_set_url() {
+    let targets: [&[u8]; 20] = [
+        b"/",
+        b"/a",
+        b"/a?",
+        b"/?",
+        b"/a?b?c",
+        b"/a/b?c=d&e=f",
+        b"/%7e?x",
+        b"//a?b",
+        b"/baseline2?a=1&b=1",
+        b"/a?b=1&b=2&&c",
+        b"/\x80",
+        b"/\xff?\x80",
+        b"/a?\xff=\x80",
+        b"/\x80\xff/\xff?\x80\x80",
+        // Twenty-two bytes are stored inline and twenty-three on the heap.
+        b"/abcdefghijklmnopqrstu",
+        b"/abcdefghijklmnopqrstuv",
+        b"/ab?d=1234567890123456",
+        b"/ab?d=12345678901234567",
+        b"/?abcdefghijklmnopqrst",
+        b"/?abcdefghijklmnopqrstu",
+    ];
+    for target in targets {
+        assert_origin_form_matches_set_url(target);
+    }
+
+    // Seeded random targets of 1 to 255 bytes after a leading `/`, from the bytes that delimit a
+    // path or query, ordinary bytes, and bytes above 0x7f.
+    const ALPHABET: &[u8] = b"/?=&%.a0\x80\xff";
+    let mut state = 0x0F16_1E5E_ED00_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut target = Vec::with_capacity(256);
+    let mut queries = 0;
+    for _ in 0..20_000 {
+        target.clear();
+        target.push(b'/');
+        let length = 1 + next() % 255;
+        for _ in 1..length {
+            let index = usize::try_from(next() % ALPHABET.len() as u64).expect("index fits");
+            target.push(ALPHABET[index]);
+        }
+        queries += usize::from(first_question_mark(&target).is_some());
+        assert_origin_form_matches_set_url(&target);
+    }
+    assert!(
+        queries > 10_000 && queries < 20_000,
+        "{queries} of the random targets have a query"
+    );
+
+    // A request whose query parameters are already parsed drops them with its old target.
+    let start = Instant::now();
+    let mut parsed = HttpMessage::with_start_time(start);
+    let mut checked = HttpMessage::with_start_time(start);
+    for message in [&mut parsed, &mut checked] {
+        message.set_method(HttpMethod::Get).unwrap();
+        message.set_url(b"/old?stale=1", false).unwrap();
+        assert_eq!(
+            message.query_param(b"stale").unwrap().as_deref(),
+            Some(b"1".as_slice())
+        );
+    }
+    let target = b"/new?fresh=2";
+    parsed.set_url(target, false).unwrap();
+    checked.set_origin_form_target(target, Some(4)).unwrap();
+    assert_same_target(&mut parsed, &mut checked, target);
+    assert_eq!(checked.query_param(b"stale").unwrap(), None);
+    assert_eq!(
+        checked.query_param(b"fresh").unwrap().as_deref(),
+        Some(b"2".as_slice())
+    );
+
+    // A response refuses both and keeps every field.
+    let mut response = HttpMessage::with_start_time(start);
+    response.set_status_code(200).unwrap();
+    let before = format!("{response:?}");
+    assert_eq!(
+        response.set_url(b"/a?b", false).err(),
+        Some(MessageTypeError::RequestApiOnResponse)
+    );
+    assert_eq!(format!("{response:?}"), before);
+    assert_eq!(
+        response.set_origin_form_target(b"/a?b", Some(2)),
+        Err(MessageTypeError::RequestApiOnResponse)
+    );
+    assert_eq!(format!("{response:?}"), before);
+    assert_eq!(response.response_status(), Some(200));
+}
+
+/// Without debug assertions, an index past the end of the target still leaves every range inside
+/// the target, so reading the target does not panic.
+#[cfg(not(debug_assertions))]
+#[test]
+fn an_index_past_the_end_leaves_the_ranges_inside_the_target() {
+    for query in [4, 5, usize::MAX] {
+        let mut message = HttpMessage::new();
+        message
+            .set_origin_form_target(b"/abc", Some(query))
+            .unwrap();
+        assert_eq!(message.path().unwrap(), b"/abc", "{query}");
+        assert_eq!(message.query_string().unwrap(), b"", "{query}");
+        assert!(message.query_params().unwrap().is_empty(), "{query}");
+    }
+}
+
+/// `set_origin_form_target` checks its precondition against the URL parser in builds with debug
+/// assertions: one test for each kind of target or index that breaks it.
+#[cfg(debug_assertions)]
+mod a_target_that_breaks_the_precondition_fails_the_debug_check {
+    use crate::message::HttpMessage;
+
+    macro_rules! breach {
+        ($name:ident, $target:expr, $query:expr) => {
+            #[test]
+            #[should_panic(
+                expected = "requires a checked origin-form target and the index of its first `?`"
+            )]
+            fn $name() {
+                let _ = HttpMessage::new().set_origin_form_target($target, $query);
+            }
+        };
+    }
+
+    breach!(an_index_of_a_later_question_mark, b"/a?b?c", Some(4));
+    breach!(an_index_of_another_byte, b"/ab?c", Some(1));
+    breach!(
+        an_index_in_a_target_without_a_question_mark,
+        b"/abc",
+        Some(2)
+    );
+    breach!(no_index_for_a_target_with_a_question_mark, b"/a?b", None);
+    breach!(a_fragment, b"/a#b", None);
+    breach!(a_fragment_after_a_query, b"/a?b#c", Some(2));
+    breach!(the_asterisk_form, b"*", None);
+    breach!(no_leading_slash, b"a/b", None);
+    breach!(the_empty_target, b"", None);
+    breach!(a_space, b"/a b", None);
+    breach!(a_control_byte, b"/a\tb", None);
+    breach!(a_delete_byte, b"/a\x7f", None);
+}
+
 #[test]
 fn httpmessage_test_header_preservation() {
     let mut message = HttpMessage::new();

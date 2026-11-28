@@ -929,7 +929,15 @@ impl RequestBuilder {
                     _ => return false,
                 };
                 self.path = Some(path);
-                path == Path::Empty || self.message.set_url(value, false).is_ok()
+                match path {
+                    Path::Empty => true,
+                    // Not origin-form: the URL parser reads `*` as an authority with an empty path.
+                    Path::Asterisk => self.message.set_url(value, false).is_ok(),
+                    Path::Origin => {
+                        let query = (self.path_len < value.len()).then_some(self.path_len);
+                        self.message.set_origin_form_target(value, query).is_ok()
+                    }
+                }
             }
             // Duplicates, `:status`, `:protocol` (extended CONNECT is not offered) and
             // undefined pseudo-header fields.

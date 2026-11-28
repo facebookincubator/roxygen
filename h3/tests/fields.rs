@@ -553,7 +553,26 @@ const VALUES: &[&[u8]] = &[
     b"Example.COM:8443",
     b" example.com",
     b"example.com ",
+    b"/a?",
+    b"/a/b?c=d&e=f",
+    b"/%7e?x",
+    b"/\x80\x9f\xc0\xff?\xa0=\xfe",
+    b"/a/b?c=d&e=f&g=h&i=jkl",
+    b"/a/b?c=d&e=f&g=h&i=jklm",
+    &LONG_PATH,
 ];
+
+/// A 255-byte origin-form path with a query, in which a later `?` is part of the query.
+const LONG_PATH: [u8; 255] = {
+    let mut path = [b'x'; 255];
+    path[0] = b'/';
+    path[100] = b'/';
+    path[160] = b'?';
+    path[200] = b'=';
+    path[220] = b'&';
+    path[240] = b'?';
+    path
+};
 
 /// Authorities that the request builder must accept or refuse as before, in `:authority`, in
 /// `host`, or in both: userinfo, ports, percent-encoding, IP literals, case, and whitespace at
@@ -712,6 +731,21 @@ fn the_request_builder_accepts_and_rejects_what_it_did_before() {
     connect.indexed(15);
     connect.name_ref(0, b"example.com:443");
     assert!(compare(&connect.0, u64::MAX));
+    // OPTIONS in the asterisk form keeps the URL parser's reading of `*`: an empty path, which
+    // reads as "/".
+    let mut options = Block::new();
+    options.indexed(19);
+    options.indexed(23);
+    options.name_ref(0, b"example.com");
+    options.name_ref(1, b"*");
+    assert!(compare(&options.0, u64::MAX), "OPTIONS * is accepted");
+    let Ok(mut head) = decode_request(&mut Decoder::new(), 0, &options.0, u64::MAX, Instant::now())
+    else {
+        panic!("OPTIONS * is accepted");
+    };
+    assert_eq!(head.message.url().unwrap(), b"*");
+    assert_eq!(head.message.path().unwrap(), b"/");
+    assert_eq!(head.message.query_string().unwrap(), b"");
     // Each authority in `:authority` alone, beside a `host` header with the same value or
     // another, in `host` alone or twice, and in CONNECT form. GET goes under http and https,
     // whose URIs need a named authority, and under ftp, whose URIs do not. `:authority` comes
@@ -803,14 +837,24 @@ fn the_request_builder_accepts_and_rejects_what_it_did_before() {
                 b"Example.COM:8443",
                 b" example.com",
             ][(next() % 6) as usize];
-            let path = [
-                b"/".as_slice(),
+            let paths: [&[u8]; 15] = [
+                b"/",
                 b"/index.html",
                 b"*",
                 b"",
                 b"/?q=1",
                 b"/a?b#c",
-            ][(next() % 6) as usize];
+                b"/a?",
+                b"/?",
+                b"/a?b?c",
+                b"/a/b?c=d&e=f",
+                b"/%7e?x",
+                b"/\x80\x9f\xc0\xff?\xa0=\xfe",
+                b"/a/b?c=d&e=f&g=h&i=jkl",
+                b"/a/b?c=d&e=f&g=h&i=jklm",
+                &LONG_PATH,
+            ];
+            let path = paths[(next() as usize) % paths.len()];
             let mut pseudo = vec![
                 (b":method".as_slice(), method),
                 (b":scheme", scheme),
@@ -1275,6 +1319,108 @@ fn a_request_head_checks_its_authority_once_and_never_reads_the_host_back() {
         checks, expected,
         "(value checks, authority checks, host read-backs) per head"
     );
+}
+
+/// Checks an allocation count against its pinned value, where the count is observable.
+#[cfg(target_os = "linux")]
+fn assert_allocations(allocations: Option<usize>, expected: usize, what: &str) {
+    match allocations {
+        Some(allocations) => {
+            eprintln!("{what}: {allocations} allocations");
+            assert_eq!(allocations, expected, "{what}");
+        }
+        None => eprintln!("{what}: the allocation count needs a statically linked std"),
+    }
+}
+
+/// A checked target is copied once into the message, which allocates nothing when the target fits
+/// inline. Where debug assertions are on and the count is observable, this also pins that the
+/// check of the precondition allocates nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_checked_target_is_stored_with_one_allocation() {
+    let mut long = vec![b'a'; 200];
+    long[0] = b'/';
+    long[120] = b'?';
+    let targets: [(&[u8], usize); 3] = [
+        (b"/a/b?c=d&e=f&g=h&i=jklm", 1),
+        (&long, 1),
+        (b"/a/b?c=d&e=f&g=h&i=jkl", 0),
+    ];
+    for (target, expected) in targets {
+        let query = target.iter().position(|&byte| byte == b'?');
+        // A message that does not have a kind yet, as when `:path` is the first field line, and a
+        // request.
+        let mut request = HttpMessage::with_start_time(Instant::now());
+        request.set_method(HttpMethod::Get).unwrap();
+        let messages = [
+            (
+                "a message without a kind",
+                HttpMessage::with_start_time(Instant::now()),
+            ),
+            ("a request", request),
+        ];
+        for (kind, mut message) in messages {
+            let allocations = crate::allocations::count_allocations(|| {
+                message.set_origin_form_target(target, query).unwrap();
+            });
+            assert_eq!(message.request_url(), Some(target));
+            assert_allocations(
+                allocations,
+                expected,
+                &format!("a {}-byte target on {kind}", target.len()),
+            );
+        }
+    }
+}
+
+/// `decode_request` of a request head copies its target once: the request message, its header
+/// entries, the stored target and the `h3` protocol string allocate, and a target of 22 bytes or
+/// fewer, such as h2load's, is stored inline.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_request_target_is_copied_once() {
+    let head = |path: &[u8]| {
+        let mut block = Block::new();
+        block.name_ref(1, path);
+        block.indexed(23);
+        block.name_ref(0, H2LOAD_HEAD[2].1);
+        block.indexed(17);
+        block.name_ref(95, H2LOAD_HEAD[4].1);
+        block.0
+    };
+    let mut decoder = Decoder::new();
+    let h2load = head(H2LOAD_HEAD[0].1);
+    // State built lazily on the thread, such as the shared header-name table, is built by a
+    // first decode outside the count.
+    assert!(decode_request(&mut decoder, 0, &h2load, u64::MAX, Instant::now()).is_ok());
+    let long_path: &[u8] = b"/baseline2?a=1&b=1&c=12";
+    let long = head(long_path);
+    let counts: Option<Vec<usize>> = [(H2LOAD_HEAD[0].1, &h2load), (long_path, &long)]
+        .into_iter()
+        .map(|(path, block)| {
+            let start = Instant::now();
+            let mut decoded = None;
+            let allocations = crate::allocations::count_allocations(|| {
+                decoded = Some(decode_request(&mut decoder, 0, block, u64::MAX, start));
+            });
+            let Some(Ok(mut head)) = decoded else {
+                panic!(
+                    "h2load's head is accepted with a {}-byte target",
+                    path.len()
+                );
+            };
+            assert_eq!(head.message.url().unwrap(), path);
+            allocations
+        })
+        .collect();
+    match counts {
+        Some(counts) => {
+            eprintln!("allocations of the 18-byte and the 23-byte target's heads: {counts:?}");
+            assert_eq!(counts, [3, 4]);
+        }
+        None => eprintln!("the allocation count needs a statically linked std"),
+    }
 }
 
 /// The reference response and trailer encoding, which leaves every static table lookup to QPACK.

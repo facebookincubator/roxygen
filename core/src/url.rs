@@ -396,6 +396,16 @@ thread_local! {
     static ABSOLUTE_URL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The path and query ranges of `target` as the URL parser reads it in non-strict mode, or `None`
+/// if the parse is invalid. Unlike `ParseUrl`, it borrows `target`, so it allocates nothing for a
+/// valid origin-form target.
+pub(crate) fn origin_form_ranges(target: &[u8]) -> Option<(Range<usize>, Range<usize>)> {
+    let UrlComponents {
+        path, query, valid, ..
+    } = parse_components(target, false);
+    valid.then_some((path, query))
+}
+
 pub(crate) fn parse_components(url: &[u8], strict: bool) -> UrlComponents {
     if url == b"/" {
         return UrlComponents {

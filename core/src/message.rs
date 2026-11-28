@@ -28,6 +28,7 @@ use crate::priority::HttpPriority;
 use crate::priority::HttpPriorityHeaderAccess;
 use crate::url::ParseUrl;
 use crate::url::UrlComponents;
+use crate::url::origin_form_ranges;
 use crate::url::parse_components;
 
 pub type QueryParamMap = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -574,6 +575,45 @@ impl HttpMessage {
         strict: bool,
     ) -> Result<UrlComponents, MessageTypeError> {
         self.set_url_internal(url.as_ref(), true, strict)
+    }
+
+    /// Sets an origin-form request target that the caller has already checked, storing one copy of
+    /// it without parsing it. The message then holds what
+    /// [`set_url(target, false)`](Self::set_url) sets, including dropping query parameters parsed
+    /// from an earlier target.
+    ///
+    /// `target` must start with `/`, and every byte must be above 0x20 and be neither 0x7f nor
+    /// `#`. `query` must be the index of the first `?` in `target`, or `None` if it has none. Builds
+    /// with debug assertions check this against the URL parser.
+    ///
+    /// Fails only on a response, which it leaves unchanged.
+    #[doc(hidden)]
+    pub fn set_origin_form_target(
+        &mut self,
+        target: &[u8],
+        query: Option<usize>,
+    ) -> Result<(), MessageTypeError> {
+        let request = self.request_mut()?;
+        let len = target.len();
+        // Clamped so that a wrong index still gives ranges inside the target.
+        let (path, query) = match query {
+            Some(question) => {
+                let question = question.min(len);
+                (0..question, (question + 1).min(len)..len)
+            }
+            None => (0..len, 0..0),
+        };
+        debug_assert_eq!(
+            origin_form_ranges(target),
+            Some((path.clone(), query.clone())),
+            "set_origin_form_target requires a checked origin-form target and the index of its \
+             first `?`"
+        );
+        request.url = OwnedBytes::new(target);
+        request.path = Some(path);
+        request.query = query;
+        self.query_params = None;
+        Ok(())
     }
 
     pub fn url(&mut self) -> Result<&[u8], MessageTypeError> {
