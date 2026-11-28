@@ -27,7 +27,7 @@ members = [
   "session",
   "transport",
 ]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
 license = "MIT"
