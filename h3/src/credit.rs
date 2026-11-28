@@ -20,12 +20,16 @@
 //! command queue is full, so later additions retry a dropped wake until the session drains the
 //! queue.
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::mem;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Waker;
 
@@ -42,12 +46,32 @@ use crate::transport::SessionWake;
 #[derive(Debug, Default)]
 pub(crate) struct WorkQueue {
     streams: Mutex<Vec<StreamId>>,
+    /// Whether `streams` holds a stream. Pushes set it and takes clear it under the lock, and a
+    /// take that reads it clear returns without locking. A push that such a take misses has its
+    /// wake delivered, so the session runs `service` again from `poll_session`, or has its wake
+    /// recorded as lost, so that later credit retries it. That holds because the take clears
+    /// `lost` before it reads this flag, and the push sets this flag before its wake stores `lost`.
+    /// Release and acquire do not order a store before a load of another location, so those four
+    /// accesses are `SeqCst`.
+    queued: AtomicBool,
     handle: OnceLock<Box<dyn SessionWake>>,
     /// The waker `poll_session` was last given. It sets a flag instead of queueing a command, so
     /// its wakes are never dropped, and it is preferred over the handle once set.
     waker: Mutex<Option<Waker>>,
     /// Whether the last wake was dropped and the session has not drained the queue since.
     lost: AtomicBool,
+    /// The takes that locked the queue, counted for the tests.
+    #[cfg(test)]
+    locked_takes: AtomicUsize,
+}
+
+/// A test step that runs inside a take, between its two reads.
+#[cfg(test)]
+type TakeHook = Box<dyn FnOnce(&WorkQueue)>;
+
+#[cfg(test)]
+thread_local! {
+    static TAKE_HOOK: RefCell<Option<TakeHook>> = const { RefCell::new(None) };
 }
 
 impl WorkQueue {
@@ -58,10 +82,13 @@ impl WorkQueue {
 
     /// Queues `stream` and wakes the session.
     pub(crate) fn push(&self, stream: StreamId) {
-        self.streams
+        let mut streams = self
+            .streams
             .lock()
-            .expect("the work queue lock is never held across a panic")
-            .push(stream);
+            .expect("the work queue lock is never held across a panic");
+        streams.push(stream);
+        self.queued.store(true, Ordering::SeqCst);
+        drop(streams);
         self.wake();
     }
 
@@ -90,7 +117,7 @@ impl WorkQueue {
             }
             None => self.handle.get().is_some_and(|handle| handle.wake()),
         };
-        self.lost.store(!delivered, Ordering::Release);
+        self.lost.store(!delivered, Ordering::SeqCst);
     }
 
     /// Returns whether the last wake was dropped since the session drained the queue, so that
@@ -99,16 +126,50 @@ impl WorkQueue {
         self.lost.load(Ordering::Acquire)
     }
 
-    /// Moves the queued streams into `into`, which the caller keeps empty between drains so that
-    /// the two vectors trade their allocations.
-    pub(crate) fn take(&self, into: &mut Vec<StreamId>) {
+    /// Clears a lost wake and moves the queued streams into `into`, which the caller keeps empty
+    /// between drains so that the two vectors trade their allocations. Returns false, leaving
+    /// `into` untouched, when nothing is queued.
+    pub(crate) fn take(&self, into: &mut Vec<StreamId>) -> bool {
         debug_assert!(into.is_empty());
-        self.lost.store(false, Ordering::Release);
+        // A wake is rarely lost, so the common take reads `lost` and does not write it.
+        if self.lost.load(Ordering::SeqCst) {
+            self.lost.store(false, Ordering::SeqCst);
+        }
+        #[cfg(test)]
+        self.run_take_hook();
+        if !self.queued.load(Ordering::SeqCst) {
+            return false;
+        }
+        #[cfg(test)]
+        self.locked_takes.fetch_add(1, Ordering::Relaxed);
         let mut streams = self
             .streams
             .lock()
             .expect("the work queue lock is never held across a panic");
+        // Cleared under the lock before the swap, so that a push after the swap sets it again.
+        self.queued.store(false, Ordering::Relaxed);
         mem::swap(&mut *streams, into);
+        true
+    }
+}
+
+#[cfg(test)]
+impl WorkQueue {
+    /// Returns the takes that locked the queue.
+    pub(crate) fn locked_takes(&self) -> usize {
+        self.locked_takes.load(Ordering::Relaxed)
+    }
+
+    /// Runs `hook` once, inside the next take on this thread, after the take clears a lost wake
+    /// and before it reads whether a stream is queued.
+    pub(crate) fn between_take_reads(hook: impl FnOnce(&WorkQueue) + 'static) {
+        TAKE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    fn run_take_hook(&self) {
+        if let Some(hook) = TAKE_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook(self);
+        }
     }
 }
 

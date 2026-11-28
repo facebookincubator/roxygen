@@ -1162,8 +1162,16 @@ impl<A: OwnedApplication> Core<A> {
     /// after early responses and resets after failed responses. Then closes a quiesced
     /// connection once every exchange is gone.
     fn service<T: Transport>(&mut self, t: &mut T) {
+        if self.state.work.take(&mut self.state.work_scratch) {
+            self.run_queued(t);
+        }
+        self.check_quiesced(t);
+        self.wake_decoder_stream(t);
+    }
+
+    /// Runs the work of the streams that the last take moved into the scratch vector.
+    fn run_queued<T: Transport>(&mut self, t: &mut T) {
         let mut queued = mem::take(&mut self.state.work_scratch);
-        self.state.work.take(&mut queued);
         for id in queued.drain(..) {
             if self.state.closed {
                 break;
@@ -1200,8 +1208,6 @@ impl<A: OwnedApplication> Core<A> {
             self.read_request(t, id);
         }
         self.state.work_scratch = queued;
-        self.check_quiesced(t);
-        self.wake_decoder_stream(t);
     }
 
     /// Opens the QPACK decoder stream when the decoder first has instructions due, and wakes it
@@ -1382,6 +1388,11 @@ impl<A: OwnedApplication> Core<A> {
     /// Returns the QPACK encoder, for tests that change it without clearing the head cache.
     pub(crate) fn qpack_encoder_mut(&mut self) -> &mut roxygen_qpack::Encoder {
         &mut self.state.qpack_encoder
+    }
+
+    /// Returns the takes of the work queue that locked it.
+    pub(crate) fn locked_work_takes(&self) -> usize {
+        self.state.work.locked_takes()
     }
 }
 

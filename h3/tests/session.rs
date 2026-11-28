@@ -1663,6 +1663,285 @@ fn wakes_use_the_session_waker_once_polled() {
     assert_eq!(h.conn.get(id).consumed, request.len() as u64);
 }
 
+/// Serves `requests` fixed GETs on one connection, each answered while its request is delivered.
+/// Each request gets its Opened, Readable and Finished edges, as when the request and its FIN come
+/// in one packet, and then the Closed edge its acknowledged response brings. Returns the work queue
+/// takes that locked the queue.
+fn locked_takes_of_inline_gets(requests: u64) -> usize {
+    let plan = fixed(Bytes::from_static(FIXED_BODY));
+    let mut h = Harness::ready_with(H3ApplicationBuilder::new(), plan);
+    let before = h.session.core.locked_work_takes();
+    for index in 0..requests {
+        let id = client_bidi(index);
+        h.receive(id, &headers_frame(GET), true);
+        assert!(
+            h.conn.get(id).finished,
+            "the response is staged at delivery"
+        );
+    }
+    for index in 0..requests {
+        h.ready_edge(client_bidi(index), StreamReady::Closed);
+    }
+    assert!(
+        h.conn.take_stream_wakes().is_empty(),
+        "the session does not wake a stream"
+    );
+    let completed = h
+        .log()
+        .iter()
+        .filter(|event| matches!(event, Ev::Complete(_)))
+        .count();
+    assert_eq!(completed as u64, requests);
+    h.session.core.locked_work_takes() - before
+}
+
+#[test]
+fn a_bodyless_get_never_locks_the_work_queue() {
+    // A bodyless GET does not return credit or queue stream work, so each of its four callbacks
+    // finds the work queue empty.
+    assert_eq!(
+        (
+            locked_takes_of_inline_gets(1),
+            locked_takes_of_inline_gets(8)
+        ),
+        (0, 0),
+        "locked takes for one GET and for eight"
+    );
+}
+
+#[test]
+fn work_queued_before_a_drain_is_taken_once() {
+    use crate::credit::WorkQueue;
+    use crate::fake::FakeHandle;
+
+    let queue = WorkQueue::default();
+    queue.set_handle(Box::new(FakeHandle::default()));
+    let mut streams = Vec::new();
+    queue.push(client_bidi(0));
+    queue.push(client_bidi(1));
+    queue.take(&mut streams);
+    assert_eq!(streams, [client_bidi(0), client_bidi(1)]);
+    assert_eq!(queue.locked_takes(), 1);
+    streams.clear();
+    queue.take(&mut streams);
+    assert!(
+        streams.is_empty(),
+        "the drained streams are not taken again"
+    );
+    assert_eq!(
+        queue.locked_takes(),
+        1,
+        "a take after a drain does not lock"
+    );
+
+    // A take on a queue that was never pushed to, then a push.
+    let queue = WorkQueue::default();
+    queue.set_handle(Box::new(FakeHandle::default()));
+    queue.take(&mut streams);
+    assert!(streams.is_empty());
+    assert_eq!(
+        queue.locked_takes(),
+        0,
+        "a take on an empty queue does not lock"
+    );
+    queue.push(client_bidi(2));
+    queue.take(&mut streams);
+    assert_eq!(
+        streams,
+        [client_bidi(2)],
+        "a push after an empty take is taken"
+    );
+    assert_eq!(queue.locked_takes(), 1);
+}
+
+#[test]
+fn a_wake_dropped_while_the_queue_was_empty_is_cleared_by_the_next_drain() {
+    use crate::credit::WorkQueue;
+    use crate::fake::FakeHandle;
+
+    let dropping_wakes = || {
+        let queue = WorkQueue::default();
+        let handle = FakeHandle::default();
+        handle.drop_wakes.store(usize::MAX, Ordering::SeqCst);
+        queue.set_handle(Box::new(handle));
+        queue
+    };
+    let mut streams = Vec::new();
+
+    // A push whose wake is dropped, its drain, and a take on the drained queue.
+    let queue = dropping_wakes();
+    queue.push(client_bidi(0));
+    assert!(queue.wake_lost(), "the push's wake is dropped");
+    queue.take(&mut streams);
+    assert_eq!(streams, [client_bidi(0)]);
+    assert!(!queue.wake_lost(), "the drain clears the lost wake");
+    streams.clear();
+    queue.take(&mut streams);
+    assert!(streams.is_empty());
+    assert!(
+        !queue.wake_lost(),
+        "a take on the drained queue does not record a lost wake"
+    );
+
+    // A wake dropped while nothing is queued.
+    let queue = dropping_wakes();
+    queue.wake();
+    assert!(queue.wake_lost(), "the wake is dropped");
+    queue.take(&mut streams);
+    assert!(streams.is_empty());
+    assert!(
+        !queue.wake_lost(),
+        "a take clears a lost wake although nothing is queued"
+    );
+}
+
+/// A push runs inside a take, after the take clears a lost wake and before it reads whether a
+/// stream is queued. The take either returns the stream, or leaves it queued with its wake
+/// delivered or recorded as lost, so that the session runs again or later credit retries the wake.
+#[test]
+fn a_push_racing_a_fast_take_is_not_lost() {
+    use crate::credit::WorkQueue;
+    use crate::fake::FakeHandle;
+
+    for delivering in [true, false] {
+        let queue = WorkQueue::default();
+        let wakes = Arc::new(CountWake::default());
+        if delivering {
+            queue.set_waker(&Waker::from(Arc::clone(&wakes)));
+        } else {
+            let handle = FakeHandle::default();
+            handle.drop_wakes.store(usize::MAX, Ordering::SeqCst);
+            queue.set_handle(Box::new(handle));
+        }
+        let ran = Rc::new(Cell::new(false));
+        let hook_ran = Rc::clone(&ran);
+        WorkQueue::between_take_reads(move |queue| {
+            hook_ran.set(true);
+            queue.push(client_bidi(0));
+        });
+        let mut streams = Vec::new();
+        queue.take(&mut streams);
+        assert!(ran.get(), "the push runs inside the take");
+        if streams.is_empty() {
+            assert!(
+                wakes.0.load(Ordering::SeqCst) > 0 || queue.wake_lost(),
+                "delivering {delivering}: the wake of a push that the take missed is delivered or \
+                 recorded as lost"
+            );
+            queue.take(&mut streams);
+        }
+        assert_eq!(
+            streams,
+            [client_bidi(0)],
+            "delivering {delivering}: the push is taken by this take or the next"
+        );
+    }
+}
+
+/// Four threads queue streams through credit cells, one stream each per round, while one taker
+/// takes until it holds the round's four streams. The next round starts only then, so a later
+/// push cannot rescue a stream that a take left behind in its round.
+#[test]
+fn four_pushers_and_one_taker_take_every_stream_once() {
+    use std::sync::atomic::AtomicU64;
+
+    use crate::credit::CreditCell;
+    use crate::credit::WorkQueue;
+    use crate::fake::FakeHandle;
+
+    const PUSHERS: u64 = 4;
+    const ROUNDS: u64 = 10_000;
+    /// The empty takes the taker makes in one round before it stops waiting.
+    const TAKES_PER_ROUND: u32 = 1 << 22;
+    /// The checks a pusher makes for its next round before it stops waiting.
+    const WAITS_PER_ROUND: u32 = 1 << 26;
+    /// The empty takes or checks that spin before each further one yields.
+    const SPINS: u32 = 64;
+    const STOP: u64 = u64::MAX;
+
+    let pause = |attempt: u32| {
+        if attempt < SPINS {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    };
+    let queue = Arc::new(WorkQueue::default());
+    queue.set_handle(Box::new(FakeHandle::default()));
+    let round = AtomicU64::new(0);
+    let mut taken = vec![0u32; (PUSHERS * ROUNDS) as usize];
+    let mut stalled = None;
+    std::thread::scope(|scope| {
+        for pusher in 0..PUSHERS {
+            let (queue, round) = (&queue, &round);
+            scope.spawn(move || {
+                for at in 0..ROUNDS {
+                    let mut waits = 0;
+                    loop {
+                        match round.load(Ordering::Acquire) {
+                            STOP => return,
+                            now if now >= at => break,
+                            _ => {}
+                        }
+                        assert!(
+                            waits < WAITS_PER_ROUND,
+                            "pusher {pusher} waited for round {at}"
+                        );
+                        pause(waits);
+                        waits += 1;
+                    }
+                    let id = client_bidi(pusher * ROUNDS + at);
+                    CreditCell::new(id, Arc::clone(queue)).add(1);
+                }
+            });
+        }
+
+        let mut streams = Vec::new();
+        'rounds: for at in 0..ROUNDS {
+            round.store(at, Ordering::Release);
+            let mut in_round = 0;
+            let mut empty = 0;
+            while in_round < PUSHERS {
+                queue.take(&mut streams);
+                if streams.is_empty() {
+                    if empty == TAKES_PER_ROUND {
+                        stalled = Some((at, in_round));
+                        round.store(STOP, Ordering::Release);
+                        break 'rounds;
+                    }
+                    pause(empty);
+                    empty += 1;
+                    continue;
+                }
+                empty = 0;
+                for id in streams.drain(..) {
+                    if let Some(count) = taken.get_mut(id.index() as usize) {
+                        *count += 1;
+                    }
+                    in_round += 1;
+                }
+            }
+        }
+    });
+    assert_eq!(
+        stalled, None,
+        "(round, streams taken in it) when the taker stopped waiting"
+    );
+    let mut streams = Vec::new();
+    queue.take(&mut streams);
+    assert!(streams.is_empty(), "a stream is left queued: {streams:?}");
+    let wrong: Vec<_> = taken
+        .iter()
+        .enumerate()
+        .filter(|&(_, &count)| count != 1)
+        .take(8)
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "(stream index, times taken), first 8: {wrong:?}"
+    );
+}
+
 #[test]
 fn malformed_requests_are_reset_before_delivery() {
     const BASE: &[(&str, &str)] = &[(":scheme", "https"), (":authority", "a.example")];
