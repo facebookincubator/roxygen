@@ -676,6 +676,19 @@ fn literal_code(name: &[u8]) -> Option<HttpHeaderCode> {
     })
 }
 
+/// Returns whether `code` is a pseudo-header field's.
+fn is_pseudo(code: HttpHeaderCode) -> bool {
+    matches!(
+        code,
+        HttpHeaderCode::ColonAuthority
+            | HttpHeaderCode::ColonMethod
+            | HttpHeaderCode::ColonPath
+            | HttpHeaderCode::ColonScheme
+            | HttpHeaderCode::ColonStatus
+            | HttpHeaderCode::ColonProtocol
+    )
+}
+
 /// Returns whether `name` is a lowercase token, as RFC 9114 requires of field names.
 fn valid_name(name: &[u8]) -> bool {
     !name.is_empty()
@@ -684,17 +697,66 @@ fn valid_name(name: &[u8]) -> bool {
         })
 }
 
+/// A byte that field content may hold (RFC 9110): HTAB, or 0x20 and above except 0x7f.
+const FIELD_CONTENT: u8 = 1 << 0;
+/// A byte that an origin-form `:path` may hold: above 0x20, not 0x7f and not `#`.
+const PATH_BYTE: u8 = 1 << 1;
+/// A byte of a registered name outside percent-encoding: unreserved or a sub-delim (RFC 3986).
+const REG_NAME: u8 = 1 << 2;
+const DIGIT: u8 = 1 << 3;
+
+/// The classes of each byte.
+const BYTE_CLASSES: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut index = 0;
+    while index < table.len() {
+        let byte = index as u8;
+        if byte == b'\t' || (byte >= 0x20 && byte != 0x7f) {
+            table[index] |= FIELD_CONTENT;
+        }
+        if byte > 0x20 && byte != 0x7f && byte != b'#' {
+            table[index] |= PATH_BYTE;
+        }
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            )
+        {
+            table[index] |= REG_NAME;
+        }
+        if byte.is_ascii_digit() {
+            table[index] |= DIGIT;
+        }
+        index += 1;
+    }
+    table
+};
+
 /// Returns whether `value` follows the field-content rule of RFC 9110: it does not contain a
 /// control character other than HTAB, or start or end with SP or HTAB.
 fn valid_value(value: &[u8]) -> bool {
     #[cfg(test)]
     tests::count(&tests::VALUE_CHECKS);
+    // A fold without an early exit, so that the loop does not branch on each byte.
+    let content = value.iter().fold(FIELD_CONTENT, |classes, &byte| {
+        classes & BYTE_CLASSES[usize::from(byte)]
+    });
     let inner = |byte: Option<&u8>| !matches!(byte, Some(b' ' | b'\t'));
-    inner(value.first())
-        && inner(value.last())
-        && value
-            .iter()
-            .all(|&byte| (byte >= 0x20 || byte == b'\t') && byte != 0x7f)
+    content != 0 && inner(value.first()) && inner(value.last())
 }
 
 fn add_field(headers: &mut HttpHeaders, name: &[u8], value: &[u8]) {
@@ -740,7 +802,12 @@ struct RequestBuilder {
     method: Option<Method>,
     scheme: Option<Scheme>,
     path: Option<Path>,
+    /// The length of an origin-form `:path` up to its first `?`.
+    path_len: usize,
     authority: Option<bool>,
+    /// The parts of the authority in `:authority`, or else in `host`, checked when it arrived.
+    /// Without either, those of an empty authority.
+    authority_parts: Authority,
     /// Whether a `host` header arrived.
     host: bool,
     regular: bool,
@@ -757,7 +824,9 @@ impl RequestBuilder {
             method: None,
             scheme: None,
             path: None,
+            path_len: 0,
             authority: None,
+            authority_parts: Authority::default(),
             host: false,
             regular: false,
             content_length: None,
@@ -777,12 +846,16 @@ impl RequestBuilder {
             && match static_ref {
                 // The static table's names are lowercase tokens and its values are valid.
                 StaticRef::Entry(index) => self.entry(index, name, value),
+                // A pseudo-header value is checked only by its own grammar, which accepts only
+                // field values.
                 StaticRef::Name(index) => {
-                    valid_value(value) && self.coded(STATIC_CODES[usize::from(index)], name, value)
+                    let code = STATIC_CODES[usize::from(index)];
+                    (is_pseudo(code) || valid_value(value)) && self.coded(code, name, value)
                 }
                 StaticRef::Unresolved | StaticRef::Unlisted => {
-                    valid_value(value)
-                        && literal_code(name).is_some_and(|code| self.coded(code, name, value))
+                    literal_code(name).is_some_and(|code| {
+                        (is_pseudo(code) || valid_value(value)) && self.coded(code, name, value)
+                    })
                 }
             };
         self.malformed = !ok;
@@ -802,14 +875,10 @@ impl RequestBuilder {
 
     /// Applies a line whose name has the header code `code`.
     fn coded(&mut self, code: HttpHeaderCode, name: &[u8], value: &[u8]) -> bool {
-        match code {
-            HttpHeaderCode::ColonAuthority
-            | HttpHeaderCode::ColonMethod
-            | HttpHeaderCode::ColonPath
-            | HttpHeaderCode::ColonScheme
-            | HttpHeaderCode::ColonStatus
-            | HttpHeaderCode::ColonProtocol => self.pseudo(code, value),
-            _ => self.regular(code, name, value),
+        if is_pseudo(code) {
+            self.pseudo(code, value)
+        } else {
+            self.regular(code, name, value)
         }
     }
 
@@ -834,7 +903,13 @@ impl RequestBuilder {
             HttpHeaderCode::ColonAuthority if self.authority.is_none() => {
                 self.authority = Some(value.is_empty());
                 if !value.is_empty() {
-                    self.message.headers_mut().add(HttpHeaderCode::Host, value);
+                    let Some(parts) = check_authority(value) else {
+                        return false;
+                    };
+                    self.authority_parts = parts;
+                    self.message
+                        .headers_mut()
+                        .add_verbatim(HttpHeaderCode::Host, value);
                 }
                 true
             }
@@ -844,11 +919,11 @@ impl RequestBuilder {
                     b"*" => Path::Asterisk,
                     // RFC 9114 requires the path and query of the target URI, so another form,
                     // a fragment or whitespace is malformed.
-                    [b'/', ..]
-                        if value
-                            .iter()
-                            .all(|&byte| byte > 0x20 && byte != 0x7f && byte != b'#') =>
-                    {
+                    [b'/', ..] => {
+                        let Some(path_len) = check_path(value) else {
+                            return false;
+                        };
+                        self.path_len = path_len;
                         Path::Origin
                     }
                     _ => return false,
@@ -909,14 +984,21 @@ impl RequestBuilder {
                 if self.host {
                     return false;
                 }
+                let Some(parts) = check_authority(value) else {
+                    return false;
+                };
+                self.authority_parts = parts;
                 self.host = true;
             }
             _ => {}
         }
+        // A valid value does not start or end with whitespace, so trimming would not change it.
         if code == HttpHeaderCode::Other {
-            self.message.headers_mut().add_uncommon(name, value);
+            self.message
+                .headers_mut()
+                .add_uncommon_verbatim(name, value);
         } else {
-            self.message.headers_mut().add(code, value);
+            self.message.headers_mut().add_verbatim(code, value);
         }
         true
     }
@@ -925,14 +1007,17 @@ impl RequestBuilder {
         if self.malformed {
             return Err(FieldError::Malformed);
         }
-        // `:authority`, or else `host`: the two have been checked to agree when both arrived.
-        let host = self
-            .message
-            .headers()
-            .get_single_or_empty(HttpHeaderCode::Host);
-        let Some(authority) = parse_authority(host) else {
-            return Err(FieldError::Malformed);
-        };
+        let authority = self.authority_parts;
+        debug_assert_eq!(
+            Some(authority),
+            parse_authority(
+                self.message
+                    .headers()
+                    .get_single_or_empty(HttpHeaderCode::Host)
+            ),
+            "a finished request head holds at most one Host value, and it is the authority that \
+             was checked when it arrived"
+        );
         // RFC 9110 and RFC 9114 require the authority of an http or https URI, or of CONNECT, to
         // have a host and to omit userinfo.
         let named = authority.host && !authority.userinfo;
@@ -977,14 +1062,44 @@ impl RequestBuilder {
     }
 }
 
-/// The parts that a valid URI authority has.
-#[derive(Clone, Copy, Debug)]
+/// The parts that a valid URI authority has. The default is an empty authority's.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Authority {
     userinfo: bool,
     /// Whether the host is not empty.
     host: bool,
     /// Whether a port that is not empty follows the host.
     port: bool,
+}
+
+/// Checks a request's raw authority, as [`parse_authority`] does, in one pass over a registered
+/// name and an optional port, and through [`parse_authority`] for any other form.
+fn check_authority(value: &[u8]) -> Option<Authority> {
+    #[cfg(test)]
+    tests::count(&tests::AUTHORITY_CHECKS);
+    // Whether every byte is a registered-name byte or `:`, whether every byte after the first `:`
+    // is a digit, and whether any byte follows it. The pass does not stop early, because only the
+    // whole value tells a port from a userinfo: `u:pw@h` has an `@` after its `:`.
+    let mut plain = true;
+    let mut after_colon = false;
+    let mut port_digits = true;
+    let mut port = false;
+    for &byte in value {
+        let classes = BYTE_CLASSES[usize::from(byte)];
+        plain &= (classes & REG_NAME != 0) | (byte == b':');
+        port_digits &= !after_colon | (classes & DIGIT != 0);
+        port |= after_colon;
+        after_colon |= byte == b':';
+    }
+    // A userinfo, an IP literal, a percent-encoded octet or a byte that an authority may not hold.
+    if !plain {
+        return parse_authority(value);
+    }
+    port_digits.then_some(Authority {
+        userinfo: false,
+        host: value.first().is_some_and(|&byte| byte != b':'),
+        port,
+    })
 }
 
 /// Parses a URI authority (RFC 3986), which may be empty: an optional userinfo, a host that is an
@@ -1077,6 +1192,21 @@ fn valid_scheme(value: &[u8]) -> bool {
         && value
             .iter()
             .all(|&byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+}
+
+/// Returns the length of the path part of an origin-form `:path`: the index of its first `?`, or
+/// its length without one. `None` if a byte may not appear in such a target.
+fn check_path(value: &[u8]) -> Option<usize> {
+    let mut classes = PATH_BYTE;
+    let mut path_len = value.len();
+    // Backwards, so that the last `?` seen is the first.
+    for (index, &byte) in value.iter().enumerate().rev() {
+        classes &= BYTE_CLASSES[usize::from(byte)];
+        if byte == b'?' {
+            path_len = index;
+        }
+    }
+    (classes != 0).then_some(path_len)
 }
 
 /// Parses a `content-length` value: decimal digits that fit a `u64`.

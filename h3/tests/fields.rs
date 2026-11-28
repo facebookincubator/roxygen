@@ -11,6 +11,9 @@ use std::thread::LocalKey;
 use std::time::Duration;
 use std::time::Instant;
 
+use roxygen_qpack::StringLiteral;
+use roxygen_qpack::instructions::EncoderInstruction;
+
 use super::*;
 
 /// A field line's name and value, and the static table reference passed with it to the encoder.
@@ -21,6 +24,10 @@ thread_local! {
     pub(super) static NAME_CHECKS: Cell<usize> = const { Cell::new(0) };
     /// The number of field values that the request builder checked on this thread.
     pub(super) static VALUE_CHECKS: Cell<usize> = const { Cell::new(0) };
+    /// The number of request authorities that the request builder checked on this thread.
+    pub(super) static AUTHORITY_CHECKS: Cell<usize> = const { Cell::new(0) };
+    /// The number of times a finished request head read its `host` header back on this thread.
+    pub(super) static HOST_READ_BACKS: Cell<usize> = const { Cell::new(0) };
     /// The lines that response and trailer encoding passed to QPACK on this thread.
     static ENCODED_LINES: RefCell<Vec<EncodedLine>> = const { RefCell::new(Vec::new()) };
 }
@@ -36,8 +43,11 @@ pub(super) fn record_encoded_line(line: &FieldLine<'_>, static_ref: StaticRef) {
 }
 
 /// The reference request builder, which ignores the static table entries that QPACK resolves and
-/// checks every name and value.
+/// checks every name and value. Its value and authority rules are its own copies, so that the
+/// builder under test is compared with fixed rules.
 mod reference {
+    use std::net::Ipv6Addr;
+
     use roxygen_core::headers::HttpCommonHeaders;
     use roxygen_core::headers::HttpHeaderCode;
     use roxygen_core::http::HttpHeaderSize;
@@ -54,11 +64,114 @@ mod reference {
     use super::super::Scheme;
     use super::super::connection_specific;
     use super::super::line_size;
-    use super::super::parse_authority;
     use super::super::parse_content_length;
     use super::super::valid_name;
     use super::super::valid_scheme;
-    use super::super::valid_value;
+
+    /// Returns whether `value` follows the field-content rule of RFC 9110: it does not contain a
+    /// control character other than HTAB, or start or end with SP or HTAB.
+    pub(super) fn valid_value(value: &[u8]) -> bool {
+        let inner = |byte: Option<&u8>| !matches!(byte, Some(b' ' | b'\t'));
+        inner(value.first())
+            && inner(value.last())
+            && value
+                .iter()
+                .all(|&byte| (byte >= 0x20 || byte == b'\t') && byte != 0x7f)
+    }
+
+    /// The parts that a valid URI authority has.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Authority {
+        pub(super) userinfo: bool,
+        /// Whether the host is not empty.
+        pub(super) host: bool,
+        /// Whether a port that is not empty follows the host.
+        pub(super) port: bool,
+    }
+
+    /// Parses a URI authority (RFC 3986), which may be empty: an optional userinfo, a host that
+    /// is an IP literal in brackets or a registered name, and an optional port. `None` if `value`
+    /// is not one.
+    pub(super) fn parse_authority(value: &[u8]) -> Option<Authority> {
+        let (userinfo, host_port) = match value.iter().rposition(|&byte| byte == b'@') {
+            Some(at) => (Some(&value[..at]), &value[at + 1..]),
+            None => (None, value),
+        };
+        let (host, port) = match host_port.strip_prefix(b"[") {
+            // The colons of an IPv6 literal do not start the port.
+            Some(rest) => {
+                let close = rest.iter().position(|&byte| byte == b']')?;
+                let literal = &rest[..close];
+                let port = match &rest[close + 1..] {
+                    [] => None,
+                    [b':', port @ ..] => Some(port),
+                    _ => return None,
+                };
+                if !ip_literal(literal) {
+                    return None;
+                }
+                (literal, port)
+            }
+            None => {
+                let (host, port) = match host_port.iter().position(|&byte| byte == b':') {
+                    Some(colon) => (&host_port[..colon], Some(&host_port[colon + 1..])),
+                    None => (host_port, None),
+                };
+                if !uri_chars(host, b"") {
+                    return None;
+                }
+                (host, port)
+            }
+        };
+        let valid = userinfo.is_none_or(|userinfo| uri_chars(userinfo, b":"))
+            && port.is_none_or(|port| port.iter().all(u8::is_ascii_digit));
+        valid.then_some(Authority {
+            userinfo: userinfo.is_some(),
+            host: !host.is_empty(),
+            port: port.is_some_and(|port| !port.is_empty()),
+        })
+    }
+
+    /// Returns whether `literal`, the text inside an IP literal's brackets, is an IPv6 address or
+    /// an IPvFuture.
+    fn ip_literal(literal: &[u8]) -> bool {
+        let [b'v' | b'V', future @ ..] = literal else {
+            return str::from_utf8(literal).is_ok_and(|text| text.parse::<Ipv6Addr>().is_ok());
+        };
+        let Some(dot) = future.iter().position(|&byte| byte == b'.') else {
+            return false;
+        };
+        let (version, address) = (&future[..dot], &future[dot + 1..]);
+        !version.is_empty()
+            && version.iter().all(u8::is_ascii_hexdigit)
+            && !address.is_empty()
+            && !address.contains(&b'%')
+            && uri_chars(address, b":")
+    }
+
+    /// Returns whether `value` holds only unreserved characters, sub-delims, percent-encoded
+    /// octets and the `extra` bytes (RFC 3986).
+    fn uri_chars(value: &[u8], extra: &[u8]) -> bool {
+        let mut rest = value;
+        while let [byte, tail @ ..] = rest {
+            rest = tail;
+            if *byte == b'%' {
+                let [high, low, tail @ ..] = rest else {
+                    return false;
+                };
+                if !high.is_ascii_hexdigit() || !low.is_ascii_hexdigit() {
+                    return false;
+                }
+                rest = tail;
+            } else if !(byte.is_ascii_alphanumeric()
+                || b"-._~!$&'()*+,;=".contains(byte)
+                || extra.contains(byte))
+            {
+                return false;
+            }
+        }
+        true
+    }
 
     pub(super) fn decode_request(
         decoder: &mut Decoder,
@@ -335,11 +448,12 @@ impl Block {
 }
 
 /// The outcome of decoding a request head, comparable across builders. The message is compared
-/// by its debug form without its creation time.
+/// by its debug form without its creation time, and by the wire order its `priority` sets.
 #[derive(Debug, Eq, PartialEq)]
 enum Outcome {
     Accepted {
         message: String,
+        order: SendOrder,
         content_length: Option<u64>,
         connect: bool,
         head_request: bool,
@@ -359,6 +473,7 @@ fn outcome(result: Result<RequestHead, FieldError>) -> Outcome {
                 .expect("and a destination");
             Outcome::Accepted {
                 message: format!("{}{}", &message[..start], &message[end..]),
+                order: request_order(&head.message),
                 content_length: head.content_length,
                 connect: head.connect,
                 head_request: head.head_request,
@@ -403,12 +518,68 @@ const VALUES: &[&[u8]] = &[
     b"Trailers",
     b" lead",
     b"trail ",
+    b"\tlead",
+    b"trail\t",
+    b" ",
+    b"\t",
     b"a\tb",
     b"a\x00b",
+    b"\x01ab",
+    b"a\x1fb",
+    b"ab\n",
+    b"\rab",
     b"a\x7fb",
+    b"\x7fab",
+    b"ab\x7f",
     b"\x80\xff",
+    b"a\x80",
+    b"\xffb",
     b"u=1, i",
+    b"u=0",
+    b"i, u=6, o=9",
+    b"u=8",
     b"text/plain",
+    b"/a?b",
+    b"/a?b?c",
+    b"/?",
+    b"/#",
+    b"/a?b#c",
+    b"/\x80?\xff",
+    b"/a\x7f",
+    b"/a\tb",
+    b"/a?b c",
+    b"u:p@h",
+    b"[fe80::1%25eth0]",
+    b"Example.COM:8443",
+    b" example.com",
+    b"example.com ",
+];
+
+/// Authorities that the request builder must accept or refuse as before, in `:authority`, in
+/// `host`, or in both: userinfo, ports, percent-encoding, IP literals, case, and whitespace at
+/// either end.
+const AUTHORITIES: &[&[u8]] = &[
+    b"u:p@h",
+    b"u:pw@h:80",
+    b"a@b@c",
+    b"h:1:2",
+    b":80",
+    b"h:",
+    b"%41b",
+    b"a%4",
+    b"[::1]x",
+    b"[v1.x]:80",
+    b"[fe80::1%25eth0]",
+    b"Example.COM:8443",
+    b" example.com",
+    b"example.com ",
+    b"\texample.com",
+    b"example.com\t",
+    b"example.com",
+    b"localhost:8443",
+    b"[::1]:8443",
+    b"u@x",
+    b"",
 ];
 
 const NAMES: &[&[u8]] = &[
@@ -541,6 +712,73 @@ fn the_request_builder_accepts_and_rejects_what_it_did_before() {
     connect.indexed(15);
     connect.name_ref(0, b"example.com:443");
     assert!(compare(&connect.0, u64::MAX));
+    // Each authority in `:authority` alone, beside a `host` header with the same value or
+    // another, in `host` alone or twice, and in CONNECT form. GET goes under http and https,
+    // whose URIs need a named authority, and under ftp, whose URIs do not. `:authority` comes
+    // under its static name and as a literal.
+    let mut authority_outcomes = [0usize; 2];
+    for &authority in AUTHORITIES {
+        let other: &[u8] = b"example.com";
+        let forms: [(bool, &[&[u8]]); 5] = [
+            (true, &[]),
+            (true, &[authority]),
+            (true, &[other]),
+            (false, &[authority]),
+            (false, &[authority, authority]),
+        ];
+        let mut blocks = Vec::new();
+        for scheme in [Some(23u8), Some(22), None] {
+            for (with_authority, hosts) in forms {
+                for literal in [false, true] {
+                    if literal && !with_authority {
+                        continue;
+                    }
+                    let mut block = Block::new();
+                    block.indexed(17);
+                    match scheme {
+                        Some(index) => block.indexed(index),
+                        None => block.name_ref(22, b"ftp"),
+                    }
+                    if with_authority && literal {
+                        block.literal(b":authority", authority);
+                    } else if with_authority {
+                        block.name_ref(0, authority);
+                    }
+                    block.name_ref(1, b"/");
+                    for host in hosts {
+                        block.literal(b"host", host);
+                    }
+                    blocks.push(block);
+                }
+            }
+        }
+        for (with_authority, hosts) in [forms[0], forms[1], forms[3]] {
+            for literal in [false, true] {
+                if literal && !with_authority {
+                    continue;
+                }
+                let mut block = Block::new();
+                block.indexed(15);
+                if with_authority && literal {
+                    block.literal(b":authority", authority);
+                } else if with_authority {
+                    block.name_ref(0, authority);
+                }
+                for host in hosts {
+                    block.literal(b"host", host);
+                }
+                blocks.push(block);
+            }
+        }
+        for block in blocks {
+            authority_outcomes[usize::from(compare(&block.0, u64::MAX))] += 1;
+        }
+    }
+    let [refused, accepted_authorities] = authority_outcomes;
+    assert!(
+        refused > 100 && accepted_authorities > 100,
+        "{refused} refused, {accepted_authorities} accepted"
+    );
     // Random requests: mostly the four pseudo-header fields of a request, in random
     // representations and sometimes another order, then random lines.
     for round in 0..30_000 {
@@ -557,9 +795,22 @@ fn the_request_builder_accepts_and_rejects_what_it_did_before() {
                 b"PATCH",
             ][(next() % 8) as usize];
             let scheme = [b"https".as_slice(), b"http", b"ftp"][(next() % 3) as usize];
-            let authority =
-                [b"example.com".as_slice(), b"example.com:443", b"", b"u@x"][(next() % 4) as usize];
-            let path = [b"/".as_slice(), b"/index.html", b"*", b""][(next() % 4) as usize];
+            let authority = [
+                b"example.com".as_slice(),
+                b"example.com:443",
+                b"",
+                b"u@x",
+                b"Example.COM:8443",
+                b" example.com",
+            ][(next() % 6) as usize];
+            let path = [
+                b"/".as_slice(),
+                b"/index.html",
+                b"*",
+                b"",
+                b"/?q=1",
+                b"/a?b#c",
+            ][(next() % 6) as usize];
             let mut pseudo = vec![
                 (b":method".as_slice(), method),
                 (b":scheme", scheme),
@@ -623,8 +874,15 @@ fn a_static_name_is_not_checked_again_nor_a_static_value() {
         static_name.name_ref(index, b"v");
         let mut literal = Block::new();
         literal.literal(name, b"v");
-        // Name checks and value checks for each representation of a line with this name.
-        for (block, checks) in [(entry, (0, 0)), (static_name, (0, 1)), (literal, (1, 1))] {
+        // Name checks and value checks for each representation of a line with this name. A
+        // pseudo-header value is checked only by its own grammar, which is narrower than field
+        // content.
+        let values = usize::from(!name.starts_with(b":"));
+        for (block, checks) in [
+            (entry, (0, 0)),
+            (static_name, (0, values)),
+            (literal, (1, values)),
+        ] {
             NAME_CHECKS.set(0);
             VALUE_CHECKS.set(0);
             let _ = decode_request(&mut Decoder::new(), 0, &block.0, u64::MAX, Instant::now());
@@ -651,6 +909,372 @@ fn decode_request_stamps_the_reading_it_is_given() {
         panic!("a GET with its four pseudo-header fields is valid");
     };
     assert_eq!(head.message.start_time(), reading);
+}
+
+/// Returns a seeded xorshift generator.
+fn xorshift(seed: u64) -> impl FnMut() -> u64 {
+    let mut state = seed;
+    move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    }
+}
+
+/// Returns a random byte: mostly visible ASCII, often SP, HTAB or a byte above 0x7f, and
+/// sometimes any byte.
+fn random_value_byte(next: &mut impl FnMut() -> u64) -> u8 {
+    match next() % 16 {
+        0 => next() as u8,
+        1 => b' ',
+        2 => b'\t',
+        3 => 0x80 | next() as u8,
+        _ => b'!' + (next() % 94) as u8,
+    }
+}
+
+/// The pieces that random authorities and paths are built from.
+const PIECES: &[&[u8]] = &[
+    b"a",
+    b"Z",
+    b"0",
+    b"9",
+    b".",
+    b"-",
+    b"~",
+    b"!",
+    b"=",
+    b":",
+    b"@",
+    b"[",
+    b"]",
+    b"%",
+    b"v",
+    b"f",
+    b"/",
+    b"?",
+    b"#",
+    b" ",
+    b"\t",
+    b"\x7f",
+    b"_$&'()*+,;",
+    b"%41",
+    b"%4",
+    b"%zz",
+    b"::1",
+    b"fe80::1",
+    b"1.2.3.4",
+    b"v1.x",
+    b"[::1]",
+    b"[v7.a:b]",
+    b":8443",
+    b"localhost",
+    b"Example.COM",
+    b"u:pw@",
+    b"a=1&b=2",
+    b"\x00",
+    b"\x80",
+    b"\xff",
+    b"\"",
+];
+
+/// Returns a random value of at most `max` bytes, made of `PIECES` and random bytes.
+fn random_pieces(next: &mut impl FnMut() -> u64, max: u64) -> Vec<u8> {
+    let len = (next() % (max + 1)) as usize;
+    let mut value = Vec::new();
+    while value.len() < len {
+        if next().is_multiple_of(4) {
+            value.push(random_value_byte(next));
+        } else {
+            value.extend_from_slice(PIECES[(next() as usize) % PIECES.len()]);
+        }
+    }
+    value.truncate(len);
+    value
+}
+
+/// Returns whether field content may hold `byte` (RFC 9110): HTAB, SP, visible ASCII, or a byte
+/// above 0x7f.
+fn content_byte(byte: u8) -> bool {
+    byte == b'\t' || (b' '..=b'~').contains(&byte) || byte >= 0x80
+}
+
+/// Returns whether `value` is a field value: content bytes, without SP or HTAB at either end.
+fn field_value(value: &[u8]) -> bool {
+    let edge = |byte: Option<&u8>| byte.is_none_or(|&byte| byte != b' ' && byte != b'\t');
+    value.iter().all(|&byte| content_byte(byte)) && edge(value.first()) && edge(value.last())
+}
+
+#[test]
+fn the_value_table_matches_the_field_content_rule() {
+    for byte in 0..=255u8 {
+        assert_eq!(
+            BYTE_CLASSES[usize::from(byte)] & FIELD_CONTENT != 0,
+            content_byte(byte),
+            "{byte:#04x}"
+        );
+    }
+    // Each byte alone and at each position of a 3-byte value, then random values.
+    let mut values = vec![Vec::new()];
+    for byte in 0..=255u8 {
+        values.push(vec![byte]);
+        for at in 0..3 {
+            let mut value = b"abc".to_vec();
+            value[at] = byte;
+            values.push(value);
+        }
+    }
+    let mut next = xorshift(0x9110_5f1e_1d00_c0de);
+    for _ in 0..20_000 {
+        let len = (next() % 65) as usize;
+        values.push((0..len).map(|_| random_value_byte(&mut next)).collect());
+    }
+    let mut outcomes = [0usize; 2];
+    for value in &values {
+        let expected = field_value(value);
+        assert_eq!(reference::valid_value(value), expected, "{value:02x?}");
+        assert_eq!(valid_value(value), expected, "{value:02x?}");
+        outcomes[usize::from(expected)] += 1;
+    }
+    let [refused, accepted] = outcomes;
+    assert!(
+        refused > 5000 && accepted > 5000,
+        "{refused} refused, {accepted} accepted"
+    );
+}
+
+#[test]
+fn the_path_reg_name_and_digit_classes_match_their_rules() {
+    for byte in 0..=255u8 {
+        let classes = BYTE_CLASSES[usize::from(byte)];
+        let rules = [
+            (
+                "path",
+                PATH_BYTE,
+                byte > 0x20 && byte != 0x7f && byte != b'#',
+            ),
+            (
+                "reg-name",
+                REG_NAME,
+                byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&byte),
+            ),
+            ("digit", DIGIT, byte.is_ascii_digit()),
+        ];
+        for (name, class, expected) in rules {
+            assert_eq!(
+                classes & class != 0,
+                expected,
+                "{byte:#04x} as a {name} byte"
+            );
+        }
+    }
+}
+
+#[test]
+fn each_pseudo_header_grammar_implies_a_valid_field_value() {
+    let grammars: [(&str, fn(&[u8]) -> bool); 4] = [
+        (":method", |value| {
+            MethodToken::from_exact_token(value).is_some()
+        }),
+        (":scheme", valid_scheme),
+        (":authority", |value| check_authority(value).is_some()),
+        (":path", |value| check_path(value).is_some()),
+    ];
+    // Every value of up to 2 bytes, then random values.
+    let mut values = vec![Vec::new()];
+    values.extend((0..=255u8).map(|byte| vec![byte]));
+    values.extend((0..=u16::MAX).map(|pair| pair.to_be_bytes().to_vec()));
+    let mut next = xorshift(0x9114_9110_3986_0001);
+    values.extend((0..20_000).map(|_| random_pieces(&mut next, 24)));
+    for (name, accepts) in grammars {
+        let mut accepted = 0;
+        for value in values.iter().filter(|value| accepts(value)) {
+            assert!(
+                reference::valid_value(value),
+                "{name} accepts {value:02x?}, which is not a valid field value"
+            );
+            accepted += 1;
+        }
+        assert!(accepted > 1000, "{name} accepts {accepted} values");
+    }
+}
+
+#[test]
+fn the_path_check_matches_the_path_rule_and_finds_the_first_question_mark() {
+    let mut values = vec![Vec::new()];
+    values.extend((0..=255u8).map(|byte| vec![b'/', byte]));
+    values.extend((0..=u16::MAX).map(|pair| pair.to_be_bytes().to_vec()));
+    let mut next = xorshift(0x9114_0412_0000_002f);
+    values.extend((0..20_000).map(|_| random_pieces(&mut next, 40)));
+    let mut outcomes = [0usize; 2];
+    for value in &values {
+        let valid = value
+            .iter()
+            .all(|&byte| byte > 0x20 && byte != 0x7f && byte != b'#');
+        let path_len = value
+            .iter()
+            .position(|&byte| byte == b'?')
+            .unwrap_or(value.len());
+        assert_eq!(check_path(value), valid.then_some(path_len), "{value:02x?}");
+        outcomes[usize::from(valid)] += 1;
+    }
+    let [refused, accepted] = outcomes;
+    assert!(
+        refused > 5000 && accepted > 5000,
+        "{refused} refused, {accepted} accepted"
+    );
+}
+
+/// The alphabet of the exhaustive authority comparison: letters of both cases, digits and marks
+/// of a registered name, `:`, `@`, brackets, `%`, the letter of an IPvFuture and a hex letter,
+/// a byte outside the authority grammar, and SP, HTAB and DEL.
+const AUTHORITY_ALPHABET: &[u8; 20] = b"aZ09.-~!=:@[]%vf/ \t\x7f";
+
+#[test]
+fn the_one_pass_authority_check_matches_parse_authority() {
+    // Every string of up to 4 bytes from the alphabet, then named and random authorities.
+    let mut values = Vec::new();
+    for len in 0..=4 {
+        for mut index in 0..AUTHORITY_ALPHABET.len().pow(len) {
+            let value: Vec<u8> = (0..len)
+                .map(|_| {
+                    let byte = AUTHORITY_ALPHABET[index % AUTHORITY_ALPHABET.len()];
+                    index /= AUTHORITY_ALPHABET.len();
+                    byte
+                })
+                .collect();
+            values.push(value);
+        }
+    }
+    assert_eq!(values.len(), 168_421);
+    values.extend(AUTHORITIES.iter().map(|value| value.to_vec()));
+    values.push(b"u:pw@h".to_vec());
+    let mut next = xorshift(0x3986_0003_2000_0040);
+    values.extend((0..50_000).map(|_| random_pieces(&mut next, 40)));
+    let mut mismatches = Vec::new();
+    let mut accepted = 0;
+    for value in &values {
+        let actual = check_authority(value).map(|parts| (parts.userinfo, parts.host, parts.port));
+        let expected =
+            reference::parse_authority(value).map(|parts| (parts.userinfo, parts.host, parts.port));
+        accepted += usize::from(expected.is_some());
+        if actual != expected {
+            mismatches.push((
+                String::from_utf8_lossy(value).into_owned(),
+                actual,
+                expected,
+            ));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} of {} authorities differ in (userinfo, host, port), first: {:?}",
+        mismatches.len(),
+        values.len(),
+        &mismatches[..mismatches.len().min(8)]
+    );
+    assert!(accepted > 10_000, "{accepted} accepted");
+}
+
+/// h2load's request head, in nghttp3's field line order.
+const H2LOAD_HEAD: [(&[u8], &[u8]); 5] = [
+    (b":path", b"/baseline2?a=1&b=1"),
+    (b":scheme", b"https"),
+    (b":authority", b"localhost:8443"),
+    (b":method", b"GET"),
+    (b"user-agent", b"h2load nghttp2/1.69.0"),
+];
+
+/// Decodes the request head `block` and returns the value checks, authority checks and `host`
+/// read-backs that it took. Panics unless the head is accepted.
+fn head_checks(decoder: &mut Decoder, block: &[u8]) -> (usize, usize, usize) {
+    VALUE_CHECKS.set(0);
+    AUTHORITY_CHECKS.set(0);
+    HOST_READ_BACKS.set(0);
+    let head = decode_request(decoder, 0, block, u64::MAX, Instant::now());
+    assert!(head.is_ok(), "{block:02x?}");
+    (
+        VALUE_CHECKS.get(),
+        AUTHORITY_CHECKS.get(),
+        HOST_READ_BACKS.get(),
+    )
+}
+
+#[test]
+fn a_request_head_checks_its_authority_once_and_never_reads_the_host_back() {
+    // In each connection's first window, `:scheme` and `:method` are static entries, and the
+    // other lines are literals under static names.
+    let mut first_window = Block::new();
+    first_window.name_ref(1, H2LOAD_HEAD[0].1);
+    first_window.indexed(23);
+    first_window.name_ref(0, H2LOAD_HEAD[2].1);
+    first_window.indexed(17);
+    first_window.name_ref(95, H2LOAD_HEAD[4].1);
+    // Later heads refer to dynamic entries for `:authority` and `user-agent`: Required Insert
+    // Count 2 and Base 2, `:authority` at relative index 1 and `user-agent` at 0.
+    let mut dynamic = Decoder::with_max_capacity(4096);
+    let mut instructions = Vec::new();
+    let insert = |index, value| EncoderInstruction::InsertWithNameReference {
+        static_table: true,
+        name_index: index,
+        value: StringLiteral {
+            huffman: false,
+            data: value,
+        },
+    };
+    for instruction in [
+        EncoderInstruction::SetDynamicTableCapacity(4096),
+        insert(0, H2LOAD_HEAD[2].1),
+        insert(95, H2LOAD_HEAD[4].1),
+    ] {
+        instruction.encode(&mut instructions);
+    }
+    let fed = dynamic.feed_encoder_stream(&instructions);
+    assert_eq!(fed.ok(), Some(instructions.len()));
+    let mut indexed = vec![0x03, 0x00, 0x51, H2LOAD_HEAD[0].1.len() as u8];
+    indexed.extend_from_slice(H2LOAD_HEAD[0].1);
+    indexed.extend_from_slice(&[0xd7, 0x81, 0xd1, 0x80]);
+    let mut literal = Block::new();
+    for (name, value) in H2LOAD_HEAD {
+        literal.literal(name, value);
+    }
+    // `:authority` with a `host` header that repeats it, and `host` alone.
+    let mut both = Block::new();
+    both.indexed(17);
+    both.indexed(23);
+    both.name_ref(0, b"example.com");
+    both.name_ref(1, b"/");
+    both.literal(b"host", b"example.com");
+    let mut host = Block::new();
+    host.indexed(17);
+    host.indexed(23);
+    host.name_ref(1, b"/");
+    host.literal(b"host", b"example.com");
+
+    let checks = [
+        (
+            "first window",
+            head_checks(&mut Decoder::new(), &first_window.0),
+        ),
+        ("dynamic entries", head_checks(&mut dynamic, &indexed)),
+        (
+            "literal names",
+            head_checks(&mut Decoder::new(), &literal.0),
+        ),
+        (
+            "authority and host",
+            head_checks(&mut Decoder::new(), &both.0),
+        ),
+        ("host alone", head_checks(&mut Decoder::new(), &host.0)),
+    ];
+    // Only `user-agent` or `host` is checked as a field value, and the authority once, when it
+    // arrives.
+    let expected = checks.map(|(head, _)| (head, (1, 1, 0)));
+    assert_eq!(
+        checks, expected,
+        "(value checks, authority checks, host read-backs) per head"
+    );
 }
 
 /// The reference response and trailer encoding, which leaves every static table lookup to QPACK.
