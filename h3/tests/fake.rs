@@ -93,10 +93,25 @@ impl FakeStream {
     }
 }
 
+/// How the harness delivers the Opened, Readable and Finished edges of what a peer sends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DataEdges {
+    /// Each edge on its own, as before the session turns coalescing on.
+    Separate,
+    /// Only the first of the edges each arrival makes pending, as a connection that takes a
+    /// stream's pending data edges as one.
+    Coalesced,
+}
+
 /// The fake connection.
 pub(crate) struct FakeConn {
     pub(crate) now: Instant,
     pub(crate) streams: BTreeMap<StreamId, FakeStream>,
+    /// The session's calls of `coalesce_data_edges`.
+    pub(crate) coalesce_requests: usize,
+    /// How the harness delivers the data edges of what the peer sends, whatever
+    /// `coalesce_requests` is, so that a test chooses the edges the session handles.
+    pub(crate) data_edges: DataEdges,
     pub(crate) next_uni: u64,
     /// The server unidirectional streams the peer permits.
     pub(crate) uni_limit: u64,
@@ -120,6 +135,8 @@ impl FakeConn {
         Self {
             now: Instant::now(),
             streams: BTreeMap::new(),
+            coalesce_requests: 0,
+            data_edges: DataEdges::Separate,
             next_uni: 0,
             uni_limit: 100,
             open_refusals: 0,
@@ -238,6 +255,10 @@ impl Transport for FakeConn {
             wakes: Arc::clone(&self.session_wakes),
             drop_wakes: Arc::clone(&self.drop_wakes),
         })
+    }
+
+    fn coalesce_data_edges(&mut self) {
+        self.coalesce_requests += 1;
     }
 
     fn close(&mut self, code: AppCode, _reason: Bytes) {

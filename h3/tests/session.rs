@@ -14,6 +14,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Range;
+use std::panic;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -81,6 +83,7 @@ use crate::codec::StreamType;
 use crate::codec::UniStreamHeader;
 use crate::codec::UniStreamHeaderDecoder;
 use crate::codec::encode_frame_header;
+use crate::fake::DataEdges;
 use crate::fake::FakeConn;
 use crate::fake::FakeSink;
 use crate::session::Census;
@@ -647,6 +650,14 @@ impl<A: OwnedApplication> Harness<A> {
         self.receive(client_uni(0), &control_stream(&Settings::new()), false);
     }
 
+    /// Delivers data edges as `edges` says from now on, and opens the peer's control stream with
+    /// SETTINGS.
+    fn ready_in(mut self, edges: DataEdges) -> Self {
+        self.conn.data_edges = edges;
+        self.make_ready();
+        self
+    }
+
     fn event(&mut self, event: ConnEvent) {
         self.session.core.on_event(&mut self.conn, event);
         self.session.core.check_exchanges();
@@ -659,18 +670,23 @@ impl<A: OwnedApplication> Harness<A> {
 
     /// Delivers peer bytes on `id`, opening it first if new, and the FIN if `fin`. As in the
     /// transport, the stream reports a FIN that came with the bytes before any of their edges.
+    /// The arrival's Opened, Readable and Finished edges go in that order, or only the first of
+    /// them when the edges are coalesced.
     fn receive(&mut self, id: StreamId, bytes: &[u8], fin: bool) {
         let new = !self.conn.streams.contains_key(&id);
         self.conn.receive(id, bytes);
         self.conn.get(id).peer_finished |= fin;
-        if new {
-            self.ready_edge(id, StreamReady::Opened);
-        }
-        if !bytes.is_empty() {
-            self.ready_edge(id, StreamReady::Readable);
-        }
-        if fin {
-            self.ready_edge(id, StreamReady::Finished);
+        let edges = [
+            new.then_some(StreamReady::Opened),
+            (!bytes.is_empty()).then_some(StreamReady::Readable),
+            fin.then_some(StreamReady::Finished),
+        ];
+        let delivered = match self.conn.data_edges {
+            DataEdges::Separate => edges.len(),
+            DataEdges::Coalesced => 1,
+        };
+        for ready in edges.into_iter().flatten().take(delivered) {
+            self.ready_edge(id, ready);
         }
     }
 
@@ -767,6 +783,16 @@ impl<A: OwnedApplication> Harness<A> {
         }
         poll
     }
+}
+
+/// Runs `test` once with separate and once with coalesced data edges, and names the modes it
+/// failed in.
+fn in_each_edge_mode(test: impl Fn(DataEdges)) {
+    let failed: Vec<DataEdges> = [DataEdges::Separate, DataEdges::Coalesced]
+        .into_iter()
+        .filter(|&edges| panic::catch_unwind(AssertUnwindSafe(|| test(edges))).is_err())
+        .collect();
+    assert!(failed.is_empty(), "failed with {failed:?} data edges");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1072,12 +1098,19 @@ fn critical_stream_errors() {
             roxygen_qpack::QPACK_DECODER_STREAM_ERROR,
         ),
     ];
-    for (name, step, code) in cases {
-        let mut h = Harness::new();
-        h.event(ConnEvent::Connected);
-        step(&mut h);
-        assert_eq!(h.closed(), Some(code), "{name}");
-    }
+    in_each_edge_mode(|edges| {
+        let wrong: Vec<_> = cases
+            .iter()
+            .filter_map(|(name, step, code)| {
+                let mut h = Harness::new();
+                h.conn.data_edges = edges;
+                h.event(ConnEvent::Connected);
+                step(&mut h);
+                (h.closed() != Some(*code)).then(|| (*name, h.closed()))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "closed otherwise: {wrong:?}");
+    });
 }
 
 #[test]
@@ -1173,17 +1206,44 @@ fn handshake_completes_with_the_peer_settings() {
 
 #[test]
 fn qpack_stream_fin_inside_an_instruction_closes_a_critical_stream() {
-    let mut h = Harness::ready();
-    // Set Dynamic Table Capacity with a continued integer, cut off by the FIN.
-    h.receive(
-        client_uni(1),
-        &[StreamType::QPACK_ENCODER.as_u64() as u8, 0x3f],
-        true,
-    );
-    assert_eq!(
-        h.closed(),
-        Some(H3ErrorCode::CLOSED_CRITICAL_STREAM.as_u64())
-    );
+    in_each_edge_mode(|edges| {
+        let mut h = Harness::new().ready_in(edges);
+        // Set Dynamic Table Capacity with a continued integer, cut off by the FIN.
+        h.receive(
+            client_uni(1),
+            &[StreamType::QPACK_ENCODER.as_u64() as u8, 0x3f],
+            true,
+        );
+        assert_eq!(
+            h.closed(),
+            Some(H3ErrorCode::CLOSED_CRITICAL_STREAM.as_u64())
+        );
+    });
+}
+
+/// A FIN that comes with the peer's later control-stream bytes closes the connection once those
+/// bytes are read, whether it has a Finished edge of its own or comes with their Readable edge.
+#[test]
+fn a_later_control_stream_fin_closes_in_either_edge_mode() {
+    in_each_edge_mode(|edges| {
+        let mut h = Harness::new();
+        h.conn.data_edges = edges;
+        h.event(ConnEvent::Connected);
+        h.receive(client_uni(0), &control_stream(&Settings::new()), false);
+        assert_eq!(h.closed(), None);
+
+        let mut more = BytesMut::new();
+        Frame::MaxPushId(1).encode(&mut more).unwrap();
+        h.receive(client_uni(0), &more, true);
+        assert!(
+            h.conn.get(client_uni(0)).readable.is_empty(),
+            "the frame before the FIN is read"
+        );
+        assert_eq!(
+            h.closed(),
+            Some(H3ErrorCode::CLOSED_CRITICAL_STREAM.as_u64())
+        );
+    });
 }
 
 #[test]
@@ -1231,6 +1291,62 @@ fn a_credit_edge_is_inert_on_every_kind_of_stream() {
     assert_eq!(h.log()[2..], [Ev::ResponseComplete(1), Ev::Complete(1)]);
 }
 
+/// A peer stream of an unknown type whose bytes and FIN arrive together, which coalesced edges
+/// report in one edge, is stopped and forgotten, and its Closed edge leaves it forgotten.
+#[test]
+fn an_unknown_stream_with_its_fin_is_stopped_and_forgotten_at_one_edge() {
+    in_each_edge_mode(|edges| {
+        let mut h = Harness::new().ready_in(edges);
+        let tracked = h.session.core.peer_uni_streams();
+        assert_eq!(tracked, 1, "the peer's control stream");
+
+        let id = client_uni(1);
+        let mut bytes = BytesMut::new();
+        UniStreamHeader::Unknown(StreamType::new(0x54).unwrap())
+            .encode(&mut bytes)
+            .unwrap();
+        bytes.extend_from_slice(b"ignored");
+        h.receive(id, &bytes, true);
+        assert_eq!(
+            h.conn.get(id).stop_sending,
+            Some(H3ErrorCode::STREAM_CREATION_ERROR.as_u64())
+        );
+        assert!(h.conn.get(id).readable.is_empty());
+        assert_eq!(
+            h.session.core.peer_uni_streams(),
+            tracked,
+            "the stream is forgotten"
+        );
+
+        h.ready_edge(id, StreamReady::Closed);
+        assert_eq!(h.session.core.peer_uni_streams(), tracked);
+        assert_eq!(h.closed(), None);
+    });
+}
+
+/// A peer unidirectional stream that the transport does not return has no FIN to read, so only
+/// its Finished edge ends it.
+#[test]
+fn a_uni_stream_the_transport_does_not_return_ends_only_at_its_finished_edge() {
+    let mut h = Harness::ready();
+    let tracked = h.session.core.peer_uni_streams();
+    let id = client_uni(1);
+    h.ready_edge(id, StreamReady::Opened);
+    h.ready_edge(id, StreamReady::Readable);
+    assert_eq!(
+        h.session.core.peer_uni_streams(),
+        tracked + 1,
+        "the data edges do not end it"
+    );
+    h.ready_edge(id, StreamReady::Finished);
+    assert_eq!(
+        h.session.core.peer_uni_streams(),
+        tracked,
+        "it is forgotten"
+    );
+    assert_eq!(h.closed(), None);
+}
+
 #[test]
 fn control_stream_bytes_go_out_across_partial_sends_and_pulls() {
     let mut h = Harness::new();
@@ -1255,6 +1371,57 @@ fn control_stream_bytes_go_out_across_partial_sends_and_pulls() {
         "{frames:?}"
     );
     assert!(h.pull(control, 1 << 20).0.is_pending(), "nothing is left");
+}
+
+/// The session turns on its connection's coalescing of data edges at its first callback, whichever
+/// callback that is, and only then.
+#[test]
+fn the_session_asks_for_coalesced_data_edges_at_its_first_callback() {
+    let first_callbacks: [(&str, fn(&mut Harness)); 4] = [
+        ("on_event", |h| h.event(ConnEvent::Connected)),
+        ("on_stream", |h| {
+            h.receive(client_uni(0), &control_stream(&Settings::new()), false)
+        }),
+        ("poll_session", |h| h.poll_session()),
+        ("on_quiesce", |h| h.session.core.on_quiesce(&mut h.conn)),
+    ];
+    for (name, first) in first_callbacks {
+        let mut h = Harness::new();
+        assert_eq!(h.conn.coalesce_requests, 0, "{name}: before any callback");
+        first(&mut h);
+        assert_eq!(h.conn.coalesce_requests, 1, "{name}");
+        h.event(ConnEvent::Connected);
+        h.poll_session();
+        assert_eq!(h.conn.coalesce_requests, 1, "{name}: later callbacks");
+    }
+
+    // A GET with its FIN, then a POST over two packets.
+    let mut h = Harness::ready();
+    let get = client_bidi(0);
+    h.receive(get, &headers_frame(GET), true);
+    h.pull_all(get, 1 << 20);
+    h.ready_edge(get, StreamReady::Closed);
+    let post = client_bidi(1);
+    h.receive(post, &headers_frame(POST), false);
+    h.receive(post, &data_frame(b"body"), true);
+    assert_eq!(read_chunk(&mut h, post), (b"body".to_vec(), true));
+    h.pull_all(post, 1 << 20);
+    h.poll_session();
+    h.ready_edge(post, StreamReady::Closed);
+    assert_eq!(
+        h.log(),
+        [
+            Ev::New(1),
+            Ev::Request { id: 1, eom: true },
+            Ev::ResponseComplete(1),
+            Ev::Complete(1),
+            Ev::New(5),
+            Ev::Request { id: 5, eom: false },
+            Ev::ResponseComplete(5),
+            Ev::Complete(5),
+        ]
+    );
+    assert_eq!(h.conn.coalesce_requests, 1, "after two requests");
 }
 
 fn app(code: u64) -> mvfstr_proto::AppCode {
@@ -1287,78 +1454,92 @@ fn received_head<A: OwnedApplication>(
 
 #[test]
 fn get_produces_headers_data_fin() {
-    let mut h = Harness::ready();
-    let id = client_bidi(0);
-    let request = headers_frame(GET);
-    // A head whose FIN comes later is delivered at once, and the FIN's Finished edge then ends
-    // the body.
-    h.receive(id, &request, false);
-    assert_eq!(h.log(), vec![Ev::New(1), Ev::Request { id: 1, eom: false }]);
-    h.receive(id, &[], true);
-    let Poll::Ready(Ok(event)) = h.read_body(id, 100) else {
-        panic!("the FIN ends the request body");
-    };
-    assert!(event.eom() && event.as_body().is_some_and(BufQueue::is_empty));
-    let (method, url, fields) = received_head(&h, id);
-    assert_eq!((method.as_str(), url.as_str()), ("GET", "/index.html"));
-    assert_eq!(
-        field(&fields, "Host").or(field(&fields, "host")),
-        Some("example.com")
-    );
-    assert!(h.conn.take_stream_wakes().contains(&id));
+    in_each_edge_mode(|edges| {
+        let mut h = Harness::new().ready_in(edges);
+        let id = client_bidi(0);
+        let request = headers_frame(GET);
+        // A head whose FIN comes later is delivered at once, and the FIN's Finished edge then ends
+        // the body.
+        h.receive(id, &request, false);
+        assert_eq!(h.log(), vec![Ev::New(1), Ev::Request { id: 1, eom: false }]);
+        h.receive(id, &[], true);
+        let Poll::Ready(Ok(event)) = h.read_body(id, 100) else {
+            panic!("the FIN ends the request body");
+        };
+        assert!(event.eom() && event.as_body().is_some_and(BufQueue::is_empty));
+        let (method, url, fields) = received_head(&h, id);
+        assert_eq!((method.as_str(), url.as_str()), ("GET", "/index.html"));
+        assert_eq!(
+            field(&fields, "Host").or(field(&fields, "host")),
+            Some("example.com")
+        );
+        assert!(h.conn.take_stream_wakes().contains(&id));
 
-    let (poll, sink) = h.pull(id, 1 << 20);
-    assert!(poll.is_ready());
-    assert_eq!(
-        sink.parts.last(),
-        Some(&5),
-        "the body goes out as a shared payload"
-    );
-    assert!(sink.finished);
-    let parts = h.response(id);
-    let [Part::Headers(head), Part::Data(body)] = parts.as_slice() else {
-        panic!("expected HEADERS and DATA: {parts:?}");
-    };
-    assert_eq!(field(head, ":status"), Some("200"));
-    assert_eq!(field(head, "content-type"), Some("text/plain"));
-    assert_eq!(body, b"hello");
-    assert!(h.conn.get(id).finished);
-    assert_eq!(h.log()[2..], [Ev::ResponseComplete(1), Ev::Complete(1)]);
-    h.poll_session();
-    assert_eq!(h.conn.get(id).consumed, request.len() as u64);
-    assert!(h.pull(id, 1 << 20).0.is_pending());
+        let (poll, sink) = h.pull(id, 1 << 20);
+        assert!(poll.is_ready());
+        assert_eq!(
+            sink.parts.last(),
+            Some(&5),
+            "the body goes out as a shared payload"
+        );
+        assert!(sink.finished);
+        let parts = h.response(id);
+        let [Part::Headers(head), Part::Data(body)] = parts.as_slice() else {
+            panic!("expected HEADERS and DATA: {parts:?}");
+        };
+        assert_eq!(field(head, ":status"), Some("200"));
+        assert_eq!(field(head, "content-type"), Some("text/plain"));
+        assert_eq!(body, b"hello");
+        assert!(h.conn.get(id).finished);
+        assert_eq!(h.log()[2..], [Ev::ResponseComplete(1), Ev::Complete(1)]);
+        h.poll_session();
+        assert_eq!(h.conn.get(id).consumed, request.len() as u64);
+        assert!(h.pull(id, 1 << 20).0.is_pending());
 
-    // A head that arrives with its FIN, reported by one Finished edge, is delivered complete.
-    let second = client_bidi(1);
-    h.receive(second, &[], false);
-    h.conn.receive(second, &request);
-    h.conn.get(second).peer_finished = true;
-    h.ready_edge(second, StreamReady::Finished);
-    assert_eq!(h.log()[4..], [Ev::New(5), Ev::Request { id: 5, eom: true }]);
-    h.pull_all(second, 1 << 20);
-    assert_eq!(body_of(&h.response(second)), b"hello");
-    assert_eq!(h.log()[6..], [Ev::ResponseComplete(5), Ev::Complete(5)]);
+        // A head that arrives with its FIN, reported by one edge, is delivered complete. The edge
+        // is a Finished edge, or the Readable edge when the edges are coalesced.
+        let second = client_bidi(1);
+        h.receive(second, &[], false);
+        h.conn.receive(second, &request);
+        h.conn.get(second).peer_finished = true;
+        h.ready_edge(
+            second,
+            match edges {
+                DataEdges::Separate => StreamReady::Finished,
+                DataEdges::Coalesced => StreamReady::Readable,
+            },
+        );
+        assert_eq!(h.log()[4..], [Ev::New(5), Ev::Request { id: 5, eom: true }]);
+        h.pull_all(second, 1 << 20);
+        assert_eq!(body_of(&h.response(second)), b"hello");
+        assert_eq!(h.log()[6..], [Ev::ResponseComplete(5), Ev::Complete(5)]);
+    });
 }
 
 /// A request head whose FIN came in the same packet is delivered complete at the stream's first
-/// edge, and the Readable and Finished edges that follow do not add events.
+/// edge, and the Readable and Finished edges that follow, when the edges are separate, do not add
+/// events.
 #[test]
 fn a_head_whose_fin_arrived_with_it_is_delivered_complete_at_the_first_edge() {
-    let mut h = Harness::ready();
-    let id = client_bidi(0);
-    let request = headers_frame(GET);
-    h.conn.receive(id, &request);
-    h.conn.get(id).peer_finished = true;
-    h.ready_edge(id, StreamReady::Opened);
-    assert_eq!(h.log(), [Ev::New(1), Ev::Request { id: 1, eom: true }]);
-    h.ready_edge(id, StreamReady::Readable);
-    h.ready_edge(id, StreamReady::Finished);
-    assert_eq!(h.log().len(), 2, "the later edges deliver nothing more");
-    assert_eq!(h.conn.get(id).consumed, request.len() as u64);
-    h.pull_all(id, 1 << 20);
-    assert_eq!(body_of(&h.response(id)), b"hello");
-    assert!(h.conn.get(id).finished);
-    assert_eq!(h.log()[2..], [Ev::ResponseComplete(1), Ev::Complete(1)]);
+    in_each_edge_mode(|edges| {
+        let mut h = Harness::new().ready_in(edges);
+        let id = client_bidi(0);
+        let request = headers_frame(GET);
+        h.conn.receive(id, &request);
+        h.conn.get(id).peer_finished = true;
+        h.ready_edge(id, StreamReady::Opened);
+        assert_eq!(h.log(), [Ev::New(1), Ev::Request { id: 1, eom: true }]);
+        if edges == DataEdges::Separate {
+            h.ready_edge(id, StreamReady::Readable);
+            h.ready_edge(id, StreamReady::Finished);
+        }
+        assert_eq!(h.log().len(), 2, "the later edges deliver nothing more");
+        assert_eq!(h.conn.get(id).consumed, request.len() as u64);
+        h.pull_all(id, 1 << 20);
+        assert_eq!(body_of(&h.response(id)), b"hello");
+        assert!(h.conn.get(id).finished);
+        assert_eq!(h.log()[2..], [Ev::ResponseComplete(1), Ev::Complete(1)]);
+    });
 }
 
 /// A request head starts at the transport's reading for the phase in which it is decoded, whether
@@ -1396,17 +1577,25 @@ fn a_request_head_starts_at_the_phase_reading() {
 }
 
 /// A request body whose FIN arrived with it ends at the stream's first edge: the request is
-/// delivered with a body, and the first read returns the body's bytes with its end.
+/// delivered with a body, and the first read returns the body's bytes with its end. The Readable
+/// and Finished edges that follow, when the edges are separate, do not add events.
 #[test]
 fn a_body_whose_fin_arrived_with_it_ends_at_the_first_edge() {
-    let mut h = Harness::ready();
-    let id = client_bidi(0);
-    h.conn
-        .receive(id, &[headers_frame(POST), data_frame(b"hello")].concat());
-    h.conn.get(id).peer_finished = true;
-    h.ready_edge(id, StreamReady::Opened);
-    assert_eq!(h.log(), [Ev::New(1), Ev::Request { id: 1, eom: false }]);
-    assert_eq!(read_chunk(&mut h, id), (b"hello".to_vec(), true));
+    in_each_edge_mode(|edges| {
+        let mut h = Harness::new().ready_in(edges);
+        let id = client_bidi(0);
+        h.conn
+            .receive(id, &[headers_frame(POST), data_frame(b"hello")].concat());
+        h.conn.get(id).peer_finished = true;
+        h.ready_edge(id, StreamReady::Opened);
+        assert_eq!(h.log(), [Ev::New(1), Ev::Request { id: 1, eom: false }]);
+        assert_eq!(read_chunk(&mut h, id), (b"hello".to_vec(), true));
+        if edges == DataEdges::Separate {
+            h.ready_edge(id, StreamReady::Readable);
+            h.ready_edge(id, StreamReady::Finished);
+        }
+        assert_eq!(h.log().len(), 2, "the later edges deliver nothing more");
+    });
 }
 
 #[test]
@@ -1513,53 +1702,53 @@ fn read_chunk<A: OwnedApplication>(h: &mut Harness<A>, id: StreamId) -> (Vec<u8>
 
 #[test]
 fn post_credit_returned_only_on_consume() {
-    let mut h = Harness::ready_with(
-        H3ApplicationBuilder::new().request_body_buffer(1000),
-        Plan::default(),
-    );
-    let id = client_bidi(0);
-    let head = headers_frame(POST);
-    h.receive(id, &head, false);
-    assert_eq!(h.log(), vec![Ev::New(1), Ev::Request { id: 1, eom: false }]);
-    let mut credited = head.len() as u64;
-    assert_eq!(h.conn.get(id).consumed, credited);
+    in_each_edge_mode(|edges| {
+        let mut h =
+            Harness::with(H3ApplicationBuilder::new().request_body_buffer(1000)).ready_in(edges);
+        let id = client_bidi(0);
+        let head = headers_frame(POST);
+        h.receive(id, &head, false);
+        assert_eq!(h.log(), vec![Ev::New(1), Ev::Request { id: 1, eom: false }]);
+        let mut credited = head.len() as u64;
+        assert_eq!(h.conn.get(id).consumed, credited);
 
-    // The DATA frame header's credit is returned at once, the payload's only when consumed.
-    h.receive(id, &data_frame(&[1; 600]), false);
-    credited += 3;
-    assert_eq!(h.conn.get(id).consumed, credited);
-    h.poll_session();
-    assert_eq!(h.conn.get(id).consumed, credited);
+        // The DATA frame header's credit is returned at once, the payload's only when consumed.
+        h.receive(id, &data_frame(&[1; 600]), false);
+        credited += 3;
+        assert_eq!(h.conn.get(id).consumed, credited);
+        h.poll_session();
+        assert_eq!(h.conn.get(id).consumed, credited);
 
-    let wakes = h.wakes();
-    assert_eq!(read_chunk(&mut h, id), (vec![1; 600], false));
-    assert!(h.wakes() > wakes, "consuming wakes the session");
-    assert_eq!(h.conn.get(id).consumed, credited);
-    h.poll_session();
-    credited += 600;
-    assert_eq!(h.conn.get(id).consumed, credited);
+        let wakes = h.wakes();
+        assert_eq!(read_chunk(&mut h, id), (vec![1; 600], false));
+        assert!(h.wakes() > wakes, "consuming wakes the session");
+        assert_eq!(h.conn.get(id).consumed, credited);
+        h.poll_session();
+        credited += 600;
+        assert_eq!(h.conn.get(id).consumed, credited);
 
-    // At most the request body buffer is handed to the body before the application reads it.
-    h.receive(id, &data_frame(&[2; 700]), false);
-    h.receive(id, &data_frame(&[3; 700]), true);
-    credited += 3 + 3;
-    assert_eq!(h.conn.get(id).consumed, credited);
-    assert_eq!(
-        read_chunk(&mut h, id),
-        ([vec![2; 700], vec![3; 300]].concat(), false)
-    );
-    h.poll_session();
-    credited += 1000;
-    assert_eq!(h.conn.get(id).consumed, credited);
-    assert_eq!(read_chunk(&mut h, id), (vec![3; 400], true));
-    h.poll_session();
-    credited += 400;
-    assert_eq!(h.conn.get(id).consumed, credited);
-    assert!(h.conn.get(id).readable.is_empty());
+        // At most the request body buffer is handed to the body before the application reads it.
+        h.receive(id, &data_frame(&[2; 700]), false);
+        h.receive(id, &data_frame(&[3; 700]), true);
+        credited += 3 + 3;
+        assert_eq!(h.conn.get(id).consumed, credited);
+        assert_eq!(
+            read_chunk(&mut h, id),
+            ([vec![2; 700], vec![3; 300]].concat(), false)
+        );
+        h.poll_session();
+        credited += 1000;
+        assert_eq!(h.conn.get(id).consumed, credited);
+        assert_eq!(read_chunk(&mut h, id), (vec![3; 400], true));
+        h.poll_session();
+        credited += 400;
+        assert_eq!(h.conn.get(id).consumed, credited);
+        assert!(h.conn.get(id).readable.is_empty());
 
-    h.pull_all(id, 1 << 20);
-    assert_eq!(body_of(&h.response(id)), b"hello");
-    assert_eq!(h.log()[2..], [Ev::ResponseComplete(1), Ev::Complete(1)]);
+        h.pull_all(id, 1 << 20);
+        assert_eq!(body_of(&h.response(id)), b"hello");
+        assert_eq!(h.log()[2..], [Ev::ResponseComplete(1), Ev::Complete(1)]);
+    });
 }
 
 #[test]
@@ -2111,46 +2300,47 @@ fn malformed_requests_are_reset_before_delivery() {
         ),
     ];
     let message_error = H3ErrorCode::MESSAGE_ERROR.as_u64();
-    for (class, bytes, fin) in cases {
-        let mut h = Harness::ready_with(
-            H3ApplicationBuilder::new().max_field_section_size(300),
-            Plan::default(),
-        );
-        let id = client_bidi(0);
-        h.receive(id, &[], false);
-        h.conn.receive(id, &bytes);
-        h.conn.get(id).peer_finished = fin;
-        h.ready_edge(
-            id,
-            if fin {
-                StreamReady::Finished
-            } else {
-                StreamReady::Readable
-            },
-        );
-        let stream = h.conn.get(id);
-        assert_eq!(stream.reset, Some(message_error), "{class}");
-        assert_eq!(stream.stop_sending, Some(message_error), "{class}");
-        assert_eq!(
-            h.log(),
-            vec![
-                Ev::New(1),
-                Ev::Cancel {
-                    id: 1,
-                    code: HttpErrorCode::MESSAGE_ERROR,
-                    peer: false
-                }
-            ],
-            "{class}"
-        );
-        assert_eq!(h.closed(), None, "{class}");
+    in_each_edge_mode(|edges| {
+        for (class, bytes, fin) in &cases {
+            let mut h = Harness::with(H3ApplicationBuilder::new().max_field_section_size(300))
+                .ready_in(edges);
+            let id = client_bidi(0);
+            h.receive(id, &[], false);
+            h.conn.receive(id, bytes);
+            h.conn.get(id).peer_finished = *fin;
+            // One edge reports the bytes: a Finished edge if their FIN came with them, unless the
+            // edges are coalesced, which report them with the Readable edge.
+            h.ready_edge(
+                id,
+                match (*fin, edges) {
+                    (true, DataEdges::Separate) => StreamReady::Finished,
+                    _ => StreamReady::Readable,
+                },
+            );
+            let stream = h.conn.get(id);
+            assert_eq!(stream.reset, Some(message_error), "{class}");
+            assert_eq!(stream.stop_sending, Some(message_error), "{class}");
+            assert_eq!(
+                h.log(),
+                vec![
+                    Ev::New(1),
+                    Ev::Cancel {
+                        id: 1,
+                        code: HttpErrorCode::MESSAGE_ERROR,
+                        peer: false
+                    }
+                ],
+                "{class}"
+            );
+            assert_eq!(h.closed(), None, "{class}");
 
-        // The connection carries on.
-        let next = client_bidi(1);
-        h.receive(next, &headers_frame(GET), true);
-        h.pull_all(next, 1 << 20);
-        assert_eq!(body_of(&h.response(next)), b"hello", "{class}");
-    }
+            // The connection carries on.
+            let next = client_bidi(1);
+            h.receive(next, &headers_frame(GET), true);
+            h.pull_all(next, 1 << 20);
+            assert_eq!(body_of(&h.response(next)), b"hello", "{class}");
+        }
+    });
 }
 
 #[test]
@@ -2628,8 +2818,12 @@ fn request_trailers_with_te_are_malformed() {
 
 #[test]
 fn early_response_stops_the_request_body() {
-    stop_the_request_body_after_an_early_response(Harness::ready());
-    stop_the_request_body_after_an_early_response(Harness::skipping(Plan::default()));
+    in_each_edge_mode(|edges| {
+        stop_the_request_body_after_an_early_response(Harness::new().ready_in(edges));
+        stop_the_request_body_after_an_early_response(
+            Harness::hosting(H3ApplicationBuilder::new(), Plan::default(), SkipApp).ready_in(edges),
+        );
+    });
 }
 
 fn stop_the_request_body_after_an_early_response<A: OwnedApplication>(mut h: Harness<A>) {
@@ -4624,24 +4818,28 @@ fn cancel_before_the_head<A: OwnedApplication>(mut h: Harness<A>) -> Harness<A> 
 
 #[test]
 fn malformed_heads_and_resets_before_the_head_cancel_without_a_body() {
-    let h = cancel_before_the_head(Harness::skipping(Plan::default()));
-    assert!(h.app.0.borrow().cancelled.is_empty());
-
-    // An exchange that took its completion sees it resolve with the cancellation's error.
-    let h = cancel_before_the_head(Harness::ready());
-    let state = h.app.0.borrow();
-    for (id, code) in [
-        (1, HttpErrorCode::MESSAGE_ERROR),
-        (5, HttpErrorCode::MESSAGE_ERROR),
-        (9, HttpErrorCode::CANCEL),
-    ] {
-        let outcome = state.cancelled[&id].snapshot().expect("it resolves");
-        assert_eq!(
-            outcome.err().map(|error| error.code()),
-            Some(code),
-            "stream {id}"
+    in_each_edge_mode(|edges| {
+        let h = cancel_before_the_head(
+            Harness::hosting(H3ApplicationBuilder::new(), Plan::default(), SkipApp).ready_in(edges),
         );
-    }
+        assert!(h.app.0.borrow().cancelled.is_empty());
+
+        // An exchange that took its completion sees it resolve with the cancellation's error.
+        let h = cancel_before_the_head(Harness::new().ready_in(edges));
+        let state = h.app.0.borrow();
+        for (id, code) in [
+            (1, HttpErrorCode::MESSAGE_ERROR),
+            (5, HttpErrorCode::MESSAGE_ERROR),
+            (9, HttpErrorCode::CANCEL),
+        ] {
+            let outcome = state.cancelled[&id].snapshot().expect("it resolves");
+            assert_eq!(
+                outcome.err().map(|error| error.code()),
+                Some(code),
+                "stream {id}"
+            );
+        }
+    });
 }
 
 /// Serves a request whose FIN came with its head `fields`, and returns how its stream was reset,
@@ -4975,48 +5173,50 @@ fn exchanges_closed_out_of_order_are_found_and_reaped() {
 
 #[test]
 fn streams_opened_out_of_order_are_admitted_in_place() {
-    let mut h = Harness::ready();
-    // Stream 8's Opened edge comes before stream 4's, then stream 0's.
-    for index in [2, 1, 0] {
-        open_gets(&mut h, index..index + 1);
-        assert!(admitted(&h, index));
-    }
-    let shape = h.session.core.exchange_shape();
-    assert_eq!(
-        (shape.base, shape.slots, shape.side),
-        (0, 3, 0),
-        "streams 4 and 0 take slots in front of stream 8"
-    );
-    for index in [1, 2, 0] {
-        let id = client_bidi(index);
-        assert!(h.pull(id, 1 << 20).0.is_ready());
-        assert!(
-            h.conn.get(id).finished,
-            "stream {id:?} is found and answered"
-        );
-    }
-
-    // With a window of 4 slots at streams 5 to 7 by index, streams 0 and 3 do not fit in front
-    // of it and go to the side map. Stream 4 then takes the window's fourth slot.
-    let mut h = Harness::ready();
-    h.session.core.set_exchange_window(4);
-    open_gets(&mut h, 5..8);
-    let mut shapes = Vec::new();
-    for index in [0, 3, 4] {
-        open_gets(&mut h, index..index + 1);
-        assert!(admitted(&h, index));
+    in_each_edge_mode(|edges| {
+        let mut h = Harness::new().ready_in(edges);
+        // Stream 8's Opened edge comes before stream 4's, then stream 0's.
+        for index in [2, 1, 0] {
+            open_gets(&mut h, index..index + 1);
+            assert!(admitted(&h, index));
+        }
         let shape = h.session.core.exchange_shape();
-        shapes.push((index, shape.base, shape.slots, shape.side));
-    }
-    assert_eq!(shapes, [(0, 5, 3, 1), (3, 5, 3, 2), (4, 4, 4, 2)]);
-    for index in [0, 3, 4, 5, 6, 7] {
-        let id = client_bidi(index);
-        assert!(h.pull(id, 1 << 20).0.is_ready());
-        assert!(
-            h.conn.get(id).finished,
-            "stream {id:?} is found and answered"
+        assert_eq!(
+            (shape.base, shape.slots, shape.side),
+            (0, 3, 0),
+            "streams 4 and 0 take slots in front of stream 8"
         );
-    }
+        for index in [1, 2, 0] {
+            let id = client_bidi(index);
+            assert!(h.pull(id, 1 << 20).0.is_ready());
+            assert!(
+                h.conn.get(id).finished,
+                "stream {id:?} is found and answered"
+            );
+        }
+
+        // With a window of 4 slots at streams 5 to 7 by index, streams 0 and 3 do not fit in front
+        // of it and go to the side map. Stream 4 then takes the window's fourth slot.
+        let mut h = Harness::new().ready_in(edges);
+        h.session.core.set_exchange_window(4);
+        open_gets(&mut h, 5..8);
+        let mut shapes = Vec::new();
+        for index in [0, 3, 4] {
+            open_gets(&mut h, index..index + 1);
+            assert!(admitted(&h, index));
+            let shape = h.session.core.exchange_shape();
+            shapes.push((index, shape.base, shape.slots, shape.side));
+        }
+        assert_eq!(shapes, [(0, 5, 3, 1), (3, 5, 3, 2), (4, 4, 4, 2)]);
+        for index in [0, 3, 4, 5, 6, 7] {
+            let id = client_bidi(index);
+            assert!(h.pull(id, 1 << 20).0.is_ready());
+            assert!(
+                h.conn.get(id).finished,
+                "stream {id:?} is found and answered"
+            );
+        }
+    });
 }
 
 #[test]

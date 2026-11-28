@@ -833,13 +833,15 @@ impl<A: OwnedApplication> Core<A> {
         }
     }
 
-    /// Opens the control stream and installs the session waker at the first callback.
+    /// At the first callback, installs the session waker, turns on coalesced data edges and opens
+    /// the control stream.
     fn start<T: Transport>(&mut self, t: &mut T) {
         if self.state.started {
             return;
         }
         self.state.started = true;
         self.state.work.set_handle(t.session_handle());
+        t.coalesce_data_edges();
         self.open_control(t);
     }
 
@@ -927,9 +929,10 @@ impl<A: OwnedApplication> Core<A> {
                 }
                 self.read_request(t, id);
             }
-            // Every peer stream, including one opened implicitly by a higher ID, gets its own
-            // Opened edge, and a FIN its own Finished edge. A data edge for an unknown stream
-            // below `next_request` therefore belongs to one already ended.
+            // A peer stream's first edge is Opened, coalesced or not, and comes with the first
+            // frame that names it, even for a stream opened implicitly by a higher ID, unless the
+            // session looked the stream up earlier. A data edge for an unknown stream below
+            // `next_request` therefore belongs to one already ended.
             StreamReady::Readable | StreamReady::Finished => {
                 if self.exchanges.find(id).is_none() && id.index() >= self.state.next_request {
                     self.accept_request(t, id);
@@ -1291,7 +1294,10 @@ impl<A: OwnedApplication> Core<A> {
                         self.state.uni.len() - 1
                     }
                 };
-                if ready == StreamReady::Finished {
+                // With coalesced edges, a FIN can come with an edge of any kind.
+                if ready == StreamReady::Finished
+                    || t.stream(id).is_ok_and(|stream| stream.peer_finished())
+                {
                     self.state.uni[index].fin = true;
                 }
                 self.read_uni(t, index);
@@ -1373,6 +1379,11 @@ impl<A: OwnedApplication> Core<A> {
     /// Sets the most slots the exchange window holds.
     pub(crate) fn set_exchange_window(&mut self, slots: usize) {
         self.exchanges.set_bound(slots);
+    }
+
+    /// Returns the peer unidirectional streams the session still reads.
+    pub(crate) fn peer_uni_streams(&self) -> usize {
+        self.state.uni.len()
     }
 
     /// Returns the response heads encoded.

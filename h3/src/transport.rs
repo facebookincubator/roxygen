@@ -56,6 +56,9 @@ pub(crate) trait Transport {
     /// `poll_session`.
     fn session_handle(&self) -> Box<dyn SessionWake>;
 
+    /// Makes the connection take each stream's pending data edges as one, from the next edge on.
+    fn coalesce_data_edges(&mut self);
+
     /// Closes the connection with an application CONNECTION_CLOSE.
     fn close(&mut self, code: AppCode, reason: Bytes);
 
@@ -76,7 +79,8 @@ pub(crate) trait TransportStream {
     fn readable(&self) -> &BufQueue;
 
     /// Returns whether the peer's FIN arrived with every byte before it. It can be true before the
-    /// stream's `Finished` edge is delivered.
+    /// stream's `Finished` edge is delivered, and with coalesced data edges the FIN can come with
+    /// an edge of another kind, without a `Finished` edge of its own.
     fn peer_finished(&self) -> bool;
 
     /// Consumes `n` readable bytes and returns their flow-control credit.
@@ -210,6 +214,10 @@ impl Transport for Conn<'_> {
 
     fn session_handle(&self) -> Box<dyn SessionWake> {
         Box::new(self.handle())
+    }
+
+    fn coalesce_data_edges(&mut self) {
+        Connection::coalesce_data_edges(self, true);
     }
 
     fn close(&mut self, code: AppCode, reason: Bytes) {
