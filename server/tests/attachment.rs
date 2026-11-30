@@ -1246,7 +1246,7 @@ fn server_terminal_drain_before_publication_is_idempotent() {
     }
 }
 
-/// Attaches an unrun HTTP/1.1 session on `context` and reports its kind.
+/// Attaches a session on `context` and reports its kind.
 fn attached_session_kind(
     context: &roxygen_runtime::worker::WorkerContext,
     protocol: CodecProtocol,
@@ -1260,11 +1260,11 @@ fn attached_session_kind(
         io,
         Rc::new(RecordingHandler(Arc::new(Evidence::default()))),
     )
-    .session
-    .kind()
+    .kind
 }
 
-/// Attaches an unrun session on `context` over `io`, as the server's acceptor does.
+/// Attaches a session on `context` over `io`, as the server's acceptor does, and returns it
+/// with its unpolled run.
 fn attach_for_test(
     context: &roxygen_runtime::worker::WorkerContext,
     protocol: CodecProtocol,
@@ -1342,7 +1342,7 @@ fn owned_http1_is_off_by_default() {
     assert_eq!(owner.join().expect("physical join").workers_forced, 0);
 }
 
-/// Attaches an unrun session on a fresh worker and reports its kind.
+/// Attaches a session on a fresh worker and reports its kind.
 pub(crate) fn session_kind_on_worker(
     protocol: CodecProtocol,
     session: crate::acceptor::ServerSessionConfig,
@@ -1434,7 +1434,7 @@ fn owned_http1_abandoned_run_finishes_on_the_worker() {
                     Rc::new(PendingHandler(Rc::clone(&invoked))),
                 );
                 let control = accepted.control;
-                let run = accepted.session.run();
+                let run = accepted.run;
                 peer.write_all(b"GET /pending HTTP/1.1\r\nHost: localhost\r\n\r\n")
                     .await
                     .expect("request written");
@@ -1655,7 +1655,7 @@ fn owned_http1_cancel_contains_a_handler_future_drop_panic() {
                     Rc::new(PendingDropPanickingHandler(Rc::clone(&invoked))),
                 );
                 let control = accepted.control;
-                let mut run = accepted.session.run();
+                let mut run = accepted.run;
                 peer.write_all(b"GET /pending HTTP/1.1\r\nHost: localhost\r\n\r\n")
                     .await
                     .expect("request written");
@@ -1776,7 +1776,7 @@ fn owned_http1_abandoned_run_contains_a_retained_callback_panic() {
                     Rc::new(PendingStopPanicsHandler(Rc::clone(&progress))),
                 );
                 let control = accepted.control;
-                let mut run = accepted.session.run();
+                let mut run = accepted.run;
                 peer.write_all(b"GET /pending HTTP/1.1\r\nHost: localhost\r\n\r\n")
                     .await
                     .expect("request written");
@@ -1848,7 +1848,7 @@ fn owned_http2_abandoned_run_finishes_on_the_worker() {
             Rc::new(PendingHandler(Rc::clone(&invoked))),
         );
         let control = accepted.control;
-        let run = accepted.session.run();
+        let run = accepted.run;
         let (client, connection) = h2::client::handshake(peer).await.expect("H2 handshake");
         let connection = tokio::task::spawn_local(connection);
         let request = http::Request::builder()
@@ -1889,16 +1889,15 @@ fn an_owned_run_allocates_one_box() {
     ] {
         on_worker(move |context, _runtime| async move {
             let (io, _peer) = tokio::io::duplex(64);
-            let accepted = attach_for_test(&context, protocol, session, io, Rc::new(FixedHandler));
-            assert_eq!(accepted.session.kind(), kind);
             start_counting();
-            let run = accepted.session.run();
-            let allocations = stop_counting();
-            drop(run);
+            let accepted = attach_for_test(&context, protocol, session, io, Rc::new(FixedHandler));
+            stop_counting();
+            assert_eq!(accepted.kind, kind);
+            drop(accepted.run);
             while !accepted.control.is_finished() {
                 tokio::task::yield_now().await;
             }
-            assert_eq!(allocations, 1, "{kind:?}");
+            assert_eq!(accepted.run_allocations, 1, "{kind:?}");
         });
     }
 }
@@ -1915,14 +1914,10 @@ fn a_faulted_owned_run_reports_a_contained_panic() {
         on_worker(move |context, _runtime| async move {
             use tokio::io::AsyncReadExt;
             let (io, mut peer) = tokio::io::duplex(4096);
-            let accepted = attach_for_test(&context, protocol, session, io, Rc::new(FixedHandler));
             let panics = context.handle().poll_stats().contained_connection_panics;
             crate::acceptor::fault_next_owned_run();
-            let error = accepted
-                .session
-                .run()
-                .await
-                .expect_err("the faulted run fails");
+            let accepted = attach_for_test(&context, protocol, session, io, Rc::new(FixedHandler));
+            let error = accepted.run.await.expect_err("the faulted run fails");
             assert_eq!(error.message(), b"owned connection panicked".as_slice());
             assert_eq!(
                 context.handle().poll_stats().contained_connection_panics - panics,
@@ -1935,6 +1930,40 @@ fn a_faulted_owned_run_reports_a_contained_panic() {
             assert!(rest.is_empty(), "{}", String::from_utf8_lossy(&rest));
         });
     }
+}
+
+/// An accepted session holds its session's run boxed rather than the session's drivers.
+#[test]
+fn an_accepted_session_holds_its_run_boxed() {
+    let size = size_of::<crate::acceptor::AcceptedSession>();
+    assert!(size <= 160, "AcceptedSession is {size} bytes");
+}
+
+/// A connection's session task holds its accept and its session's run boxed, so the task's
+/// future stays small for the connection's whole life.
+#[test]
+fn a_connection_task_holds_its_accept_and_run_boxed() {
+    use std::io::Read;
+    use std::io::Write;
+    let factory: crate::server::HandlerFactory = Arc::new(|_| Rc::new(FixedHandler));
+    let server = crate::scoped_server::ScopedHttpServer::start(
+        crate::server::ServerConfig::default(),
+        factory,
+        None,
+    )
+    .expect("server starts");
+    let mut stream =
+        std::net::TcpStream::connect(server.address().expect("bound")).expect("connects");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .expect("request written");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("response read");
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    drop(server);
+    let size = crate::server::SESSION_TASK_SIZE.load(Ordering::Relaxed);
+    assert!(size > 0, "the worker records its session task's size");
+    assert!(size <= 768, "the session task's future is {size} bytes");
 }
 
 #[test]
@@ -2044,7 +2073,7 @@ fn owned_http2_reaps_an_idle_connection() {
                     Rc::new(FixedHandler),
                 );
                 let control = accepted.control;
-                let run = tokio::task::spawn_local(accepted.session.run());
+                let run = tokio::task::spawn_local(accepted.run);
                 let (client, connection) = h2::client::handshake(peer).await.expect("H2 handshake");
                 let mut client = client.ready().await.expect("H2 client ready");
                 let request = http::Request::builder()
@@ -2104,7 +2133,7 @@ fn owned_http2_answers_a_stalled_request_body_with_408() {
                     Rc::new(FixedHandler),
                 );
                 let control = accepted.control;
-                let run = tokio::task::spawn_local(accepted.session.run());
+                let run = tokio::task::spawn_local(accepted.run);
                 let (client, connection) = h2::client::handshake(peer).await.expect("H2 handshake");
                 let connection = tokio::task::spawn_local(connection);
                 let mut client = client.ready().await.expect("H2 client ready");
@@ -2184,7 +2213,7 @@ fn owned_http2_keeps_a_handlers_own_408_after_its_cleanup_like_the_managed_mode(
                         }),
                     );
                     let control = accepted.control;
-                    let run = tokio::task::spawn_local(accepted.session.run());
+                    let run = tokio::task::spawn_local(accepted.run);
                     let (client, connection) =
                         h2::client::handshake(peer).await.expect("H2 handshake");
                     let connection = tokio::task::spawn_local(connection);
@@ -2393,11 +2422,11 @@ fn owned_http2_serves_a_fixed_get_and_drains() {
                     Rc::new(FixedHandler),
                 );
                 assert_eq!(
-                    accepted.session.kind(),
+                    accepted.kind,
                     crate::acceptor::ServerSessionKind::OwnedHttp2
                 );
                 let control = accepted.control;
-                let run = tokio::task::spawn_local(accepted.session.run());
+                let run = tokio::task::spawn_local(accepted.run);
                 let (client, connection) = h2::client::handshake(peer).await.expect("H2 handshake");
                 let connection = tokio::task::spawn_local(connection);
                 let mut client = client.ready().await.expect("H2 client ready");
@@ -2630,7 +2659,7 @@ fn a_server_run_reports_external_cancellation_over_local() {
             accepted.control,
             external.token(),
             local.token(),
-            accepted.session,
+            accepted.run,
         );
         local.request_cancellation();
         external.request_cancellation();
@@ -2663,7 +2692,7 @@ fn a_server_run_cancelled_while_draining_reports_the_cancellation() {
                 accepted.control,
                 external.token(),
                 local.token(),
-                accepted.session,
+                accepted.run,
             );
             peer.write_all(b"GET /pending HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .await
@@ -2725,7 +2754,7 @@ fn a_server_run_cancellation_wakes_its_latest_waker() {
                 accepted.control,
                 external.token(),
                 local.token(),
-                accepted.session,
+                accepted.run,
             );
             let earlier = Arc::new(WakeCount::default());
             let later = Arc::new(WakeCount::default());
@@ -2807,10 +2836,10 @@ fn owned_http2_attachment_accepts_a_lifecycle_observer_factory() {
                     Rc::new(FixedHandler),
                 );
                 assert_eq!(
-                    accepted.session.kind(),
+                    accepted.kind,
                     crate::acceptor::ServerSessionKind::OwnedHttp2
                 );
-                let run = tokio::task::spawn_local(accepted.session.run());
+                let run = tokio::task::spawn_local(accepted.run);
                 let (client, connection) = h2::client::handshake(peer).await.expect("H2 handshake");
                 let connection = tokio::task::spawn_local(connection);
                 let mut client = client.ready().await.expect("H2 client ready");
@@ -2941,7 +2970,7 @@ fn owned_http2_enforces_configured_rate_limits() {
                         io,
                         Rc::new(FixedHandler),
                     );
-                    let run = tokio::task::spawn_local(accepted.session.run());
+                    let run = tokio::task::spawn_local(accepted.run);
                     peer.write_all(&input).await.expect("client frames written");
                     if limited {
                         let error = run
@@ -3029,7 +3058,7 @@ fn owned_http2_resets_a_flow_blocked_stream_at_its_write_timeout() {
                     Rc::new(LargeHandler),
                 );
                 let control = accepted.control;
-                let run = tokio::task::spawn_local(accepted.session.run());
+                let run = tokio::task::spawn_local(accepted.run);
                 let (client, connection) = h2::client::Builder::new()
                     .initial_window_size(WINDOW as u32)
                     .handshake::<_, Bytes>(peer)
@@ -3257,10 +3286,10 @@ async fn raw_owned_h2(
     let (io, peer) = tokio::io::duplex(64 * 1024);
     let accepted = attach_for_test(context, CodecProtocol::Http2, session, io, handler);
     assert_eq!(
-        accepted.session.kind(),
+        accepted.kind,
         crate::acceptor::ServerSessionKind::OwnedHttp2
     );
-    let run = tokio::task::spawn_local(accepted.session.run());
+    let run = tokio::task::spawn_local(accepted.run);
     let mut peer = RawH2Peer::new(peer);
     peer.write(H2_CLIENT_PREFACE).await;
     assert!(

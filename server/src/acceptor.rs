@@ -272,16 +272,12 @@ pub(crate) struct SessionLifecycle {
 }
 
 impl SessionLifecycle {
-    /// Runs `session` as `run_session` does. An owned session also reports its protocol after
-    /// the poll in which its driver first completes the connection handshake.
-    pub(crate) async fn run(
-        &mut self,
-        session: ServerSession,
-    ) -> Result<UniplexRunSummary, HttpError> {
+    /// Awaits the session's `run`. An owned session also reports its protocol after the poll in
+    /// which its driver first completes the connection handshake.
+    pub(crate) async fn run(&mut self, mut run: RunFuture) -> Result<UniplexRunSummary, HttpError> {
         if matches!(self.handshake, SessionHandshake::Untracked) {
-            return session.run().await;
+            return run.await;
         }
-        let mut run = session.run();
         std::future::poll_fn(|context| {
             let poll = run.as_mut().poll(context);
             if !self.lifecycle.established && self.handshake.is_complete() {
@@ -736,7 +732,8 @@ impl<D: OwnedDriver> HostedSession for OwnedSession<D> {
     }
 }
 
-type RunFuture = Pin<Box<dyn Future<Output = Result<UniplexRunSummary, HttpError>> + 'static>>;
+pub(crate) type RunFuture =
+    Pin<Box<dyn Future<Output = Result<UniplexRunSummary, HttpError>> + 'static>>;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -768,10 +765,15 @@ impl ServerSession {
     }
 }
 
+/// An admitted connection's control and the run of its session.
 pub(crate) struct AcceptedSession {
     pub control: SessionControl,
-    pub session: ServerSession,
+    pub run: RunFuture,
     pub protocol: CodecProtocol,
+    #[cfg(test)]
+    pub kind: ServerSessionKind,
+    #[cfg(test)]
+    pub run_allocations: usize,
     #[cfg(test)]
     pub retirement: Option<TransportRetirement>,
 }
@@ -1426,10 +1428,17 @@ fn admit_session(
     if draining.is_some_and(|draining| draining.load(Ordering::Acquire)) {
         control.try_drain()?;
     }
+    #[cfg(test)]
+    let (kind, counted) = (session.kind(), crate::allocation_count::allocations());
+    let run = session.run();
     Ok(AcceptedSession {
         control,
-        session,
+        run,
         protocol,
+        #[cfg(test)]
+        kind,
+        #[cfg(test)]
+        run_allocations: crate::allocation_count::allocations() - counted,
         #[cfg(test)]
         retirement,
     })
@@ -1509,10 +1518,6 @@ pub(crate) fn owned_http1_driver_config(
         deadlines: config.owned_deadlines,
         ..http1
     }
-}
-
-pub(crate) async fn run_session(session: ServerSession) -> Result<UniplexRunSummary, HttpError> {
-    session.run().await
 }
 
 fn unsupported_protocol() -> HttpError {

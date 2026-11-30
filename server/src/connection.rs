@@ -45,7 +45,7 @@ use crate::acceptor::AcceptedConnectionObserver;
 use crate::acceptor::AcceptedTransport;
 use crate::acceptor::AcceptorConfig;
 use crate::acceptor::NewConnectionFilter;
-use crate::acceptor::ServerSession;
+use crate::acceptor::RunFuture;
 use crate::acceptor::ServerSessionConfig;
 use crate::acceptor::SessionAttachment;
 use crate::acceptor::SessionControl;
@@ -247,7 +247,7 @@ pub fn serve_transport(
     let registration = worker
         .register_scope(async move {
             let result =
-                ServerSessionRun::new(control, external, local, quiescing, accepted.session).await;
+                ServerSessionRun::new(control, external, local, quiescing, accepted.run).await;
             #[cfg(test)]
             if let Some(pause) = completion_pause {
                 let _ = pause.entered.send(());
@@ -380,7 +380,7 @@ struct ServerSessionRun {
     quiescing: WorkerQuiescing,
     local_listener: CancellationWakeRegistration,
     external_listener: CancellationWakeRegistration,
-    running: Pin<Box<dyn Future<Output = Result<UniplexRunSummary, HttpError>> + 'static>>,
+    running: RunFuture,
     control: SessionControl,
     external: CancellationToken,
     local: CancellationToken,
@@ -397,13 +397,13 @@ impl ServerSessionRun {
         external: CancellationToken,
         local: CancellationToken,
         quiescing: WorkerQuiescing,
-        session: ServerSession,
+        running: RunFuture,
     ) -> Self {
         Self {
             quiescing,
             local_listener: local.wake_registration(),
             external_listener: external.wake_registration(),
-            running: session.run(),
+            running,
             control,
             external,
             local,
@@ -511,7 +511,7 @@ pub(crate) fn cancellation_listener_updates_for_test() -> usize {
     CANCELLATION_LISTENER_UPDATES.with(std::cell::Cell::get)
 }
 
-/// Runs `session` as `serve_transport`'s scope does, observing `external` and
+/// Awaits `run` as `serve_transport`'s scope does, observing `external` and
 /// `local` cancellation and `context`'s quiescence.
 #[cfg(test)]
 pub(crate) fn run_session_for_test(
@@ -519,12 +519,10 @@ pub(crate) fn run_session_for_test(
     control: SessionControl,
     external: CancellationToken,
     local: CancellationToken,
-    session: ServerSession,
+    run: RunFuture,
 ) -> Pin<Box<dyn Future<Output = Result<UniplexRunSummary, HttpError>>>> {
     let quiescing = context.quiescing();
-    Box::pin(
-        async move { ServerSessionRun::new(control, external, local, quiescing, session).await },
-    )
+    Box::pin(async move { ServerSessionRun::new(control, external, local, quiescing, run).await })
 }
 
 fn connection_error(code: HttpErrorCode, message: &[u8]) -> HttpError {

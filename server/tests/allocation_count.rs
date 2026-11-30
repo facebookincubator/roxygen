@@ -73,6 +73,11 @@ pub(crate) fn start_counting() {
     COUNTING.with(|counting| counting.set(true));
 }
 
+/// This thread's allocations since `start_counting`, without stopping the count.
+pub(crate) fn allocations() -> usize {
+    ALLOCATIONS.with(Cell::get)
+}
+
 /// Stops counting and returns this thread's allocations since `start_counting`.
 pub(crate) fn stop_counting() -> usize {
     COUNTING.with(|counting| counting.set(false));

@@ -75,7 +75,6 @@ use crate::acceptor::TlsHandshakeObserver;
 use crate::acceptor::WorkerApp;
 use crate::acceptor::accept_session;
 use crate::acceptor::invoke_accept_callback;
-use crate::acceptor::run_session;
 pub use crate::connection::ServeTransportOptions;
 pub use crate::connection::ServerConnection;
 pub use crate::connection::serve_transport;
@@ -91,6 +90,10 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 pub(crate) const ADMISSION_EVENT_LIMIT: usize = 8;
+
+/// The size of the future of each connection's session task, as a worker last spawned it.
+#[cfg(test)]
+pub(crate) static SESSION_TASK_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1899,7 +1902,7 @@ async fn worker_loop(
                     let probe = config.session_retirement_probe.clone();
                     #[cfg(test)]
                     let gate = probe.as_ref().and_then(|probe| probe.take_gate(worker_index, id));
-                    let task = sessions.spawn_local(async move {
+                    let session = async move {
                         let socket = socket.into_session();
                         let connection_id = ConnectionId {
                             worker: worker_id,
@@ -1921,7 +1924,9 @@ async fn worker_loop(
                         };
                         #[cfg(test)]
                         let mut run_returned = false;
-                        let result = match accept_session(
+                        // Boxed so that the accept's state, which is freed once it completes,
+                        // does not size the task for the connection's whole life.
+                        let result = match Box::pin(accept_session(
                             context,
                             socket,
                             app,
@@ -1930,7 +1935,7 @@ async fn worker_loop(
                             draining,
                             worker_index,
                             Arc::clone(&callback_failure),
-                        )
+                        ))
                         .await
                         {
                             Ok(accepted) => {
@@ -1967,8 +1972,8 @@ async fn worker_loop(
                                 drop(acceptor);
                                 drop(callback_failure);
                                 let result = match lifecycle.as_mut() {
-                                    Some(lifecycle) => lifecycle.run(accepted.session).await,
-                                    None => run_session(accepted.session).await,
+                                    Some(lifecycle) => lifecycle.run(accepted.run).await,
+                                    None => accepted.run.await,
                                 };
                                 slot.borrow_mut().take();
                                 #[cfg(test)]
@@ -2001,15 +2006,19 @@ async fn worker_loop(
                             {
                                 probe.publish(key, SessionRetirementRecord::RunReturned);
                                 if let Some(gate) = gate {
-                                    probe.confirm(matches!(
-                                        tokio::time::timeout(gate.timeout, gate.release).await,
-                                        Ok(Ok(()))
-                                    ));
+                                    // Boxed so that this wait does not size the task that
+                                    // `SESSION_TASK_SIZE` measures.
+                                    let release =
+                                        Box::pin(tokio::time::timeout(gate.timeout, gate.release));
+                                    probe.confirm(matches!(release.await, Ok(Ok(()))));
                                 }
                             }
                         }
                         (id, result)
-                    });
+                    };
+                    #[cfg(test)]
+                    SESSION_TASK_SIZE.store(std::mem::size_of_val(&session), Ordering::Relaxed);
+                    let task = sessions.spawn_local(session);
                     #[cfg(test)]
                     if let Some(probe) = &config.session_retirement_probe {
                         probe.confirm(!task_sessions.contains_key(&task.id()));
