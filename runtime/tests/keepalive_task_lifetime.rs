@@ -10,12 +10,16 @@ mod lifetime {
     use std::future::Future;
     use std::panic::AssertUnwindSafe;
     use std::pin::Pin;
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::sync::Barrier;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::task::Context;
     use std::task::Poll;
+    use std::task::Wake;
+    use std::task::Waker;
     use std::thread::ThreadId;
 
     use futures::task::noop_waker;
@@ -188,13 +192,98 @@ mod lifetime {
             owner.acquire_keep_alive(),
             Err(KeepAliveError::OwnerReleased),
         ));
+        assert_eq!(owner.num_keep_alives(), 1);
         let final_clone = keep_alive.clone();
         drop(keep_alive);
         assert!(poll_once(zero_refs.as_mut()).is_pending());
         drop(final_clone);
         assert!(poll_once(zero_refs.as_mut()).is_ready());
         drop(zero_refs);
+        assert_eq!(owner.num_keep_alives(), 0);
+        assert!(owner.is_owner_released());
+        assert!(matches!(
+            owner.acquire_keep_alive(),
+            Err(KeepAliveError::OwnerReleased),
+        ));
         block_on(owner.finalize());
+    }
+
+    #[test]
+    fn concurrent_release_and_acquire_wake_finalize_once() {
+        const ROUNDS: usize = 200;
+        const THREADS: usize = 4;
+        const CLONES: usize = 64;
+
+        #[derive(Default)]
+        struct Wakes(AtomicUsize);
+
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // Each round, worker threads clone and drop their tokens while the owner acquires and
+        // drops references and then finalizes, so the owner's release races the last drop.
+        for round in 0..ROUNDS {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let drop_thread = Arc::new(Mutex::new(None));
+            let mut owner = KeepAliveOwner::new(ThreadDropProbe {
+                drops: Arc::clone(&drops),
+                thread: Arc::clone(&drop_thread),
+            });
+            let start = Arc::new(Barrier::new(THREADS + 1));
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let keep_alive = owner.acquire_keep_alive().expect("open owner");
+                    let start = Arc::clone(&start);
+                    std::thread::spawn(move || {
+                        start.wait();
+                        for _ in 0..CLONES {
+                            drop(keep_alive.clone());
+                        }
+                        drop(keep_alive);
+                    })
+                })
+                .collect();
+            let wakes = Arc::new(Wakes::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut context = Context::from_waker(&waker);
+
+            start.wait();
+            for _ in 0..round % CLONES {
+                drop(owner.acquire_keep_alive().expect("open owner"));
+            }
+            let pending = {
+                let mut finalize = pin!(owner.finalize());
+                let pending = finalize.as_mut().poll(&mut context).is_pending();
+                for worker in workers {
+                    worker.join().expect("the worker completes");
+                }
+                if pending {
+                    assert!(finalize.as_mut().poll(&mut context).is_ready());
+                }
+                pending
+            };
+
+            assert_eq!(
+                wakes.0.load(Ordering::SeqCst),
+                usize::from(pending),
+                "the last release wakes a pending finalize exactly once"
+            );
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                *drop_thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Some(std::thread::current().id()),
+            );
+            assert_eq!(owner.num_keep_alives(), 0);
+            assert!(matches!(
+                owner.acquire_keep_alive(),
+                Err(KeepAliveError::OwnerReleased),
+            ));
+        }
     }
 
     #[test]

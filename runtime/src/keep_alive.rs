@@ -21,6 +21,7 @@ use std::task::Waker;
 use std::thread::ThreadId;
 
 use crate::cancellation::CancellationToken;
+use crate::thread::current_id;
 use crate::wait::TimedBaton;
 use crate::wait::TimedWait;
 use crate::worker::WorkerHandle;
@@ -46,135 +47,132 @@ pub enum SessionHandleError {
     WrongOwnerWorker { owner: WorkerId, worker: WorkerId },
 }
 
-struct KeepAliveCounters {
-    owner_released: bool,
-    next_waiter_id: u64,
-    waiters: BTreeMap<u64, Waker>,
+/// Set in `KeepAliveState::count` once the owner releases its implicit reference.
+const OWNER_RELEASED: u64 = 1 << 63;
+const COUNT_MASK: u64 = OWNER_RELEASED - 1;
+/// The most references a state holds. Clones check it after their increment, as `Arc` does, so
+/// concurrent clones that pass it still stay below `OWNER_RELEASED`.
+const MAX_REFS: u64 = COUNT_MASK >> 1;
+
+struct ZeroWaiters {
+    next_id: u64,
+    wakers: BTreeMap<u64, Waker>,
 }
 
 struct KeepAliveState {
-    /// The references, including the owner's implicit one until it is released. Token clones
-    /// and releases change it without the lock; a release that reaches zero then takes the lock
-    /// to wake the waiters. Changes that depend on `owner_released` hold the lock.
+    /// The references in the low bits, including the owner's implicit one until it is released,
+    /// and `OWNER_RELEASED` from then on. Acquisitions, clones and releases change it without the
+    /// lock. The owner's release holds the lock, and a release that reaches zero takes it to wake
+    /// the waiters.
     count: AtomicU64,
-    counters: Mutex<KeepAliveCounters>,
+    waiters: Mutex<ZeroWaiters>,
 }
 
 impl KeepAliveState {
     fn new() -> Self {
         Self {
             count: AtomicU64::new(1),
-            counters: Mutex::new(KeepAliveCounters {
-                owner_released: false,
-                next_waiter_id: 1,
-                waiters: BTreeMap::new(),
+            waiters: Mutex::new(ZeroWaiters {
+                next_id: 1,
+                wakers: BTreeMap::new(),
             }),
         }
     }
 
-    fn counters(&self) -> std::sync::MutexGuard<'_, KeepAliveCounters> {
-        self.counters
+    fn waiters(&self) -> std::sync::MutexGuard<'_, ZeroWaiters> {
+        self.waiters
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Adds one reference unless the count would overflow, and returns whether it did.
-    fn increment(&self) -> bool {
+    fn acquire_from_owner(&self) -> Result<(), KeepAliveError> {
         let mut count = self.count.load(Ordering::Relaxed);
         loop {
-            let Some(next) = count.checked_add(1) else {
-                return false;
-            };
+            if count & OWNER_RELEASED != 0 {
+                return Err(KeepAliveError::OwnerReleased);
+            }
+            if count >= MAX_REFS {
+                return Err(KeepAliveError::RefCountOverflow);
+            }
             match self.count.compare_exchange_weak(
                 count,
-                next,
+                count + 1,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return true,
+                Ok(_) => return Ok(()),
                 Err(current) => count = current,
             }
         }
-    }
-
-    /// Drops one reference and returns how many remain.
-    fn decrement(&self, underflow: &str) -> u64 {
-        let mut count = self.count.load(Ordering::Relaxed);
-        loop {
-            let next = count.checked_sub(1).expect(underflow);
-            match self
-                .count
-                .compare_exchange_weak(count, next, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => return next,
-                Err(current) => count = current,
-            }
-        }
-    }
-
-    fn acquire_from_owner(&self) -> Result<(), KeepAliveError> {
-        let counters = self.counters();
-        if counters.owner_released {
-            return Err(KeepAliveError::OwnerReleased);
-        }
-        if !self.increment() {
-            return Err(KeepAliveError::RefCountOverflow);
-        }
-        Ok(())
     }
 
     fn clone_existing(&self) {
-        debug_assert!(self.count.load(Ordering::Relaxed) > 0);
-        assert!(
-            self.increment(),
-            "a live keep-alive reference count cannot overflow"
-        );
+        let previous = self.count.fetch_add(1, Ordering::Relaxed) & COUNT_MASK;
+        debug_assert!(previous > 0);
+        if previous >= MAX_REFS {
+            // The cloned token still holds its reference, so this does not reach zero.
+            self.count.fetch_sub(1, Ordering::Relaxed);
+            panic!("a live keep-alive reference count cannot overflow");
+        }
     }
 
     fn release_reference(&self) {
-        if self.decrement("a live keep-alive reference cannot underflow") != 0 {
+        let previous = self.count.fetch_sub(1, Ordering::AcqRel) & COUNT_MASK;
+        assert!(
+            previous != 0,
+            "a live keep-alive reference cannot underflow"
+        );
+        if previous != 1 {
             return;
         }
         // A waiter registers under the lock after it reads a nonzero count, so taking the
         // waiters under the lock after the count reached zero finds every one.
-        let waiters = std::mem::take(&mut self.counters().waiters);
-        for (_, waker) in waiters {
+        let wakers = std::mem::take(&mut self.waiters().wakers);
+        for (_, waker) in wakers {
             waker.wake();
         }
     }
 
-    /// Releases the owner's implicit reference once. Call with the lock held.
-    fn release_owner_reference(&self, counters: &mut KeepAliveCounters) {
-        if !counters.owner_released {
-            counters.owner_released = true;
-            self.decrement("the implicit keep-alive reference cannot underflow");
+    /// Releases the owner's implicit reference once and returns how many references remain.
+    /// Call with the lock held.
+    fn release_owner_reference(&self, _waiters: &ZeroWaiters) -> u64 {
+        let count = self.count.load(Ordering::Acquire);
+        if count & OWNER_RELEASED != 0 {
+            return count & COUNT_MASK;
         }
+        // Only a lock holder sets the bit, so it is still clear here. Adding
+        // `OWNER_RELEASED - 1` sets it and drops the implicit reference in one step.
+        let previous = self.count.fetch_add(OWNER_RELEASED - 1, Ordering::AcqRel) & COUNT_MASK;
+        assert!(
+            previous != 0,
+            "the implicit keep-alive reference cannot underflow"
+        );
+        previous - 1
     }
 
     fn release_owner(&self) -> u64 {
-        let (remaining, waiters) = {
-            let mut counters = self.counters();
-            self.release_owner_reference(&mut counters);
-            let remaining = self.count.load(Ordering::Acquire);
-            let waiters = if remaining == 0 {
-                std::mem::take(&mut counters.waiters)
+        let (remaining, wakers) = {
+            let mut waiters = self.waiters();
+            let remaining = self.release_owner_reference(&waiters);
+            let wakers = if remaining == 0 {
+                std::mem::take(&mut waiters.wakers)
             } else {
                 BTreeMap::new()
             };
-            (remaining, waiters)
+            (remaining, wakers)
         };
-        for (_, waker) in waiters {
+        for (_, waker) in wakers {
             waker.wake();
         }
         remaining
     }
 
     fn count(&self) -> u64 {
-        self.count.load(Ordering::Acquire)
+        self.count.load(Ordering::Acquire) & COUNT_MASK
     }
 
     fn owner_released(&self) -> bool {
-        self.counters().owner_released
+        self.count.load(Ordering::Acquire) & OWNER_RELEASED != 0
     }
 }
 
@@ -201,14 +199,14 @@ impl<T> KeepAliveOwner<T> {
         Self {
             value: Some(value),
             state: Arc::new(KeepAliveState::new()),
-            owner_thread: std::thread::current().id(),
+            owner_thread: current_id(),
             owner_worker: None,
             _not_send: PhantomData,
         }
     }
 
     pub fn new_for_worker(value: T, worker: &WorkerHandle) -> Result<Self, SessionHandleError> {
-        let owner_thread = std::thread::current().id();
+        let owner_thread = current_id();
         if owner_thread != worker.owner_thread() {
             return Err(SessionHandleError::WrongOwnerThread {
                 owner: owner_thread,
@@ -284,7 +282,7 @@ impl<T> KeepAliveOwner<T> {
 
     #[cfg(test)]
     pub(crate) fn zero_waiter_count(&self) -> usize {
-        self.state.counters().waiters.len()
+        self.state.waiters().wakers.len()
     }
 
     fn owns(&self, keep_alive: &KeepAlivePtr<T>) -> bool {
@@ -302,7 +300,7 @@ impl<T> KeepAliveOwner<T> {
 impl<T> Drop for KeepAliveOwner<T> {
     fn drop(&mut self) {
         let unwinding = std::thread::panicking();
-        let current_thread = std::thread::current().id();
+        let current_thread = current_id();
         let remaining = self.state.release_owner();
         if unwinding {
             return;
@@ -395,30 +393,29 @@ impl<T> Future for ZeroRefs<'_, T> {
         }
 
         let state = Arc::clone(&self.owner.state);
-        let mut counters = state.counters();
-        state.release_owner_reference(&mut counters);
-        if state.count() == 0 {
+        let mut waiters = state.waiters();
+        if state.release_owner_reference(&waiters) == 0 {
             if let Some(waiter_id) = self.waiter_id.take() {
-                counters.waiters.remove(&waiter_id);
+                waiters.wakers.remove(&waiter_id);
             }
-            drop(counters);
+            drop(waiters);
             self.completed = true;
             return Poll::Ready(());
         }
 
         if let Some(waiter_id) = self.waiter_id {
-            let waiter = counters
-                .waiters
+            let waiter = waiters
+                .wakers
                 .get_mut(&waiter_id)
                 .expect("registered zero-ref waiter must remain installed");
             if !waiter.will_wake(context.waker()) {
                 *waiter = context.waker().clone();
             }
         } else {
-            let waiter_id = counters.next_waiter_id;
-            counters.next_waiter_id = counters.next_waiter_id.wrapping_add(1);
-            counters.waiters.insert(waiter_id, context.waker().clone());
-            drop(counters);
+            let waiter_id = waiters.next_id;
+            waiters.next_id = waiters.next_id.wrapping_add(1);
+            waiters.wakers.insert(waiter_id, context.waker().clone());
+            drop(waiters);
             self.waiter_id = Some(waiter_id);
         }
         Poll::Pending
@@ -428,7 +425,7 @@ impl<T> Future for ZeroRefs<'_, T> {
 impl<T> Drop for ZeroRefs<'_, T> {
     fn drop(&mut self) {
         if let Some(waiter_id) = self.waiter_id.take() {
-            self.owner.state.counters().waiters.remove(&waiter_id);
+            self.owner.state.waiters().wakers.remove(&waiter_id);
         }
     }
 }
@@ -624,7 +621,7 @@ mod owner_drop_tests {
                 let mut context = Context::from_waker(&waker);
                 assert!(std::future::Future::poll(wait.as_mut(), &mut context).is_pending());
                 drop(wait);
-                assert!(state.counters().waiters.is_empty());
+                assert!(state.waiters().wakers.is_empty());
             }
             let payload = catch_unwind(AssertUnwindSafe(|| drop(parent)))
                 .expect_err("the containing destructor must fail");
@@ -670,6 +667,8 @@ mod owner_drop_tests {
 
 #[cfg(test)]
 mod count_tests {
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
     use std::pin::pin;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
@@ -680,7 +679,10 @@ mod count_tests {
     use std::task::Waker;
     use std::time::Duration;
 
+    use super::KeepAliveError;
     use super::KeepAliveOwner;
+    use super::MAX_REFS;
+    use super::OWNER_RELEASED;
 
     #[derive(Default)]
     struct Wakes(AtomicUsize);
@@ -695,7 +697,7 @@ mod count_tests {
     fn token_clones_and_releases_above_zero_skip_the_lock() {
         let mut owner = KeepAliveOwner::new(());
         let token = owner.acquire_keep_alive().expect("open owner");
-        let held = owner.state.counters();
+        let held = owner.state.waiters();
         let (done, finished) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             drop(token.clone());
@@ -711,6 +713,50 @@ mod count_tests {
         );
         assert_eq!(owner.num_keep_alives(), 2);
         drop(token);
+        futures::executor::block_on(owner.finalize());
+    }
+
+    #[test]
+    fn owner_acquisitions_skip_the_lock() {
+        let mut owner = KeepAliveOwner::new(());
+        let state = Arc::clone(&owner.state);
+        let (held, holding) = mpsc::channel();
+        let (done, acquired) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _held = state.waiters();
+            held.send(()).expect("the test waits");
+            acquired.recv_timeout(Duration::from_secs(5)).is_ok()
+        });
+        holding.recv().expect("the holder takes the lock");
+        let token = owner.acquire_keep_alive().expect("open owner");
+        // The send fails only after the holder timed out, which the assert reports.
+        let _ = done.send(());
+        assert!(
+            holder.join().expect("the holder completes"),
+            "an acquisition does not wait for the lock"
+        );
+        drop(token);
+        futures::executor::block_on(owner.finalize());
+    }
+
+    #[test]
+    fn the_reference_limit_ignores_the_released_bit() {
+        let mut owner = KeepAliveOwner::new(());
+        let token = owner.acquire_keep_alive().expect("open owner");
+        let count = &owner.state.count;
+        for (released, error) in [
+            (0, KeepAliveError::RefCountOverflow),
+            (OWNER_RELEASED, KeepAliveError::OwnerReleased),
+        ] {
+            count.store(released | MAX_REFS, Ordering::Relaxed);
+            assert!(matches!(owner.acquire_keep_alive(), Err(found) if found == error));
+            assert!(catch_unwind(AssertUnwindSafe(|| token.clone())).is_err());
+            assert_eq!(owner.num_keep_alives(), MAX_REFS);
+            assert_eq!(owner.is_owner_released(), released != 0);
+        }
+        count.store(OWNER_RELEASED | 1, Ordering::Relaxed);
+        drop(token);
+        assert_eq!(owner.num_keep_alives(), 0);
         futures::executor::block_on(owner.finalize());
     }
 
