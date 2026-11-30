@@ -159,6 +159,9 @@ thread_local! {
     static WRITE_POLLS: Cell<usize> = const { Cell::new(0) };
     static SIGNAL_TAKES: Cell<usize> = const { Cell::new(0) };
     static WAKER_REGISTRATIONS: Cell<usize> = const { Cell::new(0) };
+    static UPSTREAM_POLLS: Cell<usize> = const { Cell::new(0) };
+    static HOLDER_DRIVES: Cell<usize> = const { Cell::new(0) };
+    static WAKE_RECORD_CLEARS: Cell<usize> = const { Cell::new(0) };
     static AFTER_BODY_EVENT_SERIALIZED: RefCell<Option<Box<dyn FnOnce()>>> =
         const { RefCell::new(None) };
     static BEFORE_POLL_EXIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -273,6 +276,18 @@ pub(crate) fn waker_registrations() -> usize {
     WAKER_REGISTRATIONS.with(Cell::get)
 }
 
+/// How many polls outside teardown the owned HTTP/1.1 upstream drivers on this thread have
+/// started, how many times a pull-through body's drive has polled one, and how many times one
+/// has cleared its task waker's wake record.
+#[cfg(test)]
+pub(crate) fn upstream_polls_holder_drives_and_wake_record_clears() -> (usize, usize, usize) {
+    (
+        UPSTREAM_POLLS.with(Cell::get),
+        HOLDER_DRIVES.with(Cell::get),
+        WAKE_RECORD_CLEARS.with(Cell::get),
+    )
+}
+
 /// Runs `hook` once, as this thread's next owned HTTP/1.1 downstream poll that returns pending
 /// ends: after its last turn check and before its exit wake.
 #[cfg(test)]
@@ -363,8 +378,10 @@ pub enum Http1UpgradePolicy {
 
 /// The session owner's waker and its wake record, for one connection. Each wake sets the record,
 /// and so does each `OwnerWake::wake_local`, which does not always wake the session. The owned
-/// HTTP/1.1 upstream driver clears the record as each of its polls begins, so that a pull-through
-/// body can check whether one of the driver's wake sources fired since the driver's last poll.
+/// HTTP/1.1 upstream driver clears the record as each poll from a pull-through body's drive
+/// begins, so that the body can check whether one of the driver's wake sources fired since the
+/// driver's last poll. Only such a body reads the record, and while it holds the drive only its
+/// drives poll the driver.
 #[derive(Default)]
 struct TaskWaker {
     waker: Mutex<Option<Waker>>,
@@ -394,14 +411,16 @@ impl TaskWaker {
         }
     }
 
-    /// Clears the wake record as a poll begins. The swap acquires the store of a wake it
-    /// overwrites, so the poll observes the signal that wake marked first.
+    /// Clears the wake record as a poll from a pull-through body's drive begins. The swap acquires
+    /// the store of a wake it overwrites, so the poll observes the signal that wake marked first.
     #[inline]
     fn clear_wake_record(&self) {
+        #[cfg(test)]
+        count(&WAKE_RECORD_CLEARS);
         self.woken.swap(false, Ordering::AcqRel);
     }
 
-    /// Whether a wake happened since the last poll began.
+    /// Whether a wake happened since the last poll from a pull-through body's drive began.
     #[inline]
     fn woken(&self) -> bool {
         self.woken.load(Ordering::Acquire)

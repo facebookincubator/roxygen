@@ -43,6 +43,7 @@ use crate::owned_h1::phase_checks;
 use crate::owned_h1::read_start_checks;
 use crate::owned_h1::response_deliveries;
 use crate::owned_h1::response_events;
+use crate::owned_h1::upstream_polls_holder_drives_and_wake_record_clears;
 
 const OK_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 /// `OK_RESPONSE` on a connection the origin will not keep open.
@@ -11132,8 +11133,8 @@ mod pull_through {
             panic!("the run woke itself 100 times");
         }
 
-        /// Submits a request, a pull-through one unless under `run`, then polls the run, which
-        /// commits it and writes what it can.
+        /// Submits a request, a pull-through one under `Mode::PullThrough`, then polls the run,
+        /// which commits it and writes what it can.
         pub(super) fn submit(
             &mut self,
             head: HttpHeaderEvent,
@@ -11142,7 +11143,7 @@ mod pull_through {
         ) -> Response {
             let reservation = self.handle.reserve_request().unwrap();
             let mut noop = Context::from_waker(Waker::noop());
-            if self.mode == Mode::Run {
+            if self.mode != Mode::PullThrough {
                 let mut submission = reservation.submit_exclusive(head, upload, token);
                 assert!(self.poll_run().is_pending());
                 assert!(self.settle_run().is_none());
@@ -11975,6 +11976,62 @@ mod pull_through {
                     .unwrap();
             })
         });
+    }
+
+    /// How many times the upstream driver polls, how many of those polls the holder's drives
+    /// make, and how many clear the wake record, across one exchange with a two-chunk response.
+    fn wake_record_clears(mode: Mode) -> (usize, usize, usize) {
+        run_on_host(move |context| {
+            Box::pin(async move {
+                let before = upstream_polls_holder_drives_and_wake_record_clears();
+                let mut fixture = Fixture::new(context, mode, |_| {});
+                let mut response = if mode == Mode::PullThrough {
+                    fixture.held()
+                } else {
+                    let mut response = fixture.submit(
+                        get_head(),
+                        HttpSourceHolder::empty(),
+                        CancellationToken::never(),
+                    );
+                    fixture.origin.send(CHUNKED_HEAD);
+                    fixture.next_header(&mut response);
+                    response
+                };
+                for piece in [b"one".as_slice(), b"two"] {
+                    fixture.origin.send(&chunk(piece));
+                    let event = fixture.next_event(&mut response, u32::MAX).unwrap();
+                    assert_eq!(body_bytes(&event), piece);
+                }
+                fixture.finish(&mut response).unwrap();
+                let after = upstream_polls_holder_drives_and_wake_record_clears();
+                (after.0 - before.0, after.1 - before.1, after.2 - before.2)
+            })
+        })
+    }
+
+    /// Only a body that holds the drive reads the wake record, so only its drives clear it. The
+    /// run's polls do not, under `run` or `run_pull_through`, for a plain or a pull-through
+    /// exchange.
+    #[test]
+    fn only_a_holder_s_drive_clears_the_wake_record() {
+        for mode in [Mode::Run, Mode::PlainOnPullThrough] {
+            let (polls, drives, clears) = wake_record_clears(mode);
+            assert!(polls > 0, "{mode:?}: the run polls its driver");
+            assert_eq!(
+                (drives, clears),
+                (0, 0),
+                "{mode:?}: the run's {polls} polls do not clear the record"
+            );
+        }
+        let (polls, drives, clears) = wake_record_clears(Mode::PullThrough);
+        assert!(
+            0 < drives && drives < polls,
+            "the run and the holder poll the driver: {drives} of {polls} polls are drives"
+        );
+        assert_eq!(
+            clears, drives,
+            "each of the holder's drives clears the record"
+        );
     }
 
     /// The holder's drive that parses the response's end returns the drive to the run. That

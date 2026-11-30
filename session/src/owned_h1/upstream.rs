@@ -2061,6 +2061,8 @@ impl PullThrough {
             return;
         }
         let drive = &self.shared.drive;
+        #[cfg(test)]
+        count(&HOLDER_DRIVES);
         self.poisoned.set(true);
         drive.driving.set(true);
         let poll = {
@@ -2818,8 +2820,12 @@ impl UpstreamDriver {
     }
 
     fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<UniplexRunSummary, HttpError>> {
+        #[cfg(test)]
+        count(&UPSTREAM_POLLS);
         self.task.register(context.waker());
-        self.task.clear_wake_record();
+        if self.shared.drive.driving.get() {
+            self.task.clear_wake_record();
+        }
         if self.budget_yield.is_some() && self.poll_budget_yield(context).is_pending() {
             return Poll::Pending;
         }
