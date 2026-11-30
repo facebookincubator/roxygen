@@ -815,7 +815,7 @@ fn capture<T>(first: &mut Option<PanicPayload>, action: impl FnOnce() -> T) -> O
 #[cold]
 #[inline(never)]
 fn failure(code: HttpErrorCode, message: &'static [u8]) -> HttpError {
-    HttpError::with_message(code, message)
+    HttpError::with_static_message(code, message)
 }
 
 /// The result of polling the outstanding read.

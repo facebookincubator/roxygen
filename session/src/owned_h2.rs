@@ -2144,7 +2144,7 @@ impl HttpCodecCallback for NoopCallback {
 #[cold]
 #[inline(never)]
 fn failure(code: HttpErrorCode, message: &'static [u8]) -> HttpError {
-    HttpError::with_message(code, message)
+    HttpError::with_static_message(code, message)
 }
 
 fn observe_write_complete(

@@ -8,6 +8,8 @@
 use std::error::Error;
 use std::sync::Arc;
 
+use crate::alloc_count::count_allocations;
+use crate::alloc_count::std_allocations_observable;
 use crate::error::HttpError;
 use crate::error::HttpErrorCode;
 use crate::message::HttpMessage;
@@ -186,6 +188,105 @@ fn typed_cause_context_setters_preserve_provenance() {
         error.describe(),
         b"error=INTERNAL_ERROR(2) msg=new diagnostic"
     );
+}
+
+const STATIC_MESSAGE: &[u8] = b"static\0diagnostic\xff";
+
+#[test]
+fn static_and_owned_messages_read_the_same() {
+    let code = HttpErrorCode::TRANSPORT_READ_ERROR;
+    let owned = HttpError::with_message(code, STATIC_MESSAGE);
+    let error = HttpError::with_static_message(code, STATIC_MESSAGE);
+    assert_eq!(error.message().as_ptr(), STATIC_MESSAGE.as_ptr());
+    assert_eq!(error.code(), owned.code());
+    assert_eq!(error.message(), owned.message());
+    assert_eq!(error.describe(), owned.describe());
+    assert_eq!(error.to_string(), "static\0diagnostic\u{fffd}");
+    assert_eq!(error.to_string(), owned.to_string());
+    assert_eq!(format!("{error:?}"), format!("{owned:?}"));
+    assert_eq!(
+        format!("{error:?}"),
+        "HttpError { code: TRANSPORT_READ_ERROR (4103), message: \"static\\0diagnostic\u{fffd}\", \
+         http_message: None, has_cause: false }",
+    );
+    let empty = HttpError::with_static_message(HttpErrorCode::CORO_CANCELLED, b"");
+    assert!(empty.message().is_empty());
+    assert_eq!(empty.describe(), b"error=CORO_CANCELLED(4101) msg=");
+}
+
+#[test]
+fn static_messages_survive_clones_until_replaced() {
+    let cause = Arc::new(TypedCause);
+    let mut partial = HttpMessage::new();
+    partial.set_status_code(503).unwrap();
+    let error = HttpError::with_static_message(HttpErrorCode::CANCEL, STATIC_MESSAGE)
+        .with_http_message(partial)
+        .with_cause(cause.clone());
+    let mut cloned = error.clone();
+    assert_eq!(cloned.message().as_ptr(), STATIC_MESSAGE.as_ptr());
+    assert_cause(&cloned, &cause);
+    assert_eq!(
+        cloned.http_message_mut().unwrap().status_code().unwrap(),
+        503
+    );
+    cloned.set_code(HttpErrorCode::DROPPED);
+    assert_eq!(cloned.message().as_ptr(), STATIC_MESSAGE.as_ptr());
+
+    cloned.set_message(STATIC_MESSAGE);
+    assert_eq!(cloned.message(), STATIC_MESSAGE);
+    assert_ne!(cloned.message().as_ptr(), STATIC_MESSAGE.as_ptr());
+    assert_eq!(error.message().as_ptr(), STATIC_MESSAGE.as_ptr());
+}
+
+#[test]
+fn assigning_a_static_message_keeps_the_target_partial_message() {
+    let mut partial = HttpMessage::new();
+    partial.set_status_code(418).unwrap();
+    let mut target = HttpError::with_message(HttpErrorCode::PROTOCOL_ERROR, b"old")
+        .with_http_message(partial)
+        .with_cause(Arc::new(TypedCause));
+    let source = HttpError::with_static_message(HttpErrorCode::DROPPED, STATIC_MESSAGE);
+    target.clone_from(&source);
+    assert_eq!(target.code(), HttpErrorCode::DROPPED);
+    assert_eq!(target.message().as_ptr(), STATIC_MESSAGE.as_ptr());
+    assert!(target.source().is_none());
+    assert_eq!(
+        target.http_message_mut().unwrap().status_code().unwrap(),
+        418
+    );
+
+    target.clone_from(&HttpError::new(HttpErrorCode::CANCEL));
+    assert_eq!(target.message(), b"CANCEL");
+    assert_eq!(
+        target.http_message_mut().unwrap().status_code().unwrap(),
+        418
+    );
+
+    let mut target = HttpError::new(HttpErrorCode::CANCEL);
+    target.clone_from(&source);
+    assert_eq!(target.message().as_ptr(), STATIC_MESSAGE.as_ptr());
+    assert!(target.http_message().is_none());
+}
+
+#[test]
+fn static_messages_allocate_only_the_details() {
+    assert_eq!(std::mem::size_of::<HttpError>(), 16);
+    let observable = std_allocations_observable();
+    let code = HttpErrorCode::CORO_CANCELLED;
+    let (error, created) =
+        count_allocations(|| HttpError::with_static_message(code, STATIC_MESSAGE));
+    let (_, cloned) = count_allocations(|| error.clone());
+    let (owned, owned_created) =
+        count_allocations(|| HttpError::with_message(code, STATIC_MESSAGE));
+    let (_, owned_cloned) = count_allocations(|| owned.clone());
+    if observable {
+        assert_eq!(created, 1, "the boxed details");
+        assert_eq!(cloned, 1, "the boxed details");
+        assert_eq!(owned_created, 2, "the boxed details and the message copy");
+        assert_eq!(owned_cloned, 2, "the boxed details and the message copy");
+    } else {
+        eprintln!("allocation counts need a statically linked std");
+    }
 }
 
 struct HostileCause;

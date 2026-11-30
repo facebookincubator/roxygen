@@ -149,9 +149,24 @@ impl fmt::Debug for ErrorMessage<'_> {
     }
 }
 
+#[derive(Clone)]
+enum ErrorText {
+    Static(&'static [u8]),
+    Owned(Box<[u8]>),
+}
+
+impl ErrorText {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Static(text) => text,
+            Self::Owned(text) => text,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct ErrorDetails {
-    message: Option<Box<[u8]>>,
+    message: Option<ErrorText>,
     http_message: Option<Box<HttpMessage>>,
     cause: Option<Arc<dyn std::error::Error + Send + Sync>>,
 }
@@ -175,11 +190,24 @@ impl HttpError {
     #[cold]
     #[inline(never)]
     pub fn with_message(code: HttpErrorCode, message: impl AsRef<[u8]>) -> Self {
+        Self::with_text(code, ErrorText::Owned(message.as_ref().into()))
+    }
+
+    /// Like [`with_message`](Self::with_message), but the error and its clones
+    /// keep `message` without copying it.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn with_static_message(code: HttpErrorCode, message: &'static [u8]) -> Self {
+        Self::with_text(code, ErrorText::Static(message))
+    }
+
+    fn with_text(code: HttpErrorCode, message: ErrorText) -> Self {
         Self {
             code,
             message_code: code,
             details: Some(Box::new(ErrorDetails {
-                message: Some(message.as_ref().to_vec().into_boxed_slice()),
+                message: Some(message),
                 http_message: None,
                 cause: None,
             })),
@@ -212,14 +240,17 @@ impl HttpError {
     pub fn message(&self) -> &[u8] {
         self.details
             .as_ref()
-            .and_then(|details| details.message.as_deref())
-            .unwrap_or_else(|| get_error_string(self.message_code).as_bytes())
+            .and_then(|details| details.message.as_ref())
+            .map_or_else(
+                || get_error_string(self.message_code).as_bytes(),
+                ErrorText::as_bytes,
+            )
     }
 
     #[cold]
     #[inline(never)]
     pub fn set_message(&mut self, message: impl AsRef<[u8]>) {
-        let message = message.as_ref().to_vec().into_boxed_slice();
+        let message = ErrorText::Owned(message.as_ref().into());
         self.details_mut().message = Some(message);
     }
 

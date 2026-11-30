@@ -3721,7 +3721,12 @@ fn stop_reading(shared: &Rc<StreamShared>, error: Option<HttpErrorCode>) -> bool
         return true;
     }
     let code = error.unwrap_or(HttpErrorCode::NO_ERROR);
-    set_error(shared, code, b"Abandoned reading", false);
+    set_owned_error(
+        shared,
+        HttpError::with_static_message(code, b"Abandoned reading"),
+        false,
+        false,
+    );
     maybe_complete(shared, false);
     true
 }

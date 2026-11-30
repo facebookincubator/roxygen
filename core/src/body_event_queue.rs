@@ -300,12 +300,12 @@ impl ReadLease {
     fn stale_error(&self) -> HttpError {
         let state = self.state.borrow();
         if state.destroyed {
-            return HttpError::with_message(
+            return HttpError::with_static_message(
                 HttpErrorCode::DROPPED,
                 b"HTTP body event queue was destroyed during a read",
             );
         }
-        HttpError::with_message(
+        HttpError::with_static_message(
             state.stopped_error.unwrap_or(HttpErrorCode::DROPPED),
             b"HTTP body event queue read was stopped",
         )
@@ -389,7 +389,7 @@ impl BodyEventQueueRead {
                                 )));
                             }
                             WaitStatus::Cancelled => {
-                                return self.complete(Err(HttpError::with_message(
+                                return self.complete(Err(HttpError::with_static_message(
                                     HttpErrorCode::CORO_CANCELLED,
                                     b"cancelled waiting for buffer space",
                                 )));
@@ -1203,7 +1203,7 @@ impl Drop for HttpBodyEventQueue {
 #[cold]
 #[inline(never)]
 fn transfer_cancelled() -> HttpError {
-    HttpError::with_message(HttpErrorCode::CORO_CANCELLED, b"")
+    HttpError::with_static_message(HttpErrorCode::CORO_CANCELLED, b"")
 }
 
 fn begin_read(state: &Rc<RefCell<QueueState>>) -> Result<ReadLease, HttpError> {
@@ -1305,7 +1305,7 @@ fn poll_source_or_cancellation(
         Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
         Poll::Ready(Ok(value)) => {
             if cancellation.is_cancellation_requested() {
-                Poll::Ready(Err(HttpError::with_message(
+                Poll::Ready(Err(HttpError::with_static_message(
                     HttpErrorCode::CORO_CANCELLED,
                     b"",
                 )))
@@ -1320,10 +1320,9 @@ fn poll_source_or_cancellation(
                 (baton.wait(cancellation.clone()), baton)
             });
             match Pin::new(wait).poll(context) {
-                Poll::Ready(WaitStatus::Cancelled) => Poll::Ready(Err(HttpError::with_message(
-                    HttpErrorCode::CORO_CANCELLED,
-                    b"",
-                ))),
+                Poll::Ready(WaitStatus::Cancelled) => Poll::Ready(Err(
+                    HttpError::with_static_message(HttpErrorCode::CORO_CANCELLED, b""),
+                )),
                 Poll::Ready(_) | Poll::Pending => Poll::Pending,
             }
         }
