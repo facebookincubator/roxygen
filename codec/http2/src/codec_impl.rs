@@ -170,6 +170,7 @@ thread_local! {
     /// The capacity the last uncached HEADERS decode reserved, 0 when none.
     static LAST_HEADER_PRESIZE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static UPGRADED_STREAM_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HEADER_BLOCK_STORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Returns and resets the number of fields `PreparedMessageHeaders::for_each` has visited on
@@ -1335,20 +1336,34 @@ impl Http2Codec {
         if fragment.remaining() > self.maximum_header_block_size() {
             return Err((H2ErrorCode::PROTOCOL_ERROR, b"header block is too large"));
         }
-        let borrowed_bytes = if end_headers {
-            fragment.contiguous()
-        } else {
-            None
-        };
-        let bytes = if borrowed_bytes.is_some() {
-            Vec::new()
-        } else {
-            let mut bytes = Vec::with_capacity(fragment.remaining());
-            while let Some(segment) = fragment.next_chunk() {
-                bytes.extend_from_slice(segment);
-            }
-            bytes
-        };
+        if end_headers && let Some(bytes) = fragment.contiguous() {
+            return self.finish_header_block(
+                kind,
+                bytes,
+                rejected,
+                push_begin_emitted,
+                callback,
+                callback_egress,
+                result,
+            );
+        }
+        let mut bytes = Vec::with_capacity(fragment.remaining());
+        while let Some(segment) = fragment.next_chunk() {
+            bytes.extend_from_slice(segment);
+        }
+        if end_headers {
+            return self.finish_header_block(
+                kind,
+                &bytes,
+                rejected,
+                push_begin_emitted,
+                callback,
+                callback_egress,
+                result,
+            );
+        }
+        #[cfg(test)]
+        HEADER_BLOCK_STORES.set(HEADER_BLOCK_STORES.get() + 1);
         self.header_block = Some(HeaderBlockState {
             kind,
             bytes,
@@ -1356,9 +1371,6 @@ impl Http2Codec {
             rejected,
             push_begin_emitted,
         });
-        if end_headers {
-            self.finish_header_block(borrowed_bytes, callback, callback_egress, result)?;
-        }
         Ok(())
     }
 
@@ -1388,35 +1400,45 @@ impl Http2Codec {
             block.bytes.extend_from_slice(segment);
         }
         if header.flags & Flags::END_HEADERS != 0 {
-            self.finish_header_block(None, callback, callback_egress, result)?;
+            let block = self
+                .header_block
+                .take()
+                .expect("completed header block must exist");
+            self.finish_header_block(
+                block.kind,
+                &block.bytes,
+                block.rejected,
+                block.push_begin_emitted,
+                callback,
+                callback_egress,
+                result,
+            )?;
         }
         Ok(())
     }
 
     fn finish_header_block(
         &mut self,
-        borrowed_bytes: Option<&[u8]>,
+        kind: HeaderBlockKind,
+        bytes: &[u8],
+        rejected: bool,
+        push_begin_emitted: bool,
         callback: &mut dyn HttpCodecCallback,
         callback_egress: &mut BufQueue,
         result: &mut CodecIngressResult,
     ) -> Result<(), (H2ErrorCode, &'static [u8])> {
-        let block = self
-            .header_block
-            .take()
-            .expect("completed header block must exist");
-        let bytes = borrowed_bytes.unwrap_or(&block.bytes);
         let compression_error = |_| {
             (
                 H2ErrorCode::COMPRESSION_ERROR,
                 b"failed decoding HPACK header block" as &'static [u8],
             )
         };
-        if block.rejected {
+        if rejected {
             self.hpack.decode(bytes).map_err(compression_error)?;
             self.pending_end_stream = None;
             return Ok(());
         }
-        let (request, mut trailers, end_stream) = match block.kind {
+        let (request, mut trailers, end_stream) = match kind {
             HeaderBlockKind::Headers {
                 request,
                 trailers,
@@ -1427,7 +1449,7 @@ impl Http2Codec {
         };
         let started = *self.ingress_clock.get_or_insert_with(Instant::now);
         let memo_before = if !trailers
-            && matches!(block.kind, HeaderBlockKind::Headers { .. })
+            && matches!(kind, HeaderBlockKind::Headers { .. })
             && bytes.len() <= MEMO_MAX_COMPRESSED
         {
             self.hpack.decode_memo_state()
@@ -1450,7 +1472,7 @@ impl Http2Codec {
             );
             decode.set_options(self.field_options);
             decode.set_missing_end_stream(!end_stream);
-            let head = !trailers && matches!(block.kind, HeaderBlockKind::Headers { .. });
+            let head = !trailers && matches!(kind, HeaderBlockKind::Headers { .. });
             let mut presizing = PresizingDecode {
                 decode: &mut decode,
                 pending: if head {
@@ -1469,8 +1491,8 @@ impl Http2Codec {
             decoded.map_err(compression_error)?;
             if decode.parsing_error.is_some() || decode.decode_error.is_some() {
                 self.finish_malformed_header_block(
-                    block.kind,
-                    block.push_begin_emitted,
+                    kind,
+                    push_begin_emitted,
                     trailers,
                     decode,
                     callback,
@@ -1486,7 +1508,7 @@ impl Http2Codec {
             decode.message
         };
         if self.parallel.direction().is_upstream()
-            && matches!(block.kind, HeaderBlockKind::Headers { .. })
+            && matches!(kind, HeaderBlockKind::Headers { .. })
             && !message.is_response()
         {
             trailers = true;
@@ -1494,7 +1516,7 @@ impl Http2Codec {
         if let Some(count) = decoded_head_count.filter(|_| !trailers) {
             self.last_head_header_count = count;
         }
-        let message_stream = match block.kind {
+        let message_stream = match kind {
             HeaderBlockKind::Headers { stream, .. } => stream,
             HeaderBlockKind::PushPromise {
                 promised_stream, ..
@@ -1502,7 +1524,7 @@ impl Http2Codec {
         };
         self.apply_header_completion_metadata(&mut message, message_stream);
 
-        match block.kind {
+        match kind {
             HeaderBlockKind::Headers {
                 stream, end_stream, ..
             } => {
@@ -1574,7 +1596,7 @@ impl Http2Codec {
                 associated_stream,
                 promised_stream,
             } => {
-                if !block.push_begin_emitted {
+                if !push_begin_emitted {
                     self.dispatch_push_begin(
                         promised_stream,
                         associated_stream,
@@ -1869,6 +1891,12 @@ impl Http2Codec {
     #[cfg(test)]
     pub(crate) fn take_upgraded_stream_probes() -> usize {
         UPGRADED_STREAM_PROBES.replace(0)
+    }
+
+    /// Returns and resets how many header blocks this thread has stored across frames.
+    #[cfg(test)]
+    pub(crate) fn take_header_block_stores() -> usize {
+        HEADER_BLOCK_STORES.replace(0)
     }
 
     /// Returns and resets `(temporary queue pushes, new compact segments)` made while framing HEADERS

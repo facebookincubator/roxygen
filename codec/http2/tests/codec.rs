@@ -5422,6 +5422,57 @@ fn unsplit_push_hpack_failure_has_no_push_begin() {
     assert!(!codec.is_reusable());
 }
 
+/// The codec stores a header block only when CONTINUATION frames must complete it. A HEADERS or
+/// PUSH_PROMISE frame with END_HEADERS finishes its block at once, even when its payload straddles
+/// two segments.
+#[test]
+fn only_continued_header_blocks_are_stored() {
+    let block = HpackCodec::new().encode(&request_fields(b"/split"));
+    let headers = headers_with_prefix_flags(0, 0, &block);
+    let continued = continuation_wire(1, &[1, usize::MAX], true, None);
+    let split_head = Seen::Headers(1, true, 0, b"/split".to_vec());
+    let continued_head = Seen::Headers(1, true, 0, b"/continued".to_vec());
+    let push_head = Seen::Headers(2, true, 0, b"/push".to_vec());
+    Http2Codec::take_header_block_stores();
+    let observe = |trace: Trace| (trace.events, Http2Codec::take_header_block_stores());
+    let cases = [
+        (
+            "contiguous HEADERS",
+            observe(run_downstream_wire(&headers).1),
+            &split_head,
+            0,
+        ),
+        (
+            "straddling HEADERS",
+            observe(run_downstream_split(&headers, FRAME_HEADER_SIZE + 1).1),
+            &split_head,
+            0,
+        ),
+        (
+            "HEADERS + CONTINUATION",
+            observe(run_downstream_wire(&continued).1),
+            &continued_head,
+            1,
+        ),
+        (
+            "contiguous PUSH_PROMISE",
+            observe(run_push(&push_wire(false)).1),
+            &push_head,
+            0,
+        ),
+        (
+            "PUSH_PROMISE + CONTINUATION",
+            observe(run_push(&push_wire(true)).1),
+            &push_head,
+            1,
+        ),
+    ];
+    for (case, (events, stores), head, expected) in cases {
+        assert!(events.contains(head), "{case}: {events:?}");
+        assert_eq!(stores, expected, "{case}");
+    }
+}
+
 #[test]
 fn duplicate_push_promise() {
     let mut wire = push_wire(false);
