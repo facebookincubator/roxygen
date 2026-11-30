@@ -1434,7 +1434,9 @@ impl Http2Codec {
             )
         };
         if rejected {
-            self.hpack.decode(bytes).map_err(compression_error)?;
+            self.hpack
+                .decode_streaming(bytes, &mut DiscardHeaders)
+                .map_err(compression_error)?;
             self.pending_end_stream = None;
             return Ok(());
         }
@@ -3098,6 +3100,17 @@ impl StreamingCallback for PresizingDecode<'_> {
     fn on_decode_error(&mut self, error: HpackError) {
         StreamingCallback::on_decode_error(self.decode, error);
     }
+}
+
+/// Drops every field of a block that is decoded only to keep the dynamic table in sync.
+struct DiscardHeaders;
+
+impl StreamingCallback for DiscardHeaders {
+    fn on_header(&mut self, _name: &HeaderName, _value: &[u8]) {}
+
+    fn on_headers_complete(&mut self, _decoded_size: HttpHeaderSize, _acknowledge: bool) {}
+
+    fn on_decode_error(&mut self, _error: HpackError) {}
 }
 
 const fn simple_generated(bytes_written: usize) -> GeneratedFrame {

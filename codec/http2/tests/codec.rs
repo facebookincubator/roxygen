@@ -56,6 +56,7 @@ use super::frame::FrameType;
 use super::frame::Setting;
 use super::frame::parse_frame;
 use super::header_decode::FieldDecodeOptions;
+use super::hpack::CompressionInfoPart;
 use super::hpack::Header;
 use super::hpack::HeaderCodecStats;
 use super::hpack::HeaderIndexingStrategy;
@@ -1224,6 +1225,156 @@ fn refused_header_block_preserves_later_dynamic_reference() {
             b"from-refused-stream",
         );
         assert!(codec.is_reusable());
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DecodeStat {
+    Decoded(HttpHeaderSize),
+    Error,
+    TooLarge,
+}
+
+#[derive(Default)]
+struct HeaderDecodeStats(RefCell<Vec<DecodeStat>>);
+
+impl HeaderCodecStats for HeaderDecodeStats {
+    fn record_encode(&self, _size: HttpHeaderSize) {}
+
+    fn record_decode(&self, size: HttpHeaderSize) {
+        self.0.borrow_mut().push(DecodeStat::Decoded(size));
+    }
+
+    fn record_decode_error(&self) {
+        self.0.borrow_mut().push(DecodeStat::Error);
+    }
+
+    fn record_decode_too_large(&self) {
+        self.0.borrow_mut().push(DecodeStat::TooLarge);
+    }
+}
+
+/// A trace callback that reports `.1` open incoming streams.
+struct WithIncoming(Trace, u32);
+
+impl HttpCodecCallback for WithIncoming {
+    fn on_event(&mut self, event: CodecEvent<'_>) {
+        self.0.on_event(event);
+    }
+
+    fn num_incoming_streams(&self) -> u32 {
+        self.1
+    }
+}
+
+struct BlockOutcome {
+    events: Vec<Seen>,
+    ingress: CompressionInfoPart,
+    stats: Vec<DecodeStat>,
+    reusable: bool,
+    allocations: usize,
+}
+
+/// Ingests one HEADERS frame for stream 1 that carries `block` into a fresh downstream codec that
+/// allows one concurrent stream while `incoming` streams are open.
+fn ingest_block(block: &[u8], incoming: u32) -> BlockOutcome {
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    codec
+        .egress_settings_mut()
+        .set(SettingsId::MaxConcurrentStreams, 1);
+    let stats = Rc::new(HeaderDecodeStats::default());
+    codec.set_header_codec_stats(Some(stats.clone()));
+    open(&mut codec, &mut Trace::default());
+    let mut wire = BufQueue::new(16 * 1024);
+    frame::write_headers(&mut wire, queue(block), 1, None, true, true).unwrap();
+    let wire = queue(&bytes(&wire));
+    let mut callback = WithIncoming(Trace::default(), incoming);
+    let mut egress = BufQueue::new(1024);
+    let (result, allocations) =
+        count_allocations(|| codec.on_ingress(&wire, &mut callback, &mut egress));
+    assert_eq!(result.consumed, wire.chain_length());
+    BlockOutcome {
+        events: callback.0.events,
+        ingress: codec.compression_info().ingress,
+        stats: stats.0.take(),
+        reusable: codec.is_reusable(),
+        allocations,
+    }
+}
+
+/// A refused stream's header block updates the dynamic table, records decode stats, and fails
+/// with COMPRESSION_ERROR as the same block does on an accepted stream.
+#[test]
+fn refused_header_block_decodes_like_an_accepted_one() {
+    let mut fields = request_fields(b"/refused");
+    fields.push(HpackHeader::new(b"x-indexed", b"inserted by the block"));
+    // 11,000 indexed `:method: GET` fields count 132,000 bytes against the 128 KiB list limit.
+    let too_large = vec![0x82; 11_000];
+    for (case, block, failure) in [
+        ("valid", HpackCodec::new().encode(&fields), None),
+        ("invalid index", vec![0x80], Some(DecodeStat::Error)),
+        ("too large", too_large, Some(DecodeStat::TooLarge)),
+    ] {
+        let refused = ingest_block(&block, 1);
+        let accepted = ingest_block(&block, 0);
+        let refused_stream = |outcome: &BlockOutcome| {
+            outcome.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Seen::Error(1, Some(H2ErrorCode::REFUSED_STREAM), _, true)
+                )
+            })
+        };
+        assert!(refused_stream(&refused), "{case}: {:?}", refused.events);
+        assert!(!refused_stream(&accepted), "{case}: {:?}", accepted.events);
+        assert!(
+            !refused
+                .events
+                .iter()
+                .any(|event| matches!(event, Seen::Headers(..))),
+            "{case}"
+        );
+        assert_eq!(refused.ingress, accepted.ingress, "{case}");
+        assert_eq!(refused.stats, accepted.stats, "{case}");
+        match failure {
+            None => {
+                assert!(refused.ingress.inserts > 0, "{case}");
+                assert!(
+                    matches!(refused.stats[..], [DecodeStat::Decoded(_)]),
+                    "{case}"
+                );
+                assert!(accepted.events.contains(&Seen::Complete(1)), "{case}");
+            }
+            Some(stat) => assert_eq!(refused.stats, [stat], "{case}"),
+        }
+        for outcome in [&refused, &accepted] {
+            let compression_error = outcome.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Seen::Error(0, Some(H2ErrorCode::COMPRESSION_ERROR), _, false)
+                )
+            });
+            assert_eq!(compression_error, failure.is_some(), "{case}");
+            assert_eq!(outcome.reusable, failure.is_none(), "{case}");
+        }
+    }
+}
+
+/// A refused stream's header block is decoded without building its fields, so refusing 20
+/// indexed fields allocates exactly what refusing an empty block does.
+#[test]
+fn refused_header_block_builds_no_fields() {
+    let observable = std_allocations_observable();
+    // Keeps the one-time static table build out of the counts.
+    ingest_block(&[0x82], 1);
+    let empty = ingest_block(&[], 1);
+    let indexed = ingest_block(&[0x82; 20], 1);
+    assert_eq!(indexed.stats.len(), 1);
+    assert_eq!(indexed.ingress.static_refs, 20);
+    if observable {
+        assert_eq!(indexed.allocations, empty.allocations);
+    } else {
+        eprintln!("allocation counts need a statically linked std");
     }
 }
 
