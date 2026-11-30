@@ -263,6 +263,7 @@ mod byte_stream {
     struct WakerCounts {
         clones: AtomicUsize,
         wakes: AtomicUsize,
+        cancel_at_clone: Mutex<Option<(usize, CancellationSource)>>,
     }
 
     static COUNTED_WAKER: RawWakerVTable = RawWakerVTable::new(
@@ -280,7 +281,15 @@ mod byte_stream {
             Arc::increment_strong_count(data.cast::<WakerCounts>());
             &*data.cast::<WakerCounts>()
         };
-        counts.clones.fetch_add(1, Ordering::Relaxed);
+        let clones = counts.clones.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancel = counts
+            .cancel_at_clone
+            .lock()
+            .unwrap()
+            .take_if(|(at, _)| *at == clones);
+        if let Some((_, source)) = cancel {
+            source.request_cancellation();
+        }
         RawWaker::new(data, &COUNTED_WAKER)
     }
 
@@ -318,6 +327,12 @@ mod byte_stream {
 
         fn wakes(&self) -> usize {
             self.wakes.load(Ordering::Relaxed)
+        }
+
+        /// The `clone`-th clone of this counter's wakers, counted from 1, requests `source`'s
+        /// cancellation.
+        fn cancel_at_clone(&self, clone: usize, source: CancellationSource) {
+            *self.cancel_at_clone.lock().unwrap() = Some((clone, source));
         }
 
         /// The wakers made from this counter that are alive.
@@ -4067,9 +4082,9 @@ mod byte_stream {
     }
 
     /// A pending read polled again with the waker it holds keeps that clone: three polls with
-    /// one waker clone it once for the transport's read, once for the deadline's wait, and once
-    /// per pending poll in the fake backend, which keeps each pending poll's waker. The read's
-    /// never-cancellable token does not clone it.
+    /// one waker clone it once for the transport's read and once per pending poll in the fake
+    /// backend, which keeps each pending poll's waker. The read's never-cancellable token does not
+    /// install a cancellation listener, so only those clone it.
     #[test]
     fn a_read_polled_again_with_its_waker_clones_it_once() {
         run_worker(|context| async move {
@@ -4088,8 +4103,8 @@ mod byte_stream {
             }
             assert_eq!(
                 counts.clones(),
-                1 + 1 + 3,
-                "the read and its wait each clone the waker once; the backend clones it per poll",
+                1 + 3,
+                "the read clones the waker once; the backend clones it per poll",
             );
             control.feed(queue(&[b"ok"], 2), false);
             assert_eq!(counts.wakes(), 1, "the bytes wake the read");
@@ -4099,13 +4114,337 @@ mod byte_stream {
             assert_eq!(flatten(result.data()), b"ok");
             assert_eq!(
                 (counts.clones(), counts.wakes()),
-                (6, 2),
-                "the completing poll clones the waker only for the deadline, which wakes its \
-                 wait's waker as it drops",
+                (4, 1),
+                "the completing poll does not clone the waker or wake the task",
             );
             drop(read);
             assert_eq!(counts.live(), 1, "the completed read keeps no waker");
             transport.close(&context).unwrap();
+        });
+    }
+
+    /// An untimed read with a cancellable token installs its cancellation listener at its first
+    /// pending poll, which clones the waker into the token's registry and into the listener, and
+    /// keeps it across later polls with that waker. The read's completion retires the listener.
+    #[test]
+    fn an_untimed_read_installs_its_cancellation_listener_once() {
+        run_worker(|context| async move {
+            let (transport, control) = transport(&context, ByteEventCapability::Unsupported, None);
+            let cancel = CancellationSource::new();
+            let counts = Arc::new(WakerCounts::default());
+            let waker = counts.waker();
+            let mut read = transport.read(&context, 1_024, 1_024, Duration::ZERO, cancel.token());
+            for _ in 0..3 {
+                assert!(poll_once_with_waker(read.as_mut(), &waker).is_pending());
+            }
+            assert_eq!(
+                counts.clones(),
+                1 + 2 + 3,
+                "the read clones the waker once, its listener twice, and the backend per poll",
+            );
+            control.feed(queue(&[b"ok"], 2), false);
+            let Poll::Ready(Ok(result)) = poll_once_with_waker(read.as_mut(), &waker) else {
+                panic!("the fed read completes");
+            };
+            assert_eq!(flatten(result.data()), b"ok");
+            assert_eq!(
+                (counts.clones(), counts.wakes()),
+                (6, 1),
+                "only the bytes wake the read",
+            );
+            drop(read);
+            assert_eq!(
+                counts.live(),
+                1,
+                "the completed read does not keep a listener"
+            );
+            cancel.request_cancellation();
+            assert_eq!(
+                counts.wakes(),
+                1,
+                "a cancellation after the read completed does not wake it"
+            );
+            transport.close(&context).unwrap();
+        });
+    }
+
+    /// An untimed read with a cancellable token that completes on its first poll does not install
+    /// a cancellation listener: only the transport's read clones the waker.
+    #[test]
+    fn an_untimed_read_completed_on_its_first_poll_does_not_install_a_listener() {
+        run_worker(|context| async move {
+            let (transport, control) = transport(&context, ByteEventCapability::Unsupported, None);
+            let cancel = CancellationSource::new();
+            let counts = Arc::new(WakerCounts::default());
+            let waker = counts.waker();
+            control.feed(queue(&[b"ok"], 2), false);
+            let mut read = transport.read(&context, 1_024, 1_024, Duration::ZERO, cancel.token());
+            let Poll::Ready(Ok(result)) = poll_once_with_waker(read.as_mut(), &waker) else {
+                panic!("the fed read completes on its first poll");
+            };
+            assert_eq!(flatten(result.data()), b"ok");
+            assert_eq!(
+                (counts.clones(), counts.wakes()),
+                (1, 0),
+                "the read clones the waker once and does not wake it",
+            );
+            drop(read);
+            assert_eq!(counts.live(), 1, "the completed read does not keep a waker");
+            cancel.request_cancellation();
+            assert_eq!(counts.wakes(), 0);
+            transport.close(&context).unwrap();
+        });
+    }
+
+    /// A pending untimed read polled with a new waker moves its cancellation listener to that
+    /// waker and releases every clone of the old one, so a cancellation wakes only the new waker.
+    /// A cancellation that lands while the listener registers fails the read on that poll.
+    #[test]
+    fn an_untimed_read_moves_its_cancellation_listener_to_a_new_waker() {
+        run_worker(|context| async move {
+            let owner = std::thread::current().id();
+            let (transport, control) = transport(&context, ByteEventCapability::Unsupported, None);
+            let cancel = CancellationSource::new();
+            let old = Arc::new(WakerCounts::default());
+            let new = Arc::new(WakerCounts::default());
+            let mut read = transport.read(&context, 1_024, 1_024, Duration::ZERO, cancel.token());
+            assert!(poll_once_with_waker(read.as_mut(), &old.waker()).is_pending());
+            assert!(poll_once_with_waker(read.as_mut(), &new.waker()).is_pending());
+            assert_eq!(old.live(), 0, "the read releases the old waker");
+            cancel.request_cancellation();
+            assert_eq!(
+                (old.wakes(), new.wakes()),
+                (0, 1),
+                "the cancellation wakes only the new waker",
+            );
+            let Poll::Ready(Err(error)) = poll_once_with_waker(read.as_mut(), &new.waker()) else {
+                panic!("the woken read observes its cancellation");
+            };
+            assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+            drop(read);
+            assert_eq!(new.live(), 0, "the cancelled read releases the new waker");
+
+            // The third clone is the listener's, after the transport's read and the backend's.
+            let late = CancellationSource::new();
+            let token = late.token();
+            let counts = Arc::new(WakerCounts::default());
+            counts.cancel_at_clone(3, late);
+            let mut read = transport.read(&context, 1_024, 1_024, Duration::ZERO, token);
+            let Poll::Ready(Err(error)) = poll_once_with_waker(read.as_mut(), &counts.waker())
+            else {
+                panic!("the poll whose listener sees the cancellation fails the read");
+            };
+            assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+            assert_eq!(error.message(), b"byte-stream read cancelled");
+            assert_eq!((counts.clones(), counts.wakes()), (3, 0));
+            drop(read);
+            assert_eq!(counts.live(), 0, "the cancelled read releases its wakers");
+            assert_eq!(
+                control.actions(),
+                vec![IoAction::CancelRead(HttpErrorCode::CORO_CANCELLED, owner); 2],
+            );
+            transport.close(&context).unwrap();
+        });
+    }
+
+    /// A read that completes while pending wakes its task as it retires only if it has a
+    /// timeout, whose deadline wakes its wait's waker as it drops. An untimed read's completion
+    /// does not wake its task.
+    #[test]
+    fn only_a_timed_read_wakes_its_task_as_it_completes() {
+        run_worker(|context| async move {
+            let (transport, control) = transport(&context, ByteEventCapability::Unsupported, None);
+            for (timeout, completion_wakes) in [(Duration::ZERO, 0), (Duration::from_millis(50), 1)]
+            {
+                let cancel = CancellationSource::new();
+                let wakes = Arc::new(WakeCount::default());
+                let waker = Waker::from(Arc::clone(&wakes));
+                let mut read = transport.read(&context, 1_024, 1_024, timeout, cancel.token());
+                assert!(poll_once_with_waker(read.as_mut(), &waker).is_pending());
+                control.feed(queue(&[b"ok"], 2), false);
+                assert_eq!(wakes.count(), 1, "the bytes wake the read");
+                let Poll::Ready(Ok(result)) = poll_once_with_waker(read.as_mut(), &waker) else {
+                    panic!("the fed read completes");
+                };
+                assert_eq!(flatten(result.data()), b"ok");
+                assert_eq!(
+                    wakes.count() - 1,
+                    completion_wakes,
+                    "the completion's wakes with a {timeout:?} timeout",
+                );
+            }
+            transport.close(&context).unwrap();
+        });
+    }
+
+    /// Dropping a pending read, or a poll that ends it on its cancellation, wakes its task only if
+    /// the read has a timeout, whose deadline wakes its wait's waker. An untimed read does not wake
+    /// its task at either point.
+    #[test]
+    fn only_a_timed_read_wakes_its_task_as_it_is_dropped_or_cancelled() {
+        run_worker(|context| async move {
+            let owner = std::thread::current().id();
+            let (transport, control) = transport(&context, ByteEventCapability::Unsupported, None);
+            for (timeout, retirement_wakes) in [(Duration::ZERO, 0), (Duration::from_millis(50), 1)]
+            {
+                let counts = Arc::new(WakerCounts::default());
+                let waker = counts.waker();
+                let dropped = CancellationSource::new();
+                let mut read = transport.read(&context, 1_024, 1_024, timeout, dropped.token());
+                assert!(poll_once_with_waker(read.as_mut(), &waker).is_pending());
+                drop(read);
+                assert_eq!(
+                    counts.wakes(),
+                    retirement_wakes,
+                    "the drop's wakes with a {timeout:?} timeout",
+                );
+                assert_eq!(counts.live(), 1, "the dropped read releases its wakers");
+
+                let cancel = CancellationSource::new();
+                let mut read = transport.read(&context, 1_024, 1_024, timeout, cancel.token());
+                assert!(poll_once_with_waker(read.as_mut(), &waker).is_pending());
+                cancel.request_cancellation();
+                let woken = counts.wakes();
+                assert_eq!(
+                    woken,
+                    retirement_wakes + 1,
+                    "the cancellation wakes the read"
+                );
+                let Poll::Ready(Err(error)) = poll_once_with_waker(read.as_mut(), &waker) else {
+                    panic!("the woken read observes its cancellation");
+                };
+                assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+                assert_eq!(
+                    counts.wakes() - woken,
+                    retirement_wakes,
+                    "the cancelled poll's wakes with a {timeout:?} timeout",
+                );
+                drop(read);
+                assert_eq!(counts.live(), 1, "the cancelled read releases its wakers");
+            }
+            assert_eq!(
+                control.actions(),
+                vec![IoAction::CancelRead(HttpErrorCode::CORO_CANCELLED, owner); 4],
+            );
+            transport.close(&context).unwrap();
+        });
+    }
+
+    /// A cancellation requested on another thread wakes a pending untimed read, which then fails
+    /// with `CORO_CANCELLED` and cancels the backend read, and releases its wakers. One requested
+    /// before the read's first poll fails it on that poll.
+    #[test]
+    fn a_cancellation_from_another_thread_wakes_a_pending_untimed_read() {
+        run_worker(|context| async move {
+            let owner = std::thread::current().id();
+            let (transport, control) = transport(&context, ByteEventCapability::Unsupported, None);
+            let cancel = CancellationSource::new();
+            let mut read = transport.read(&context, 1_024, 1_024, Duration::ZERO, cancel.token());
+            let signal = Arc::new(WakeSignal::default());
+            let waker = Waker::from(Arc::clone(&signal));
+            assert!(poll_once_with_waker(read.as_mut(), &waker).is_pending());
+            std::thread::spawn(move || {
+                cancel.request_cancellation();
+            })
+            .join()
+            .unwrap();
+            assert!(signal.take(), "the cancellation wakes the pending read");
+            let Poll::Ready(Err(error)) = poll_once_with_waker(read.as_mut(), &waker) else {
+                panic!("the woken read observes its cancellation");
+            };
+            assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+            assert_eq!(error.message(), b"byte-stream read cancelled");
+            assert!(!transport.has_pending_read(&context).unwrap());
+            assert_eq!(
+                control.actions(),
+                vec![IoAction::CancelRead(HttpErrorCode::CORO_CANCELLED, owner)],
+            );
+            drop(read);
+            drop(waker);
+            assert_eq!(
+                Arc::strong_count(&signal),
+                1,
+                "the cancelled read releases its wakers"
+            );
+
+            let early = CancellationSource::new();
+            let mut read = transport.read(&context, 1_024, 1_024, Duration::ZERO, early.token());
+            early.request_cancellation();
+            let Poll::Ready(Err(error)) = poll_once(read.as_mut()) else {
+                panic!("the first poll observes the cancellation");
+            };
+            assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+            assert_eq!(
+                control.actions(),
+                vec![
+                    IoAction::CancelRead(HttpErrorCode::CORO_CANCELLED, owner),
+                    IoAction::CancelRead(HttpErrorCode::CORO_CANCELLED, owner),
+                ],
+            );
+            transport.close(&context).unwrap();
+        });
+    }
+
+    /// A reset or a graceful close ends a pending untimed read that has a cancellation listener
+    /// with the read API's results, wakes it once, cancels the backend read, and retires the
+    /// listener with the read.
+    #[test]
+    fn close_and_reset_end_a_pending_untimed_read() {
+        run_worker(|context| async move {
+            let owner = std::thread::current().id();
+            for graceful in [false, true] {
+                let (transport, control) =
+                    transport(&context, ByteEventCapability::Unsupported, None);
+                let cancel = CancellationSource::new();
+                let mut read =
+                    transport.read(&context, 1_024, 1_024, Duration::ZERO, cancel.token());
+                let wakes = Arc::new(WakeCount::default());
+                let waker = Waker::from(Arc::clone(&wakes));
+                assert!(poll_once_with_waker(read.as_mut(), &waker).is_pending());
+                if graceful {
+                    transport.close(&context).unwrap();
+                } else {
+                    transport.close_with_reset(&context).unwrap();
+                }
+                assert_eq!(wakes.count(), 1, "closing wakes the pending read once");
+                assert!(!transport.has_pending_read(&context).unwrap());
+                let Poll::Ready(result) = poll_once_with_waker(read.as_mut(), &waker) else {
+                    panic!("the woken read observes the close");
+                };
+                if graceful {
+                    assert!(
+                        result.unwrap().is_eof(),
+                        "a graceful close ends the read at EOF"
+                    );
+                    assert_eq!(
+                        control.actions(),
+                        vec![
+                            IoAction::CancelRead(HttpErrorCode::TRANSPORT_EOF, owner),
+                            IoAction::Close(owner),
+                        ],
+                    );
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code(), HttpErrorCode::TRANSPORT_READ_ERROR);
+                    assert_eq!(error.message(), b"byte-stream was reset");
+                    assert_eq!(
+                        control.actions(),
+                        vec![
+                            IoAction::CancelRead(HttpErrorCode::TRANSPORT_READ_ERROR, owner),
+                            IoAction::Reset(owner),
+                        ],
+                    );
+                }
+                drop(read);
+                drop(waker);
+                assert_eq!(
+                    Arc::strong_count(&wakes),
+                    1,
+                    "the close releases the read's wakers, its listener's too",
+                );
+                cancel.request_cancellation();
+                assert_eq!(wakes.count(), 1);
+            }
         });
     }
 
@@ -4654,19 +4993,19 @@ mod byte_stream {
                     "an untimed reader read builds no per-read deadline",
                 );
 
-                // Control: the read API builds one deadline per read.
-                control.feed(queue(&[b"ok"], 2), false);
-                transport
-                    .read(
-                        &context,
-                        1_024,
-                        1_024,
-                        Duration::ZERO,
-                        CancellationToken::never(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(read_deadline_batons_for_test(), batons + 1);
+                // The read API builds a deadline only for a nonzero timeout.
+                for timeout in [Duration::ZERO, Duration::from_millis(50)] {
+                    control.feed(queue(&[b"ok"], 2), false);
+                    transport
+                        .read(&context, 1_024, 1_024, timeout, CancellationToken::never())
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(
+                    read_deadline_batons_for_test(),
+                    batons + 1,
+                    "only the timed read builds a deadline",
+                );
                 transport.close(&context).unwrap();
             });
         }

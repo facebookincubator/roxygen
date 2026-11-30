@@ -24191,9 +24191,9 @@ struct InlineWakes {
 }
 
 /// A transport whose reads and writes wake the waker they are polled with from inside the poll
-/// that completes them, before it returns `Ready`, as `OwnedByteStream`'s operations do: retiring
-/// a read drops its `TimedBaton`, which wakes the registered waiter, and retiring a write that
-/// completed on its first poll drops its `CompletionWake`.
+/// that completes them, before it returns `Ready`, as `OwnedByteStream`'s timed reads and its
+/// writes do: retiring a timed read drops its `TimedBaton`, which wakes the registered waiter, and
+/// retiring a write that completed on its first poll drops its `CompletionWake`.
 struct InlineCompletionWakes {
     inner: Rc<dyn UniplexTransport>,
     wakes: Rc<InlineWakes>,
@@ -24602,9 +24602,9 @@ fn inline_read_wake_polls(through_reader: bool) -> usize {
     session_polls
 }
 
-/// A read that completes and wakes the session from inside the completing poll, as every
-/// `OwnedByteStream` read future does, costs no second session poll: one poll per client frame
-/// read.
+/// A read that completes and wakes the session from inside the completing poll, as an
+/// `OwnedByteStream` read with a timeout does, costs no second session poll: one poll per client
+/// frame read.
 #[test]
 fn inline_read_completion_wakes_cost_no_session_poll() {
     assert_eq!(

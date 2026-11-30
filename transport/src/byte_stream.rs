@@ -1184,12 +1184,21 @@ struct ActiveRead {
 
 /// What one read polls. Fields drop in declaration order.
 enum ReadDrive {
-    /// An ordinary read: `ByteStreamIo::read`'s boxed future, its deadline,
-    /// then the deadline's wait.
+    /// An ordinary read with a timeout: `ByteStreamIo::read`'s boxed future,
+    /// its deadline, then the deadline's wait.
     Timed {
         io_future: LocalTransportFuture<Result<TransportRead, HttpError>>,
         deadline: TimedBaton,
         wait: Pin<Box<TimedWait>>,
+    },
+    /// An ordinary read without a timeout. While it pends, `listener` wakes it
+    /// on cancellation, as a timed read's wait does. The listener is built at
+    /// the first pending poll, only if `token` can be cancelled. The read's
+    /// completion does not wake a task.
+    Cancellable {
+        io_future: LocalTransportFuture<Result<TransportRead, HttpError>>,
+        token: CancellationToken,
+        listener: Option<CancellationWakeRegistration>,
     },
     /// An [`OwnedReader`]'s read: no deadline. While it pends, its reader's
     /// cancellation registration wakes it, as a timed read's wait does.
@@ -1509,6 +1518,15 @@ fn transition_close_resources(
             } => {
                 retire_transport_value(wait, &mut failure);
                 retire_transport_value(deadline, &mut failure);
+                retire_transport_value(io_future, &mut failure);
+            }
+            ReadDrive::Cancellable {
+                io_future,
+                token,
+                listener,
+            } => {
+                retire_transport_value(listener, &mut failure);
+                retire_transport_value(token, &mut failure);
                 retire_transport_value(io_future, &mut failure);
             }
             ReadDrive::Untimed { io } => retire_transport_value(io, &mut failure),
@@ -2402,6 +2420,14 @@ fn start_read_operation(
         ReadKind::Ordinary {
             timeout,
             cancellation,
+        } if timeout.is_zero() => ReadDrive::Cancellable {
+            io_future: io.read(maximum, allocation_size),
+            token: cancellation,
+            listener: None,
+        },
+        ReadKind::Ordinary {
+            timeout,
+            cancellation,
         } => {
             let io_future = io.read(maximum, allocation_size);
             #[cfg(test)]
@@ -3168,9 +3194,9 @@ impl ReadOperation {
         };
         match drive {
             ReadDrive::Untimed { io: active_io } => active_io.cancel(&mut cancel_io),
-            timed @ ReadDrive::Timed { .. } => {
+            ordinary @ (ReadDrive::Timed { .. } | ReadDrive::Cancellable { .. }) => {
                 cancel_io();
-                drop(timed);
+                drop(ordinary);
             }
         }
         drop(waker);
@@ -3258,6 +3284,31 @@ impl ReadOperation {
                     let io = io_future.as_mut().poll(context);
                     let wait = wait.as_mut().poll(context);
                     ReadPoll::new(io, wait)
+                }
+                ReadDrive::Cancellable {
+                    io_future,
+                    token,
+                    listener,
+                } => {
+                    let io = io_future.as_mut().poll(context);
+                    let wait = if token.is_cancellation_requested() {
+                        Poll::Ready(WaitStatus::Cancelled)
+                    } else {
+                        Poll::Pending
+                    };
+                    let outcome = ReadPoll::new(io, wait);
+                    // The listener follows the waker under the borrow, as a timed
+                    // read's wait does.
+                    if let ReadPoll::Pending = outcome
+                        && token.can_be_cancelled()
+                        && listener
+                            .get_or_insert_with(|| token.wake_registration())
+                            .update_waker(context.waker())
+                    {
+                        ReadPoll::Cancelled
+                    } else {
+                        outcome
+                    }
                 }
                 ReadDrive::Untimed { io } => {
                     let reader = reader

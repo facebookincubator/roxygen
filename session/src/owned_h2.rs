@@ -322,8 +322,8 @@ impl IoWake {
     /// turn with `waker`. A wake that arrives during the poll is held until the poll returns.
     ///
     /// If the operation completed, its wake only marks `ready` and does not schedule the session
-    /// again, because this turn consumes the completion. `OwnedByteStream`'s read and write
-    /// futures wake from inside the completing poll as they retire (a read's `TimedBaton::drop`, a
+    /// again, because this turn consumes the completion. `OwnedByteStream`'s timed reads and its
+    /// writes wake from inside the completing poll as they retire (a read's `TimedBaton::drop`, a
     /// write's `CompletionWake`), so this saves a session poll. A pending operation's wake is sent
     /// as usual. A poll that panics leaves the state polling or woken, and every wake is held
     /// until the next `poll_inline` resets it. That is safe because the session then tears down.
