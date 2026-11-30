@@ -699,6 +699,10 @@ pub(crate) trait TokioByteStream: AsyncRead + AsyncWrite + Unpin + 'static {
     /// TCP can.
     const READ_DRAINS: bool = false;
 
+    /// Whether `poll_flush` returns `Ready(Ok(()))` without doing anything, as
+    /// Tokio's TCP flush does.
+    const FLUSH_IS_NOOP: bool = false;
+
     fn prepare_reset(&self);
 
     fn prepare_write_timeout(&mut self, _timeout: Duration) {}
@@ -841,6 +845,7 @@ pub(crate) trait TokioByteStream: AsyncRead + AsyncWrite + Unpin + 'static {
 impl TokioByteStream for TcpStream {
     const WRITE_QUEUE: bool = true;
     const READ_DRAINS: bool = true;
+    const FLUSH_IS_NOOP: bool = true;
 
     fn prepare_reset(&self) {
         #[expect(
@@ -1008,6 +1013,7 @@ impl AsyncWrite for AcceptedTcpStream {
 impl TokioByteStream for AcceptedTcpStream {
     const WRITE_QUEUE: bool = true;
     const READ_DRAINS: bool = true;
+    const FLUSH_IS_NOOP: bool = true;
 
     fn prepare_reset(&self) {
         #[expect(
@@ -1214,6 +1220,7 @@ impl<S: TokioByteStream> AsyncWrite for ObservedStream<S> {
 impl<S: TokioByteStream> TokioByteStream for ObservedStream<S> {
     const WRITE_QUEUE: bool = S::WRITE_QUEUE;
     const READ_DRAINS: bool = S::READ_DRAINS;
+    const FLUSH_IS_NOOP: bool = S::FLUSH_IS_NOOP;
 
     fn prepare_reset(&self) {
         self.stream().prepare_reset();

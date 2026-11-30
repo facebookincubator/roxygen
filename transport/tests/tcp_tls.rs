@@ -122,6 +122,7 @@ mod tcp_tls {
     use crate::established::AdoptedIoCompletion;
     #[cfg(target_os = "linux")]
     use crate::established::AdoptedIoState;
+    use crate::established::AdoptedStream;
     use crate::established::EstablishedIo;
     #[cfg(target_os = "linux")]
     use crate::established::IoDropPublisher;
@@ -659,6 +660,17 @@ mod tcp_tls {
             }
         }
 
+        /// A stream with `FLUSH_IS_NOOP` set, as TCP streams have.
+        fn noop_flush_stream(
+            &self,
+            sends: impl IntoIterator<Item = CiphertextSend>,
+        ) -> CiphertextProbeStream<true> {
+            self.0.borrow_mut().sends.extend(sends);
+            CiphertextProbeStream {
+                control: self.clone(),
+            }
+        }
+
         fn allow_send(&self, written: usize) {
             let waker = {
                 let mut state = self.0.borrow_mut();
@@ -684,11 +696,11 @@ mod tcp_tls {
         }
     }
 
-    struct CiphertextProbeStream {
+    struct CiphertextProbeStream<const NOOP_FLUSH: bool = false> {
         control: CiphertextProbeControl,
     }
 
-    impl AsyncRead for CiphertextProbeStream {
+    impl<const NOOP_FLUSH: bool> AsyncRead for CiphertextProbeStream<NOOP_FLUSH> {
         fn poll_read(
             self: Pin<&mut Self>,
             _context: &mut Context<'_>,
@@ -698,7 +710,7 @@ mod tcp_tls {
         }
     }
 
-    impl AsyncWrite for CiphertextProbeStream {
+    impl<const NOOP_FLUSH: bool> AsyncWrite for CiphertextProbeStream<NOOP_FLUSH> {
         fn poll_write(
             self: Pin<&mut Self>,
             _context: &mut Context<'_>,
@@ -721,7 +733,9 @@ mod tcp_tls {
         }
     }
 
-    impl TokioByteStream for CiphertextProbeStream {
+    impl<const NOOP_FLUSH: bool> TokioByteStream for CiphertextProbeStream<NOOP_FLUSH> {
+        const FLUSH_IS_NOOP: bool = NOOP_FLUSH;
+
         fn prepare_reset(&self) {
             self.control.0.borrow_mut().reset = true;
         }
@@ -2416,6 +2430,160 @@ mod tcp_tls {
             assert!(control.0.borrow().reset);
             assert!(control.0.borrow().abandoned);
         }
+    }
+
+    #[test]
+    fn flush_with_nothing_staged_skips_the_writer_task() {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let tcp = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (mut peer, _) = listener.accept().await.unwrap();
+                tcp.writable().await.unwrap();
+                let mut stream = OwnedCiphertextStream::new(AcceptedTcpStream::new(tcp));
+                let signal = Arc::new(WakeSignal::default());
+                let background_waker = Waker::from(Arc::clone(&signal));
+                assert!(
+                    stream
+                        .poll_background_for_test(&mut Context::from_waker(&background_waker))
+                        .is_pending()
+                );
+                let mut context = Context::from_waker(Waker::noop());
+                for record in [b"record".as_slice(), b"end"] {
+                    assert!(matches!(
+                        Pin::new(&mut stream).poll_write(&mut context, record),
+                        Poll::Ready(Ok(written)) if written == record.len(),
+                    ));
+                    assert!(matches!(
+                        Pin::new(&mut stream).poll_flush(&mut context),
+                        Poll::Ready(Ok(())),
+                    ));
+                }
+                assert!(
+                    !signal.take(),
+                    "the flushes complete without waking the writer task"
+                );
+                assert_eq!(stream.staged_batches_for_test(), 0);
+                let mut received = [0; 9];
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, b"recordend");
+            });
+    }
+
+    #[test]
+    fn flush_with_staged_ciphertext_waits_for_the_write() {
+        let control = CiphertextProbeControl::default();
+        let mut stream = OwnedCiphertextStream::new(control.noop_flush_stream([]));
+        let signal = Arc::new(WakeSignal::default());
+        let background_waker = Waker::from(Arc::clone(&signal));
+        let mut background_context = Context::from_waker(&background_waker);
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut context, b"record"),
+            Poll::Ready(Ok(6)),
+        ));
+        assert_eq!(stream.pending_length_for_test(), 6);
+        assert!(Pin::new(&mut stream).poll_flush(&mut context).is_pending());
+        assert!(
+            stream
+                .poll_background_for_test(&mut background_context)
+                .is_pending()
+        );
+        assert!(Pin::new(&mut stream).poll_flush(&mut context).is_pending());
+
+        control.allow_send(6);
+        assert!(signal.take());
+        assert!(
+            stream
+                .poll_background_for_test(&mut background_context)
+                .is_pending()
+        );
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut context),
+            Poll::Ready(Ok(())),
+        ));
+        assert_eq!(control.0.borrow().operations, ["write", "flush"]);
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut context, b"end"),
+            Poll::Ready(Ok(3)),
+        ));
+        assert_eq!(stream.pending_length_for_test(), 3);
+        assert!(
+            Pin::new(&mut stream).poll_flush(&mut context).is_pending(),
+            "a flush after a completed one waits for its staged ciphertext",
+        );
+        assert_eq!(control.0.borrow().operations, ["write", "flush"]);
+
+        control.allow_send(3);
+        assert!(
+            stream
+                .poll_background_for_test(&mut background_context)
+                .is_pending()
+        );
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut context),
+            Poll::Ready(Ok(())),
+        ));
+        let state = control.0.borrow();
+        assert_eq!(state.written, b"recordend");
+        assert_eq!(state.operations, ["write", "flush", "write", "flush"]);
+    }
+
+    #[test]
+    fn write_after_an_empty_flush_is_not_staged() {
+        let control = CiphertextProbeControl::default();
+        control.0.borrow_mut().borrowed_sends =
+            VecDeque::from([CiphertextSend::Write(6), CiphertextSend::Write(3)]);
+        let mut stream = OwnedCiphertextStream::new(control.noop_flush_stream([]));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut context, b"record"),
+            Poll::Ready(Ok(6)),
+        ));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut context),
+            Poll::Ready(Ok(())),
+        ));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut context, b"end"),
+            Poll::Ready(Ok(3)),
+        ));
+        assert_eq!(stream.staged_batches_for_test(), 0);
+        let state = control.0.borrow();
+        assert_eq!(state.written, b"recordend");
+        assert_eq!(state.operations, ["borrowed write", "borrowed write"]);
+    }
+
+    #[test]
+    fn adopted_stream_flush_keeps_the_round_trip() {
+        let (io, _peer) = tokio::io::duplex(64);
+        let mut stream = OwnedCiphertextStream::new(AdoptedStream::new(io));
+        let signal = Arc::new(WakeSignal::default());
+        let background_waker = Waker::from(Arc::clone(&signal));
+        let mut background_context = Context::from_waker(&background_waker);
+        assert!(
+            stream
+                .poll_background_for_test(&mut background_context)
+                .is_pending()
+        );
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut stream).poll_flush(&mut context).is_pending());
+        assert!(signal.take(), "the flush wakes the writer task");
+        assert!(
+            stream
+                .poll_background_for_test(&mut background_context)
+                .is_pending()
+        );
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut context),
+            Poll::Ready(Ok(())),
+        ));
     }
 
     #[test]

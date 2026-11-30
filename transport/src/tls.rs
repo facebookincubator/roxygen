@@ -610,14 +610,7 @@ where
         {
             return;
         }
-        if self.pending.is_empty()
-            && !self.flush_requested
-            && !self.shutdown_requested
-            && !self.shutdown_complete
-            && !self.stopped
-            && self.error.is_none()
-            && self.stream.is_some()
-        {
+        if self.is_idle() {
             self.deadline = None;
             self.unstaged_deadline = Some(deadline);
             return;
@@ -627,6 +620,18 @@ where
         if let Some(waker) = self.task_waker.take() {
             waker.wake();
         }
+    }
+
+    /// Whether the stream is still writable and the background task does not
+    /// have staged ciphertext, a flush or a shutdown to perform.
+    fn is_idle(&self) -> bool {
+        self.pending.is_empty()
+            && !self.flush_requested
+            && !self.shutdown_requested
+            && !self.shutdown_complete
+            && !self.stopped
+            && self.error.is_none()
+            && self.stream.is_some()
     }
 
     /// The current write deadline, whether its timer is built or not.
@@ -1158,6 +1163,11 @@ where
                 return Poll::Ready(Err(error));
             }
             if shutdown && state.shutdown_complete {
+                state.barrier_waker = None;
+                return Poll::Ready(Ok(()));
+            }
+            // When idle, the background task would only call the stream's no-op flush.
+            if !shutdown && S::FLUSH_IS_NOOP && !self.flush_waiting && state.is_idle() {
                 state.barrier_waker = None;
                 return Poll::Ready(Ok(()));
             }
