@@ -877,6 +877,9 @@ struct ConnectCredit {
 struct Waiter {
     id: u64,
     baton: Rc<CancellableBaton>,
+    /// Whether the pool's waiter queue holds this waiter. Every removal from the queue
+    /// clears it.
+    queued: Cell<bool>,
     error: RefCell<Option<PoolError>>,
     /// The reservation an owned pool's dial made for this waiter's acquisition.
     handoff: RefCell<Option<OwnedGetSessionResult>>,
@@ -1691,6 +1694,7 @@ impl PoolState {
             .and_then(PooledSession::claimant)
             .and_then(|id| self.waiters.iter().position(|waiter| waiter.id == id))
             .and_then(|index| self.waiters.remove(index))
+            .inspect(|waiter| waiter.queued.set(false))
     }
 
     /// `notify_session_event`'s pass for an indexed release, on `session` alone: its move to
@@ -1909,6 +1913,7 @@ impl PoolState {
                     .is_some_and(|own| Rc::ptr_eq(own, credit))
             });
         self.waiters = waiters;
+        credited.iter().for_each(|waiter| waiter.queued.set(false));
         credited.into()
     }
 
@@ -1922,7 +1927,9 @@ impl PoolState {
                     .any(|pending| Rc::ptr_eq(pending, credit))
             })
         })?;
-        self.waiters.remove(index)
+        self.waiters
+            .remove(index)
+            .inspect(|waiter| waiter.queued.set(false))
     }
 
     fn active_sessions(&self) -> u64 {
@@ -1959,11 +1966,17 @@ impl PoolState {
 
     fn take_waiters(&mut self, count: usize) -> Vec<Rc<Waiter>> {
         let count = count.min(self.waiters.len());
-        self.waiters.drain(..count).collect()
+        self.waiters
+            .drain(..count)
+            .inspect(|waiter| waiter.queued.set(false))
+            .collect()
     }
 
     fn take_all_waiters(&mut self) -> Vec<Rc<Waiter>> {
-        self.waiters.drain(..).collect()
+        self.waiters
+            .drain(..)
+            .inspect(|waiter| waiter.queued.set(false))
+            .collect()
     }
 
     /// Removes `waiter` from the queue, if it still waits there.
@@ -1972,7 +1985,9 @@ impl PoolState {
             .waiters
             .iter()
             .position(|queued| Rc::ptr_eq(queued, waiter))?;
-        self.waiters.remove(index)
+        self.waiters
+            .remove(index)
+            .inspect(|waiter| waiter.queued.set(false))
     }
 
     /// Stamps when each session became idle, for idle retirement and the
@@ -2198,6 +2213,19 @@ pub(crate) fn take_batch_passes_for_test() -> u64 {
 #[cfg(test)]
 fn count_batch_pass() {
     BATCH_PASSES.set(BATCH_PASSES.get() + 1);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's searches of a pool's waiter queue for the waiter of a dropped
+    /// `WaiterRegistration`.
+    static REGISTRATION_SCANS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Takes this thread's count of waiter queue searches by dropped registrations, resetting it.
+#[cfg(test)]
+pub(crate) fn take_registration_scans_for_test() -> u64 {
+    REGISTRATION_SCANS.replace(0)
 }
 
 fn signal_waiters(waiters: Vec<Rc<Waiter>>) {
@@ -2483,8 +2511,7 @@ fn notify_idle_observer_with(
 
 struct WaiterRegistration {
     state: Weak<RefCell<PoolState>>,
-    id: u64,
-    credit: Option<Rc<ConnectCredit>>,
+    waiter: Rc<Waiter>,
     /// The session whose returning slot the waiter waits for.
     claim: Option<PooledSession>,
 }
@@ -2492,16 +2519,18 @@ struct WaiterRegistration {
 impl Drop for WaiterRegistration {
     fn drop(&mut self) {
         if let Some(session) = self.claim.take() {
-            session.release_claim(self.id);
+            session.release_claim(self.waiter.id);
         }
-        if let Some(credit) = self.credit.take() {
+        if let Some(credit) = &self.waiter.credit {
             credit.waiters.set(credit.waiters.get().saturating_sub(1));
         }
-        if let Some(state) = self.state.upgrade() {
-            state
-                .borrow_mut()
-                .waiters
-                .retain(|waiter| waiter.id != self.id);
+        // The waiter is still queued only when its wait timed out or was cancelled or abandoned.
+        if self.waiter.queued.get()
+            && let Some(state) = self.state.upgrade()
+        {
+            #[cfg(test)]
+            REGISTRATION_SCANS.set(REGISTRATION_SCANS.get() + 1);
+            let _ = state.borrow_mut().take_waiter(&self.waiter);
         }
     }
 }
@@ -4307,6 +4336,7 @@ fn next_step(
             let waiter = Rc::new(Waiter {
                 id: pool.next_waiter_id,
                 baton: Rc::new(CancellableBaton::new()),
+                queued: Cell::new(true),
                 error: RefCell::new(None),
                 handoff: RefCell::new(None),
                 credit: credit.clone(),
@@ -4320,8 +4350,7 @@ fn next_step(
             let claimed = claim.is_some();
             let registration = WaiterRegistration {
                 state: Rc::downgrade(state),
-                id: waiter.id,
-                credit: credit.clone(),
+                waiter: Rc::clone(&waiter),
                 claim,
             };
             if waits || claimed {

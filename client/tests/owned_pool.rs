@@ -101,6 +101,7 @@ use crate::pool::PoolError;
 use crate::pool::PoolParams;
 use crate::pool::SessionReuseOrder;
 use crate::pool::take_batch_passes_for_test;
+use crate::pool::take_registration_scans_for_test;
 use crate::pool::take_waits_for_wakeup_for_test;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -5152,7 +5153,8 @@ fn acquisitions_dial_past_a_returning_session_whose_slot_is_reserved() {
 
 /// An acquisition waits for a returning HTTP/1.1 session while another waits for its dial. A
 /// reservation then taken on that session's handle takes the slot, whose retirement does not
-/// announce capacity, so the reservation wakes the waiting acquisition, which dials.
+/// announce capacity, so the reservation wakes the waiting acquisition, which dials. The wake
+/// and each dial's hand-over take their waiter from the queue, so an ended wait does not search it.
 #[test]
 fn a_reservation_on_a_claimed_returning_session_wakes_the_acquisition_waiting_for_it() {
     let cases = [
@@ -5165,7 +5167,7 @@ fn a_reservation_on_a_claimed_returning_session_wakes_the_acquisition_waiting_fo
         .map(|(selection, router)| {
             let origin = Origin::start(CodecProtocol::Http11);
             let address = origin.address;
-            let (attempts, served) = run_on_worker(move |context| async move {
+            let (attempts, served, scans) = run_on_worker(move |context| async move {
                 let (params, session) = if router {
                     router_http1()
                 } else {
@@ -5181,6 +5183,7 @@ fn a_reservation_on_a_claimed_returning_session_wakes_the_acquisition_waiting_fo
                 until(|| first.request.capacity_released() && second.request.capacity_released())
                     .await;
                 let attempts = pool.connection_attempts_for_test();
+                take_registration_scans_for_test();
                 let mut earlier =
                     pin!(pool.get_session_with_reservation(CancellationToken::never()));
                 assert!(
@@ -5222,19 +5225,28 @@ fn a_reservation_on_a_claimed_returning_session_wakes_the_acquisition_waiting_fo
                 (
                     [claimed, pool.connection_attempts_for_test() - attempts],
                     served,
+                    take_registration_scans_for_test(),
                 )
             });
-            (selection, router, attempts, served, origin.accepted())
+            (
+                selection,
+                router,
+                attempts,
+                served,
+                scans,
+                origin.accepted(),
+            )
         })
         .collect();
     let expected: Vec<_> = observed
         .iter()
-        .map(|&(selection, router, ..)| (selection, router, [1, 2], vec![true, true], 4))
+        .map(|&(selection, router, ..)| (selection, router, [1, 2], vec![true, true], 0, 4))
         .collect();
     assert_eq!(
         observed, expected,
         "(selection, router parameters, attempts once the second acquisition waits and in all, \
-         each served on a connection other than the returning session's, connections)"
+         each served on a connection other than the returning session's, waiter queue \
+         searches, connections)"
     );
 }
 
@@ -5393,6 +5405,96 @@ fn a_released_session_wakes_its_waiter_in_one_pool_batch_pass() {
             (pending, passes, same),
             (true, 1, true),
             "{protocol:?}: one pass signals the one waiter, which takes the released session"
+        );
+    }
+}
+
+/// A woken waiter has left the queue by the time its wait ends, so dropping its
+/// registration does not search the queue. The first acquisition's dial hands it the one
+/// session of one stream, and eight acquisitions wait behind it. Four releases each wake
+/// the oldest, which takes the session, and the pool's drain fails the other four.
+#[test]
+fn woken_waiters_drop_without_scanning_the_queue() {
+    const WAITERS: usize = 8;
+    for protocol in PROTOCOLS {
+        let origin = Origin::start(protocol);
+        let address = origin.address;
+        let (served, drained, waiting, scans) = run_on_worker(move |context| async move {
+            let pool = pool_with(&context, address, protocol, params(1), one_stream(protocol));
+            take_registration_scans_for_test();
+            let mut held = acquire(&pool).await;
+            let mut waiters: Vec<_> = (0..WAITERS)
+                .map(|_| Box::pin(pool.get_session_with_reservation(CancellationToken::never())))
+                .collect();
+            for waiter in &mut waiters {
+                assert!(poll_once(waiter.as_mut()).await.is_pending());
+            }
+            assert_eq!(pool.stats().waiters, WAITERS);
+            let mut waiters = waiters.into_iter();
+            let mut served = 0;
+            for waiter in waiters.by_ref().take(WAITERS / 2) {
+                drop(held.reservation);
+                held = waiter
+                    .await
+                    .expect("the oldest waiter takes the released session");
+                served += 1;
+            }
+            pool.drain();
+            let mut drained = 0;
+            for waiter in waiters {
+                assert!(matches!(waiter.await, Err(PoolError::Draining)));
+                drained += 1;
+            }
+            (
+                served,
+                drained,
+                pool.stats().waiters,
+                take_registration_scans_for_test(),
+            )
+        });
+        assert_eq!(
+            (served, drained, waiting, scans),
+            (WAITERS / 2, WAITERS / 2, 0, 0),
+            "{protocol:?}: (served, drained, waiting, queue searches)"
+        );
+    }
+}
+
+/// A waiter whose acquisition is cancelled or dropped while it waits leaves the queue,
+/// and the waiter behind it still takes the released session.
+#[test]
+fn a_cancelled_waiter_still_leaves_the_queue() {
+    for protocol in PROTOCOLS {
+        let origin = Origin::start(protocol);
+        let address = origin.address;
+        let (waiting, scans, same) = run_on_worker(move |context| async move {
+            let pool = pool_with(&context, address, protocol, params(1), one_stream(protocol));
+            let held = acquire(&pool).await;
+            let cancellation = CancellationSource::new();
+            let mut cancelled = pin!(pool.get_session_with_reservation(cancellation.token()));
+            let mut dropped =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+            let mut last = pin!(pool.get_session_with_reservation(CancellationToken::never()));
+            assert!(poll_once(cancelled.as_mut()).await.is_pending());
+            assert!(poll_once(dropped.as_mut()).await.is_pending());
+            assert!(poll_once(last.as_mut()).await.is_pending());
+            assert_eq!(pool.stats().waiters, 3);
+            take_registration_scans_for_test();
+            cancellation.request_cancellation();
+            assert!(matches!(cancelled.await, Err(PoolError::Cancelled)));
+            drop(dropped);
+            let waiting = pool.stats().waiters;
+            let scans = take_registration_scans_for_test();
+            drop(held.reservation);
+            let last = last
+                .await
+                .expect("the last waiter takes the released session");
+            (waiting, scans, local(&held.session) == local(&last.session))
+        });
+        assert_eq!(
+            (waiting, scans, same),
+            (1, 2, true),
+            "{protocol:?}: (waiting, queue searches, the last waiter took the released session)"
         );
     }
 }
