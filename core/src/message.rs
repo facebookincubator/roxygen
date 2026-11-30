@@ -971,11 +971,17 @@ impl HttpMessage {
     }
 
     pub fn cookie(&self, name: &[u8]) -> Box<[u8]> {
-        parse_cookies(&self.headers)
-            .get(name)
-            .cloned()
-            .unwrap_or_default()
-            .into_boxed_slice()
+        let mut found: &[u8] = &[];
+        self.headers
+            .for_each_value(HttpHeaderCode::Cookie, |value| {
+                let mut cookies = split_name_value(value, b';', b'=', trim_spaces);
+                let Some((_, value)) = cookies.find(|(cookie, _)| *cookie == name) else {
+                    return false;
+                };
+                found = value;
+                true
+            });
+        found.into()
     }
 
     pub fn remove_cookie(&mut self, name: &[u8]) {
@@ -1240,6 +1246,8 @@ impl HttpMessage {
         value_delimiter: u8,
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         split_name_value(input, pair_delimiter, value_delimiter, trim_http_whitespace)
+            .map(|(name, value)| (name.to_vec(), value.to_vec()))
+            .collect()
     }
 
     pub fn create_url(
@@ -1311,7 +1319,7 @@ impl HttpMessage {
             let query = self.request_mut()?.query().to_vec().into_boxed_slice();
             let mut params = QueryParamMap::new();
             for (name, value) in split_name_value(&query, b'&', b'=', trim_http_whitespace) {
-                params.insert(name, value);
+                params.insert(name.to_vec(), value.to_vec());
             }
             self.query_params = Some(params);
         } else {
@@ -1445,7 +1453,7 @@ fn write_headers(formatter: &mut fmt::Formatter<'_>, headers: &HttpHeaders) -> f
     Ok(())
 }
 
-fn parse_cookies(headers: &HttpHeaders) -> BTreeMap<Vec<u8>, Vec<u8>> {
+fn parse_cookies(headers: &HttpHeaders) -> BTreeMap<&[u8], &[u8]> {
     let mut cookies = BTreeMap::new();
     headers.for_each_value(HttpHeaderCode::Cookie, |value| {
         for (name, value) in split_name_value(value, b';', b'=', trim_spaces) {
@@ -1461,22 +1469,16 @@ fn split_name_value(
     pair_delimiter: u8,
     value_delimiter: u8,
     trim: fn(&[u8]) -> &[u8],
-) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut result = Vec::new();
-    for pair in input.split(|byte| *byte == pair_delimiter) {
-        if pair.is_empty() {
-            continue;
-        }
-        if let Some(position) = pair.iter().position(|byte| *byte == value_delimiter) {
-            result.push((
-                trim(&pair[..position]).to_vec(),
-                trim(&pair[position + 1..]).to_vec(),
-            ));
-        } else {
-            result.push((trim(pair).to_vec(), Vec::new()));
-        }
-    }
-    result
+) -> impl Iterator<Item = (&[u8], &[u8])> {
+    input
+        .split(move |byte| *byte == pair_delimiter)
+        .filter(|pair| !pair.is_empty())
+        .map(move |pair| {
+            let Some(position) = pair.iter().position(|byte| *byte == value_delimiter) else {
+                return (trim(pair), &[][..]);
+            };
+            (trim(&pair[..position]), trim(&pair[position + 1..]))
+        })
 }
 
 fn trim_spaces(mut value: &[u8]) -> &[u8] {

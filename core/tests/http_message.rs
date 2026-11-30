@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -326,6 +327,124 @@ fn httpmessage_test_remove_cookie_empty_header() {
     message.remove_cookie(b"nonexistent");
     assert!(!message.headers().exists(HttpHeaderCode::Cookie));
     assert_eq!(message.cookie(b"nonexistent").as_ref(), b"");
+}
+
+fn trim_cookie_spaces(value: &[u8]) -> &[u8] {
+    let start = value
+        .iter()
+        .position(|byte| *byte != b' ')
+        .unwrap_or(value.len());
+    let end = value
+        .iter()
+        .rposition(|byte| *byte != b' ')
+        .map_or(start, |index| index + 1);
+    &value[start..end]
+}
+
+/// Every cookie of every Cookie value, with names and values trimmed of
+/// spaces, keeping the first value of each name.
+fn reference_cookie_map<'a>(values: &[&'a [u8]]) -> BTreeMap<&'a [u8], &'a [u8]> {
+    let mut cookies = BTreeMap::new();
+    for value in values {
+        for pair in value.split(|byte| *byte == b';') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (name, value) = match pair.iter().position(|byte| *byte == b'=') {
+                Some(position) => (&pair[..position], &pair[position + 1..]),
+                None => (pair, &[][..]),
+            };
+            cookies
+                .entry(trim_cookie_spaces(name))
+                .or_insert(trim_cookie_spaces(value));
+        }
+    }
+    cookies
+}
+
+#[test]
+fn cookie_lookup_matches_the_cookie_map() {
+    let cases: &[&[&[u8]]] = &[
+        &[b"id=1256679245; data=0:1234567"],
+        &[b" id=1256679245 ;   data=0:1234567  ;"],
+        &[b";;id=1;;"],
+        &[b"a=1; a=2", b"a=3"],
+        &[b"a; a=1"],
+        &[b"x=1", b"y=2; x=3"],
+        &[b"a=b=c; =empty; ; flag"],
+        &[b"Name=upper; name=lower"],
+        &[b"a=\t1; \tb=2; c=3 \t"],
+        &[b"=", b"a=;b= ;c"],
+        &[b";"],
+    ];
+    for values in cases {
+        let mut message = HttpMessage::new();
+        for value in *values {
+            message.headers_mut().add(HttpHeaderCode::Cookie, value);
+        }
+        let mut stored = Vec::new();
+        message
+            .headers()
+            .for_each_value(HttpHeaderCode::Cookie, |value| {
+                stored.push(value);
+                false
+            });
+        let expected = reference_cookie_map(&stored);
+        let probes = [b"missing".as_slice(), b"", b" a", b"A", b"b"];
+        for name in expected.keys().copied().chain(probes) {
+            assert_eq!(
+                message.cookie(name).as_ref(),
+                expected.get(name).copied().unwrap_or_default(),
+                "cookie {:?} in {values:?}",
+                String::from_utf8_lossy(name),
+            );
+        }
+
+        let Some((&removed, _)) = expected.iter().next() else {
+            continue;
+        };
+        let rewritten = expected
+            .iter()
+            .filter(|(name, _)| **name != removed)
+            .map(|(name, value)| [*name, b"=", *value].concat())
+            .collect::<Vec<_>>()
+            .join(b"; ".as_slice());
+        let mut message = message.clone();
+        message.remove_cookie(removed);
+        assert_eq!(
+            message.headers().exists(HttpHeaderCode::Cookie),
+            expected.len() > 1
+        );
+        assert_eq!(
+            message
+                .headers()
+                .get_single_or_empty(HttpHeaderCode::Cookie),
+            rewritten.as_slice(),
+            "remove {:?} from {values:?}",
+            String::from_utf8_lossy(removed),
+        );
+    }
+}
+
+#[test]
+fn cookie_lookup_among_thirty_cookies_allocates_only_the_value() {
+    let observable = std_allocations_observable();
+    let cookies = (0..30)
+        .map(|index| format!("cookie{index:02}=value{index:02}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut message = HttpMessage::new();
+    message.headers_mut().add(HttpHeaderCode::Cookie, cookies);
+    let (value, allocations) = count_allocations(|| message.cookie(b"cookie29"));
+    assert_eq!(value.as_ref(), b"value29");
+    let (missing, missing_allocations) = count_allocations(|| message.cookie(b"cookie30"));
+    assert!(missing.is_empty());
+    if observable {
+        assert_eq!(allocations, 1);
+        assert_eq!(missing_allocations, 0);
+    } else {
+        eprintln!("allocation counts need a statically linked std");
+    }
 }
 
 #[test]
