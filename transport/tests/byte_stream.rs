@@ -5555,25 +5555,30 @@ mod byte_stream {
         }
     }
 
-    /// Writes on a zero-copy TCP socket after its first zero-copy completion,
-    /// over loopback against a peer with small buffers that reads only when a
-    /// test drains it.
+    /// Writes on TCP sockets over loopback against a peer with small buffers
+    /// that reads only when a test drains it.
     #[cfg(target_os = "linux")]
-    mod zero_copy_writes {
+    mod loopback_writes {
+        use std::future::poll_fn;
         use std::io::Read;
         use std::os::fd::AsRawFd;
 
         use roxygen_runtime::managed::RuntimeConfig;
         use roxygen_runtime::managed::RuntimeOwner;
         use tokio::net::TcpSocket;
+        use tokio::net::TcpStream;
 
         use super::*;
         use crate::tcp::AcceptedTcpStream;
+        use crate::tcp::TcpTransport;
         use crate::tcp::TokioByteStream;
         use crate::tcp_zero_copy::send_queue_calls_for_test;
         use crate::tcp_zero_copy::write_epoll_targets_for_test;
 
         const WRITE: usize = 64 * 1024;
+        /// Many times what a socket and its peer hold, so that one send cannot
+        /// take it whole.
+        const LARGE_WRITE: usize = 1 << 20;
         const SOCKET_BUFFER: u32 = 16 * 1024;
 
         std::thread_local! {
@@ -5601,11 +5606,9 @@ mod byte_stream {
                 }));
         }
 
-        /// A zero-copy socket and its peer, after one zero-copy write whose
-        /// completion has been drained.
-        async fn completed_zero_copy_socket(
-            context: &WorkerContext,
-        ) -> (AcceptedTcpStream, std::net::TcpStream) {
+        /// An accepted socket with a small send buffer, and its nonblocking peer
+        /// with a small receive buffer.
+        async fn small_buffer_pair() -> (TcpStream, std::net::TcpStream) {
             let listener = TcpSocket::new_v4().unwrap();
             listener.set_send_buffer_size(SOCKET_BUFFER).unwrap();
             listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -5616,8 +5619,16 @@ mod byte_stream {
                 peer.connect(listener.local_addr().unwrap()),
                 listener.accept()
             );
-            let peer = peer.unwrap().into_std().unwrap();
-            let mut stream = AcceptedTcpStream::new(accepted.unwrap().0);
+            (accepted.unwrap().0, peer.unwrap().into_std().unwrap())
+        }
+
+        /// A zero-copy socket and its peer, after one zero-copy write whose
+        /// completion has been drained.
+        async fn completed_zero_copy_socket(
+            context: &WorkerContext,
+        ) -> (AcceptedTcpStream, std::net::TcpStream) {
+            let (accepted, peer) = small_buffer_pair().await;
+            let mut stream = AcceptedTcpStream::new(accepted);
             assert!(
                 stream.enable_zero_copy(context, 1).unwrap(),
                 "loopback TCP supports zero copy",
@@ -5643,17 +5654,19 @@ mod byte_stream {
             (stream, peer)
         }
 
-        /// Writes until a poll returns `Pending` and returns that poll's sends.
-        fn fill(stream: &mut AcceptedTcpStream, waker: &Waker) -> usize {
+        /// Writes until a poll returns `Pending`. Returns that poll's sends, and
+        /// whether the write before it stopped short.
+        fn fill(stream: &mut AcceptedTcpStream, waker: &Waker) -> (usize, bool) {
             let data = queue(&[&repeated(b'f', WRITE)], WRITE);
             let mut context = Context::from_waker(waker);
+            let mut stopped_short = false;
             for _ in 0..1_024 {
                 let zero_copy = stream.begin_owned_write(WRITE);
                 let sends = send_queue_calls_for_test();
                 match stream.poll_write_owned(&mut context, &data, zero_copy) {
-                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Ok(written)) => stopped_short = written < WRITE,
                     Poll::Ready(Err(error)) => panic!("loopback write failed: {error}"),
-                    Poll::Pending => return send_queue_calls_for_test() - sends,
+                    Poll::Pending => return (send_queue_calls_for_test() - sends, stopped_short),
                 }
             }
             panic!("a socket whose peer does not read fills");
@@ -5716,20 +5729,40 @@ mod byte_stream {
             .expect("draining the peer wakes the writer");
         }
 
-        /// The completion leaves the socket's Tokio registration write-closed.
-        /// A write that finds the socket full sends once and waits, and polls
+        /// Appends everything that `peer` has received to `received`.
+        fn read_available(peer: &mut std::net::TcpStream, received: &mut Vec<u8>) {
+            let mut buffer = vec![0; 256 * 1024];
+            loop {
+                match peer.read(&mut buffer) {
+                    Ok(0) => panic!("the writer keeps its side open"),
+                    Ok(read) => received.extend_from_slice(&buffer[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+                    Err(error) => panic!("peer read failed: {error}"),
+                }
+            }
+        }
+
+        /// The completion leaves the socket's Tokio registration write-closed,
+        /// and its writes are plain. The poll that finds the socket full sends
+        /// once, or not at all after a write that stopped short, and polls
         /// before the socket drains do not send.
         #[test]
-        fn a_full_zero_copy_socket_sends_once_until_it_drains() {
+        fn a_full_zero_copy_socket_sends_at_most_once_until_it_drains() {
             run_tcp_worker(|context| async move {
                 let (mut stream, _peer) = completed_zero_copy_socket(&context).await;
                 tokio::task::yield_now().await;
                 let signal = Arc::new(WakeSignal::default());
                 let waker = Waker::from(Arc::clone(&signal));
+                assert!(
+                    !stream.begin_owned_write(WRITE),
+                    "a loopback completion reports a copy, which turns zero copy off",
+                );
+                let (sends, stopped_short) = fill(&mut stream, &waker);
                 assert_eq!(
-                    fill(&mut stream, &waker),
-                    1,
-                    "the poll that finds the socket full sends once",
+                    sends,
+                    usize::from(!stopped_short),
+                    "the poll that finds the socket full sends once, or not at all after \
+                     a write that stopped short",
                 );
                 assert!(!signal.take(), "a full socket does not wake its writer");
                 let sends = send_queue_calls_for_test();
@@ -5764,6 +5797,150 @@ mod byte_stream {
                     stream.poll_write_owned(&mut Context::from_waker(&waker), &data, zero_copy),
                     Poll::Ready(Ok(written)) if written > 0,
                 ));
+            });
+        }
+
+        /// A plain send that stops short has filled the socket's send buffer, so
+        /// the write waits for the peer to read without sending again. The
+        /// peer's reads wake the write until it finishes.
+        #[test]
+        fn a_plain_write_that_fills_the_socket_sends_once_until_it_drains() {
+            run_tcp_worker(|context| async move {
+                let (accepted, mut peer) = small_buffer_pair().await;
+                let transport = TcpTransport::from_accepted(
+                    &context,
+                    accepted.into_std().unwrap(),
+                    ByteStreamLimits::new(4_096, LARGE_WRITE, 2).unwrap(),
+                )
+                .unwrap();
+                let mut writer = transport
+                    .write_queue(
+                        &context,
+                        LARGE_WRITE,
+                        Duration::ZERO,
+                        CancellationToken::never(),
+                    )
+                    .unwrap()
+                    .expect("a TCP transport offers a write queue");
+                // Tokio learns that a new socket is writable at a reactor turn,
+                // and a write that the socket takes whole keeps that readiness.
+                writer.start_write(queue(&[b"ready"], 5)).unwrap();
+                let receipt = poll_fn(|task| writer.poll_complete(task)).await;
+                assert_eq!(receipt.result.unwrap().bytes_written, 5);
+
+                let signal = Arc::new(WakeSignal::default());
+                let waker = Waker::from(Arc::clone(&signal));
+                let payload = (0..LARGE_WRITE)
+                    .map(|index| (index % 251) as u8)
+                    .collect::<Vec<_>>();
+                let sends = send_queue_calls_for_test();
+                writer.start_write(queue(&[&payload], LARGE_WRITE)).unwrap();
+                assert!(
+                    writer
+                        .poll_complete(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                assert_eq!(
+                    send_queue_calls_for_test() - sends,
+                    1,
+                    "the send that stops short is the write's only send before the peer reads",
+                );
+
+                let mut received = Vec::new();
+                let receipt = time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        read_available(&mut peer, &mut received);
+                        if signal.take()
+                            && let Poll::Ready(receipt) =
+                                writer.poll_complete(&mut Context::from_waker(&waker))
+                        {
+                            return receipt;
+                        }
+                        time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the peer's reads wake the write until it finishes");
+                assert_eq!(receipt.result.unwrap().bytes_written, LARGE_WRITE);
+                time::timeout(Duration::from_secs(10), async {
+                    while received.len() < 5 + LARGE_WRITE {
+                        read_available(&mut peer, &mut received);
+                        time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the peer receives the whole write");
+                assert!(
+                    received[..5] == *b"ready" && received[5..] == payload,
+                    "the peer receives each byte once and in order",
+                );
+                transport.close(&context).unwrap();
+            });
+        }
+
+        /// On a zero-copy socket, a zero-copy send that stops short leaves the
+        /// socket ready, so the poll that finds the buffer full still sends
+        /// once. A plain write that stops short waits for the worker epoll
+        /// without sending again.
+        #[test]
+        fn only_a_plain_write_that_stops_short_waits_without_another_send() {
+            run_tcp_worker(|context| async move {
+                let (accepted, mut peer) = small_buffer_pair().await;
+                let mut stream = AcceptedTcpStream::new(accepted);
+                assert!(stream.enable_zero_copy(&context, 1).unwrap());
+                let signal = Arc::new(WakeSignal::default());
+                let waker = Waker::from(Arc::clone(&signal));
+                let mut task = Context::from_waker(&waker);
+
+                // A loopback completion reports that the kernel copied the data,
+                // which turns zero copy off, so these sends come before the
+                // first completion.
+                let mut data =
+                    BufQueue::from_vec(repeated(b'z', LARGE_WRITE), LARGE_WRITE).unwrap();
+                assert!(stream.begin_owned_write(LARGE_WRITE));
+                let mut polls = 0;
+                let sends = loop {
+                    polls += 1;
+                    let sends = send_queue_calls_for_test();
+                    match stream.poll_write_owned(&mut task, &data, true) {
+                        Poll::Ready(Ok(written)) => data.trim_start(written).unwrap(),
+                        Poll::Ready(Err(error)) => panic!("loopback write failed: {error}"),
+                        Poll::Pending => break send_queue_calls_for_test() - sends,
+                    }
+                };
+                assert!(
+                    polls > 1,
+                    "a zero-copy send stops short before the poll that waits"
+                );
+                assert_ne!(
+                    stream.zero_copy_pending_for_test(),
+                    0,
+                    "the sends used zero copy"
+                );
+                assert_eq!(
+                    sends, 1,
+                    "a zero-copy write that stops short leaves the socket ready",
+                );
+                drain_until_woken(&mut peer, &signal).await;
+
+                let mut data = queue(&[&repeated(b'p', LARGE_WRITE)], LARGE_WRITE);
+                let sends = send_queue_calls_for_test();
+                let Poll::Ready(Ok(written)) = stream.poll_write_owned(&mut task, &data, false)
+                else {
+                    panic!("a plain send to a writable socket makes progress");
+                };
+                assert!(written < LARGE_WRITE);
+                data.trim_start(written).unwrap();
+                assert!(
+                    stream
+                        .poll_write_owned(&mut task, &data, false)
+                        .is_pending()
+                );
+                assert_eq!(
+                    send_queue_calls_for_test() - sends,
+                    1,
+                    "a plain write that stops short does not send again before the peer reads",
+                );
             });
         }
 

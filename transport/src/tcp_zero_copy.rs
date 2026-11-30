@@ -990,17 +990,27 @@ fn ordinary_outcome(result: io::Result<usize>) -> SendOutcome {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn try_send(stream: &tokio::net::TcpStream, data: &BufQueue, zero_copy: bool) -> io::Result<usize> {
-    #[cfg(target_os = "linux")]
-    return stream.try_io(tokio::io::Interest::WRITABLE, || {
-        send_queue(stream, data, zero_copy)
+    // `try_io` clears readiness only on `WouldBlock`, so a send that fills the
+    // buffer is reported as one. The clear then applies to the readiness seen
+    // before the send, as in Tokio's `poll_write`.
+    let mut short = None;
+    let result = stream.try_io(Interest::WRITABLE, || {
+        let sent = send_queue(stream, data, zero_copy)?;
+        if !sent.buffer_full {
+            return Ok(sent.written);
+        }
+        short = Some(sent.written);
+        Err(io::ErrorKind::WouldBlock.into())
     });
+    short.map_or(result, Ok)
+}
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        debug_assert!(!zero_copy);
-        stream.try_write_vectored(&data.iovecs().take(IOV_MAX).collect::<Vec<_>>())
-    }
+#[cfg(not(target_os = "linux"))]
+fn try_send(stream: &tokio::net::TcpStream, data: &BufQueue, zero_copy: bool) -> io::Result<usize> {
+    debug_assert!(!zero_copy);
+    stream.try_write_vectored(&data.iovecs().take(IOV_MAX).collect::<Vec<_>>())
 }
 
 #[cfg(target_os = "linux")]
@@ -1407,9 +1417,9 @@ impl WriteRegistration {
         !self.epoll.closed.get()
     }
 
-    /// Polls for an event that has reported the socket writable since its last
-    /// `WouldBlock`, spending Tokio's cooperative budget as its write readiness
-    /// does.
+    /// Polls for an event that has reported the socket writable since a send
+    /// last found its buffer full, spending Tokio's cooperative budget as its
+    /// write readiness does.
     fn poll_ready(&self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         let budget = ready!(coop::poll_proceed(context));
         let mut sockets = self.epoll.sockets.borrow_mut();
@@ -1429,13 +1439,14 @@ impl WriteRegistration {
         zero_copy: bool,
     ) -> io::Result<usize> {
         let result = send_queue(stream, data, zero_copy);
-        if result
-            .as_ref()
-            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-        {
+        let full = match &result {
+            Ok(sent) => sent.buffer_full,
+            Err(error) => error.kind() == io::ErrorKind::WouldBlock,
+        };
+        if full {
             self.epoll.sockets.borrow_mut().socket(self.slot).writable = false;
         }
-        result
+        result.map(|sent| sent.written)
     }
 }
 
@@ -1513,12 +1524,22 @@ pub(crate) fn send_queue_calls_for_test() -> usize {
     SEND_QUEUE_CALLS.with(Cell::get)
 }
 
+/// The bytes that one `sendmsg` wrote, and whether they filled the socket's
+/// send buffer. A plain send that stops short of the bytes it offered has
+/// filled it. A zero-copy send can also stop short at the kernel's limit on
+/// pinned pages, and a writable edge does not follow that.
+#[cfg(target_os = "linux")]
+struct Sent {
+    written: usize,
+    buffer_full: bool,
+}
+
 #[cfg(target_os = "linux")]
 fn send_queue(
     stream: &tokio::net::TcpStream,
     data: &BufQueue,
     zero_copy: bool,
-) -> io::Result<usize> {
+) -> io::Result<Sent> {
     use std::os::fd::AsRawFd;
 
     #[cfg(test)]
@@ -1535,12 +1556,14 @@ fn send_queue(
         &mut spilled.spare_capacity_mut()[..count]
     };
     let mut filled = 0;
+    let mut offered = 0;
     for (vector, segment) in vectors.iter_mut().zip(data.segments()) {
         vector.write(libc::iovec {
             iov_base: segment.as_ptr().cast_mut().cast(),
             iov_len: segment.len(),
         });
         filled += 1;
+        offered += segment.len();
     }
     // SAFETY: all-zero is a valid `msghdr`; every pointer field is either null
     // or replaced below with storage that remains borrowed for the syscall.
@@ -1558,10 +1581,13 @@ fn send_queue(
     // while every failure path removes the unsubmitted reservation.
     let result = unsafe { libc::sendmsg(stream.as_raw_fd(), &message, flags) };
     if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(result as usize)
+        return Err(io::Error::last_os_error());
     }
+    let written = result as usize;
+    Ok(Sent {
+        written,
+        buffer_full: !zero_copy && 0 < written && written < offered,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -2156,7 +2182,7 @@ mod tests {
         async fn a_send_of_more_than_64_segments_spills_and_sends_at_most_iov_max() {
             let (stream, mut peer) = loopback().await;
             for (count, sent) in [(65, 65), (1_100, IOV_MAX)] {
-                let data = eight_byte_segments(count);
+                let mut data = eight_byte_segments(count);
                 let arrays = send_iovec_arrays_for_test();
                 assert_eq!(
                     send_once(&stream, &data),
@@ -2172,6 +2198,27 @@ mod tests {
                     .flat_map(|index| [(index % 251) as u8; 8])
                     .collect::<Vec<_>>();
                 assert_eq!(receive_exactly(&mut peer, sent * 8), expected);
+
+                data.trim_start(sent * 8).unwrap();
+                let rest = count - sent;
+                if rest == 0 {
+                    continue;
+                }
+                assert!(
+                    matches!(
+                        poll_write_ordinary(
+                            &stream,
+                            &mut Context::from_waker(Waker::noop()),
+                            &data
+                        ),
+                        Poll::Ready(Ok(written)) if written == rest * 8
+                    ),
+                    "a send that takes every segment it offered leaves the socket ready"
+                );
+                let expected = (sent..count)
+                    .flat_map(|index| [(index % 251) as u8; 8])
+                    .collect::<Vec<_>>();
+                assert_eq!(receive_exactly(&mut peer, rest * 8), expected);
             }
         }
     }
