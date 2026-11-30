@@ -320,9 +320,10 @@ impl HttpHandler for ConnectionHandler {
         }
     }
 
-    /// The owned drivers build their base context with this connection's peer
-    /// identity and without a connection context, so the metadata check in
-    /// `handle_request` passes for every request that they offer here.
+    /// The HTTP/3 session builds its base context without a peer identity or a
+    /// connection context, and its connections do not carry a peer identity, so
+    /// the metadata check in `handle_request` passes for every request that it
+    /// offers here.
     fn respond_now(&self, request: &HttpMessage) -> Option<Result<FixedResponse, HttpError>> {
         self.handler.respond_now(request)
     }

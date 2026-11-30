@@ -6,12 +6,19 @@
  */
 
 //! `HttpHandler::respond_now` on the owned HTTP/1.1 and HTTP/2 drivers, over an
-//! in-memory transport attached with `serve_transport`.
+//! in-memory transport attached with `serve_transport`, and the handler context
+//! that those drivers pass to `handle_request` on a connection that the server
+//! accepts.
 
 use std::cell::Cell;
 use std::future::Future;
+use std::io::ErrorKind;
+use std::io::Read;
+use std::io::Write;
+use std::net::TcpStream;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -20,6 +27,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use roxygen_core::buf_queue::BufQueue;
+use roxygen_core::connection::ConnectionContext;
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::connection::TransportSecurity;
 use roxygen_core::error::HttpError;
@@ -44,6 +52,15 @@ use roxygen_runtime::worker::WorkerContext;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
+use roxygen_transport::tls::TlsServerOptions;
+use roxygen_transport::tls::builtin_crypto_provider;
+use rustls::ClientConfig;
+use rustls::ClientConnection;
+use rustls::RootCertStore;
+use rustls::StreamOwned;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::PrivateKeyDer;
+use rustls::pki_types::ServerName;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::io::DuplexStream;
@@ -54,6 +71,10 @@ use crate::allocation_count::start_counting;
 use crate::allocation_count::stop_counting;
 use crate::connection::ServeTransportOptions;
 use crate::connection::serve_transport;
+use crate::scoped_server::ScopedHttpServer;
+use crate::server::ServerConfig;
+use crate::server::StaticTlsCredentials;
+use crate::server::TlsCredentialProvider;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const BODY: &[u8] = b"fixed body";
@@ -873,4 +894,190 @@ fn respond_now_saves_seven_allocations_per_request() {
         fixed <= 7 * 20,
         "{fixed} allocations for 20 requests answered by respond_now ({counts:?})"
     );
+}
+
+/// What a handler context showed: its connection metadata and its peer identity.
+type SeenContext = (Option<Arc<ConnectionContext>>, Option<Vec<u8>>);
+
+/// Records what each handler context shows, then answers as [`Fixed`] does.
+struct ContextProbe {
+    fixed: Fixed,
+    seen: Arc<Mutex<Vec<SeenContext>>>,
+}
+
+impl HttpHandler for ContextProbe {
+    fn handle_request(
+        &self,
+        context: HandlerSessionContext,
+        request: HttpSourceHolder,
+    ) -> LocalHandlerFuture {
+        self.seen.lock().unwrap().push((
+            context.connection_context().cloned(),
+            context.peer_identity().map(<[u8]>::to_vec),
+        ));
+        self.fixed.handle_request(context, request)
+    }
+}
+
+/// A server certificate for `localhost`, a client CA and a client certificate it issued.
+struct MutualTls {
+    server_certificate: Vec<u8>,
+    server_key: Vec<u8>,
+    client_ca: Vec<u8>,
+    client_certificate: Vec<u8>,
+    client_key: Vec<u8>,
+}
+
+impl MutualTls {
+    fn new() -> Self {
+        let server = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "client CA");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let client_key = rcgen::KeyPair::generate().unwrap();
+        let client = rcgen::CertificateParams::new(vec!["client".to_owned()])
+            .unwrap()
+            .signed_by(&client_key, &rcgen::Issuer::new(ca_params, &ca_key))
+            .unwrap();
+        Self {
+            server_certificate: server.cert.der().to_vec(),
+            server_key: server.signing_key.serialized_der().to_vec(),
+            client_ca: ca.der().to_vec(),
+            client_certificate: client.der().to_vec(),
+            client_key: client_key.serialized_der().to_vec(),
+        }
+    }
+
+    fn server(&self, alpn: &[u8]) -> Arc<dyn TlsCredentialProvider> {
+        let options = TlsServerOptions::new_with_client_auth(
+            vec![self.server_certificate.clone().into_boxed_slice()],
+            self.server_key.clone().into_boxed_slice(),
+            vec![alpn.into()],
+            vec![self.client_ca.clone().into_boxed_slice()],
+        )
+        .unwrap();
+        Arc::new(StaticTlsCredentials::new(options))
+    }
+
+    fn client(&self, alpn: &[u8]) -> ClientConnection {
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(self.server_certificate.clone()))
+            .unwrap();
+        let mut config = ClientConfig::builder_with_provider(Arc::new(builtin_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                vec![CertificateDer::from(self.client_certificate.clone())],
+                PrivateKeyDer::try_from(self.client_key.clone()).unwrap(),
+            )
+            .unwrap();
+        config.alpn_protocols = vec![alpn.to_vec()];
+        ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap()).unwrap()
+    }
+}
+
+/// Writes two GETs in `protocol` on `stream` and reads until both responses have ended.
+fn two_gets(mut stream: impl Read + Write, protocol: CodecProtocol) {
+    let mut wire = Vec::new();
+    if protocol == CodecProtocol::Http11 {
+        stream.write_all(HTTP1_GETS).expect("requests written");
+        // The server may close a TLS connection without close_notify.
+        if let Err(error) = stream.read_to_end(&mut wire) {
+            assert_eq!(error.kind(), ErrorKind::UnexpectedEof, "{error}");
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&wire),
+            http1_response("keep-alive") + &http1_response("close")
+        );
+        return;
+    }
+    stream.write_all(&http2_gets()).expect("requests written");
+    let mut buffer = vec![0; 64 * 1024];
+    while ![1, 3].iter().all(|&id| ended(&stream_frames(&wire), id)) {
+        let read = stream.read(&mut buffer).expect("response read");
+        assert_ne!(read, 0, "the server closed before the responses ended");
+        wire.extend_from_slice(&buffer[..read]);
+    }
+    let frames = stream_frames(&wire);
+    assert_eq!(
+        (data(&frames, 1), data(&frames, 3)),
+        (BODY.into(), BODY.into())
+    );
+}
+
+/// Serves two GETs on one connection that the server accepts, on its owned driver for
+/// `protocol`, over mutual TLS when `tls` is given, and returns what [`ContextProbe`] saw.
+fn contexts_seen(protocol: CodecProtocol, tls: Option<&MutualTls>) -> Vec<SeenContext> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let probe_seen = Arc::clone(&seen);
+    let alpn: &[u8] = match protocol {
+        CodecProtocol::Http2 => b"h2",
+        _ => b"http/1.1",
+    };
+    let server = ScopedHttpServer::start(
+        ServerConfig {
+            plaintext_protocol: protocol,
+            session: ServerSessionConfig {
+                stream_read_timeout: Duration::ZERO,
+                connection_idle_timeout: Duration::ZERO,
+                write_timeout: Duration::ZERO,
+                owned_http1: true,
+                owned_http2: true,
+                add_date_header_to_response: false,
+                ..ServerSessionConfig::default()
+            },
+            shutdown_on_signals: Vec::new(),
+            tls_credentials: tls.map(|tls| tls.server(alpn)),
+            ..ServerConfig::default()
+        },
+        Arc::new(move |_| {
+            Rc::new(ContextProbe {
+                fixed: Fixed::new(false),
+                seen: Arc::clone(&probe_seen),
+            }) as HttpHandlerRef
+        }),
+        None,
+    )
+    .expect("server starts");
+    let address = server.address().expect("one address");
+    let socket = TcpStream::connect_timeout(&address, TIMEOUT).expect("client connects");
+    socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+    match tls {
+        Some(tls) => two_gets(StreamOwned::new(tls.client(alpn), socket), protocol),
+        None => two_gets(socket, protocol),
+    }
+    std::mem::take(&mut *seen.lock().unwrap())
+}
+
+/// On both owned drivers, every request's handler context carries the same connection
+/// metadata, and the peer identity that the metadata holds: none over plaintext, and the
+/// DER of the client's certificate over mutual TLS.
+#[test]
+fn owned_handlers_see_the_connection_context() {
+    let tls = MutualTls::new();
+    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+        for tls in [None, Some(&tls)] {
+            let (security, identity) = match tls {
+                Some(tls) => (TransportSecurity::Tls, Some(&tls.client_certificate[..])),
+                None => (TransportSecurity::Plaintext, None),
+            };
+            let case = format!("{protocol:?} over {security:?}");
+            let seen = contexts_seen(protocol, tls);
+            let [(Some(first), first_peer), (Some(second), second_peer)] = &seen[..] else {
+                panic!("{case}: two requests, each with connection metadata: {seen:?}");
+            };
+            assert!(Arc::ptr_eq(first, second), "{case}: one connection");
+            assert_eq!(first.security(), security, "{case}");
+            assert_eq!(first.http_protocol(), Some(protocol), "{case}");
+            assert_eq!(first.peer_identity(), identity, "{case}");
+            assert_eq!(first_peer.as_deref(), identity, "{case}");
+            assert_eq!(second_peer.as_deref(), identity, "{case}");
+        }
+    }
 }

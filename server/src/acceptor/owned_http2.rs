@@ -9,6 +9,7 @@
 
 use std::future::Future;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use roxygen_core::connection::ConnectionContext;
 use roxygen_core::error::HttpError;
@@ -51,13 +52,13 @@ impl<A: OwnedApplication> OwnedDriver for OwnedH2Session<A> {
 }
 
 impl OwnedHttp2Session<HandlerApplication> {
-    /// A session that serves `handler`, whose handler contexts the cleanup finalizes once every
-    /// one is released.
+    /// A session that serves `handler` with contexts that carry `connection`. The cleanup
+    /// finalizes those contexts once every one is released.
     pub(crate) fn new(
         context: &WorkerContext,
         transport: Rc<dyn UniplexTransport>,
         handler: HttpHandlerRef,
-        connection: &ConnectionContext,
+        connection: &Arc<ConnectionContext>,
         io: UniplexConfig,
         http2: Http2SessionConfig,
     ) -> Result<(Self, OwnedH2Handle, RunFinished), HttpError> {
@@ -67,7 +68,8 @@ impl OwnedHttp2Session<HandlerApplication> {
             &owner,
             connection.peer_identity().map(Rc::from),
         )
-        .map_err(|error| failure(error.to_string().as_bytes()))?;
+        .map_err(|error| failure(error.to_string().as_bytes()))?
+        .with_connection_context(Arc::clone(connection))?;
         Self::new_with(
             context,
             OwnedH2Options {

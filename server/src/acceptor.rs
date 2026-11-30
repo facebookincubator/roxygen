@@ -1042,7 +1042,6 @@ pub(crate) fn attach_session(
             callback_failure,
         },
     )?;
-    let handler = bind_connection(handler, Arc::clone(&connection.context));
     if config.session.owned_http1 && connection.protocol == CodecProtocol::Http11 {
         let io = UniplexConfig {
             drain_request_body_on_drop: true,
@@ -1123,6 +1122,7 @@ pub(crate) fn attach_session(
             )
         })
         .transpose()?;
+    let handler = bind_connection(handler, Arc::clone(&connection.context));
     let (session, handle) = match connection.protocol {
         CodecProtocol::Http11 if stats.is_some() => UniplexSession::new_with_stats(
             context.clone(),
