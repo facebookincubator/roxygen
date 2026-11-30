@@ -6,10 +6,12 @@
  */
 
 mod observability {
+    use std::collections::HashSet;
     use std::future::Future;
     use std::future::pending;
     use std::panic::AssertUnwindSafe;
     use std::sync::Arc;
+    use std::sync::Barrier;
     use std::sync::Mutex;
     use std::task::Context;
     use std::task::Poll;
@@ -922,6 +924,50 @@ mod observability {
         unrecorded.complete(TerminalOutcome::Success);
         first.complete(TerminalOutcome::Success);
         assert_eq!(saturated.drain_completed().len(), 1);
+    }
+
+    #[test]
+    fn span_ids_come_from_per_thread_blocks() {
+        const THREADS: usize = 4;
+        const SPANS: usize = 2 * 1024 + 1;
+        let start = Arc::new(Barrier::new(THREADS));
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    let parent = ContextEnvelope::capture();
+                    start.wait();
+                    let ids: Vec<u64> = (0..SPANS)
+                        .map(|_| {
+                            OperationSpan::start(OperationKind::Command, &parent)
+                                .id()
+                                .link()
+                                .0
+                        })
+                        .collect();
+                    (ids, crate::observability::span_id_blocks())
+                })
+            })
+            .collect();
+
+        let mut distinct = HashSet::new();
+        for thread in threads {
+            let (ids, blocks) = thread.join().expect("span thread finishes");
+            assert_eq!(blocks, 3, "a thread takes one block per 1024 spans");
+            assert!(ids.iter().all(|&id| id != 0));
+            assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(
+                ids.chunks(1024)
+                    .all(|block| block.windows(2).all(|pair| pair[1] == pair[0] + 1)),
+                "a block hands out consecutive ids",
+            );
+            distinct.extend(ids);
+        }
+        assert_eq!(
+            distinct.len(),
+            THREADS * SPANS,
+            "ids are unique across threads"
+        );
     }
 
     /// What the thread has installed, read without capturing an envelope.

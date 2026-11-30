@@ -6,6 +6,7 @@
  */
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -26,16 +27,39 @@ use crate::context::ContextFuture;
 use crate::context::ContextTask;
 use crate::context::SpanLink;
 
+/// How many span ids a thread reserves from the shared counter at a time, so
+/// that threads do not write one shared cache line per span.
+const SPAN_ID_BLOCK: u64 = 1024;
+
 static NEXT_SPAN_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// This thread's next span id and the end of its reserved block.
+    static SPAN_IDS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+fn next_span_id() -> u64 {
+    SPAN_IDS.with(|ids| {
+        let (mut next, mut end) = ids.get();
+        if next == end {
+            next = NEXT_SPAN_ID.fetch_add(SPAN_ID_BLOCK, Ordering::Relaxed);
+            end = next + SPAN_ID_BLOCK;
+            #[cfg(test)]
+            SPAN_ID_BLOCKS.set(SPAN_ID_BLOCKS.get() + 1);
+        }
+        ids.set((next + 1, end));
+        next
+    })
+}
 
 #[cfg(test)]
 type SpanCompletionHook = for<'a> fn(SpanLink, TerminalOutcome, Option<&'a SpanObserver>);
 
 #[cfg(test)]
 thread_local! {
-    static TASK_CATCH_UNWINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SPAN_COMPLETION_HOOK: std::cell::Cell<Option<SpanCompletionHook>> =
-        const { std::cell::Cell::new(None) };
+    static TASK_CATCH_UNWINDS: Cell<usize> = const { Cell::new(0) };
+    static SPAN_COMPLETION_HOOK: Cell<Option<SpanCompletionHook>> = const { Cell::new(None) };
+    static SPAN_ID_BLOCKS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Counts one `catch_unwind` that a task wrapper makes around a poll.
@@ -48,6 +72,12 @@ pub(crate) fn count_task_catch_unwind() {
 #[cfg(test)]
 pub(crate) fn task_catch_unwinds() -> usize {
     TASK_CATCH_UNWINDS.get()
+}
+
+/// How many blocks of span ids this thread has taken from the shared counter.
+#[cfg(test)]
+pub(crate) fn span_id_blocks() -> usize {
+    SPAN_ID_BLOCKS.get()
 }
 
 /// Replaces this thread's hook that each span completion calls, after its
@@ -105,6 +135,8 @@ impl TerminalOutcome {
     }
 }
 
+/// A nonzero id, unique within the process and increasing in start order
+/// among the spans that one thread starts.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct OperationSpanId(u64);
 
@@ -247,7 +279,7 @@ pub struct OperationSpan {
 
 impl OperationSpan {
     pub fn start(kind: OperationKind, parent: &ContextEnvelope) -> Self {
-        let id = OperationSpanId(NEXT_SPAN_ID.fetch_add(1, Ordering::Relaxed));
+        let id = OperationSpanId(next_span_id());
         let parent_id = parent.linked_span().map(|span| OperationSpanId(span.0));
         #[cfg(feature = "observability")]
         let span = tracing::span!(
