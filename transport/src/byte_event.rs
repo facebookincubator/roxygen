@@ -723,15 +723,24 @@ pub struct AsyncSocketByteEventObserver {
 
 impl AsyncSocketByteEventObserver {
     pub fn new(context: &WorkerContext) -> Result<Self, HttpError> {
-        if !context.is_owner_thread() || context.handle().state() != WorkerState::Open {
-            return Err(observer_closed_error());
-        }
+        Self::check_worker_open(context)?;
         Ok(Self {
             state: Rc::new(RefCell::new(ObserverState::new(context.host().clone()))),
             worker: context.handle().clone(),
             cleanup_registration: RefCell::new(None),
             _worker_guard: context.acquire_guard(),
         })
+    }
+
+    /// Fails with the closed-observer error, as `new` does, unless the caller runs on
+    /// `context`'s owner thread while its worker is `Open`. A session that has not built an
+    /// observer runs this where the observer's write calls would check their context.
+    #[inline]
+    pub fn check_worker_open(context: &WorkerContext) -> Result<(), HttpError> {
+        if !context.is_owner_thread() || context.handle().state() != WorkerState::Open {
+            return Err(observer_closed_error());
+        }
+        Ok(())
     }
 
     fn ensure_cleanup_registered(&self, context: &WorkerContext) -> Result<(), HttpError> {

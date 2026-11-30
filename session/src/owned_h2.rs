@@ -1648,6 +1648,7 @@ thread_local! {
     static OWNER_POLLS: Cell<usize> = const { Cell::new(0) };
     static SERIALIZE_PROBES: Cell<usize> = const { Cell::new(0) };
     static REQUEST_SOURCES: Cell<usize> = const { Cell::new(0) };
+    static BYTE_EVENT_OBSERVERS: Cell<usize> = const { Cell::new(0) };
     static CONN_BLOCKED_PEAK: Cell<usize> = const { Cell::new(0) };
     static RUN_FAULT: Cell<bool> = const { Cell::new(false) };
     static COMMIT_FAULT: Cell<bool> = const { Cell::new(false) };
@@ -1722,6 +1723,12 @@ pub(crate) fn serialize_probes() -> usize {
 #[cfg(test)]
 pub(crate) fn request_sources() -> usize {
     REQUEST_SOURCES.with(Cell::get)
+}
+
+/// How many byte-event observers the owned H2 drivers on this thread have built.
+#[cfg(test)]
+pub(crate) fn byte_event_observers() -> usize {
+    BYTE_EVENT_OBSERVERS.with(Cell::get)
 }
 
 /// The most entries that an owned H2 driver on this thread has held in its list of bodies blocked
@@ -2024,7 +2031,8 @@ struct OwnedConnection {
 }
 
 struct ConnectionState {
-    observer: AsyncSocketByteEventObserver,
+    /// Built by the first byte-event registration.
+    observer: Option<Box<AsyncSocketByteEventObserver>>,
     control: Rc<Control>,
     config: UniplexConfig,
     scheduler: PriorityQueue,
@@ -2041,8 +2049,6 @@ struct ConnectionState {
     awaiting_ingress: usize,
     /// Live streams with `Stream::consumed` set.
     consumed_streams: usize,
-    /// Set before the first byte-event registration. Until then the observer is empty.
-    byte_events_registered: bool,
     /// Streams this session refused itself, kept until their header block completes. A codec
     /// error for one is ignored, since the refusal already reset it.
     discarded: BTreeMap<StreamId, bool>,
@@ -2073,6 +2079,28 @@ impl ConnectionState {
             self.awaiting_ingress -= 1;
         }
     }
+
+    /// The byte-event observer, built on first use and seeded with the bytes already written.
+    fn byte_event_observer(
+        &mut self,
+        context: &WorkerContext,
+    ) -> Result<&AsyncSocketByteEventObserver, HttpError> {
+        match &mut self.observer {
+            Some(observer) => Ok(observer),
+            slot @ None => {
+                let observer = AsyncSocketByteEventObserver::new(context)?;
+                observer.set_tx_ack_events_enabled(context, false)?;
+                observer.socket_byte_event(
+                    context,
+                    SocketByteEventType::Write,
+                    self.summary.bytes_written,
+                )?;
+                #[cfg(test)]
+                BYTE_EVENT_OBSERVERS.with(|built| built.set(built.get() + 1));
+                Ok(slot.insert(Box::new(observer)))
+            }
+        }
+    }
 }
 
 struct StreamConnection<'a, const UPSTREAM: bool> {
@@ -2101,6 +2129,16 @@ impl HttpCodecCallback for NoopCallback {
 #[inline(never)]
 fn failure(code: HttpErrorCode, message: &'static [u8]) -> HttpError {
     HttpError::with_message(code, message)
+}
+
+fn observe_write_complete(
+    observer: &AsyncSocketByteEventObserver,
+    context: &WorkerContext,
+    bytes_written: u64,
+) -> Result<(), HttpError> {
+    observer.socket_byte_event(context, SocketByteEventType::Write, bytes_written)?;
+    observer.transport_write_complete(context, bytes_written, None)?;
+    Ok(())
 }
 
 /// `None` is a panic captured from the observer callback.
@@ -2317,6 +2355,18 @@ impl<A: OwnedApplication> OwnedH2Session<A> {
     pub(crate) fn limits_rates(&self) -> bool {
         self.0.as_ref().is_some_and(Driver::limits_rates)
     }
+
+    /// Builds the byte-event observer before the run, ahead of any registration.
+    #[cfg(test)]
+    pub(crate) fn with_byte_event_observer(mut self) -> Self {
+        let driver = self.0.as_mut().expect("an unrun session holds its driver");
+        driver
+            .connection
+            .state
+            .byte_event_observer(&driver.context)
+            .expect("an open worker builds the observer");
+        self
+    }
 }
 
 impl<A, const UPSTREAM: bool> Driver<A, UPSTREAM>
@@ -2498,8 +2548,7 @@ where
             &mut NoopCallback,
             http2.connection_receive_window,
         )?;
-        let observer = AsyncSocketByteEventObserver::new(&context)?;
-        observer.set_tx_ack_events_enabled(&context, false)?;
+        AsyncSocketByteEventObserver::check_worker_open(&context)?;
         let cancellation = CancellationSource::new();
         let write_cancellation = CancellationSource::new();
         let write_queue = transport.try_write_queue(
@@ -2535,7 +2584,7 @@ where
                 connection: OwnedConnection {
                     codec,
                     state: ConnectionState {
-                        observer,
+                        observer: None,
                         control: Rc::clone(&handle.0),
                         config: io,
                         scheduler: PriorityQueue::default(),
@@ -2548,7 +2597,6 @@ where
                         zero_write_pending: false,
                         awaiting_ingress: 0,
                         consumed_streams: 0,
-                        byte_events_registered: false,
                         discarded: BTreeMap::new(),
                         rejected_credit: 0,
                         draining: false,
@@ -3850,8 +3898,10 @@ where
             || self.cancelled()
             || !self.can_start_write()
             || state.zero_write_pending
-            || (state.byte_events_registered
-                && !matches!(state.observer.pending_events(&self.context), Ok(0)))
+            || state
+                .observer
+                .as_deref()
+                .is_some_and(|observer| !matches!(observer.pending_events(&self.context), Ok(0)))
             || (state.consumed_streams != 0
                 && state.write_fences.iter().any(|(_, id)| {
                     self.streams
@@ -3873,10 +3923,12 @@ where
             .bytes_scheduled
             .saturating_add(data.chain_length() as u64);
         self.write_end = self.connection.state.summary.bytes_scheduled;
-        self.connection
-            .state
-            .observer
-            .transport_write(&self.context, self.write_end)?;
+        match self.connection.state.observer.as_deref() {
+            Some(observer) => {
+                observer.transport_write(&self.context, self.write_end)?;
+            }
+            None => AsyncSocketByteEventObserver::check_worker_open(&self.context)?,
+        }
         if self.cancelled() {
             return Err(failure(
                 HttpErrorCode::CORO_CANCELLED,
@@ -3937,22 +3989,14 @@ where
                 .summary
                 .bytes_written
                 .saturating_add(bytes as u64);
-            let observed = self
-                .connection
-                .state
-                .observer
-                .socket_byte_event(
+            let observed = match self.connection.state.observer.as_deref() {
+                Some(observer) => observe_write_complete(
+                    observer,
                     &self.context,
-                    SocketByteEventType::Write,
                     self.connection.state.summary.bytes_written,
-                )
-                .and_then(|_| {
-                    self.connection.state.observer.transport_write_complete(
-                        &self.context,
-                        self.connection.state.summary.bytes_written,
-                        None,
-                    )
-                });
+                ),
+                None => AsyncSocketByteEventObserver::check_worker_open(&self.context),
+            };
             if let Err(error) = observed {
                 self.abort(error);
             }
@@ -4013,29 +4057,19 @@ where
                 .summary
                 .bytes_written
                 .saturating_add(bytes as u64);
-            let observed = contain(
-                &self.context,
-                &mut self.failure,
-                PanicSite::ByteEvent,
-                None,
-                || {
-                    self.connection
-                        .state
-                        .observer
-                        .socket_byte_event(
-                            &self.context,
-                            SocketByteEventType::Write,
-                            self.connection.state.summary.bytes_written,
-                        )
-                        .and_then(|_| {
-                            self.connection.state.observer.transport_write_complete(
-                                &self.context,
-                                self.connection.state.summary.bytes_written,
-                                None,
-                            )
-                        })
-                },
-            );
+            let written = self.connection.state.summary.bytes_written;
+            let observed = match self.connection.state.observer.as_deref() {
+                Some(observer) => contain(
+                    &self.context,
+                    &mut self.failure,
+                    PanicSite::ByteEvent,
+                    None,
+                    || observe_write_complete(observer, &self.context, written),
+                ),
+                None => Some(AsyncSocketByteEventObserver::check_worker_open(
+                    &self.context,
+                )),
+            };
             match observed {
                 Some(Ok(_)) => {}
                 observed => retain_observer_failure(&mut failed, observed),
@@ -5345,26 +5379,27 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         id: StreamId,
         stream: &Stream<E, UPSTREAM>,
     ) -> bool {
-        // Until a byte event is registered the observer is empty, and an event cannot wait.
+        // Until a byte event is registered there is no observer, and an event cannot wait.
         stream.consumed
             && stream.response_complete
             && stream.physically_complete
-            && (!self.connection.state.byte_events_registered || {
-                let waker = waker_ref(&stream.wake);
-                let mut context = Context::from_waker(&waker);
-                match self.connection.state.observer.poll_stream_events_drained(
-                    self.context,
-                    id,
-                    &mut context,
-                ) {
-                    Poll::Ready(Ok(())) => true,
-                    Poll::Ready(Err(error)) => {
-                        push_connection_failure(&mut self.failure.failures, error);
-                        false
+            && self
+                .connection
+                .state
+                .observer
+                .as_deref()
+                .is_none_or(|observer| {
+                    let waker = waker_ref(&stream.wake);
+                    let mut context = Context::from_waker(&waker);
+                    match observer.poll_stream_events_drained(self.context, id, &mut context) {
+                        Poll::Ready(Ok(())) => true,
+                        Poll::Ready(Err(error)) => {
+                            push_connection_failure(&mut self.failure.failures, error);
+                            false
+                        }
+                        Poll::Pending => false,
                     }
-                    Poll::Pending => false,
-                }
-            })
+                })
     }
 
     /// Whether `stream`, whose event its owner's poll just serialized, retires in that poll. Its
@@ -5851,18 +5886,15 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
                 HttpStreamSourceSharedCallback::source_complete(signals, id, None)
             });
         }
-        contain(
-            context,
-            self.failure,
-            PanicSite::ByteEvent,
-            Some(id),
-            || {
-                self.connection
-                    .state
-                    .observer
-                    .cancel_stream_events(context, id, error)
-            },
-        );
+        if let Some(observer) = self.connection.state.observer.as_deref() {
+            contain(
+                context,
+                self.failure,
+                PanicSite::ByteEvent,
+                Some(id),
+                || observer.cancel_stream_events(context, id, error),
+            );
+        }
         let control = &self.connection.state.control;
         contain(context, self.failure, site, Some(id), || {
             control.schedule(&stream.wake)
@@ -6174,18 +6206,15 @@ where
         for id in self.streams.ids_in_order() {
             self.reset_stream(id, error.clone(), false, None);
         }
-        contain(
-            &self.context,
-            &mut self.failure,
-            PanicSite::ByteEvent,
-            None,
-            || {
-                self.connection
-                    .state
-                    .observer
-                    .cancel_events(&self.context, &error)
-            },
-        );
+        if let Some(observer) = self.connection.state.observer.as_deref() {
+            contain(
+                &self.context,
+                &mut self.failure,
+                PanicSite::ByteEvent,
+                None,
+                || observer.cancel_events(&self.context, &error),
+            );
+        }
         if generated.is_err() {
             self.abort(error);
         }
@@ -6215,18 +6244,15 @@ where
         }
         self.egress = BufQueue::new(self.connection.state.config.buffer_limit);
         self.connection.state.zero_write_pending = false;
-        contain(
-            &self.context,
-            &mut self.failure,
-            PanicSite::ByteEvent,
-            None,
-            || {
-                self.connection
-                    .state
-                    .observer
-                    .cancel_events(&self.context, &error)
-            },
-        );
+        if let Some(observer) = self.connection.state.observer.as_deref() {
+            contain(
+                &self.context,
+                &mut self.failure,
+                PanicSite::ByteEvent,
+                None,
+                || observer.cancel_events(&self.context, &error),
+            );
+        }
     }
 
     #[cold]
@@ -6693,20 +6719,17 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             }
         }
         if !registrations.is_empty() || self.context.is_cancelled() {
-            self.connection.state.byte_events_registered = true;
-            self.connection.state.observer.register_byte_events(
-                self.context,
-                ByteEventOffsets {
-                    stream_id: id,
-                    session_byte_offset: end,
-                    session_bytes_scheduled: self.connection.state.summary.bytes_scheduled,
-                    stream_offset: stream.stream_offset,
-                    body_offset: stream.body_offset,
-                },
-                section,
-                registrations,
-                eom,
-            )?;
+            let offsets = ByteEventOffsets {
+                stream_id: id,
+                session_byte_offset: end,
+                session_bytes_scheduled: self.connection.state.summary.bytes_scheduled,
+                stream_offset: stream.stream_offset,
+                body_offset: stream.body_offset,
+            };
+            self.connection
+                .state
+                .byte_event_observer(self.context)?
+                .register_byte_events(self.context, offsets, section, registrations, eom)?;
         }
         if let Some((mut headers, size)) = encoded_callback {
             headers.on_headers_encoded(size);

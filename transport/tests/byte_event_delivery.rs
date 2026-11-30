@@ -1744,10 +1744,15 @@ mod byte_event_delivery {
                                 FOREIGN,
                             );
                             assert_eq!(observer.transport_write(&context, 10).unwrap(), 0);
+                            AsyncSocketByteEventObserver::check_worker_open(&context).unwrap();
 
                             // Stay in this poll so driver shutdown cannot close the observer first.
                             assert!(context.handle().begin_shutdown());
                             assert_error(observer.transport_write(&context, 20), CLOSED);
+                            assert_error(
+                                AsyncSocketByteEventObserver::check_worker_open(&context),
+                                CLOSED,
+                            );
                             assert_error(observer.pending_events(&context), CLOSED);
                             assert_error(observer.transport_write(&foreign, 20), FOREIGN);
                             observer.cancel_events(&context, &error).unwrap();

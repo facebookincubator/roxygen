@@ -49,6 +49,7 @@ use crate::owned_h2::OwnedH2UpstreamRequest;
 use crate::owned_h2::OwnedH2UpstreamSession;
 use crate::owned_h2::OwnedH2UpstreamSubmission;
 use crate::owned_h2::TURN_BUDGET;
+use crate::owned_h2::byte_event_observers;
 use crate::owned_h2::fault_next_run_poll;
 use crate::owned_h2::owner_polls;
 use crate::owned_h2::request_sources;
@@ -214,6 +215,8 @@ struct Application {
     byte_events: Option<Rc<ByteEventProbe>>,
     /// Registers only `TransportWrite` instead of `TransportWrite` and `KernelWrite`.
     transport_write_events: bool,
+    /// The first exchange ordinal whose body events register `byte_events`.
+    byte_events_from: usize,
     probes: Rc<RefCell<Vec<Rc<Probe>>>>,
     stream_order: Option<Rc<StreamOrderProbe>>,
     /// Creates each exchange without its ingress receipt, as the server's handler adapter does.
@@ -247,6 +250,7 @@ impl Application {
                 owner_poll_gate: None,
                 byte_events: None,
                 transport_write_events: false,
+                byte_events_from: 0,
                 probes: Rc::clone(&probes),
                 stream_order: None,
                 skip_receipt: false,
@@ -360,7 +364,10 @@ impl Application {
                 gate.wakers.borrow_mut().push(None);
                 (ordinal, Rc::clone(gate))
             }),
-            byte_events: self.byte_events.clone(),
+            byte_events: self
+                .byte_events
+                .clone()
+                .filter(|_| ordinal >= self.byte_events_from),
             transport_write_events: self.transport_write_events,
             upload: None,
             probe,
@@ -11089,6 +11096,8 @@ pub(super) struct QueuedWriteProbe {
     pub(super) saturate_on_write: bool,
     /// The write timeout the queue was acquired with; the fixture never times a write.
     pub(super) write_timeout: Duration,
+    /// The next completion begins this worker's shutdown before it is returned.
+    pub(super) shutdown_on_completion: Option<WorkerHandle>,
 }
 
 pub(super) fn release_queued_writes(probe: &Rc<RefCell<QueuedWriteProbe>>, count: usize) {
@@ -11256,6 +11265,10 @@ impl crate::uniplex::UniplexWriteQueue for FixtureWriteQueue {
                 bytes_written: requested_bytes,
             })
         };
+        let shutdown = self.probe.borrow_mut().shutdown_on_completion.take();
+        if let Some(worker) = shutdown {
+            worker.begin_shutdown();
+        }
         Poll::Ready(crate::uniplex::UniplexWriteCompletion {
             requested_bytes,
             result,
@@ -19102,6 +19115,244 @@ fn owned_h2_default_path_has_no_observation() {
             assert!(session.observed());
         })
     });
+}
+
+/// A connection whose responses register no byte events builds no byte-event observer. One whose
+/// response registers an event on each of its body events builds one.
+#[test]
+fn a_session_without_byte_events_builds_no_observer() {
+    for byte_events in [false, true] {
+        run_on_worker(move |context| {
+            Box::pin(async move {
+                let input = peer_request_bytes(HttpMethod::Get, &[], None, PeerControl::None);
+                let (transport, _) = FixtureTransport::new([FixtureRead::Data(input)]);
+                let (mut application, probes) = Application::new(vec![Reply::Body(8192)]);
+                let events = Rc::new(ByteEventProbe::default());
+                if byte_events {
+                    application.byte_events = Some(Rc::clone(&events));
+                }
+                let built = byte_event_observers();
+                let (session, handle) =
+                    OwnedH2Session::new(application, options(context, transport)).unwrap();
+                exercise(session, &handle, &[], async {
+                    complete_credit_wait(|| {
+                        probes
+                            .borrow()
+                            .first()
+                            .is_some_and(|probe| probe.completed.get() == 1)
+                    })
+                    .await;
+                })
+                .await;
+                assert_eq!(byte_event_observers() - built, usize::from(byte_events));
+                let registered = probes.borrow()[0].body_event_ends.borrow().len();
+                assert_eq!(registered > 1, byte_events, "each body event registers");
+                assert_eq!(events.delivered.borrow().len(), 2 * registered);
+                assert!(events.cancelled.borrow().is_empty());
+            })
+        });
+    }
+}
+
+/// A first byte-event registration made after an earlier response was written builds the
+/// observer then. Its events fire at the same offsets as with an observer built with the session.
+#[test]
+fn a_late_first_registration_fires_at_the_same_offsets() {
+    let run = |eager: bool| {
+        run_on_worker(move |context| {
+            Box::pin(async move {
+                let mut peer = Http2Codec::new(TransportDirection::Upstream);
+                let first = retirement_requests(&mut peer, 1);
+                let second = retirement_get(&mut peer);
+                let release = Arc::new(tokio::sync::Notify::new());
+                let (transport, state) = FixtureTransport::new([
+                    FixtureRead::Data(first),
+                    FixtureRead::WaitData(Arc::clone(&release), second),
+                ]);
+                let (mut application, probes) =
+                    Application::new(vec![Reply::Body(4096), Reply::Body(8192)]);
+                let events = Rc::new(ByteEventProbe::default());
+                application.byte_events = Some(Rc::clone(&events));
+                application.byte_events_from = 1;
+                let mut config = options(context, transport);
+                // A Date value can change the header block's length between the two runs.
+                config.io.add_date_header_to_response = false;
+                let built = byte_event_observers();
+                let (mut session, handle) = OwnedH2Session::new(application, config).unwrap();
+                if eager {
+                    session = session.with_byte_event_observer();
+                }
+                let written = Cell::new(0);
+                exercise(session, &handle, &[Arc::clone(&release)], async {
+                    complete_credit_wait(|| {
+                        probes
+                            .borrow()
+                            .first()
+                            .is_some_and(|probe| probe.completed.get() == 1)
+                    })
+                    .await;
+                    assert_eq!(byte_event_observers() - built, usize::from(eager));
+                    written.set(state.borrow().writes.iter().map(Vec::len).sum::<usize>() as u64);
+                    release.notify_one();
+                    complete_credit_wait(|| {
+                        probes
+                            .borrow()
+                            .get(1)
+                            .is_some_and(|probe| probe.completed.get() == 1)
+                    })
+                    .await;
+                })
+                .await;
+                assert_eq!(byte_event_observers() - built, 1);
+                assert!(events.cancelled.borrow().is_empty());
+                let delivered = events.delivered.borrow().clone();
+                assert_eq!(
+                    delivered.len(),
+                    2 * probes.borrow()[1].body_event_ends.borrow().len()
+                );
+                assert!(delivered.iter().all(|event| {
+                    event.stream_id == Some(StreamId::new(3))
+                        && event.transport_offset > written.get()
+                }));
+                delivered
+            })
+        })
+    };
+    let late = run(false);
+    assert!(!late.is_empty());
+    assert_eq!(late, run(true));
+}
+
+/// Begins its worker's shutdown as the session polls a write to completion.
+struct ShutdownOnWriteCompletion(Rc<FixtureTransport>);
+
+impl UniplexTransport for ShutdownOnWriteCompletion {
+    fn read(
+        &self,
+        context: &WorkerContext,
+        maximum: usize,
+        allocation_size: usize,
+        timeout: Duration,
+        cancellation: CancellationToken,
+    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+        self.0
+            .read(context, maximum, allocation_size, timeout, cancellation)
+    }
+
+    fn write(
+        &self,
+        context: &WorkerContext,
+        data: BufQueue,
+        flags: ByteEventWriteFlags,
+        timeout: Duration,
+        cancellation: CancellationToken,
+    ) -> LocalTransportFuture<Result<WriteInfo, TransportWriteError>> {
+        let write = self.0.write(context, data, flags, timeout, cancellation);
+        let worker = context.handle().clone();
+        Box::pin(async move {
+            let written = write.await;
+            worker.begin_shutdown();
+            written
+        })
+    }
+
+    fn shutdown_write(&self, context: &WorkerContext) -> Result<(), HttpError> {
+        self.0.shutdown_write(context)
+    }
+
+    fn close(&self, context: &WorkerContext) -> Result<(), HttpError> {
+        self.0.close(context)
+    }
+
+    fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
+        self.0.close_with_reset(context)
+    }
+
+    fn byte_event_capability(
+        &self,
+        context: &WorkerContext,
+    ) -> Result<ByteEventCapability, HttpError> {
+        self.0.byte_event_capability(context)
+    }
+
+    fn register_byte_event(
+        &self,
+        context: &WorkerContext,
+        registration: HttpByteEventRegistration,
+    ) -> Result<(), ByteEventRegistrationError> {
+        self.0.register_byte_event(context, registration)
+    }
+}
+
+/// A write that completes after the worker leaves `Open` aborts the connection with the
+/// closed-observer error, as it does when the session has built a byte-event observer.
+#[test]
+fn a_write_after_the_worker_closes_still_aborts_without_an_observer() {
+    for eager in [false, true] {
+        run_on_worker(move |context| {
+            Box::pin(async move {
+                let (transport, state) = FixtureTransport::new([]);
+                let transport = Rc::new(ShutdownOnWriteCompletion(transport));
+                let (application, _) = Application::new(Vec::new());
+                let built = byte_event_observers();
+                let (mut session, _) =
+                    OwnedH2Session::new(application, options(context, transport)).unwrap();
+                if eager {
+                    session = session.with_byte_event_observer();
+                }
+                let error = tokio::time::timeout(Duration::from_secs(5), session.run())
+                    .await
+                    .expect("the aborted connection finishes")
+                    .unwrap_err();
+                assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
+                assert_eq!(error.message(), b"byte-event observer is closed");
+                assert_eq!(
+                    state.borrow().writes.len(),
+                    1,
+                    "the preface write completes"
+                );
+                assert_eq!(byte_event_observers() - built, usize::from(eager));
+            })
+        });
+    }
+}
+
+/// A queued write that completes after the worker leaves `Open` aborts the connection with the
+/// closed-observer error, with or without a byte-event observer.
+#[test]
+fn a_queued_write_after_the_worker_closes_still_aborts_without_an_observer() {
+    for eager in [false, true] {
+        run_on_worker(move |context| {
+            Box::pin(async move {
+                let transport = QueuedFixtureTransport::new([]);
+                let queue = Rc::clone(&transport.probe);
+                {
+                    let mut queue = queue.borrow_mut();
+                    queue.complete_inline = true;
+                    queue.shutdown_on_completion = Some(context.handle().clone());
+                }
+                let (application, _) = Application::new(Vec::new());
+                let built = byte_event_observers();
+                let (mut session, _) =
+                    OwnedH2Session::new(application, options(context, transport)).unwrap();
+                if eager {
+                    session = session.with_byte_event_observer();
+                }
+                let error = tokio::time::timeout(Duration::from_secs(5), session.run())
+                    .await
+                    .expect("the aborted connection finishes")
+                    .unwrap_err();
+                assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
+                assert_eq!(error.message(), b"byte-event observer is closed");
+                let queue = queue.borrow();
+                assert!(queue.shutdown_on_completion.is_none());
+                assert_eq!(queue.accepted.len(), 1, "the preface write completes");
+                assert_eq!(queue.retired, 1);
+                assert_eq!(queue.dropped, 1);
+                assert_eq!(byte_event_observers() - built, usize::from(eager));
+            })
+        });
+    }
 }
 
 // Flood limits.
