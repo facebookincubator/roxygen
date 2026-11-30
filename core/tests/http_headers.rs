@@ -856,6 +856,221 @@ fn connection_self_removal_stops_scanning_later_connection_values() {
 }
 
 #[test]
+fn per_hop_stripping_without_per_hop_headers_leaves_both_collections_untouched() {
+    let observable = std_allocations_observable();
+    let mut plain = HttpHeaders::new();
+    plain.add(HttpHeaderCode::Host, "example.test");
+    plain.add(HttpHeaderCode::UserAgent, "agent");
+    plain.add("x-request-id", "0123456789abcdef");
+    let mut with_priority = plain.clone();
+    with_priority.add(HttpHeaderCode::Priority, "u=1");
+    let empty = HttpHeaders::new();
+    let mut unmatched = HttpHeaders::new();
+    unmatched.add("x-absent", "");
+    let mut shared = plain.clone();
+    shared.share_entries();
+    let sibling = shared.clone();
+    for (mut headers, strip_priority, custom) in [
+        (plain.clone(), false, None),
+        (plain.clone(), true, None),
+        (plain.clone(), false, Some(&empty)),
+        (plain, false, Some(&unmatched)),
+        (with_priority, false, None),
+    ] {
+        let expected = owned_entries(&headers);
+        let address = headers.entries_address();
+        let mut stripped = HttpHeaders::unallocated();
+        let ((), allocations) = count_allocations(|| {
+            headers.strip_per_hop_headers(&mut stripped, strip_priority, custom)
+        });
+        assert_eq!(owned_entries(&headers), expected);
+        assert_eq!(headers.entries_address(), address);
+        assert!(stripped.is_empty());
+        assert_eq!(stripped.capacity(), 0);
+        if observable {
+            assert_eq!(allocations, 0);
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
+    }
+
+    let mut stripped = HttpHeaders::unallocated();
+    let ((), allocations) =
+        count_allocations(|| shared.strip_per_hop_headers(&mut stripped, false, None));
+    assert_eq!(shared.entries_address(), sibling.entries_address());
+    assert_eq!(shared, sibling);
+    assert!(stripped.is_empty());
+    if observable {
+        assert_eq!(allocations, 0);
+    }
+
+    let mut headers = HttpHeaders::new();
+    headers.add(HttpHeaderCode::Host, "example.test");
+    headers.add(HttpHeaderCode::Connection, "close");
+    let address = headers.entries_address();
+    let mut stripped = HttpHeaders::new();
+    headers.strip_per_hop_headers(&mut stripped, false, None);
+    assert_eq!(headers.len(), 1);
+    assert_eq!(headers.entries_address(), address);
+    assert_eq!(
+        stripped.get_single_or_empty(HttpHeaderCode::Connection),
+        b"close"
+    );
+}
+
+type OwnedEntry = (HttpHeaderCode, Vec<u8>, Vec<u8>);
+
+/// Strips by rebuilding the entry list once per Connection token and once for
+/// the fixed hop-by-hop headers. Its token split matches the Connection
+/// tokenizer only for values without a NUL byte or whitespace inside the last
+/// token.
+fn strip_by_rebuilding(
+    entries: Vec<OwnedEntry>,
+    strip_priority: bool,
+    custom: Option<&HttpHeaders>,
+) -> (Vec<OwnedEntry>, Vec<OwnedEntry>) {
+    fn rebuild(
+        entries: Vec<OwnedEntry>,
+        stripped: &mut Vec<OwnedEntry>,
+        per_hop: impl Fn(&OwnedEntry) -> bool,
+    ) -> Vec<OwnedEntry> {
+        let (moved, retained): (Vec<_>, Vec<_>) = entries.into_iter().partition(per_hop);
+        stripped.extend(moved);
+        retained
+    }
+
+    let mut retained = entries;
+    let mut stripped = Vec::new();
+    let mut connection_index = 0;
+    while let Some(value) = retained
+        .iter()
+        .filter(|(code, _, _)| *code == HttpHeaderCode::Connection)
+        .nth(connection_index)
+        .map(|(_, _, value)| value.clone())
+    {
+        for token in value
+            .split(|byte| *byte == b',')
+            .map(<[u8]>::trim_ascii)
+            .filter(|token| !token.is_empty())
+        {
+            let token_code = HttpCommonHeaders::hash(token);
+            retained = rebuild(retained, &mut stripped, |(code, name, _)| {
+                *code == token_code
+                    && (token_code != HttpHeaderCode::Other || name.eq_ignore_ascii_case(token))
+            });
+        }
+        if !retained
+            .iter()
+            .any(|(code, _, _)| *code == HttpHeaderCode::Connection)
+        {
+            break;
+        }
+        connection_index += 1;
+    }
+    let standard = [
+        HttpHeaderCode::Connection,
+        HttpHeaderCode::KeepAlive,
+        HttpHeaderCode::ProxyAuthenticate,
+        HttpHeaderCode::ProxyAuthorization,
+        HttpHeaderCode::ProxyConnection,
+        HttpHeaderCode::Te,
+        HttpHeaderCode::Trailer,
+        HttpHeaderCode::TransferEncoding,
+        HttpHeaderCode::Upgrade,
+    ];
+    let retained = rebuild(retained, &mut stripped, |(code, name, _)| {
+        if *code == HttpHeaderCode::Other {
+            custom.is_some_and(|headers| headers.exists(name.as_slice()))
+        } else {
+            standard.contains(code)
+                || (strip_priority && *code == HttpHeaderCode::Priority)
+                || custom.is_some_and(|headers| headers.exists(*code))
+        }
+    });
+    (retained, stripped)
+}
+
+#[test]
+fn per_hop_stripping_matches_a_rebuild_per_token() {
+    let heads: [&[(&str, &str)]; 6] = [
+        &[
+            ("x-hop", "one"),
+            ("Connection", " x-hop, Upgrade "),
+            ("Upgrade", "websocket"),
+            ("Host", "example.test"),
+        ],
+        &[
+            ("Date", "Mon, 21 Sep 2026 12:00:00 GMT"),
+            ("Connection", "keep-alive, Date"),
+            ("X-Hop", "first"),
+            ("Keep-Alive", "timeout=5"),
+            ("TE", "trailers"),
+            ("Connection", "X-HOP, priority"),
+            ("Trailer", "x-checksum"),
+            ("Priority", "u=1"),
+            ("Server", "origin"),
+            ("x-custom", "c"),
+            ("x-hop", "second"),
+            ("Transfer-Encoding", "chunked"),
+            ("Proxy-Authorization", "Basic e30="),
+            ("Content-Type", "text/plain"),
+        ],
+        &[
+            ("Connection", "connection"),
+            ("Connection", "server"),
+            ("Server", "origin"),
+            ("Proxy-Connection", "keep-alive"),
+        ],
+        &[
+            ("Connection", ",, x-custom ,\tServer,,"),
+            ("Server", "origin"),
+            ("X-Custom", "c"),
+            ("x-unrelated", "u"),
+        ],
+        &[
+            ("Host", "example.test"),
+            ("Priority", "u=3"),
+            ("x-custom", "c"),
+            ("Server", "origin"),
+        ],
+        &[],
+    ];
+    let empty = HttpHeaders::new();
+    let mut named = HttpHeaders::new();
+    named.add("x-custom", "");
+    named.add(HttpHeaderCode::Server, "");
+    let mut overlapping = HttpHeaders::new();
+    overlapping.add(HttpHeaderCode::Te, "");
+    overlapping.add("X-HOP", "");
+
+    for head in heads {
+        for strip_priority in [false, true] {
+            for custom in [None, Some(&empty), Some(&named), Some(&overlapping)] {
+                let mut headers = HttpHeaders::new();
+                for (name, value) in head {
+                    headers.add(*name, value);
+                }
+                let mut stripped = HttpHeaders::new();
+                stripped.add("x-earlier", "kept first");
+                let (expected_retained, newly_stripped) =
+                    strip_by_rebuilding(owned_entries(&headers), strip_priority, custom);
+                let mut expected_stripped = owned_entries(&stripped);
+                expected_stripped.extend(newly_stripped);
+
+                headers.strip_per_hop_headers(&mut stripped, strip_priority, custom);
+
+                let case = format!("{head:?} strip_priority={strip_priority} custom={custom:?}");
+                assert_eq!(owned_entries(&headers), expected_retained, "{case}");
+                assert_eq!(owned_entries(&stripped), expected_stripped, "{case}");
+                for (_, name, _) in &expected_stripped {
+                    assert!(stripped.exists(name.as_slice()), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 #[should_panic(expected = "HTTP header names must not be empty")]
 fn empty_header_name_panics_in_all_build_modes() {
     let mut headers = HttpHeaders::new();

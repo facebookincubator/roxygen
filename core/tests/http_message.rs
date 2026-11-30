@@ -962,6 +962,44 @@ fn httpmessage_test_header_strip_per_hop() {
 }
 
 #[test]
+fn strip_per_hop_headers_without_per_hop_headers_allocates_nothing() {
+    let observable = std_allocations_observable();
+    let mut message = HttpMessage::new();
+    message
+        .headers_mut()
+        .add(HttpHeaderCode::Host, b"example.com");
+    message
+        .headers_mut()
+        .add(b"x-request-id", b"0123456789abcdef");
+    let headers = message.headers().clone();
+    let address = message.headers().entries_address();
+    for _ in 0..2 {
+        let ((), allocations) = count_allocations(|| message.strip_per_hop_headers(false, None));
+        assert_eq!(message.headers(), &headers);
+        assert_eq!(message.headers().entries_address(), address);
+        assert!(message.stripped_per_hop_headers().unwrap().is_empty());
+        assert!(!message.trailers_allowed());
+        if observable {
+            assert_eq!(allocations, 0);
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
+    }
+
+    message.headers_mut().add(HttpHeaderCode::Te, b"trailers");
+    message.strip_per_hop_headers(false, None);
+    assert_eq!(message.headers(), &headers);
+    assert!(message.trailers_allowed());
+    assert_eq!(
+        message
+            .stripped_per_hop_headers()
+            .unwrap()
+            .get_single_or_empty(HttpHeaderCode::Te),
+        b"trailers"
+    );
+}
+
+#[test]
 #[should_panic(expected = "HTTP header names must not be empty")]
 fn httpmessage_test_empty_name() {
     let mut message = HttpMessage::new();

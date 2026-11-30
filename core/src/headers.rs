@@ -1229,6 +1229,13 @@ impl HttpHeaders {
         strip_priority: bool,
         custom_per_hop_headers: Option<&Self>,
     ) {
+        let may_contain_code = |code| self.may_contain(ResolvedHeaderName::Code(code));
+        if custom_per_hop_headers.is_none_or(Self::is_empty)
+            && !(strip_priority && may_contain_code(HttpHeaderCode::Priority))
+            && !STANDARD_PER_HOP_CODES.into_iter().any(may_contain_code)
+        {
+            return;
+        }
         let mut connection_index = 0;
         while let Some(value) = self
             .entries
@@ -1246,24 +1253,16 @@ impl HttpHeaders {
             connection_index += 1;
         }
 
-        let mut retained = Vec::with_capacity(self.entries.capacity());
-        for entry in self.entries.make_mut().drain(..) {
+        self.transfer_matching(stripped, |entry| {
             let code = entry.code();
-            let per_hop = if code == HttpHeaderCode::Other {
+            if code == HttpHeaderCode::Other {
                 custom_per_hop_headers.is_some_and(|headers| headers.exists(entry.name()))
             } else {
                 is_standard_per_hop(code)
                     || (strip_priority && code == HttpHeaderCode::Priority)
                     || custom_per_hop_headers.is_some_and(|headers| headers.exists(code))
-            };
-            if per_hop {
-                stripped.remember_code(entry.code());
-                stripped.entries_for_push().push(entry);
-            } else {
-                retained.push(entry);
             }
-        }
-        self.entries = HeaderEntries::Owned(retained);
+        });
     }
 
     /// Returns the total number of name/value pairs, including duplicates.
@@ -1391,23 +1390,28 @@ impl HttpHeaders {
         entry.code() == HttpHeaderCode::Other && entry.name().eq_ignore_ascii_case(name)
     }
 
-    fn transfer_header_if_present(&mut self, name: &[u8], destination: &mut Self) -> bool {
+    fn transfer_header_if_present(&mut self, name: &[u8], destination: &mut Self) {
         let name = Self::resolve_query_name(HttpHeaderName::Name(name));
-        if !self.may_contain(name) {
-            return false;
+        if self.may_contain(name) {
+            self.transfer_matching(destination, |entry| Self::entry_matches(entry, name));
         }
-        let original_len = self.entries.len();
-        let mut retained = Vec::with_capacity(self.entries.capacity());
-        for entry in self.entries.make_mut().drain(..) {
-            if Self::entry_matches(&entry, name) {
-                destination.remember_code(entry.code());
-                destination.entries_for_push().push(entry);
-            } else {
-                retained.push(entry);
-            }
+    }
+
+    /// Moves the matching entries to the end of `destination`, keeping the
+    /// relative order of both the moved and the remaining entries.
+    fn transfer_matching(
+        &mut self,
+        destination: &mut Self,
+        mut matches: impl FnMut(&HeaderEntry) -> bool,
+    ) {
+        for entry in self
+            .entries
+            .make_mut()
+            .extract_if(.., |entry| matches(entry))
+        {
+            destination.remember_code(entry.code());
+            destination.entries_for_push().push(entry);
         }
-        self.entries = HeaderEntries::Owned(retained);
-        self.entries.len() != original_len
     }
 }
 
@@ -1536,19 +1540,20 @@ fn connection_header_tokens(value: &[u8]) -> Vec<&[u8]> {
     tokens
 }
 
+const STANDARD_PER_HOP_CODES: [HttpHeaderCode; 9] = [
+    HttpHeaderCode::Connection,
+    HttpHeaderCode::KeepAlive,
+    HttpHeaderCode::ProxyAuthenticate,
+    HttpHeaderCode::ProxyAuthorization,
+    HttpHeaderCode::ProxyConnection,
+    HttpHeaderCode::Te,
+    HttpHeaderCode::Trailer,
+    HttpHeaderCode::TransferEncoding,
+    HttpHeaderCode::Upgrade,
+];
+
 fn is_standard_per_hop(code: HttpHeaderCode) -> bool {
-    matches!(
-        code,
-        HttpHeaderCode::Connection
-            | HttpHeaderCode::KeepAlive
-            | HttpHeaderCode::ProxyAuthenticate
-            | HttpHeaderCode::ProxyAuthorization
-            | HttpHeaderCode::ProxyConnection
-            | HttpHeaderCode::Te
-            | HttpHeaderCode::Trailer
-            | HttpHeaderCode::TransferEncoding
-            | HttpHeaderCode::Upgrade
-    )
+    STANDARD_PER_HOP_CODES.contains(&code)
 }
 
 #[cfg(test)]
