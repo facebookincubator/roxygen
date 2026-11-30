@@ -338,7 +338,6 @@ impl<C: IngressDelivery + ?Sized> Execution<'_, C> {
                 }
                 ParserEvent::MessageComplete => {
                     if let Some(trailers) = self.codec.trailers.take() {
-                        let trailers = Box::new(trailers);
                         self.codec.dispatch(
                             self.callback,
                             self.callback_egress,
@@ -483,7 +482,7 @@ impl Http1xCodec {
         }
         if self.phase == IngressPhase::Trailers {
             self.trailers
-                .get_or_insert_with(HttpHeaders::new)
+                .get_or_insert_with(|| Box::new(HttpHeaders::new()))
                 .add(name, value);
         } else if let Some(message) = self.current_message.as_mut() {
             message.headers_mut().add(name, value);
@@ -501,7 +500,7 @@ impl Http1xCodec {
         let mut message = self.current_message.take().unwrap_or_default();
         let result = self.prepare_headers(parser, &mut message);
         match result {
-            Ok(()) => Ok(Box::new(message)),
+            Ok(()) => Ok(message),
             Err(error) => {
                 self.current_message = Some(message);
                 Err(error)

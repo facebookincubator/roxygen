@@ -108,6 +108,8 @@ use sha1::Digest as _;
 use sha1::Sha1;
 
 const MAX_HEADER_BYTES: usize = 80 * 1024;
+/// The largest capacity that an ingress scratch buffer keeps once its message completes.
+const RETAINED_SCRATCH_CAPACITY: usize = 1024;
 const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum KeepaliveRequested {
@@ -288,14 +290,14 @@ pub struct Http1xCodec {
     target_complete: bool,
     parsed_target: Option<UrlComponents>,
     reason: Vec<u8>,
-    trailers: Option<HttpHeaders>,
+    trailers: Option<Box<HttpHeaders>>,
     header_bytes: usize,
     header_reserve_hint: usize,
     protocol_bytes: usize,
     http09_request: bool,
     http09_synthetic: bool,
     pending_message_complete: bool,
-    current_message: Option<HttpMessage>,
+    current_message: Option<Box<HttpMessage>>,
     ingress_stream: StreamId,
     egress_stream: StreamId,
     parser_paused: bool,
@@ -573,7 +575,7 @@ impl Http1xCodec {
             self.request_pending = true;
             self.response_pending = true;
         }
-        let mut message = HttpMessage::new();
+        let mut message = Box::new(HttpMessage::new());
         if self.direction.is_upstream() {
             let _ = message.set_status_code(0);
         }
@@ -610,7 +612,7 @@ impl Http1xCodec {
             callback_egress,
             CodecEvent::HeadersComplete {
                 stream: self.ingress_stream,
-                message: Box::new(message),
+                message,
             },
             result,
         );
@@ -624,6 +626,7 @@ impl Http1xCodec {
         result: &mut CodecIngressResult,
         upgraded: bool,
     ) {
+        self.release_large_scratch();
         if self.direction.is_downstream() {
             self.request_pending = false;
         } else {
@@ -649,6 +652,25 @@ impl Http1xCodec {
             self.phase = IngressPhase::Upgraded;
         } else {
             self.phase = IngressPhase::Idle;
+        }
+    }
+
+    /// Frees each ingress scratch buffer that grew past `RETAINED_SCRATCH_CAPACITY`, so that an
+    /// idle connection does not keep the peak of one large head.
+    fn release_large_scratch(&mut self) {
+        let release = |buffer: &mut Vec<u8>| {
+            if buffer.capacity() > RETAINED_SCRATCH_CAPACITY {
+                *buffer = Vec::new();
+            }
+        };
+        release(&mut self.header_name);
+        release(&mut self.header_value);
+        release(&mut self.target);
+        release(&mut self.reason);
+        // A nonempty value is the Upgrade header of a request whose final response has not been
+        // parsed.
+        if self.upgrade_header.is_empty() {
+            release(&mut self.upgrade_header);
         }
     }
 
@@ -684,7 +706,7 @@ impl Http1xCodec {
                 }
             });
         }
-        error.set_partial_message(self.current_message.take());
+        error.set_partial_message(self.current_message.take().map(|message| *message));
         self.dispatch(
             callback,
             callback_egress,
@@ -713,7 +735,7 @@ impl Http1xCodec {
         if self.direction.is_downstream() && self.egress_stream < self.ingress_stream {
             error.set_http_status_code(400);
         }
-        error.set_partial_message(self.current_message.take());
+        error.set_partial_message(self.current_message.take().map(|message| *message));
         self.dispatch_eof(
             callback,
             callback_egress,

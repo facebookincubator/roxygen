@@ -9136,6 +9136,71 @@ fn chunk_headers_and_terminators_allocate_nothing_after_warm_up() {
     }
 }
 
+/// The codec holds the message being parsed and its trailers boxed, so that an idle connection
+/// does not hold an empty message inline.
+#[test]
+fn codec_holds_no_inline_message() {
+    let size = size_of::<Http1xCodec>();
+    assert!(size <= 400, "Http1xCodec is {size} bytes");
+}
+
+/// Records the address of the message in `MessageBegin` and of the head in `HeadersComplete`,
+/// without allocating.
+#[derive(Default)]
+struct HeadAddresses {
+    begun: Option<usize>,
+    completed: Option<usize>,
+}
+
+impl HttpCodecCallback for HeadAddresses {
+    fn on_event(&mut self, event: CodecEvent<'_>) {
+        match event {
+            CodecEvent::MessageBegin { message, .. } => {
+                self.begun = Some(std::ptr::from_mut(message).addr());
+            }
+            CodecEvent::HeadersComplete { message, .. } => {
+                self.completed = Some(std::ptr::from_ref(&*message).addr());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A request's head is built in the box that `HeadersComplete` delivers, and parsing a request
+/// allocates only that box and the head's header entries.
+#[test]
+fn one_head_allocation_per_request() {
+    const REQUEST: &[u8] = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n";
+    for dispatch in CallbackDispatch::ALL {
+        let mut codec = Http1xCodec::new(TransportDirection::Downstream);
+        let mut heads = HeadAddresses::default();
+        let mut egress = BufQueue::new(QUEUE_LIMIT);
+        let input = ingress_queue(REQUEST);
+        // The first request warms the codec's scratch buffers and header reserve hint.
+        let warm_up = dispatch.ingress(&mut codec, &input, &mut heads, &mut egress);
+        assert_eq!(warm_up.consumed, REQUEST.len(), "{dispatch:?}");
+        let (consumed, allocations) = count_allocations(|| {
+            dispatch
+                .ingress(&mut codec, &input, &mut heads, &mut egress)
+                .consumed
+        });
+        assert_eq!(consumed, REQUEST.len(), "{dispatch:?}");
+        assert!(heads.begun.is_some(), "{dispatch:?}");
+        assert_eq!(
+            heads.begun, heads.completed,
+            "{dispatch:?}: the completed head is the message that began"
+        );
+        if std_allocations_observable() {
+            assert_eq!(
+                allocations, 2,
+                "{dispatch:?}: the head's box and its header entries"
+            );
+        } else {
+            eprintln!("{dispatch:?}: allocation counts need a static std, as in optimized builds");
+        }
+    }
+}
+
 fn generate_post_head(unframed: bool, end_stream: bool, content_length: Option<&[u8]>) -> Vec<u8> {
     let mut codec = Http1xCodec::new(TransportDirection::Upstream);
     codec.set_unframed_bodiless_requests(unframed);
@@ -10190,5 +10255,121 @@ fn llhttp_fixed_bodies_continue_across_reads_and_body_pauses() {
                 "both messages complete after the final resume: {dispatch:?}, width={width}"
             );
         }
+    }
+}
+
+/// Scratch buffers that a head grew past 1 KiB are freed once its message completes, while the
+/// buffers of a small head are kept for the next message, and parsing is the same either way.
+#[test]
+fn large_scratch_is_released_between_messages() {
+    let large = "x".repeat(2048);
+    let small_head = b"GET /small HTTP/1.1\r\nX-Small: value\r\n\r\n".as_slice();
+    let large_head = format!("GET /{large} HTTP/1.1\r\nX-{large}: {large}\r\n\r\n");
+    let large_head = large_head.as_bytes();
+    let mut codec = Http1xCodec::new(TransportDirection::Downstream);
+    let mut recorder = Recorder::default();
+    for head in [small_head, large_head, small_head] {
+        // The reads split the header name and value, so that both are copied into scratch.
+        let name = find_bytes(head, b"\r\nX-").unwrap() + 4;
+        let value = find_bytes(head, b": ").unwrap() + 4;
+        for read in [&head[..name], &head[name..value], &head[value..]] {
+            assert_eq!(parse(&mut codec, &mut recorder, read), read.len());
+        }
+        let scratch = [
+            codec.target.capacity(),
+            codec.header_name.capacity(),
+            codec.header_value.capacity(),
+        ];
+        if head == large_head {
+            assert_eq!(scratch, [0; 3], "a large head's scratch is freed");
+        } else {
+            assert!(
+                scratch.iter().all(|capacity| (1..=1024).contains(capacity)),
+                "a small head's scratch is kept: {scratch:?}"
+            );
+        }
+    }
+    assert!(recorder.errors.is_empty(), "{:?}", recorder.error_messages);
+    let mut large_message = recorder.messages.swap_remove(1);
+    assert_eq!(large_message.url().unwrap(), format!("/{large}").as_bytes());
+    assert_eq!(
+        large_message
+            .headers()
+            .get_single_or_empty(format!("X-{large}").as_bytes()),
+        large.as_bytes()
+    );
+    assert_eq!(recorder.completions, [false; 3]);
+
+    // An upstream codec frees a long reason phrase, but keeps the Upgrade header of its request
+    // across an informational response until the final response is checked against it.
+    let mut codec = Http1xCodec::new(TransportDirection::Upstream);
+    let mut upgrade = request(HttpMethod::Get, b"/", (1, 1));
+    upgrade.headers_mut().add(b"Connection", b"Upgrade");
+    upgrade.headers_mut().add(b"Upgrade", large.as_bytes());
+    generate_request(&mut codec, &upgrade, true);
+    let mut recorder = Recorder::default();
+    let informational = format!("HTTP/1.1 100 {large}\r\n\r\n");
+    assert_eq!(
+        parse(&mut codec, &mut recorder, informational.as_bytes()),
+        informational.len()
+    );
+    assert_eq!(codec.reason.capacity(), 0);
+    assert_eq!(codec.upgrade_header, large.as_bytes());
+    let switching = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {large}\r\nConnection: Upgrade\r\n\r\n"
+    );
+    assert_eq!(
+        parse(&mut codec, &mut recorder, switching.as_bytes()),
+        switching.len()
+    );
+    assert!(recorder.errors.is_empty(), "{:?}", recorder.error_messages);
+    assert_eq!(recorder.completions, [true]);
+    assert_eq!(
+        recorder.messages[0].response_status_message(),
+        Some(large.as_bytes())
+    );
+    assert_eq!(codec.upgrade_header.capacity(), 0);
+}
+
+/// The message being parsed reaches the error as its partial message, whether its head fails
+/// before its end, at its end, or at EOF.
+#[test]
+fn partial_message_survives_a_head_error() {
+    let cases: [(&[u8], &[u8], ProxygenError); 3] = [
+        (
+            b"GET /mid HTTP/1.1\r\nHost: mid\r\nX-Bad: \xff\r\n\r\n",
+            b"/mid",
+            ProxygenError::HEADER_CONTENT_VALIDATION,
+        ),
+        (
+            b"POST /end HTTP/1.1\r\nHost: end\r\nTransfer-Encoding: gzip\r\n\r\n",
+            b"/end",
+            ProxygenError::PARSE_HEADER,
+        ),
+        (
+            b"GET /eof HTTP/1.1\r\nHost: eof\r\nAccept: */",
+            b"/eof",
+            ProxygenError::EOF,
+        ),
+    ];
+    for (input, url, expected) in cases {
+        let mut codec = Http1xCodec::with_options(TransportDirection::Downstream, false, true);
+        let mut recorder = Recorder::default();
+        parse(&mut codec, &mut recorder, input);
+        if recorder.errors.is_empty() {
+            let mut callback_egress = BufQueue::new(QUEUE_LIMIT);
+            let _ = codec.on_ingress_eof(&mut recorder, &mut callback_egress);
+        }
+        let context = String::from_utf8_lossy(url);
+        assert_eq!(recorder.events, ["begin", "error"], "{context}");
+        let (error, status, partial) = recorder.errors.pop().unwrap();
+        assert_eq!((error, status), (expected, Some(400)), "{context}");
+        let mut partial = partial.expect("the error carries the partial message");
+        assert_eq!(partial.url().unwrap(), url, "{context}");
+        assert_eq!(
+            partial.headers().get_single_or_empty(HttpHeaderCode::Host),
+            &url[1..],
+            "{context}"
+        );
     }
 }
