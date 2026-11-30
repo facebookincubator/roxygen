@@ -18,9 +18,9 @@
 //!   the `now` passed to `expire`. The wakeup is armed at the earliest exact
 //!   deadline, not at a tick boundary.
 //! - Expiry marks and wakes. Due slots are marked fired, their wakers are
-//!   cloned and woken after the wheel's state is released, and the owner
+//!   woken by reference after the wheel's state is released, and the owner
 //!   observes the expiry in its own poll. Owner code, including a waker's
-//!   clone, never runs inside the wheel.
+//!   clone or wake, never runs inside the wheel.
 //! - Lazy later, eager earlier. A later deadline and a cancel only update the
 //!   slot. The wheel relinks or unlinks the slot when it processes its bucket.
 //!   An earlier deadline, or arming an unlinked slot, links immediately.
@@ -128,7 +128,7 @@ struct Slot {
     /// `deadline`, and processing the bucket relinks the slot.
     linked_deadline: Instant,
     waker: Option<Waker>,
-    /// Set while the waker is out of the slot to be cloned with the state
+    /// Set while the waker is out of the slot to be woken with the state
     /// released. Storing another waker or freeing the slot clears this, so the
     /// taken waker is dropped instead of put back.
     lent: bool,
@@ -199,8 +199,8 @@ impl WheelTimer {
 
     /// Marks every armed slot whose deadline is at or before `now` as fired,
     /// in tick order and then FIFO, re-arms the wakeup, and then wakes the
-    /// fired slots' owners. If a waker's clone or wake panics, the others are
-    /// still woken and the first panic is re-raised.
+    /// fired slots' owners. If a waker panics, the others are still woken and
+    /// the first panic is re-raised.
     pub fn expire(&self, now: Instant) {
         let (rearm, wakes) = {
             let mut state = self.state.borrow_mut();
@@ -247,8 +247,8 @@ impl WheelTimer {
     }
 
     /// Wakes the owners of the slots in `wakes` after the state is released.
-    /// If a waker's clone or wake panics, the others are still woken and the
-    /// first panic is re-raised.
+    /// If a waker panics, the others are still woken and the first panic is
+    /// re-raised.
     fn wake_slots(&self, mut wakes: Vec<u32>) {
         let mut first_panic = None;
         for index in wakes.drain(..) {
@@ -268,20 +268,19 @@ impl WheelTimer {
         }
     }
 
-    /// Wakes a slot's owner through a clone of its waker. A waker's clone is
-    /// arbitrary code, so the waker is taken out of the slot and cloned with
-    /// the state released.
+    /// Wakes a slot's owner by reference. A waker's wake is arbitrary code,
+    /// so the waker is taken out of the slot and woken with the state
+    /// released, and put back even if the wake panics.
     fn wake_slot(&self, index: u32) {
         let lent = self.state.borrow_mut().lend_waker(index);
         let Some(waker) = lent else {
             return;
         };
-        let cloned = catch_unwind(AssertUnwindSafe(|| waker.clone()));
+        let woken = catch_unwind(AssertUnwindSafe(|| waker.wake_by_ref()));
         let unused = self.state.borrow_mut().return_waker(index, waker);
         drop(unused);
-        match cloned {
-            Ok(cloned) => cloned.wake(),
-            Err(payload) => resume_unwind(payload),
+        if let Err(payload) = woken {
+            resume_unwind(payload);
         }
     }
 
@@ -454,7 +453,7 @@ impl WheelState {
         slot.waker.replace(waker)
     }
 
-    /// Takes a slot's waker out, to clone with the state released.
+    /// Takes a slot's waker out, to wake with the state released.
     fn lend_waker(&mut self, index: u32) -> Option<Waker> {
         let slot = &mut self.slots[index as usize];
         let waker = slot.waker.take()?;
@@ -783,8 +782,9 @@ enum Backend {
     Unbound(Host),
     /// A slot on a wheel, taken at the first schedule.
     Wheel { wheel: Rc<WheelTimer>, slot: u32 },
-    /// At most one host sleep, for a host without a wheel.
-    Fallback(LazySleep),
+    /// At most one host sleep, for a host without a wheel. Boxed, to keep a
+    /// timeout the size of a `Host`.
+    Fallback(Box<LazySleep>),
 }
 
 impl Timeout {
@@ -815,7 +815,7 @@ impl Timeout {
         }
         match &mut self.backend {
             Backend::Unbound(host) => {
-                let mut sleep = LazySleep::new(host.clone());
+                let mut sleep = Box::new(LazySleep::new(host.clone()));
                 sleep.schedule_at(deadline, waker);
                 self.backend = Backend::Fallback(sleep);
             }

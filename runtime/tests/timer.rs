@@ -972,14 +972,17 @@ fn waker_panics_leave_the_wheel_consistent() {
 
 std::thread_local! {
     static CLONE_HOOKS: RefCell<Vec<Option<Box<dyn FnOnce()>>>> = RefCell::default();
+    static WAKE_HOOKS: RefCell<Vec<Option<Box<dyn FnOnce()>>>> = RefCell::default();
+    static HOOKED_CLONES: RefCell<Vec<usize>> = RefCell::default();
     static HOOKED_WAKES: RefCell<Vec<usize>> = RefCell::default();
     static HOOKED_LIVE: RefCell<Vec<usize>> = RefCell::default();
 }
 
 /// Returns a waker and its id. The waker's next clone runs the hook armed by
-/// `arm_clone_hook`, since a waker's `clone` may run arbitrary code. Its wakes
-/// and live clones are counted under its id.
-fn clone_hook_waker() -> (usize, Waker) {
+/// `arm_clone_hook` and its next wake the hook armed by `arm_wake_hook`, since
+/// a waker's `clone` and `wake` may run arbitrary code. Its clones, wakes and
+/// live clones are counted under its id.
+fn hooked_waker() -> (usize, Waker) {
     fn raw(id: *const ()) -> RawWaker {
         static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
         RawWaker::new(id, &VTABLE)
@@ -989,15 +992,20 @@ fn clone_hook_waker() -> (usize, Waker) {
         if let Some(hook) = hook {
             hook();
         }
+        HOOKED_CLONES.with(|clones| clones.borrow_mut()[id.addr()] += 1);
         HOOKED_LIVE.with(|live| live.borrow_mut()[id.addr()] += 1);
         raw(id)
     }
     fn wake(id: *const ()) {
-        wake_by_ref(id);
         drop_waker(id);
+        wake_by_ref(id);
     }
     fn wake_by_ref(id: *const ()) {
         HOOKED_WAKES.with(|wakes| wakes.borrow_mut()[id.addr()] += 1);
+        let hook = WAKE_HOOKS.with(|hooks| hooks.borrow_mut()[id.addr()].take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
     fn drop_waker(id: *const ()) {
         HOOKED_LIVE.with(|live| live.borrow_mut()[id.addr()] -= 1);
@@ -1008,6 +1016,8 @@ fn clone_hook_waker() -> (usize, Waker) {
         hooks.push(None);
         hooks.len() - 1
     });
+    WAKE_HOOKS.with(|hooks| hooks.borrow_mut().push(None));
+    HOOKED_CLONES.with(|clones| clones.borrow_mut().push(0));
     HOOKED_WAKES.with(|wakes| wakes.borrow_mut().push(0));
     HOOKED_LIVE.with(|live| live.borrow_mut().push(1));
     // SAFETY: This meets `RawWaker`'s contract. The data is an index carried
@@ -1022,6 +1032,14 @@ fn arm_clone_hook(id: usize, hook: impl FnOnce() + 'static) {
     CLONE_HOOKS.with(|hooks| hooks.borrow_mut()[id] = Some(Box::new(hook)));
 }
 
+fn arm_wake_hook(id: usize, hook: impl FnOnce() + 'static) {
+    WAKE_HOOKS.with(|hooks| hooks.borrow_mut()[id] = Some(Box::new(hook)));
+}
+
+fn hooked_clones(id: usize) -> usize {
+    HOOKED_CLONES.with(|clones| clones.borrow()[id])
+}
+
 fn hooked_wakes(id: usize) -> usize {
     HOOKED_WAKES.with(|wakes| wakes.borrow()[id])
 }
@@ -1030,16 +1048,41 @@ fn hooked_live(id: usize) -> usize {
     HOOKED_LIVE.with(|live| live.borrow()[id])
 }
 
-/// A waker clone that panics during `expire` does not stop the expiry: every
-/// due slot is marked and the other owners are woken, the wakeup is re-armed,
-/// and the panic is re-raised after the last wake.
+/// An expiry, a stop and an extend on a stopped wheel each wake the slot's
+/// waker by reference, without a clone, and the slot keeps the waker.
 #[test]
-fn waker_clone_panic_during_expire_leaves_the_wheel_consistent() {
+fn wheel_wakes_are_by_reference() {
+    let harness = Harness::new(ms(1));
+    let start = harness.now();
+    let mut timeout = Timeout::with_wheel(Rc::clone(&harness.wheel));
+    let (id, waker) = hooked_waker();
+    let counts = || (hooked_wakes(id), hooked_clones(id), hooked_live(id));
+
+    timeout.schedule_at(start + ms(10), &waker);
+    assert_eq!(counts(), (0, 1, 2), "the slot stores one clone");
+    harness.wheel.expire(start + ms(10));
+    assert_eq!(counts(), (1, 1, 2));
+    assert_eq!(timeout.take_expired(), Some(Expiry::Elapsed));
+
+    timeout.schedule_at(start + ms(20), &waker);
+    assert_eq!(harness.wheel.stop(), 1);
+    assert_eq!(counts(), (2, 1, 2));
+    timeout.extend_to(start + ms(30));
+    assert_eq!(counts(), (3, 1, 2));
+    assert_eq!(timeout.take_expired(), Some(Expiry::Stopped));
+}
+
+/// A wake that panics during `expire` does not stop the expiry: every due
+/// slot is marked and the other owners are woken, the wakeup is re-armed, and
+/// the panic is re-raised after the last wake. The slot keeps the panicking
+/// waker, and a re-arm with it fires and wakes it again.
+#[test]
+fn waker_panic_during_expire_keeps_the_waker_in_its_slot() {
     let harness = Harness::new(ms(1));
     let start = harness.now();
     let a = harness.timeout();
     let mut b = Timeout::with_wheel(Rc::clone(&harness.wheel));
-    let (b_id, b_waker) = clone_hook_waker();
+    let (b_id, b_waker) = hooked_waker();
     let c = harness.timeout();
     let e = harness.timeout();
 
@@ -1047,11 +1090,11 @@ fn waker_clone_panic_during_expire_leaves_the_wheel_consistent() {
     b.schedule_at(start + ms(10), &b_waker);
     harness.schedule(&c, ms(10));
     harness.schedule(&e, ms(20));
-    arm_clone_hook(b_id, || std::panic::panic_any("b's clone"));
+    arm_wake_hook(b_id, || std::panic::panic_any("b's wake"));
 
     let payload = std::panic::catch_unwind(AssertUnwindSafe(|| harness.expire_at(start + ms(10))))
-        .expect_err("the clone's panic is re-raised");
-    assert_eq!(payload.downcast_ref::<&str>(), Some(&"b's clone"));
+        .expect_err("the wake's panic is re-raised");
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"b's wake"));
 
     harness.observe();
     assert_eq!(a.timestamps(), vec![start + ms(10)]);
@@ -1059,19 +1102,28 @@ fn waker_clone_panic_during_expire_leaves_the_wheel_consistent() {
     assert_eq!(b.take_expired(), Some(Expiry::Elapsed));
     assert_eq!(harness.armed(), 1);
     assert_eq!(harness.wakeup.armed.get(), Some(start + ms(20)));
+    assert_eq!(hooked_live(b_id), 2, "the slot still holds b's waker");
 
+    b.schedule_at(start + ms(15), &b_waker);
     harness.run();
+    assert_eq!(b.take_expired(), Some(Expiry::Elapsed));
     assert_eq!(e.timestamps(), vec![start + ms(20)]);
+    assert_eq!(
+        (hooked_wakes(b_id), hooked_clones(b_id)),
+        (2, 1),
+        "the re-arm reuses the kept waker"
+    );
 }
 
-/// A waker clone may re-enter the wheel during `expire`: b's clone cancels c
-/// before c is observed and schedules d earlier than the re-armed wakeup.
+/// A wake may re-enter the wheel during `expire` while the slot's waker is out
+/// of it: b's wake cancels c before c is observed and schedules d earlier than
+/// the re-armed wakeup.
 #[test]
-fn waker_clone_reentering_the_wheel_during_expire() {
+fn waker_reentering_the_wheel_during_expire() {
     let harness = Harness::new(ms(1));
     let start = harness.now();
     let mut b = Timeout::with_wheel(Rc::clone(&harness.wheel));
-    let (b_id, b_waker) = clone_hook_waker();
+    let (b_id, b_waker) = hooked_waker();
     let c = harness.timeout();
     let d = harness.timeout();
     let e = harness.timeout();
@@ -1079,7 +1131,7 @@ fn waker_clone_reentering_the_wheel_during_expire() {
     b.schedule_at(start + ms(10), &b_waker);
     harness.schedule(&c, ms(10));
     harness.schedule(&e, ms(20));
-    arm_clone_hook(b_id, {
+    arm_wake_hook(b_id, {
         let c = Rc::clone(&c);
         let d = Rc::clone(&d);
         move || {
@@ -1092,7 +1144,7 @@ fn waker_clone_reentering_the_wheel_during_expire() {
 
     assert_eq!(hooked_wakes(b_id), 1);
     assert_eq!(b.take_expired(), Some(Expiry::Elapsed));
-    assert!(c.timestamps().is_empty(), "b's clone cancelled c");
+    assert!(c.timestamps().is_empty(), "b's wake cancelled c");
     assert_eq!(harness.wakeup.armed.get(), Some(start + ms(15)));
 
     harness.run();
@@ -1101,18 +1153,18 @@ fn waker_clone_reentering_the_wheel_during_expire() {
     assert_eq!(harness.armed(), 0);
 }
 
-/// A waker clone that reschedules its own timeout with another waker during
-/// `expire` keeps that waker: the next fire wakes it, not the cloned one.
+/// A waker that reschedules its own timeout with another waker during its
+/// wake in `expire` keeps that waker: the next fire wakes it, not the first.
 #[test]
-fn waker_clone_rescheduling_its_own_timeout_keeps_the_new_waker() {
+fn waker_rescheduling_its_own_timeout_keeps_the_new_waker() {
     let harness = Harness::new(ms(1));
     let start = harness.now();
     let timeout = Rc::new(RefCell::new(Timeout::with_wheel(Rc::clone(&harness.wheel))));
-    let (first_id, first) = clone_hook_waker();
-    let (second_id, second) = clone_hook_waker();
+    let (first_id, first) = hooked_waker();
+    let (second_id, second) = hooked_waker();
 
     timeout.borrow_mut().schedule_at(start + ms(10), &first);
-    arm_clone_hook(first_id, {
+    arm_wake_hook(first_id, {
         let timeout = Rc::clone(&timeout);
         move || timeout.borrow_mut().schedule_at(start + ms(20), &second)
     });
@@ -1134,16 +1186,44 @@ fn waker_clone_rescheduling_its_own_timeout_keeps_the_new_waker() {
     );
 }
 
-/// A waker clone that drops its own timeout during `expire` frees the slot
-/// with no waker left in it.
+/// A waker that reschedules its own timeout with itself during its wake in
+/// `expire` stays registered once: the slot holds one waker, and the next fire
+/// wakes it.
 #[test]
-fn waker_clone_dropping_its_own_timeout_leaves_no_waker_behind() {
+fn waker_rescheduling_its_own_timeout_with_itself_stays_registered() {
+    let harness = Harness::new(ms(1));
+    let start = harness.now();
+    let timeout = Rc::new(RefCell::new(Timeout::with_wheel(Rc::clone(&harness.wheel))));
+    let (id, waker) = hooked_waker();
+    let waker = Rc::new(waker);
+
+    timeout.borrow_mut().schedule_at(start + ms(10), &waker);
+    arm_wake_hook(id, {
+        let timeout = Rc::clone(&timeout);
+        let waker = Rc::clone(&waker);
+        move || timeout.borrow_mut().schedule_at(start + ms(20), &waker)
+    });
+    harness.expire_at(start + ms(10));
+
+    assert_eq!(hooked_wakes(id), 1);
+    assert_eq!(timeout.borrow().deadline(), Some(start + ms(20)));
+    assert_eq!(hooked_live(id), 2, "the slot holds one waker");
+    harness.run();
+    assert_eq!(hooked_wakes(id), 2);
+    assert_eq!(timeout.borrow_mut().take_expired(), Some(Expiry::Elapsed));
+    assert_eq!(hooked_live(id), 2);
+}
+
+/// A waker that drops its own timeout during its wake in `expire` frees the
+/// slot with no waker left in it.
+#[test]
+fn waker_dropping_its_own_timeout_leaves_no_waker_behind() {
     let harness = Harness::new(ms(1));
     let start = harness.now();
     let timeout = Rc::new(RefCell::new(Some(Timeout::with_wheel(Rc::clone(
         &harness.wheel,
     )))));
-    let (id, waker) = clone_hook_waker();
+    let (id, waker) = hooked_waker();
 
     timeout
         .borrow_mut()
@@ -1151,7 +1231,7 @@ fn waker_clone_dropping_its_own_timeout_leaves_no_waker_behind() {
         .expect("the timeout exists")
         .schedule_at(start + ms(10), &waker);
     assert_eq!(hooked_live(id), 2, "the slot holds a clone");
-    arm_clone_hook(id, {
+    arm_wake_hook(id, {
         let timeout = Rc::clone(&timeout);
         move || drop(timeout.borrow_mut().take())
     });
@@ -1162,26 +1242,26 @@ fn waker_clone_dropping_its_own_timeout_leaves_no_waker_behind() {
     assert_eq!(hooked_live(id), 1, "only the test's own waker is left");
 }
 
-/// A waker clone that panics during `stop` does not stop it: every armed
-/// timeout completes as stopped and the other owners are woken, the wakeup is
+/// A wake that panics during `stop` does not stop it: every armed timeout
+/// completes as stopped and the other owners are woken, the wakeup is
 /// withdrawn, and the panic is re-raised.
 #[test]
-fn waker_clone_panic_during_stop_leaves_the_wheel_consistent() {
+fn waker_panic_during_stop_leaves_the_wheel_consistent() {
     let harness = Harness::new(ms(1));
     let start = harness.now();
     let a = harness.timeout();
     let mut b = Timeout::with_wheel(Rc::clone(&harness.wheel));
-    let (b_id, b_waker) = clone_hook_waker();
+    let (b_id, b_waker) = hooked_waker();
     let c = harness.timeout();
 
     harness.schedule(&a, ms(10));
     b.schedule_at(start + ms(50), &b_waker);
     harness.schedule(&c, ms(100_000));
-    arm_clone_hook(b_id, || std::panic::panic_any("b's clone"));
+    arm_wake_hook(b_id, || std::panic::panic_any("b's wake"));
 
     let payload = std::panic::catch_unwind(AssertUnwindSafe(|| harness.wheel.stop()))
-        .expect_err("the clone's panic is re-raised");
-    assert_eq!(payload.downcast_ref::<&str>(), Some(&"b's clone"));
+        .expect_err("the wake's panic is re-raised");
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"b's wake"));
 
     assert_eq!(harness.wakeup.disarms.get(), 1);
     harness.observe();
@@ -1192,18 +1272,18 @@ fn waker_clone_panic_during_stop_leaves_the_wheel_consistent() {
     assert_eq!(harness.wheel.stop(), 0);
 }
 
-/// A waker clone may re-enter the wheel during `stop`: a schedule made from
-/// it completes as stopped immediately.
+/// A wake may re-enter the wheel during `stop`: a schedule made from it
+/// completes as stopped immediately.
 #[test]
-fn waker_clone_reentering_the_wheel_during_stop() {
+fn waker_reentering_the_wheel_during_stop() {
     let harness = Harness::new(ms(1));
     let start = harness.now();
     let mut b = Timeout::with_wheel(Rc::clone(&harness.wheel));
-    let (b_id, b_waker) = clone_hook_waker();
+    let (b_id, b_waker) = hooked_waker();
     let d = harness.timeout();
 
     b.schedule_at(start + ms(10), &b_waker);
-    arm_clone_hook(b_id, {
+    arm_wake_hook(b_id, {
         let d = Rc::clone(&d);
         move || {
             d.timeout.borrow_mut().schedule_at(start + ms(5), &d.waker);
@@ -1227,7 +1307,7 @@ fn waker_clone_reentering_the_wheel_during_schedule() {
     let start = harness.now();
     let other = harness.timeout();
     let mut timeout = Timeout::with_wheel(Rc::clone(&harness.wheel));
-    let (id, waker) = clone_hook_waker();
+    let (id, waker) = hooked_waker();
 
     arm_clone_hook(id, {
         let other = Rc::clone(&other);
@@ -1257,8 +1337,8 @@ fn waker_clone_reentering_the_wheel_during_poll_expired() {
     let start = harness.now();
     let other = harness.timeout();
     let mut timeout = Timeout::with_wheel(Rc::clone(&harness.wheel));
-    let (first_id, first) = clone_hook_waker();
-    let (second_id, second) = clone_hook_waker();
+    let (first_id, first) = hooked_waker();
+    let (second_id, second) = hooked_waker();
 
     harness.schedule(&other, ms(5));
     timeout.schedule_at(start + ms(10), &first);
@@ -1278,16 +1358,16 @@ fn waker_clone_reentering_the_wheel_during_poll_expired() {
     assert_eq!(timeout.take_expired(), Some(Expiry::Elapsed));
 }
 
-/// `extend_to` on a stopped wheel wakes the slot's waker through a clone made
-/// with the wheel's state released, so the clone may re-enter the wheel: a
-/// schedule from it completes as stopped.
+/// `extend_to` on a stopped wheel wakes the slot's waker with the wheel's
+/// state released, so the wake may re-enter the wheel: a schedule from it
+/// completes as stopped.
 #[test]
-fn waker_clone_reentering_the_wheel_during_extend_on_a_stopped_wheel() {
+fn waker_reentering_the_wheel_during_extend_on_a_stopped_wheel() {
     let harness = Harness::new(ms(1));
     let start = harness.now();
     let other = harness.timeout();
     let mut timeout = Timeout::with_wheel(Rc::clone(&harness.wheel));
-    let (id, waker) = clone_hook_waker();
+    let (id, waker) = hooked_waker();
 
     timeout.schedule_at(start + ms(10), &waker);
     harness.wheel.expire(start + ms(10));
@@ -1297,7 +1377,7 @@ fn waker_clone_reentering_the_wheel_during_extend_on_a_stopped_wheel() {
         1,
         "the unobserved fire completes as stopped"
     );
-    arm_clone_hook(id, {
+    arm_wake_hook(id, {
         let other = Rc::clone(&other);
         move || {
             other
@@ -2173,6 +2253,13 @@ fn an_unscheduled_timeout_takes_nothing() {
     assert_eq!(clock.sleeps_made.get(), 0);
     assert_eq!(harness.wheel.stats().live_slots, 0);
     assert!(harness.wakeup.arms.borrow().is_empty());
+}
+
+/// A timeout is the size of the host it holds until its first schedule: the
+/// fallback's sleep state is boxed.
+#[test]
+fn a_timeout_is_the_size_of_a_host() {
+    assert_eq!(size_of::<Timeout>(), size_of::<crate::host::Host>());
 }
 
 /// `WheelStats` counts `schedule_at` calls and fired slots: a replaced
