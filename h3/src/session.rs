@@ -942,7 +942,10 @@ impl<A: OwnedApplication> Core<A> {
             StreamReady::Reset { code, .. } => self.peer_reset(t, id, code),
             StreamReady::Stopped { code } => self.peer_stopped(t, id, code),
             StreamReady::Closed => self.stream_closed(id),
-            StreamReady::Writable | StreamReady::Progress | StreamReady::CreditRaised => {}
+            StreamReady::Writable
+            | StreamReady::Sent
+            | StreamReady::Progress
+            | StreamReady::CreditRaised => {}
         }
     }
 
@@ -1308,6 +1311,7 @@ impl<A: OwnedApplication> Core<A> {
                 }
             }
             StreamReady::Writable
+            | StreamReady::Sent
             | StreamReady::Progress
             | StreamReady::CreditRaised
             | StreamReady::Stopped { .. } => {}
