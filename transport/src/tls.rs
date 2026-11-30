@@ -2072,7 +2072,8 @@ pub enum TlsAlpnMismatch {
 /// certificate, and uses the installed process-default crypto provider, else
 /// [`builtin_crypto_provider`]. Each set of options issues tickets from its own
 /// ticketer on the built-in backend, as `TlsServerOptions::new` does, unless
-/// the settings carry a [`TlsServerResumption`].
+/// the settings carry a [`TlsServerResumption`]. Either way, the server sends
+/// at most one TLS 1.3 ticket after each handshake.
 #[non_exhaustive]
 pub struct TlsServerSettings {
     certificate_chain_der: Vec<Box<[u8]>>,
@@ -2323,6 +2324,10 @@ fn ticket_error(error: impl fmt::Display) -> HttpError {
     tls_message_error(b"failed to initialize TLS tickets: ", error)
 }
 
+/// The TLS 1.3 tickets sent after each handshake by the configurations that
+/// `TlsServerOptions` builds itself. Fizz sends one.
+const TLS13_TICKETS_PER_HANDSHAKE: usize = 1;
+
 /// Runtime-neutral certificate and ALPN settings for accepted TLS streams.
 #[derive(Clone)]
 pub struct TlsServerOptions {
@@ -2395,6 +2400,7 @@ impl TlsServerOptions {
                 config.ticketer = backend::Ticketer::new().map_err(ticket_error)?;
             }
         }
+        config.send_tls13_tickets = TLS13_TICKETS_PER_HANDSHAKE;
         let continue_without_alpn = settings.alpn_mismatch == TlsAlpnMismatch::ContinueWithoutAlpn
             && !config.alpn_protocols.is_empty();
         let mut options = Self {
@@ -2445,6 +2451,7 @@ impl TlsServerOptions {
             .map_err(|error| tls_message_error(b"invalid TLS server certificate: ", error))?;
         config.ticketer = backend::Ticketer::new()
             .map_err(|error| tls_message_error(b"failed to initialize TLS tickets: ", error))?;
+        config.send_tls13_tickets = TLS13_TICKETS_PER_HANDSHAKE;
         config.alpn_protocols = alpn_protocols
             .into_iter()
             .map(|protocol| protocol.into_vec())
@@ -2488,6 +2495,7 @@ impl TlsServerOptions {
             .map_err(|error| tls_message_error(b"invalid TLS server certificate: ", error))?;
         config.ticketer = backend::Ticketer::new()
             .map_err(|error| tls_message_error(b"failed to initialize TLS tickets: ", error))?;
+        config.send_tls13_tickets = TLS13_TICKETS_PER_HANDSHAKE;
         config.alpn_protocols = alpn_protocols
             .into_iter()
             .map(|protocol| protocol.into_vec())

@@ -70,6 +70,10 @@ mod tcp_tls {
     use rustls::NamedGroup;
     use rustls::RootCertStore;
     use rustls::ServerConfig;
+    use rustls::client::ClientSessionMemoryCache;
+    use rustls::client::ClientSessionStore;
+    use rustls::client::Tls12ClientSessionValue;
+    use rustls::client::Tls13ClientSessionValue;
     use rustls::crypto::CryptoProvider;
     use rustls::crypto::cipher::OutboundChunks;
     use rustls::pki_types::CertificateDer;
@@ -15128,6 +15132,153 @@ mod tcp_tls {
                 server.client(None, &[&rustls::version::TLS13])
             ),
             "tickets only still resumes a TLS 1.3 ticket"
+        );
+    }
+
+    /// A client session store that counts the TLS 1.3 tickets it receives.
+    #[derive(Debug)]
+    struct TicketCountingStore {
+        inner: ClientSessionMemoryCache,
+        tls13_tickets: AtomicUsize,
+    }
+
+    impl ClientSessionStore for TicketCountingStore {
+        fn set_kx_hint(&self, server_name: ServerName<'static>, group: NamedGroup) {
+            self.inner.set_kx_hint(server_name, group);
+        }
+
+        fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<NamedGroup> {
+            self.inner.kx_hint(server_name)
+        }
+
+        fn set_tls12_session(
+            &self,
+            server_name: ServerName<'static>,
+            value: Tls12ClientSessionValue,
+        ) {
+            self.inner.set_tls12_session(server_name, value);
+        }
+
+        fn tls12_session(&self, server_name: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
+            self.inner.tls12_session(server_name)
+        }
+
+        fn remove_tls12_session(&self, server_name: &ServerName<'static>) {
+            self.inner.remove_tls12_session(server_name);
+        }
+
+        fn insert_tls13_ticket(
+            &self,
+            server_name: ServerName<'static>,
+            value: Tls13ClientSessionValue,
+        ) {
+            self.tls13_tickets.fetch_add(1, Ordering::SeqCst);
+            self.inner.insert_tls13_ticket(server_name, value);
+        }
+
+        fn take_tls13_ticket(
+            &self,
+            server_name: &ServerName<'static>,
+        ) -> Option<Tls13ClientSessionValue> {
+            self.inner.take_tls13_ticket(server_name)
+        }
+    }
+
+    /// The TLS 1.3 tickets that `client` receives from `options` on a full
+    /// handshake and then on a resumed one. Panics unless the second
+    /// connection resumes.
+    fn tickets_per_handshake(options: TlsServerOptions, mut client: ClientConfig) -> [usize; 2] {
+        let store = Arc::new(TicketCountingStore {
+            inner: ClientSessionMemoryCache::new(8),
+            tls13_tickets: AtomicUsize::new(0),
+        });
+        client.resumption = rustls::client::Resumption::store(Arc::clone(&store) as _);
+
+        assert!(
+            !connect_resumes(options.clone(), client.clone()),
+            "the first connection is a full handshake"
+        );
+        let full = store.tls13_tickets.load(Ordering::SeqCst);
+        assert!(
+            connect_resumes(options, client),
+            "the second connection resumes with a ticket from the first"
+        );
+        [full, store.tls13_tickets.load(Ordering::SeqCst) - full]
+    }
+
+    #[test]
+    fn built_configurations_send_one_ticket_per_handshake() {
+        let server = ServerIdentity::new();
+        let tls13_client = || server.client(None, &[&rustls::version::TLS13]);
+
+        let new = TlsServerOptions::new(
+            vec![server.certificate.clone()],
+            server.key.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(tickets_per_handshake(new, tls13_client()), [1, 1], "new");
+
+        let root = TestCa::root("client root CA");
+        let (leaf, key) = root.issue_client();
+        let client_auth = TlsServerOptions::new_with_client_auth(
+            vec![server.certificate.clone()],
+            server.key.clone(),
+            Vec::new(),
+            vec![root.der.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            tickets_per_handshake(
+                client_auth,
+                server.client(Some((vec![leaf], key)), &[&rustls::version::TLS13])
+            ),
+            [1, 1],
+            "new_with_client_auth"
+        );
+
+        let from_settings = TlsServerOptions::from_settings(server.settings()).unwrap();
+        assert_eq!(
+            tickets_per_handshake(from_settings, tls13_client()),
+            [1, 1],
+            "from_settings"
+        );
+
+        let without_alpn = TlsServerOptions::from_settings(
+            server
+                .settings()
+                .with_alpn(h2_and_http1(), TlsAlpnMismatch::ContinueWithoutAlpn),
+        )
+        .unwrap();
+        let mut unknown_protocol_client = tls13_client();
+        unknown_protocol_client.alpn_protocols = vec![UNKNOWN_PROTOCOL.to_vec()];
+        assert_eq!(
+            tickets_per_handshake(without_alpn, unknown_protocol_client),
+            [1, 1],
+            "the copy without ALPN keeps the count"
+        );
+    }
+
+    #[test]
+    fn rustls_configuration_keeps_its_ticket_count() {
+        let server = ServerIdentity::new();
+        let config = ServerConfig::builder_with_provider(Arc::new(builtin_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(server.certificate.to_vec())],
+                PrivateKeyDer::try_from(server.key.to_vec()).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(config.send_tls13_tickets, 2, "the rustls default");
+
+        assert_eq!(
+            tickets_per_handshake(
+                TlsServerOptions::from_rustls_config(config),
+                server.client(None, &[&rustls::version::TLS13])
+            ),
+            [2, 2]
         );
     }
 
