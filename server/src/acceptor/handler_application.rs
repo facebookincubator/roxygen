@@ -197,6 +197,13 @@ impl HandlerExchange {
     }
 
     fn retire(&mut self, error: Option<HttpErrorCode>) {
+        if !matches!(
+            self.state,
+            ExchangeState::Responding { .. } | ExchangeState::Handling(_)
+        ) {
+            self.state = ExchangeState::Retired;
+            return;
+        }
         match std::mem::replace(&mut self.state, ExchangeState::Retired) {
             ExchangeState::Responding {
                 mut response,
@@ -260,16 +267,19 @@ fn fixed_header(
         .map_err(|error| failure(error.to_string().as_bytes()))
 }
 
-fn fixed_body(body: &mut Option<BufQueue>, maximum: u32) -> Result<HttpBodyEvent, HttpError> {
-    let rest = body.as_mut().ok_or_else(|| {
+/// Returns `Poll` so that the event is built in place in `poll_body`'s return
+/// value.
+fn fixed_body(body: &mut Option<BufQueue>, maximum: u32) -> Poll<Result<HttpBodyEvent, HttpError>> {
+    if let Some(rest) = body
+        && rest.chain_length() > maximum as usize
+    {
+        let data = rest.split_at_most(maximum as usize);
+        return Poll::Ready(Ok(HttpBodyEvent::body(data, false)));
+    }
+    let data = body.take().ok_or_else(|| {
         HttpError::with_message(HttpErrorCode::DROPPED, b"HTTP source is no longer readable")
     })?;
-    let data = rest.split_at_most(maximum as usize);
-    let eom = rest.is_empty();
-    if eom {
-        *body = None;
-    }
-    Ok(HttpBodyEvent::body(data, eom))
+    Poll::Ready(Ok(HttpBodyEvent::body(data, true)))
 }
 
 impl OwnedExchange for HandlerExchange {
@@ -341,7 +351,7 @@ impl OwnedExchange for HandlerExchange {
                 body_read,
                 ..
             } => (response, body_read),
-            ExchangeState::Fixed { body, .. } => return Poll::Ready(fixed_body(body, maximum)),
+            ExchangeState::Fixed { body, .. } => return fixed_body(body, maximum),
             _ => {
                 return Poll::Ready(Err(HttpError::with_message(
                     HttpErrorCode::INVALID_STATE_TRANSITION,
@@ -396,6 +406,9 @@ impl OwnedExchange for HandlerExchange {
 mod tests {
     use std::cell::Cell;
     use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use bytes::Bytes;
     use roxygen_core::buf_queue::BufQueue;
@@ -549,18 +562,133 @@ mod tests {
     }
 
     fn fixed_exchange(owner: &KeepAliveOwner<()>, body: &'static [u8]) -> HandlerExchange {
+        let body = BufQueue::from_bytes(Bytes::from_static(body), body.len())
+            .expect("the body fits its queue");
+        fixed_exchange_of(owner, body)
+    }
+
+    fn fixed_exchange_of(owner: &KeepAliveOwner<()>, body: BufQueue) -> HandlerExchange {
         let mut head = HttpMessage::new();
         head.set_status_code(200).expect("a response head");
         exchange_in(
             owner,
             ExchangeState::Fixed {
                 head: Some(Box::new(head)),
-                body: Some(
-                    BufQueue::from_bytes(Bytes::from_static(body), body.len())
-                        .expect("the body fits its queue"),
-                ),
+                body: Some(body),
             },
         )
+    }
+
+    /// The backing of `AVAILABLE`, which counts its drops.
+    struct CountedBacking(Arc<AtomicUsize>);
+
+    impl AsRef<[u8]> for CountedBacking {
+        fn as_ref(&self) -> &[u8] {
+            AVAILABLE
+        }
+    }
+
+    impl Drop for CountedBacking {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A queue of `AVAILABLE` with a known backing bound, over a backing that
+    /// adds one to `drops` when it is dropped.
+    fn counted_body(drops: &Arc<AtomicUsize>) -> BufQueue {
+        let mut body = BufQueue::new(AVAILABLE.len());
+        let backing = Bytes::from_owner(CountedBacking(Arc::clone(drops)));
+        body.push_bytes_with_backing(backing, AVAILABLE.len())
+            .expect("the body fits its queue");
+        body
+    }
+
+    /// A poll whose allowance covers the rest of a fixed body ends the message
+    /// with the responder's queue as it was. The queue is not split, so it
+    /// keeps its backing bound and does not gain a backing lineage. An empty
+    /// body ends the message at any allowance.
+    #[test]
+    fn a_fixed_body_that_fits_the_allowance_is_handed_out_whole() {
+        let owner = KeepAliveOwner::new(());
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        let drops = Arc::new(AtomicUsize::new(0));
+        for (index, maximum) in [10, 11, u32::MAX].into_iter().enumerate() {
+            let mut exchange = fixed_exchange_of(&owner, counted_body(&drops));
+            let Poll::Ready(Ok(event)) = exchange.poll_body(&mut context, maximum) else {
+                panic!("maximum {maximum}: a body event is ready");
+            };
+            assert!(event.eom(), "maximum {maximum}");
+            let data = event.as_body().expect("a body event");
+            assert_eq!(
+                data.coalesce(usize::MAX).expect("data"),
+                AVAILABLE,
+                "maximum {maximum}"
+            );
+            assert_eq!(data.backing_capacity_upper_bound(), Some(AVAILABLE.len()));
+            assert_eq!(data.backing_lineage(), None, "maximum {maximum}");
+            let Poll::Ready(Err(error)) = exchange.poll_body(&mut context, maximum) else {
+                panic!("maximum {maximum}: the consumed response fails the next read");
+            };
+            assert_eq!(error.code(), HttpErrorCode::DROPPED);
+            exchange.complete();
+            assert_eq!(
+                drops.load(Ordering::Relaxed),
+                index,
+                "the event holds the body"
+            );
+            drop(event);
+            assert_eq!(drops.load(Ordering::Relaxed), index + 1);
+        }
+
+        for maximum in [0, 8] {
+            let mut exchange = fixed_exchange(&owner, b"");
+            let Poll::Ready(Ok(event)) = exchange.poll_body(&mut context, maximum) else {
+                panic!("maximum {maximum}: a body event is ready");
+            };
+            assert!(event.eom(), "maximum {maximum}");
+            assert!(event.as_body().expect("a body event").is_empty());
+            exchange.complete();
+        }
+        finalize(owner);
+    }
+
+    /// Cancelling or completing a fixed exchange drops its unread body once,
+    /// before the call returns. A piece that was already read shares the
+    /// backing, which is dropped with the last of them.
+    #[test]
+    fn retiring_a_fixed_exchange_drops_its_body_once() {
+        let owner = KeepAliveOwner::new(());
+        let drops = Arc::new(AtomicUsize::new(0));
+        let error = HttpError::with_message(HttpErrorCode::CANCEL, b"reset");
+
+        let mut cancelled = fixed_exchange_of(&owner, counted_body(&drops));
+        cancelled.cancel(&error, true);
+        assert_eq!(drops.load(Ordering::Relaxed), 1, "cancel drops the body");
+        assert!(matches!(cancelled.state, ExchangeState::Retired));
+        cancelled.complete();
+        assert_eq!(drops.load(Ordering::Relaxed), 1, "the body is dropped once");
+
+        fixed_exchange_of(&owner, counted_body(&drops)).complete();
+        assert_eq!(drops.load(Ordering::Relaxed), 2, "complete drops the body");
+
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        let mut partial = fixed_exchange_of(&owner, counted_body(&drops));
+        let Poll::Ready(Ok(piece)) = partial.poll_body(&mut context, 4) else {
+            panic!("a body event is ready");
+        };
+        assert!(!piece.eom());
+        partial.cancel(&error, false);
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            2,
+            "the piece holds the backing"
+        );
+        drop(piece);
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+        partial.complete();
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+        finalize(owner);
     }
 
     /// A fixed response splits its body by each poll's allowance and ends the
