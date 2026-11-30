@@ -163,13 +163,6 @@ impl<T> IngressQueue<T> {
         }
     }
 
-    fn back(&self) -> Option<&T> {
-        match self {
-            Self::Inline(event) => event.as_ref(),
-            Self::Heap(events) => heap_back(events),
-        }
-    }
-
     fn back_mut(&mut self) -> Option<&mut T> {
         match self {
             Self::Inline(event) => event.as_mut(),
@@ -232,11 +225,6 @@ impl<T> IngressQueue<T> {
             Self::Heap(events) => events.clear(),
         }
     }
-}
-
-#[inline(never)]
-fn heap_back<T>(events: &VecDeque<T>) -> Option<&T> {
-    events.back()
 }
 
 #[inline(never)]
@@ -1941,33 +1929,23 @@ impl HttpStreamSourceProducer {
             update_flow_control(&shared, length);
         } else {
             let mut state = shared.state.borrow_mut();
-            let coalesce = state
-                .body_queue
-                .back()
-                .is_some_and(|event| matches!(event.kind, QueuedBodyKind::Body(_)));
-            if coalesce {
-                let previous = state
-                    .body_queue
-                    .pop_back()
-                    .expect("checked the final body event");
-                let QueuedBodyKind::Body(mut previous_body) = previous.kind else {
-                    unreachable!("checked the final body event kind")
-                };
-                let combined_limit = previous_body
+            let segment_hint = state.body_segment_hint;
+            if let Some(QueuedBody {
+                kind: QueuedBodyKind::Body(previous),
+                eom: previous_eom,
+            }) = state.body_queue.back_mut()
+            {
+                let combined_limit = previous
                     .chain_length()
                     .checked_add(body.chain_length())
                     .expect("flow-control admission bounds the combined body length");
-                let mut combined = BufQueue::new(combined_limit);
-                combined
-                    .append(&mut previous_body)
-                    .expect("the combined queue is sized for the previous body");
-                combined
-                    .append_with_growth_hint(&mut body, state.body_segment_hint)
-                    .expect("the combined queue is sized for both bodies");
-                state.body_queue.push_back(QueuedBody {
-                    kind: QueuedBodyKind::Body(combined),
-                    eom,
-                });
+                previous
+                    .set_limit(combined_limit)
+                    .expect("the combined limit covers the previous body");
+                previous
+                    .append_with_growth_hint(&mut body, segment_hint)
+                    .expect("the combined limit covers both bodies");
+                *previous_eom = eom;
             } else {
                 state.body_queue.push_back(QueuedBody {
                     kind: QueuedBodyKind::Body(body),

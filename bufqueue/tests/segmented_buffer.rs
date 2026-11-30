@@ -482,6 +482,34 @@ fn append2() {
 }
 
 #[test]
+fn set_limit_below_the_length_fails() {
+    let mut queue = queue_with_segments(5, &[b"Hello"]);
+    assert_eq!(
+        queue.set_limit(4),
+        Err(BufQueueError::LimitExceeded {
+            limit: 4,
+            current: 5,
+            incoming: 0,
+        }),
+    );
+    assert_eq!(queue.limit(), 5);
+    assert_eq!(contents(&queue), b"Hello");
+
+    // A raised limit admits an append in place; the length is the lowest limit.
+    let mut world = queue_with_segments(7, &[b", ", b"World"]);
+    queue.set_limit(12).unwrap();
+    queue.append(&mut world).unwrap();
+    assert_eq!(contents(&queue), b"Hello, World");
+    assert_eq!(queue.remaining_capacity(), 0);
+    queue.set_limit(12).unwrap();
+    assert!(queue.set_limit(11).is_err());
+    assert!(queue.push_static(b"!").is_err());
+    queue.set_limit(usize::MAX).unwrap();
+    queue.push_static(b"!").unwrap();
+    assert_eq!(queue.chain_length(), 13);
+}
+
+#[test]
 fn append_string_piece() {
     let value = String::from("Hello, World");
     let queue = queue_with_segments(32, &[value.as_bytes()]);

@@ -126,10 +126,10 @@ impl BufferedEvents {
         }
     }
 
-    fn back(&self) -> Option<&HttpBodyEvent> {
+    fn back_mut(&mut self) -> Option<&mut HttpBodyEvent> {
         match self {
-            Self::Inline(event) => event.as_ref(),
-            Self::Heap(events) => events.back(),
+            Self::Inline(event) => event.as_mut(),
+            Self::Heap(events) => events.back_mut(),
         }
     }
 
@@ -137,13 +137,6 @@ impl BufferedEvents {
         match self {
             Self::Inline(event) => event.take(),
             Self::Heap(events) => events.pop_front(),
-        }
-    }
-
-    fn pop_back(&mut self) -> Option<HttpBodyEvent> {
-        match self {
-            Self::Inline(event) => event.take(),
-            Self::Heap(events) => events.pop_back(),
         }
     }
 
@@ -204,16 +197,13 @@ impl BodyEventBuffer {
         let eom = body_event.eom();
         let added_body_length = body_event.as_body().map_or(0, BufQueue::chain_length);
         if let Some(body) = body_event.as_body_mut() {
-            let coalesce = self.events.back().is_some_and(|back| {
-                back.event_type() == HttpBodyEventType::Body
-                    && back.byte_event_registrations().is_empty()
-            });
-            if coalesce {
-                let back_body = self
-                    .events
-                    .back()
-                    .and_then(HttpBodyEvent::as_body)
-                    .expect("a coalescing decision requires a queued body event");
+            let back = self
+                .events
+                .back_mut()
+                .filter(|back| back.byte_event_registrations().is_empty());
+            if let Some(back) = back
+                && let Some(back_body) = back.as_body_mut()
+            {
                 let combined_limit = back_body
                     .chain_length()
                     .checked_add(body.chain_length())
@@ -224,47 +214,26 @@ impl BodyEventBuffer {
                         )
                     })?;
                 // Nonempty segments bound growth before the payload owners move.
-                let move_bodies = combined_limit <= DEFAULT_BUFFER_LIMIT;
-                let mut back_body = if move_bodies {
-                    let HttpBodyEventKind::Body(body) = self
-                        .events
-                        .pop_back()
-                        .expect("a coalescing decision requires a queued body event")
-                        .into_kind()
-                    else {
-                        unreachable!("the queued event was checked to be a body");
-                    };
-                    body
-                } else {
-                    back_body.clone_shared()
-                };
-                let mut incoming_body = if move_bodies {
-                    body.take()
-                } else {
-                    body.clone_shared()
-                };
-                let mut combined = BufQueue::new(combined_limit);
-                combined.append(&mut back_body).map_err(|_| {
+                let mut shared =
+                    (combined_limit > DEFAULT_BUFFER_LIMIT).then(|| body.clone_shared());
+                let incoming_body = shared.as_mut().unwrap_or(body);
+                back_body.set_limit(combined_limit).map_err(|_| {
                     HttpError::with_message(
                         HttpErrorCode::INTERNAL_ERROR,
                         b"body-event coalescing rejected the queued body",
                     )
                 })?;
-                combined.append(&mut incoming_body).map_err(|_| {
+                back_body.append(incoming_body).map_err(|_| {
                     HttpError::with_message(
                         HttpErrorCode::INTERNAL_ERROR,
                         b"body-event coalescing rejected the incoming body",
                     )
                 })?;
-                if !move_bodies {
-                    self.events.pop_back();
-                }
+                back.set_body_eom(eom);
                 let registrations = body_event.take_byte_event_registrations();
-                let mut combined_event = HttpBodyEvent::body(combined, eom);
                 if !registrations.is_empty() {
-                    *combined_event.byte_event_registrations_mut() = registrations;
+                    *back.byte_event_registrations_mut() = registrations;
                 }
-                self.events.push_back(combined_event);
             } else {
                 self.events
                     .push_back(event.take().expect("an input event is owned"));

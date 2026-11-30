@@ -768,9 +768,23 @@ impl BufQueue {
         self.length
     }
 
-    /// Returns the length limit the queue was created with.
+    /// Returns the length limit.
     pub fn limit(&self) -> usize {
         self.limit
+    }
+
+    /// Changes the length limit. A limit below the queued length fails with
+    /// [`BufQueueError::LimitExceeded`].
+    pub fn set_limit(&mut self, limit: usize) -> Result<(), BufQueueError> {
+        if limit < self.length {
+            return Err(BufQueueError::LimitExceeded {
+                limit,
+                current: self.length,
+                incoming: 0,
+            });
+        }
+        self.limit = limit;
+        Ok(())
     }
 
     /// Returns how many more bytes fit before the queue reaches its limit.

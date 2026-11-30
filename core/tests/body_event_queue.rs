@@ -34,6 +34,8 @@ mod body_event_queue {
     use tokio::runtime::Builder;
     use tokio::time;
 
+    use crate::alloc_count::count_allocations;
+    use crate::alloc_count::std_allocations_observable;
     use crate::body_event_queue::BodyEventQueueCallback;
     use crate::body_event_queue::BodyEventQueueMutationError;
     use crate::body_event_queue::HttpBodyEventQueue;
@@ -1541,6 +1543,103 @@ mod body_event_queue {
             !transferred.has_byte_event_registration_storage_for_test(),
             "transfer stamping must not allocate registration storage"
         );
+    }
+
+    #[test]
+    fn coalescing_keeps_the_queued_body_lineage_and_adds_bounds() {
+        // Below and above the default buffer limit, where the incoming body is
+        // moved or shared. The split leaves the queued body the trunk of a
+        // lineage, and the incoming body has a known bound but no lineage.
+        for (queued_length, incoming_length) in [(48, 8), (40_000, 30_000)] {
+            let total = queued_length + incoming_length;
+            let mut queued =
+                BufQueue::from_vec(vec![b'a'; queued_length + 16], queued_length + 16).unwrap();
+            drop(queued.split_at_most(16));
+            let lineage = queued.backing_lineage();
+            assert!(lineage.is_some());
+            let incoming =
+                BufQueue::from_vec(vec![b'b'; incoming_length], incoming_length).unwrap();
+            let pointers: Vec<_> = queued
+                .segments()
+                .chain(incoming.segments())
+                .map(|segment| segment.as_ptr())
+                .collect();
+            let source = ScriptedSource::new(Rc::new(SourceObservations::default()))
+                .with_body(Ok(HttpBodyEvent::body(queued, false)))
+                .with_body(Ok(HttpBodyEvent::body(incoming, true)));
+            let callback = Rc::new(QueueObservations::default());
+            let mut queue = queue(source, &callback, total, Duration::ZERO);
+            queue.skip_content_length_validation();
+
+            ready(queue.read_body_event(u32::MAX, CancellationToken::never())).unwrap();
+            ready(queue.read_body_event(u32::MAX, CancellationToken::never())).unwrap();
+            assert_eq!(queue.buffered_event_count(), 1);
+            assert_eq!(queue.buffered_body_bytes(), total);
+            let event = queue.dequeue_body_event(u32::MAX).unwrap();
+            assert!(queue.empty());
+            assert!(event.eom());
+            let body = event.as_body().unwrap();
+            assert_eq!(
+                body.segments()
+                    .map(|segment| segment.as_ptr())
+                    .collect::<Vec<_>>(),
+                pointers,
+            );
+            assert_eq!(
+                body.coalesce(total).unwrap(),
+                [vec![b'a'; queued_length], vec![b'b'; incoming_length]].concat(),
+            );
+            assert_eq!(body.limit(), total, "the limit is the combined length");
+            assert_eq!(
+                body.backing_capacity_upper_bound(),
+                Some(queued_length + 16 + incoming_length),
+            );
+            assert_eq!(
+                body.backing_lineage(),
+                lineage,
+                "the trunk keeps its lineage"
+            );
+        }
+    }
+
+    #[test]
+    fn coalescing_a_shared_body_allocates_no_more_than_moving_it() {
+        // Coalesces a static segment onto a queued body of two static segments
+        // in a four-segment container, below the default buffer limit, where
+        // the incoming body moves, and above it, where it is shared.
+        static PAYLOAD: [u8; 30_000] = [b'a'; 30_000];
+        let coalescing_allocations = |length: usize| {
+            let mut queued = BufQueue::new(2 * length);
+            queued.push_static(&PAYLOAD[..length]).unwrap();
+            queued.push_static(&PAYLOAD[..length]).unwrap();
+            let mut incoming = BufQueue::new(length);
+            incoming.push_static(&PAYLOAD[..length]).unwrap();
+            let source = ScriptedSource::new(Rc::new(SourceObservations::default()))
+                .with_body(Ok(HttpBodyEvent::body(queued, false)))
+                .with_body(Ok(HttpBodyEvent::body(incoming, true)));
+            let callback = Rc::new(QueueObservations::default());
+            let mut queue = queue(source, &callback, 3 * length, Duration::ZERO);
+            queue.skip_content_length_validation();
+
+            ready(queue.read_body_event(u32::MAX, CancellationToken::never())).unwrap();
+            let (read, allocations) = count_allocations(|| {
+                ready(queue.read_body_event(u32::MAX, CancellationToken::never()))
+            });
+            read.unwrap();
+            assert_eq!(queue.buffered_event_count(), 1);
+            assert_eq!(queue.buffered_body_bytes(), 3 * length);
+            allocations
+        };
+        let moved = coalescing_allocations(16);
+        let shared = coalescing_allocations(PAYLOAD.len());
+        if std_allocations_observable() {
+            assert!(
+                shared <= moved,
+                "sharing allocates {shared} times, moving {moved} times"
+            );
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
     }
 
     #[test]

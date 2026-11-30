@@ -275,6 +275,12 @@ impl HttpBodyEvent {
         self.eom
     }
 
+    /// Sets the end-of-message flag of a body event that grows in place.
+    pub(crate) fn set_body_eom(&mut self, eom: bool) {
+        debug_assert!(matches!(self.kind, HttpBodyEventKind::Body(_)));
+        self.eom = eom;
+    }
+
     pub const fn event_type(&self) -> HttpBodyEventType {
         match &self.kind {
             HttpBodyEventKind::Upgrade => HttpBodyEventType::Upgrade,

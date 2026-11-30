@@ -5516,6 +5516,40 @@ mod coalesced_body_growth {
         assert_eq!(segment_views(rest.as_body().unwrap()), expected[19..]);
         assert_eq!(coalescing_cycle(&source, &producer, 3), 32);
     }
+
+    #[test]
+    fn coalescing_keeps_the_queued_body_lineage_and_adds_bounds() {
+        let (source, producer, _) = session_source(65_535);
+        assert!(producer.headers(response(200, None), false));
+        read_header(&source).unwrap();
+        // The split leaves the queued body the trunk of a lineage, and the
+        // incoming body has a known bound but no lineage.
+        let mut queued = BufQueue::from_vec(vec![0x11; 64], 64).unwrap();
+        drop(queued.split_at_most(16));
+        let lineage = queued.backing_lineage();
+        assert!(lineage.is_some());
+        let incoming = BufQueue::from_vec(vec![0x22; 8], 8).unwrap();
+        let mut expected = segment_views(&queued);
+        expected.extend(segment_views(&incoming));
+        assert_eq!(producer.body(queued, 0, false), FlowControlState::Open);
+        assert_eq!(producer.body(incoming, 0, true), FlowControlState::Open);
+
+        let event = read_body(&source, u32::MAX).unwrap();
+        assert!(event.eom());
+        let body = event.as_body().unwrap();
+        assert_eq!(segment_views(body), expected);
+        assert_eq!(
+            body.coalesce(56).unwrap(),
+            [&[0x11; 48][..], &[0x22; 8]].concat()
+        );
+        assert_eq!(body.limit(), 56, "the limit is the combined length");
+        assert_eq!(body.backing_capacity_upper_bound(), Some(64 + 8));
+        assert_eq!(
+            body.backing_lineage(),
+            lineage,
+            "the trunk keeps its lineage"
+        );
+    }
 }
 
 fn body_bytes(event: HttpBodyEvent) -> Vec<u8> {
