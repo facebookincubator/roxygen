@@ -719,6 +719,7 @@ std::thread_local! {
     static IO_WRITE_FUTURES: Cell<usize> = const { Cell::new(0) };
     static IO_READ_FUTURES: Cell<usize> = const { Cell::new(0) };
     static HELD_QUEUED_WRITES: Cell<usize> = const { Cell::new(0) };
+    static CLOSE_DRAIN_ACTIVATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// `OwnedWriteQueue` writes whose state a backend held on this thread.
@@ -739,6 +740,12 @@ pub(crate) fn io_write_futures_for_test() -> usize {
     IO_WRITE_FUTURES.with(Cell::get)
 }
 
+/// Reserved close drains activated on this thread.
+#[cfg(test)]
+pub(crate) fn close_drain_activations_for_test() -> usize {
+    CLOSE_DRAIN_ACTIVATIONS.with(Cell::get)
+}
+
 pub(crate) trait TokioByteStream: AsyncRead + AsyncWrite + Unpin + 'static {
     /// Whether the transport offers a [`crate::byte_stream::OwnedWriteQueue`] over this
     /// stream. Only plaintext TCP does.
@@ -751,6 +758,11 @@ pub(crate) trait TokioByteStream: AsyncRead + AsyncWrite + Unpin + 'static {
     /// Whether `poll_flush` returns `Ready(Ok(()))` without doing anything, as
     /// Tokio's TCP flush does.
     const FLUSH_IS_NOOP: bool = false;
+
+    /// Whether `close` and `shutdown_write` poll the shutdown once before
+    /// leaving it to the close drain. Only plaintext TCP does, since its
+    /// shutdown is a `shutdown(2)` call that usually completes at once.
+    const SHUTDOWN_INLINE: bool = false;
 
     fn prepare_reset(&self);
 
@@ -907,6 +919,7 @@ impl TokioByteStream for TcpStream {
     const WRITE_QUEUE: bool = true;
     const READ_DRAINS: bool = true;
     const FLUSH_IS_NOOP: bool = true;
+    const SHUTDOWN_INLINE: bool = true;
 
     fn prepare_reset(&self) {
         #[expect(
@@ -1112,6 +1125,7 @@ impl TokioByteStream for AcceptedTcpStream {
     const WRITE_QUEUE: bool = true;
     const READ_DRAINS: bool = true;
     const FLUSH_IS_NOOP: bool = true;
+    const SHUTDOWN_INLINE: bool = true;
 
     fn prepare_reset(&self) {
         #[expect(
@@ -1323,6 +1337,7 @@ impl<S: TokioByteStream> TokioByteStream for ObservedStream<S> {
     const WRITE_QUEUE: bool = S::WRITE_QUEUE;
     const READ_DRAINS: bool = S::READ_DRAINS;
     const FLUSH_IS_NOOP: bool = S::FLUSH_IS_NOOP;
+    const SHUTDOWN_INLINE: bool = S::SHUTDOWN_INLINE;
 
     fn prepare_reset(&self) {
         self.stream().prepare_reset();
@@ -1703,6 +1718,28 @@ where
         let shared = &self.shared;
         if close_after_shutdown {
             shared.close_after_shutdown.set(true);
+        }
+        // While the drain is only reserved, a shutdown that completes at once
+        // retires it unused. As with the drain, this call returns Ok and a
+        // later call returns the shutdown's result.
+        if S::SHUTDOWN_INLINE
+            && !shared.write_active.get()
+            && shared.write_shutdown_result.borrow().is_none()
+            && self.close_drain.inner.borrow().task_registration.is_some()
+            && let Some(result) = poll_shutdown_once(&shared.stream)
+        {
+            shared.write_shutdown_result.replace(Some(result.clone()));
+            self.close_drain.inner.borrow_mut().started = true;
+            retire_close_drain(&self.close_drain);
+            if shared.close_after_shutdown.get() {
+                let _ = retire_shutdown_result(
+                    &shared.stream,
+                    &self.close_drain.graceful_retirement,
+                    &shared.write_shutdown_result,
+                    result,
+                );
+            }
+            return Ok(());
         }
         let completed = shared.write_shutdown_result.borrow().clone();
         if let Some(result) = completed {
@@ -2540,6 +2577,8 @@ where
         inner.future = Some(Box::pin(future));
         registration
     };
+    #[cfg(test)]
+    CLOSE_DRAIN_ACTIVATIONS.with(|count| count.set(count.get() + 1));
     match registration.activate() {
         Ok(completion) => {
             drop(completion);

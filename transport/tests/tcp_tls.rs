@@ -141,6 +141,7 @@ mod tcp_tls {
     use crate::tcp::TcpTransport;
     use crate::tcp::TokioByteStream;
     use crate::tcp::await_connect_with_deadline;
+    use crate::tcp::close_drain_activations_for_test;
     #[cfg(unix)]
     use crate::tcp::connect_socket_with_options;
     use crate::tcp::last_tcp_first_reservation_for_test;
@@ -985,6 +986,8 @@ mod tcp_tls {
     }
 
     impl TokioByteStream for ZeroCopyLifecycleStream {
+        const SHUTDOWN_INLINE: bool = true;
+
         fn prepare_reset(&self) {}
 
         fn enable_zero_copy(
@@ -5876,6 +5879,76 @@ mod tcp_tls {
             }));
     }
 
+    /// A TLS graceful close writes its close_notify on the close drain. The peer reads the
+    /// close_notify, then the FIN.
+    #[test]
+    fn tls_close_with_pending_close_notify_uses_the_drain() {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(LocalSet::new().run_until(async move {
+                let (certificate, server_config) = tls_fixture();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let destination = listener.local_addr().unwrap();
+                let acceptor = TlsAcceptor::from(server_config);
+                let server = tokio::task::spawn_local(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = acceptor.accept(stream).await.unwrap();
+                    let mut received = Vec::new();
+                    stream.read_to_end(&mut received).await.unwrap();
+                    assert_eq!(received, b"done");
+                    assert_eq!(stream.get_mut().0.read(&mut [0; 1]).await.unwrap(), 0);
+                });
+                let (worker, driver) = WorkerDriver::new(4).unwrap();
+                let call = worker
+                    .call_local(move |context| async move {
+                        let mut options = TlsClientOptions::new("localhost");
+                        options.add_root_certificate(certificate);
+                        let transport = TlsTransport::connect(
+                            &context,
+                            address(destination),
+                            options,
+                            limits(),
+                            Duration::from_secs(1),
+                            CancellationToken::never(),
+                        )
+                        .await
+                        .unwrap();
+                        transport
+                            .write(
+                                &context,
+                                queue(&[b"done"]),
+                                Duration::from_secs(1),
+                                CancellationToken::never(),
+                            )
+                            .await
+                            .unwrap();
+                        let receipt = transport.retirement().unwrap();
+                        let activations = close_drain_activations_for_test();
+                        transport.close(&context).unwrap();
+                        assert_eq!(close_drain_activations_for_test(), activations + 1);
+                        drop(transport);
+                        assert_eq!(receipt.wait_retired().await, Ok(()));
+                    })
+                    .unwrap();
+                let driver_task = tokio::task::spawn_local(driver);
+                time::timeout(Duration::from_secs(5), call)
+                    .await
+                    .expect("TLS close remains bounded")
+                    .unwrap();
+                time::timeout(Duration::from_secs(5), server)
+                    .await
+                    .expect("TLS peer remains bounded")
+                    .unwrap();
+                worker.begin_shutdown();
+                time::timeout(Duration::from_secs(5), driver_task)
+                    .await
+                    .expect("worker shutdown remains bounded")
+                    .unwrap();
+            }));
+    }
+
     /// A TLS read returns each record's plaintext copy as one segment, in the queue the backend
     /// built, however small its allocation size. One 12_000-byte record comes back as one
     /// 12_000-byte segment backed by exactly those bytes.
@@ -7775,7 +7848,9 @@ mod tcp_tls {
                             .unwrap();
                         assert_eq!(controller.borrow().pending_count_for_test(), 1);
 
+                        let activations = close_drain_activations_for_test();
                         transport.close(&context).unwrap();
+                        assert_eq!(close_drain_activations_for_test(), activations + 1);
                         tokio::task::yield_now().await;
                         assert!(!shutdown_complete.load(Ordering::Acquire));
                         assert_eq!(controller.borrow_mut().complete_for_test(0, 0, false), 1);
@@ -8627,6 +8702,98 @@ mod tcp_tls {
         });
     }
 
+    /// With the write side idle, a close shuts down at once and retires the transport before it
+    /// returns, and so does a close that follows a half-close. The peer reads the bytes, then the
+    /// FIN.
+    #[test]
+    fn idle_graceful_close_shuts_down_without_the_drain_task() {
+        on_drain_worker(|context, _worker| {
+            Box::pin(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let destination = listener.local_addr().unwrap();
+                for half_close in [false, true] {
+                    let transport = TcpTransport::connect(
+                        &context,
+                        address(destination),
+                        limits(),
+                        Duration::from_secs(1),
+                        CancellationToken::never(),
+                    )
+                    .await
+                    .unwrap();
+                    let (mut peer, _) = listener.accept().await.unwrap();
+                    transport
+                        .write(
+                            &context,
+                            queue(&[b"done"]),
+                            Duration::ZERO,
+                            CancellationToken::never(),
+                        )
+                        .await
+                        .unwrap();
+                    let receipt = transport.retirement().unwrap();
+                    let mut retired = Box::pin(receipt.wait_retired());
+                    let activations = close_drain_activations_for_test();
+                    let mut received = Vec::new();
+                    if half_close {
+                        transport.shutdown_write(&context).unwrap();
+                        peer.read_to_end(&mut received).await.unwrap();
+                        assert!(poll_once(retired.as_mut()).is_pending());
+                    }
+                    transport.close(&context).unwrap();
+                    assert_eq!(poll_once(retired.as_mut()), Poll::Ready(Ok(())));
+                    assert_eq!(close_drain_activations_for_test(), activations);
+                    if !half_close {
+                        peer.read_to_end(&mut received).await.unwrap();
+                    }
+                    assert_eq!(received, b"done");
+                }
+            })
+        });
+    }
+
+    /// An adopted I/O's flush and shutdown run on the close drain, so `shutdown_write` and
+    /// `close` return before the peer reads EOF and before the transport retires.
+    #[test]
+    fn adopted_io_graceful_close_shuts_down_on_the_drain_task() {
+        on_drain_worker(|context, _worker| {
+            Box::pin(async move {
+                for half_close in [false, true] {
+                    let (io, mut peer) = tokio::io::duplex(64);
+                    let transport = adopt_local(
+                        &context,
+                        EstablishedIo::new(
+                            io,
+                            TransportEndpoint::Unknown,
+                            TransportEndpoint::Unknown,
+                            None,
+                        ),
+                        limits(),
+                    )
+                    .unwrap();
+                    let receipt = transport.retirement().unwrap();
+                    let mut retired = Box::pin(receipt.wait_retired());
+                    let activations = close_drain_activations_for_test();
+                    if half_close {
+                        transport.shutdown_write(&context).unwrap();
+                    } else {
+                        transport.close(&context).unwrap();
+                    }
+                    assert_eq!(close_drain_activations_for_test(), activations + 1);
+                    let mut received = Vec::new();
+                    let mut eof = Box::pin(peer.read_to_end(&mut received));
+                    assert!(poll_once(eof.as_mut()).is_pending());
+                    assert!(poll_once(retired.as_mut()).is_pending());
+                    assert_eq!(eof.await.unwrap(), 0);
+                    if half_close {
+                        transport.close(&context).unwrap();
+                    }
+                    assert_eq!(retired.await, Ok(()));
+                }
+            })
+        });
+    }
+
     mod native_write_queue {
         use bytes::Bytes;
         use roxygen_runtime::worker::WorkerContext;
@@ -8941,6 +9108,35 @@ mod tcp_tls {
                 let (receipt, received) =
                     tokio::join!(poll_fn(|context| writer.poll_complete(context)), reader);
                 assert_eq!(receipt.result.unwrap().bytes_written, STALLING_WRITE);
+                assert!(
+                    received == payload,
+                    "the peer reads the whole write, then the FIN"
+                );
+            });
+        }
+
+        #[test]
+        fn close_during_a_write_still_drains_after_it() {
+            let limits = ByteStreamLimits::new(64, STALLING_WRITE, 8).unwrap();
+            with_accepted_tcp(limits, |context, transport, mut peer| async move {
+                let payload = pattern(STALLING_WRITE, 9);
+                let mut write = transport.write(
+                    &context,
+                    queue(&[&payload]),
+                    Duration::ZERO,
+                    CancellationToken::never(),
+                );
+                assert!(super::poll_once(write.as_mut()).is_pending());
+                let activations = close_drain_activations_for_test();
+                transport.close(&context).unwrap();
+                assert_eq!(close_drain_activations_for_test(), activations + 1);
+                let reader = async {
+                    let mut received = Vec::new();
+                    peer.read_to_end(&mut received).await.unwrap();
+                    received
+                };
+                let (written, received) = tokio::join!(write, reader);
+                assert_eq!(written.unwrap().bytes_written, STALLING_WRITE);
                 assert!(
                     received == payload,
                     "the peer reads the whole write, then the FIN"
