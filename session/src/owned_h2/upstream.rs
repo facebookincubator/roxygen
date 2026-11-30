@@ -1555,7 +1555,6 @@ where
             upstream: true,
             ingress_complete: Cell::new(false),
             wake: Arc::clone(&wake),
-            consumed: Cell::new(0),
             acknowledge: Cell::new(0),
             completed: Cell::new(None),
             read_timed_out: Cell::new(false),

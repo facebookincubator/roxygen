@@ -525,7 +525,6 @@ struct IngressSignals {
     upstream: bool,
     ingress_complete: Cell<bool>,
     wake: Arc<StreamWake>,
-    consumed: Cell<usize>,
     acknowledge: Cell<usize>,
     completed: Cell<Option<Result<(), HttpError>>>,
     /// The source completed with `READ_TIMEOUT`: a stream read timeout.
@@ -578,19 +577,23 @@ impl IngressSignals {
 }
 
 impl HttpStreamSourceSharedCallback for IngressSignals {
+    // Connection credit goes to the session's count in report order, so the connection
+    // WINDOW_UPDATEs match per-report returns. Only a stream WINDOW_UPDATE needs an owner poll.
+    // The report is recorded before its one session wake, which can panic or poll the session.
     fn bytes_processed(&self, _id: StreamId, amount: usize, acknowledge: usize) {
-        if acknowledge == 0
-            && !self.upstream
-            && self.wake.live.load(Ordering::Acquire)
-            && self.control.fold_credit(amount)
-        {
+        if !self.wake.live.load(Ordering::Acquire) {
             return;
         }
-        self.consumed
-            .set(self.consumed.get().saturating_add(amount));
-        self.acknowledge
-            .set(self.acknowledge.get().saturating_add(acknowledge));
-        self.control.schedule(&self.wake);
+        let mut wake = false;
+        if acknowledge != 0 {
+            self.acknowledge
+                .set(self.acknowledge.get().saturating_add(acknowledge));
+            wake = self.control.enqueue(&self.wake);
+        }
+        wake |= self.control.count_credit(amount);
+        if wake && !self.control.polling.get() {
+            self.control.notify();
+        }
     }
 
     fn source_complete(&self, _id: StreamId, error: Option<HttpError>) {
@@ -641,10 +644,13 @@ struct Control {
     /// Published by a downstream session's poll that ended without pending work. Cleared when
     /// the next poll starts.
     quiescent: Cell<bool>,
-    /// The codec's connection credit headroom when `quiescent` was published.
+    /// The codec's connection credit headroom after the session last returned credit or parsed.
     credit_headroom: Cell<i64>,
-    /// Credit reported while quiescent, which the next poll returns first.
-    early_credit: Cell<u32>,
+    /// Connection credit that live streams reported, which the next turn returns.
+    credit: Cell<u64>,
+    /// The part of `credit` through the report that took it past `credit_headroom`, or 0.
+    /// Returning that part first emits the WINDOW_UPDATE that per-report returns would.
+    credit_crossing: Cell<u32>,
     /// Streams whose request source completed without error while quiescent.
     early_completed: RefCell<Vec<StreamId>>,
     folds_pending: Cell<bool>,
@@ -665,21 +671,35 @@ impl Control {
     fn can_fold(&self, amount: usize) -> bool {
         self.quiescent.get()
             && !self.ready.busy.load(Ordering::Acquire)
-            && i64::from(self.early_credit.get())
-                .saturating_add(i64::try_from(amount).unwrap_or(i64::MAX))
-                <= self.credit_headroom.get()
+            && self.within_headroom(self.credit.get().saturating_add(amount as u64))
             && self.host.runs_wakes_this_iteration()
     }
 
-    fn fold_credit(&self, amount: usize) -> bool {
-        if !self.can_fold(amount) {
+    fn within_headroom(&self, credit: u64) -> bool {
+        i64::try_from(credit).is_ok_and(|credit| credit <= self.credit_headroom.get())
+    }
+
+    /// Adds `amount` to the connection credit that the next turn returns. Returns whether the
+    /// credit needs a session wake between polls, which it does unless `can_fold` holds.
+    fn count_credit(&self, amount: usize) -> bool {
+        if amount == 0 {
             return false;
         }
-        // `can_fold` bounds the sum by the headroom, which is below `u32::MAX`.
-        self.early_credit
-            .set(self.early_credit.get() + amount as u32);
-        self.folds_pending.set(true);
-        true
+        let fold = self.can_fold(amount);
+        let credit = self.credit.get().saturating_add(amount as u64);
+        self.credit.set(credit);
+        // Unreturned credit stays within the receive window's capacity, so the reports after a
+        // crossing stay below half of it and cannot cross again.
+        if self.credit_crossing.get() == 0 && !self.within_headroom(credit) {
+            self.credit_crossing
+                .set(u32::try_from(credit).unwrap_or(u32::MAX));
+        }
+        !fold
+    }
+
+    /// Whether an owner is queued or reported credit is left to return.
+    fn has_queued_work(&self) -> bool {
+        self.credit.get() != 0 || !self.owners.borrow().is_empty()
     }
 
     /// Queues `wake`'s owner from the session's thread and returns whether it did. A queued
@@ -1783,10 +1803,11 @@ where
 }
 
 /// Brackets one poll of a session's run, including its teardown and its lifecycle delivery, so
-/// that `Control::schedule` only queues owners. On every way out, an owner left queued wakes the
-/// session through `Control::owner_waker`, unless the session waits for a budget yield or tears
-/// down, which does not poll owners. It holds the control weakly, so it never drops the last
-/// reference to it.
+/// that `Control::schedule` only queues owners and a stream's credit report only counts credit.
+/// On every way out, an owner left queued wakes the session through `Control::owner_waker`,
+/// unless the session waits for a budget yield or tears down, which does not poll owners. So
+/// does credit left to return, on the exits after which the run continues. It holds the control
+/// weakly, so it never drops the last reference to it.
 struct PollExit(Option<Weak<Control>>);
 
 impl PollExit {
@@ -1807,10 +1828,7 @@ impl PollExit {
         self.0 = None;
         let control = &driver.connection.state.control;
         control.polling.set(false);
-        if driver.budget_yield.is_none()
-            && driver.teardown.is_none()
-            && !control.owners.borrow().is_empty()
-        {
+        if driver.budget_yield.is_none() && driver.teardown.is_none() && control.has_queued_work() {
             notify_at_exit(control, &driver.context);
         }
     }
@@ -2504,7 +2522,8 @@ where
             host: context.host().clone(),
             quiescent: Cell::new(false),
             credit_headroom: Cell::new(0),
-            early_credit: Cell::new(0),
+            credit: Cell::new(0),
+            credit_crossing: Cell::new(0),
             early_completed: RefCell::new(Vec::new()),
             folds_pending: Cell::new(false),
             window_transition: Cell::new(None),
@@ -2548,6 +2567,7 @@ where
             &mut NoopCallback,
             http2.connection_receive_window,
         )?;
+        control.credit_headroom.set(codec.ingress_credit_headroom());
         AsyncSocketByteEventObserver::check_worker_open(&context)?;
         let cancellation = CancellationSource::new();
         let write_cancellation = CancellationSource::new();
@@ -3068,6 +3088,9 @@ where
                 self.write_wake.ready.store(true, Ordering::Release);
             }
             self.check_cancel();
+            if self.connection.state.control.credit.get() != 0 {
+                self.return_credit();
+            }
             let timer_fired = self
                 .timers
                 .as_ref()
@@ -3125,6 +3148,8 @@ where
                     Ok(consumed) => progress |= consumed,
                     Err(error) => self.parse_failed(error),
                 }
+                // Received padding and returned credit for rejected DATA change the headroom.
+                self.sync_credit_headroom();
                 ran = true;
             }
             // Only a parse opens the connection window, but local resets also leave stale
@@ -3223,15 +3248,16 @@ where
                 if let Some(closed) = self.close_idle() {
                     return Poll::Ready(closed);
                 }
-                // Unless an owner is queued, only the outstanding read can progress: its
-                // completion wakes the task.
-                if !progress && self.connection.state.control.owners.borrow().is_empty() {
+                // Unless an owner is queued or credit is left to return, only the outstanding
+                // read can progress: its completion wakes the task.
+                if !progress && !self.connection.state.control.has_queued_work() {
                     return Poll::Pending;
                 }
                 continue;
             }
-            // An owner queued after this turn's owner polls is polled in another turn.
-            if !progress && !self.connection.state.control.owners.borrow().is_empty() {
+            // An owner queued, or credit reported, after this turn's start is served in another
+            // turn.
+            if !progress && self.connection.state.control.has_queued_work() {
                 continue;
             }
             if !progress || turn + 1 == TURN_BUDGET {
@@ -3269,29 +3295,18 @@ where
         Poll::Pending
     }
 
-    /// Applies what the poll an idle session skipped would have done first: return the folded
-    /// credit, which cannot emit, and consume the listed completions.
+    /// Applies what the poll an idle session skipped would have done first: consume the listed
+    /// completions.
     #[inline(never)]
     fn apply_folds(&mut self) {
         let control = &self.connection.state.control;
         control.folds_pending.set(false);
-        let credit = control.early_credit.replace(0);
         let mut completed = control.early_completed.borrow_mut();
         // A cancelled session's first turn would have aborted before any owner poll; the
         // listed completions stay in their sources.
         if control.cancel.get() || self.context.is_cancelled() {
             completed.clear();
             return;
-        }
-        if credit != 0 && self.failure.fatal.is_none() {
-            match self.connection.codec.ingress_bytes_processed(
-                &mut self.egress,
-                credit,
-                &mut NoopCallback,
-            ) {
-                Ok(emitted) => debug_assert!(!emitted, "folded credit stays below the headroom"),
-                Err(error) => push_connection_failure(&mut self.failure.failures, error),
-            }
         }
         for id in completed.drain(..) {
             let Some(stream) = self.streams.get_mut(&id) else {
@@ -3325,12 +3340,56 @@ where
             && self.failure.failures.is_empty()
             && state.control.settle(&self.read_wake, &self.write_wake)
         {
-            state
-                .control
-                .credit_headroom
-                .set(self.connection.codec.ingress_credit_headroom());
             state.control.quiescent.set(true);
         }
+    }
+
+    /// Returns the connection credit that live streams reported: first the part through the
+    /// report that crossed the headroom, which emits a WINDOW_UPDATE, then the rest. A failed
+    /// connection drops it.
+    #[inline(never)]
+    fn return_credit(&mut self) {
+        let control = &self.connection.state.control;
+        let credit = control.credit.replace(0);
+        let crossing = control.credit_crossing.replace(0);
+        if self.failure.fatal.is_some() {
+            return;
+        }
+        let returned = u32::try_from(credit)
+            .map_err(|_| {
+                failure(
+                    HttpErrorCode::FLOW_CONTROL_ERROR,
+                    b"connection return credit overflowed",
+                )
+            })
+            .and_then(|credit| {
+                let mut rest = credit;
+                if crossing != 0 && crossing < credit {
+                    self.connection.codec.ingress_bytes_processed(
+                        &mut self.egress,
+                        crossing,
+                        &mut NoopCallback,
+                    )?;
+                    rest -= crossing;
+                }
+                self.connection.codec.ingress_bytes_processed(
+                    &mut self.egress,
+                    rest,
+                    &mut NoopCallback,
+                )
+            });
+        if let Err(error) = returned {
+            push_connection_failure(&mut self.failure.failures, error);
+        }
+        self.sync_credit_headroom();
+    }
+
+    fn sync_credit_headroom(&self) {
+        self.connection
+            .state
+            .control
+            .credit_headroom
+            .set(self.connection.codec.ingress_credit_headroom());
     }
 
     #[cold]
@@ -4285,7 +4344,6 @@ where
             upstream: false,
             ingress_complete: Cell::new(false),
             wake: Arc::clone(&wake),
-            consumed: Cell::new(0),
             acknowledge: Cell::new(0),
             completed: Cell::new(None),
             read_timed_out: Cell::new(false),
@@ -5444,23 +5502,9 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             }
         }
         self.take_completion(id, stream, None);
-        let consumed = stream.signals.consumed.replace(0);
         let acknowledge = stream.signals.acknowledge.replace(0);
         if self.failure.fatal.is_none() {
             let credit = (|| {
-                if consumed != 0 {
-                    let amount = u32::try_from(consumed).map_err(|_| {
-                        failure(
-                            HttpErrorCode::FLOW_CONTROL_ERROR,
-                            b"connection return credit overflowed",
-                        )
-                    })?;
-                    self.connection.codec.ingress_bytes_processed(
-                        self.egress,
-                        amount,
-                        &mut NoopCallback,
-                    )?;
-                }
                 if acknowledge != 0 && !stream.reset {
                     let amount = u32::try_from(acknowledge).map_err(|_| {
                         failure(
@@ -6919,7 +6963,8 @@ mod ready_queue_tests {
             host: Host::tokio(),
             quiescent: Cell::new(false),
             credit_headroom: Cell::new(0),
-            early_credit: Cell::new(0),
+            credit: Cell::new(0),
+            credit_crossing: Cell::new(0),
             early_completed: RefCell::new(Vec::new()),
             folds_pending: Cell::new(false),
             window_transition: Cell::new(None),
@@ -6935,6 +6980,22 @@ mod ready_queue_tests {
             headers_poll_ready: AtomicBool::new(false),
             live: AtomicBool::new(true),
         })
+    }
+
+    fn ingress_signals(control: &Rc<Control>, id: u64) -> IngressSignals {
+        IngressSignals {
+            control: Rc::clone(control),
+            active: Cell::new(false),
+            source_complete: Cell::new(false),
+            response_complete: Cell::new(false),
+            upstream: false,
+            ingress_complete: Cell::new(false),
+            wake: stream_wake(control, id),
+            acknowledge: Cell::new(0),
+            completed: Cell::new(None),
+            read_timed_out: Cell::new(false),
+            wake_on_completion: Cell::new(false),
+        }
     }
 
     #[derive(Default)]
@@ -7159,6 +7220,57 @@ mod ready_queue_tests {
     }
 
     #[test]
+    fn credit_records_the_part_through_the_crossing_report() {
+        let control = control();
+        control.credit_headroom.set(100);
+        assert_eq!(
+            [60, 40, 0].map(|amount| control.count_credit(amount)),
+            [true, true, false],
+            "a session that is not quiescent needs a wake for any credit"
+        );
+        assert_eq!(
+            (control.credit.get(), control.credit_crossing.get()),
+            (100, 0),
+            "credit up to the headroom does not cross it"
+        );
+        control.count_credit(1);
+        control.count_credit(50);
+        assert_eq!(
+            (control.credit.get(), control.credit_crossing.get()),
+            (151, 101),
+            "the first report past the headroom ends the part that emits"
+        );
+    }
+
+    #[test]
+    fn credit_reports_between_polls_wake_the_session_once() {
+        let control = Rc::new(control());
+        let wakes = install_waker(&control);
+        let [a, b] = [1, 3].map(|id| ingress_signals(&control, id));
+
+        control.polling.set(true);
+        a.bytes_processed(a.wake.id, 4_000, 0);
+        b.bytes_processed(b.wake.id, 4_000, 0);
+        assert_eq!(session_wakes(&wakes), 0, "reports during a poll only count");
+        control.polling.set(false);
+        a.bytes_processed(a.wake.id, 4_000, 0);
+        b.bytes_processed(b.wake.id, 4_000, 40_000);
+        assert_eq!(
+            session_wakes(&wakes),
+            1,
+            "reports between polls wake the session once"
+        );
+        assert_eq!(control.credit.get(), 16_000);
+        let mut batch = [QueuedOwner::default(); OWNER_POLLS_PER_TURN];
+        let polled = control.pop_batch(&mut batch);
+        assert_eq!(
+            ids(&batch[..polled]),
+            [3],
+            "only the report that needs a stream WINDOW_UPDATE queues its owner"
+        );
+    }
+
+    #[test]
     fn schedule_only_queues_during_a_poll() {
         let control = Rc::new(control());
         let wakes = install_waker(&control);
@@ -7281,6 +7393,40 @@ mod ready_queue_tests {
 
     #[cfg(panic = "unwind")]
     #[test]
+    fn a_credit_report_whose_wake_panicked_keeps_its_credit_and_owner() {
+        let control = Rc::new(control());
+        let wakes = install_panicking_waker(&control, 1);
+        let [a, b] = [1, 3].map(|id| ingress_signals(&control, id));
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            a.bytes_processed(a.wake.id, 4_000, 40_000);
+        }));
+        assert!(
+            panicked.is_err(),
+            "between polls the waker's panic reaches the reader"
+        );
+        assert_eq!(
+            (control.credit.get(), a.acknowledge.get()),
+            (4_000, 40_000),
+            "the report is recorded before its wake"
+        );
+        let mut batch = [QueuedOwner::default(); OWNER_POLLS_PER_TURN];
+        let polled = control.pop_batch(&mut batch);
+        assert_eq!(
+            ids(&batch[..polled]),
+            [1],
+            "the owner that writes the stream WINDOW_UPDATE is queued"
+        );
+        b.bytes_processed(b.wake.id, 1_000, 0);
+        assert_eq!(
+            wakes.wakes.load(Ordering::SeqCst),
+            2,
+            "a wake that panicked does not hold back the next report's wake"
+        );
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
     fn a_panic_out_of_a_poll_leaves_polling_clear_and_a_later_schedule_wakes() {
         let control = Rc::new(control());
         let wakes = install_waker(&control);
@@ -7381,6 +7527,30 @@ mod ready_queue_tests {
             wakes.0.load(Ordering::SeqCst),
             2,
             "the poll that the first wake ran served its owner, so the next schedule wakes again"
+        );
+    }
+
+    #[test]
+    fn a_poll_inside_a_credit_report_wake_finds_its_owner_queued() {
+        let control = Rc::new(control());
+        INLINE_POLLED.set(Some(Rc::clone(&control)));
+        let wakes = Arc::new(InlinePollWakes::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        control
+            .ready
+            .register(&control.owner_waker, &Context::from_waker(&waker));
+        let a = ingress_signals(&control, 1);
+
+        a.bytes_processed(a.wake.id, 4_000, 40_000);
+        INLINE_POLLED.set(None);
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            1,
+            "a report that counts credit and queues its owner wakes the session once"
+        );
+        assert!(
+            control.owners.borrow().is_empty(),
+            "the poll inside the wake took the owner"
         );
     }
 

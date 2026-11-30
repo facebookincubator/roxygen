@@ -15972,8 +15972,8 @@ fn credit_behind_a_queued_owner_is_not_folded() {
                 .await;
                 settle_turns(16).await;
                 // Before the session runs: X's owner is queued by its header wake, then D's
-                // 20,000 B are read, then X's 40,000 B. D's credit must keep its place behind
-                // X, so X's poll returns 40,000 alone and crosses the threshold.
+                // 20,000 B are read, then X's 40,000 B. The credit is returned in report order,
+                // so X's read crosses the threshold with D's 20,000 B already pending.
                 gate.ready.set(true);
                 let x_waker = gate.wakers.borrow()[0].clone().unwrap();
                 x_waker.wake_by_ref();
@@ -16003,10 +16003,10 @@ fn credit_behind_a_queued_owner_is_not_folded() {
         (wakes, updates, written),
         (
             1,
-            vec![connection_update(40_000)],
-            (3, 10_471_453_527_199_536_510)
+            vec![connection_update(60_000)],
+            (3, 3_594_709_227_592_428_141)
         ),
-        "D's read wakes the session; the transcript is unchanged"
+        "D's read wakes the session, and one update returns both reads"
     );
 }
 
@@ -16212,13 +16212,15 @@ async fn in_poll_credit_updates(context: WorkerContext) -> (WindowUpdates, (usiz
 
 #[test]
 fn completion_inside_the_owner_poll_is_not_folded() {
+    // Each exchange reads 4,096 B at a time. The update goes out at the read that takes the
+    // pending credit past 32,767 B: all 20,000 B of the first body and 4 reads of the second.
     assert_eq!(
         run_on_fold_worker(|context| Box::pin(in_poll_credit_updates(context))),
         (
-            vec![connection_update(40_000)],
-            (5, 12_085_380_293_361_417_345)
+            vec![connection_update(20_000 + 4 * 4_096)],
+            (5, 7_151_413_337_708_516_463)
         ),
-        "credit and completions inside owner polls keep their order; the transcript is unchanged"
+        "credit inside owner polls is returned in report order"
     );
     let written = run_on_fold_worker(|context| {
         Box::pin(async move {
@@ -16362,7 +16364,7 @@ fn credit_during_a_budget_yield_is_not_folded() {
                 assert_eq!(wakers.len(), OWNER_POLL_BUDGET + 2);
 
                 // Queue the one-byte bodies, then read A outside the poll: its 40,000 B cross
-                // the 32,767 B threshold, so its owner is queued behind them with that credit.
+                // the 32,767 B threshold, and its owner is queued behind them.
                 gate.ready.set(true);
                 for waker in &wakers[..OWNER_POLL_BUDGET] {
                     waker.wake_by_ref();
@@ -16372,19 +16374,18 @@ fn credit_during_a_budget_yield_is_not_folded() {
                 assert_eq!(read_buffered_body(&mut a), 40_000);
                 wakers[OWNER_POLL_BUDGET].wake_by_ref();
 
-                // One poll spends its owner budget on the bodies and yields, with A still queued;
-                // the held yield does not wake the session.
+                // One poll returns A's credit in its first turn, spends its owner budget on the
+                // bodies and yields, with A still queued; the held yield does not wake the session.
                 hold_yields();
                 poll();
                 assert_eq!(
                     *gate.pending_visits.as_ref().unwrap().borrow(),
                     (0..OWNER_POLL_BUDGET).collect::<Vec<_>>()
                 );
-                assert!(updates().is_empty());
+                assert_eq!(updates(), [connection_update(40_000)]);
                 assert!(!wake.woken.load(Ordering::SeqCst));
 
-                // B is read during the yield. A's credit still waits in its owner, so B's
-                // 20,000 must reach the codec behind it.
+                // B is read during the yield, and its 20,000 B stay below the threshold.
                 let b = Rc::clone(&probes.borrow()[OWNER_POLL_BUDGET + 1]);
                 let mut b = b.held_body.borrow_mut().take().unwrap();
                 let before = wake.wakes.load(Ordering::SeqCst);
@@ -16521,6 +16522,362 @@ fn response_headers_after_folded_credit_still_wake_the_session() {
             .await;
         })
     });
+}
+
+/// Reads one buffered body event of at most `maximum` bytes without yielding, so the read runs
+/// outside the session's poll, and returns its length.
+fn read_buffered_chunk(body: &mut HttpSourceHolder, maximum: u32) -> usize {
+    body.read_body_event(maximum)
+        .now_or_never()
+        .expect("the body is already buffered")
+        .expect("the buffered body reads")
+        .as_body()
+        .map_or(0, BufQueue::chain_length)
+}
+
+/// A request body whose END_STREAM is buffered needs no stream WINDOW_UPDATE, so reading it in
+/// 4,000 B chunks outside the session's poll polls no owner. On a host without the fold hook
+/// each read wakes the session, which returns the credit itself. The connection update goes out
+/// at the read that takes the pending credit past 32,767 B, with all 36,000 B.
+#[test]
+fn credit_without_a_stream_update_polls_no_owner() {
+    let observed = run_on_worker(|context| {
+        Box::pin(async move {
+            let (transport, state) =
+                FixtureTransport::new([FixtureRead::Data(peer_posts(&[(40_000, 16_384, None)]))]);
+            let (mut application, probes) = Application::new(vec![Reply::Body(0)]);
+            application.retain_request = true;
+            application.hold_headers = true;
+            let (session, handle) =
+                OwnedH2Session::new(application, options(context, transport)).unwrap();
+            let counts = SessionCounts::default();
+            let observed = RefCell::new((usize::MAX, Vec::new(), (0, 0)));
+            counted_exercise(session, &handle, &counts, async {
+                complete_credit_wait(|| {
+                    !state.borrow().writes.is_empty() && held_body_buffered(&probes, 0, 40_000)
+                })
+                .await;
+                settle_turns(16).await;
+                let probe = Rc::clone(&probes.borrow()[0]);
+                let mut body = probe.held_body.borrow_mut().take().unwrap();
+                let before = owner_polls();
+                let mut updates = Vec::new();
+                for _ in 0..9 {
+                    assert_eq!(read_buffered_chunk(&mut body, 4_000), 4_000);
+                    settle_turns(16).await;
+                    updates.push(
+                        decode_server_frames_with_requests(&state.borrow().writes.concat(), 1)
+                            .window_updates,
+                    );
+                }
+                *observed.borrow_mut() = (
+                    owner_polls() - before,
+                    updates,
+                    written_transcript(&state).digest(),
+                );
+                drop(body);
+            })
+            .await;
+            observed.into_inner()
+        })
+    });
+    let mut updates = vec![vec![]; 8];
+    updates.push(vec![connection_update(36_000)]);
+    assert_eq!(
+        observed,
+        (0, updates, (3, 9_744_479_804_469_172_464)),
+        "no owner poll returns credit, and the transcript is unchanged"
+    );
+}
+
+/// Server bytes: SETTINGS, then a 200 response on stream 1 whose `length`-byte body ends the
+/// stream, in DATA frames of at most 16,384 B.
+fn download_response(length: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut peer = Http2Codec::new(TransportDirection::Downstream);
+    let settings = transcript_settings(&mut peer);
+    let stream = StreamId::new(1);
+    let mut response = HttpMessage::new();
+    response.set_status_code(200).unwrap();
+    response.set_http_version(1, 1);
+    let mut wire = eligibility_frame(
+        &mut peer,
+        EgressFrame::Headers {
+            stream,
+            message: &response,
+            end_stream: false,
+            extra_headers: None,
+        },
+    );
+    let mut remaining = length;
+    while remaining != 0 {
+        let chunk = remaining.min(16_384);
+        remaining -= chunk;
+        wire.extend(eligibility_frame(
+            &mut peer,
+            EgressFrame::Body {
+                stream,
+                body: queue(&vec![b'd'; chunk]),
+                padding: None,
+                end_stream: remaining == 0,
+            },
+        ));
+    }
+    (settings, wire)
+}
+
+/// A client's response body reads that need no stream WINDOW_UPDATE poll no owner, so they do
+/// not poll the exchange's response observer, which every upstream owner poll polls. Each read
+/// wakes the session, which returns the credit itself; the connection update goes out at the
+/// read that takes the pending credit past 32,767 B, with all 36,000 B.
+#[test]
+fn upstream_download_credit_polls_no_response_observer() {
+    let observed = run_on_worker(|context| {
+        Box::pin(async move {
+            let (settings, response) = download_response(40_000);
+            let respond = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::Data(settings),
+                FixtureRead::WaitData(Arc::clone(&respond), response),
+            ]);
+            let mut config = options(context, transport);
+            config.io.drain_request_body_on_drop = false;
+            config.http2.settings = vec![CodecSetting {
+                identifier: SettingsId::EnablePush.as_u16(),
+                value: 0,
+            }];
+            let (session, handle) = OwnedH2UpstreamSession::new(config).unwrap();
+            let mut head = committed_test_headers(b"/download", true);
+            head.headers_mut().set_method(HttpMethod::Get).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                head,
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let exchange = async {
+                wait_until(|| {
+                    decode_client_frames(&state.borrow().writes.concat())
+                        .header_streams
+                        .contains(&StreamId::new(1))
+                })
+                .await;
+                respond.notify_one();
+                let (_, mut source, _request) = submission.await.unwrap().into_source_parts();
+                source.read_header_event().await.unwrap();
+                settle_turns(16).await;
+                let before = owner_polls();
+                let mut updates = Vec::new();
+                for _ in 0..9 {
+                    assert_eq!(read_buffered_chunk(&mut source, 4_000), 4_000);
+                    settle_turns(16).await;
+                    updates
+                        .push(decode_client_frames(&state.borrow().writes.concat()).window_updates);
+                }
+                let observed = (owner_polls() - before, updates);
+                handle.cancel();
+                observed
+            };
+            let (result, observed) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(session.run(), exchange)
+            })
+            .await
+            .expect("the cancelled session joins");
+            assert_eq!(result.unwrap_err().code(), HttpErrorCode::CORO_CANCELLED);
+            observed
+        })
+    });
+    let mut updates = vec![vec![]; 8];
+    updates.push(vec![connection_update(36_000)]);
+    assert_eq!(
+        observed,
+        (0, updates),
+        "no owner poll returns credit, and the updates are unchanged"
+    );
+}
+
+/// Credit that an owner poll reports is returned before the session's poll ends. The exchange
+/// reads its 32,768 B body in 4,096 B events inside the poll of its response head. The eighth
+/// read takes the pending credit past 32,767 B, and the same session poll writes the update.
+#[test]
+fn credit_reported_during_a_poll_is_returned_before_it_ends() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let send_eof = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::SegmentedData(queue(&peer_posts(&[(32_768, 16_384, None)]))),
+                FixtureRead::WaitDataEof(Arc::clone(&send_eof), Vec::new()),
+            ]);
+            let (application, probes) = Application::new(vec![Reply::Body(0)]);
+            let (session, _) =
+                OwnedH2Session::new(application, options(context, transport)).unwrap();
+            let mut run = Box::pin(session.run());
+            assert!(
+                run.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert_eq!(probes.borrow()[0].request_bytes.get(), 32_768);
+            assert_eq!(
+                decode_server_frames(&state.borrow().writes.concat()).window_updates,
+                [connection_update(32_768)],
+                "the poll that read the body returned its credit"
+            );
+            send_eof.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .expect("the connection closes at the peer's EOF")
+                .unwrap();
+        })
+    });
+}
+
+/// Credit reports outside the session's poll wake it once until its next poll. On a host
+/// without the fold hook every report needs a wake, and seven reads from two exchanges wake the
+/// session once and poll no owner. The last read takes the credit past 32,767 B, so one update
+/// returns all 35,000 B.
+#[test]
+fn credit_outside_a_poll_wakes_the_session_once() {
+    let observed = run_on_worker(|context| {
+        Box::pin(async move {
+            let bodies = [(25_000, 16_384, None), (25_000, 16_384, None)];
+            let (transport, state) =
+                FixtureTransport::new([FixtureRead::Data(peer_posts(&bodies))]);
+            let (mut application, probes) = Application::new(vec![Reply::Body(0); 2]);
+            application.retain_request = true;
+            application.hold_headers = true;
+            let (session, handle) =
+                OwnedH2Session::new(application, options(context, transport)).unwrap();
+            let counts = SessionCounts::default();
+            let observed = RefCell::new((usize::MAX, usize::MAX, Vec::new()));
+            counted_exercise(session, &handle, &counts, async {
+                complete_credit_wait(|| {
+                    !state.borrow().writes.is_empty()
+                        && held_body_buffered(&probes, 0, 25_000)
+                        && held_body_buffered(&probes, 1, 25_000)
+                })
+                .await;
+                settle_turns(16).await;
+                let mut bodies: Vec<_> = probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.held_body.borrow_mut().take().unwrap())
+                    .collect();
+                let wakes = counts.wakes();
+                let polls = owner_polls();
+                for (body, reads) in bodies.iter_mut().zip([4, 3]) {
+                    for _ in 0..reads {
+                        assert_eq!(read_buffered_chunk(body, 5_000), 5_000);
+                    }
+                }
+                let wakes = counts.wakes() - wakes;
+                settle_turns(16).await;
+                *observed.borrow_mut() = (
+                    wakes,
+                    owner_polls() - polls,
+                    decode_server_frames_with_requests(&state.borrow().writes.concat(), 2)
+                        .window_updates,
+                );
+                drop(bodies);
+            })
+            .await;
+            observed.into_inner()
+        })
+    });
+    assert_eq!(
+        observed,
+        (1, 0, vec![connection_update(35_000)]),
+        "the reads wake the session once, and no owner poll returns their credit"
+    );
+}
+
+/// Client bytes for a POST on stream 1 that streams its body: the preface, SETTINGS and the
+/// head; then `chunks` DATA frames of `size` bytes; then an empty DATA frame that ends the stream.
+fn streaming_upload(chunks: usize, size: usize) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u8>) {
+    let mut peer = Http2Codec::new(TransportDirection::Upstream);
+    let mut head = eligibility_frame(&mut peer, EgressFrame::ConnectionPreface);
+    head.extend(transcript_settings(&mut peer));
+    let stream = peer.create_stream();
+    let mut request = HttpMessage::new();
+    request.set_method(HttpMethod::Post).unwrap();
+    request.set_url(b"/upload", false).unwrap();
+    request.set_http_version(1, 1);
+    request
+        .headers_mut()
+        .set(HttpHeaderCode::Host, b"example.com");
+    head.extend(eligibility_frame(
+        &mut peer,
+        EgressFrame::Headers {
+            stream,
+            message: &request,
+            end_stream: false,
+            extra_headers: None,
+        },
+    ));
+    let mut data = |length: usize, end_stream| {
+        eligibility_frame(
+            &mut peer,
+            EgressFrame::Body {
+                stream,
+                body: queue(&vec![b'u'; length]),
+                padding: None,
+                end_stream,
+            },
+        )
+    };
+    let chunks = (0..chunks).map(|_| data(size, false)).collect();
+    (head, chunks, data(0, true))
+}
+
+/// A handler that reads its streaming upload inside its own owner poll takes one owner poll per
+/// DATA frame, because its reads count their credit without queuing that owner again. The ninth
+/// read takes the pending credit past 32,767 B for both windows. Only that report queues the
+/// owner again, and its second poll writes the stream WINDOW_UPDATE after the connection one.
+#[test]
+fn a_streaming_upload_read_in_its_owner_poll_takes_one_owner_poll_per_frame() {
+    let observed = run_on_worker(|context| {
+        Box::pin(async move {
+            let (head, chunks, end) = streaming_upload(9, 4_000);
+            let send_end = Arc::new(tokio::sync::Notify::new());
+            let ready: Vec<_> = chunks
+                .iter()
+                .map(|_| Arc::new(tokio::sync::Notify::new()))
+                .collect();
+            let mut reads = vec![FixtureRead::SegmentedData(queue(&head))];
+            reads.extend(
+                ready
+                    .iter()
+                    .zip(chunks)
+                    .map(|(ready, chunk)| FixtureRead::WaitData(Arc::clone(ready), chunk)),
+            );
+            reads.push(FixtureRead::WaitDataEof(Arc::clone(&send_end), end));
+            let (transport, state) = FixtureTransport::new(reads);
+            let (application, probes) = Application::new(vec![Reply::Body(0)]);
+            let (session, _) =
+                OwnedH2Session::new(application, options(context, transport)).unwrap();
+            let mut run = Box::pin(session.run());
+            owner_polls_of_one_poll(run.as_mut());
+            let mut polls = Vec::new();
+            let mut updates = Vec::new();
+            for ready in &ready {
+                ready.notify_one();
+                polls.push(owner_polls_of_one_poll(run.as_mut()));
+                updates.push(decode_server_frames(&state.borrow().writes.concat()).window_updates);
+            }
+            assert_eq!(probes.borrow()[0].request_bytes.get(), 36_000);
+            send_end.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .expect("the connection closes at the peer's EOF")
+                .unwrap();
+            (polls, updates)
+        })
+    });
+    let mut updates = vec![vec![]; 8];
+    updates.push(vec![connection_update(36_000), (StreamId::new(1), 36_000)]);
+    assert_eq!(
+        observed,
+        (vec![1, 1, 1, 1, 1, 1, 1, 1, 2], updates),
+        "each DATA frame takes the owner poll that reads it, and a stream update one more"
+    );
 }
 
 /// [`WireTranscript::digest`] of `wire` with the `date` value in each HEADERS frame replaced by
