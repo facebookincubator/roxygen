@@ -41,6 +41,7 @@ use mvfstr_proto::Dir;
 use mvfstr_proto::Side;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
+use mvfstr_proto::TlsConnId;
 use mvfstr_proto::Version;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
@@ -632,6 +633,7 @@ impl<A: OwnedApplication> Harness<A> {
             remote: "[::1]:4433".parse().unwrap(),
             local_ip: None,
             version: Version::V1,
+            tls_id: TlsConnId(0),
         };
         let mut options = ConnOptions::default();
         let session = application.accept(&info, &mut options).unwrap();
