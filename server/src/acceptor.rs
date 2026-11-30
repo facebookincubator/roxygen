@@ -188,32 +188,24 @@ pub trait ConnectionLifecycleObserver: Send + Sync + 'static {
 /// `close` reports `ConnectionOutcome::Aborted`. A callback panic is recorded as the worker's
 /// callback failure and otherwise ignored.
 pub(crate) struct ConnectionLifecycle {
-    observer: Arc<dyn ConnectionLifecycleObserver>,
+    env: Rc<WorkerEnv>,
     id: ConnectionId,
-    worker_index: usize,
-    callback_failure: Arc<Mutex<Option<CallbackFailure>>>,
     established: bool,
     closed: bool,
 }
 
 impl ConnectionLifecycle {
-    /// Reports the accepted socket.
-    pub(crate) fn accepted(
-        observer: Arc<dyn ConnectionLifecycleObserver>,
-        id: ConnectionId,
-        worker_index: usize,
-        callback_failure: Arc<Mutex<Option<CallbackFailure>>>,
-    ) -> Self {
+    /// Reports the accepted socket to the worker's lifecycle observer. `None` without one.
+    pub(crate) fn accepted(env: &Rc<WorkerEnv>, id: ConnectionId) -> Option<Self> {
+        env.lifecycle_observer.as_ref()?;
         let lifecycle = Self {
-            observer,
+            env: Rc::clone(env),
             id,
-            worker_index,
-            callback_failure,
             established: false,
             closed: false,
         };
         lifecycle.invoke(|observer| observer.on_socket_accepted(id));
-        lifecycle
+        Some(lifecycle)
     }
 
     /// Continues the lifecycle with the session admitted for the connection, which serves
@@ -251,12 +243,14 @@ impl ConnectionLifecycle {
     }
 
     fn invoke(&self, callback: impl FnOnce(&dyn ConnectionLifecycleObserver)) {
-        let _ = invoke_accept_callback(
-            &self.callback_failure,
-            self.worker_index,
-            ServerCallbackStage::ConnectionLifecycleObserver,
-            || callback(&*self.observer),
-        );
+        if let Some(observer) = self.env.lifecycle_observer.as_deref() {
+            let _ = invoke_accept_callback(
+                &self.env.callback_failure,
+                self.env.index,
+                ServerCallbackStage::ConnectionLifecycleObserver,
+                || callback(observer),
+            );
+        }
     }
 }
 
@@ -804,18 +798,30 @@ pub(crate) enum WorkerApp {
     Owned(Rc<dyn OwnedConnectionFactory>),
 }
 
+/// What a worker's connections share. A worker builds one, and each of its connections holds an
+/// `Rc` of it, so accepting a connection does not write the reference counts of the server-wide
+/// `Arc`s inside.
+pub(crate) struct WorkerEnv {
+    pub context: WorkerContext,
+    pub index: usize,
+    pub app: WorkerApp,
+    pub acceptor: AcceptorConfig,
+    pub draining: Arc<AtomicBool>,
+    pub callback_failure: Arc<Mutex<Option<CallbackFailure>>>,
+    pub lifecycle_observer: Option<Arc<dyn ConnectionLifecycleObserver>>,
+}
+
 pub(crate) async fn accept_session(
-    context: WorkerContext,
+    env: &WorkerEnv,
     socket: std::net::TcpStream,
     peer: std::net::SocketAddr,
     has_nodelay: bool,
-    app: WorkerApp,
     id: ConnectionId,
-    config: Rc<AcceptorConfig>,
-    draining: Arc<AtomicBool>,
-    worker_index: usize,
-    callback_failure: Arc<Mutex<Option<CallbackFailure>>>,
 ) -> Result<AcceptedSession, AcceptFailure> {
+    let context = &env.context;
+    let config = &env.acceptor;
+    let worker_index = env.index;
+    let callback_failure = &env.callback_failure;
     if !has_nodelay {
         #[cfg(test)]
         if let Some(probe) = config.session.nodelay_probe.as_ref() {
@@ -829,7 +835,7 @@ pub(crate) async fn accept_session(
     #[cfg(test)]
     if let Some(profile) = config.session.accepted_socket_profile.as_ref() {
         invoke_accept_callback(
-            &callback_failure,
+            callback_failure,
             worker_index,
             ServerCallbackStage::AcceptedConnectionObserver,
             || profile(&socket),
@@ -838,7 +844,7 @@ pub(crate) async fn accept_session(
     let (transport, protocol, secure) = if let Some(tls) = config.tls.as_ref() {
         let tls = (*tls.load_full()).clone();
         let result = TlsTransport::accept(
-            &context,
+            context,
             socket,
             tls,
             config.session.byte_stream_limits,
@@ -850,7 +856,7 @@ pub(crate) async fn accept_session(
             Ok(tls) => {
                 if let Some(observer) = config.tls_observer.as_ref() {
                     invoke_accept_callback(
-                        &callback_failure,
+                        callback_failure,
                         worker_index,
                         ServerCallbackStage::TlsHandshakeObserver,
                         || observer.on_handshake_success(),
@@ -861,7 +867,7 @@ pub(crate) async fn accept_session(
             Err(error) => {
                 if let Some(observer) = config.tls_observer.as_ref() {
                     let _ = invoke_accept_callback(
-                        &callback_failure,
+                        callback_failure,
                         worker_index,
                         ServerCallbackStage::TlsHandshakeObserver,
                         || observer.on_error(&error),
@@ -877,7 +883,7 @@ pub(crate) async fn accept_session(
         (AcceptedTransport::Tls(tls), protocol, true)
     } else {
         let transport = TcpTransport::from_accepted_parts(
-            &context,
+            context,
             socket,
             peer,
             config.session.byte_stream_limits,
@@ -892,7 +898,7 @@ pub(crate) async fn accept_session(
     let metadata = Arc::new(
         transport
             .connection_context(
-                &context,
+                context,
                 if secure {
                     TransportSecurity::Tls
                 } else {
@@ -905,26 +911,26 @@ pub(crate) async fn accept_session(
     let connection = connection_info(protocol, metadata);
     if secure && let Some(observer) = config.tls_observer.as_ref() {
         invoke_accept_callback(
-            &callback_failure,
+            callback_failure,
             worker_index,
             ServerCallbackStage::TlsHandshakeObserver,
             || observer.on_success(&connection),
         )?;
     }
-    let handler = match app {
-        WorkerApp::Handler(handler) => handler,
+    let handler = match &env.app {
+        WorkerApp::Handler(handler) => Rc::clone(handler),
         WorkerApp::Owned(factory) => {
             return Ok(attach_owned_session(
                 transport,
                 OwnedSessionAttachment {
-                    context: &context,
-                    factory: &*factory,
+                    context,
+                    factory: &**factory,
                     id,
-                    config: &config,
+                    config,
                     connection,
-                    draining: &draining,
+                    draining: &env.draining,
                     worker_index,
-                    callback_failure: &callback_failure,
+                    callback_failure,
                 },
             )?);
         }
@@ -932,14 +938,14 @@ pub(crate) async fn accept_session(
     Ok(attach_session(
         transport,
         SessionAttachment {
-            context: &context,
+            context,
             handler,
-            config: &config,
+            config,
             connection,
-            draining: Some(&draining),
+            draining: Some(&env.draining),
             transport_limits: None,
             worker_index,
-            callback_failure: &callback_failure,
+            callback_failure,
         },
     )?)
 }

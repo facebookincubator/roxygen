@@ -1963,7 +1963,7 @@ fn a_connection_task_holds_its_accept_and_run_boxed() {
     drop(server);
     let size = crate::server::SESSION_TASK_SIZE.load(Ordering::Relaxed);
     assert!(size > 0, "the worker records its session task's size");
-    assert!(size <= 768, "the session task's future is {size} bytes");
+    assert!(size <= 640, "the session task's future is {size} bytes");
 }
 
 #[test]

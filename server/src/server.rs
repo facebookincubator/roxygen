@@ -78,6 +78,7 @@ use crate::acceptor::ServerSessionConfig;
 use crate::acceptor::SessionControl;
 use crate::acceptor::TlsHandshakeObserver;
 use crate::acceptor::WorkerApp;
+use crate::acceptor::WorkerEnv;
 use crate::acceptor::accept_session;
 use crate::acceptor::invoke_accept_callback;
 pub use crate::connection::ServeTransportOptions;
@@ -1499,6 +1500,15 @@ impl HttpServer {
         self.num_io_threads
     }
 
+    /// The strong counts of the server-wide drain flag and callback failure slot.
+    #[cfg(test)]
+    pub(crate) fn shared_state_strong_counts(&self) -> (usize, usize) {
+        (
+            Arc::strong_count(&self.draining),
+            Arc::strong_count(&self.callback_failure),
+        )
+    }
+
     pub fn drain(&self) -> bool {
         self.control().drain()
     }
@@ -1686,7 +1696,15 @@ async fn worker_loop(
         });
     }
     config.lifecycle_started.store(true, Ordering::Release);
-    let acceptor = Rc::new(config.acceptor.clone());
+    let env = Rc::new(WorkerEnv {
+        context,
+        index: config.index,
+        app,
+        acceptor: config.acceptor.clone(),
+        draining: Arc::clone(&config.draining),
+        callback_failure: Arc::clone(&config.callback_failure),
+        lifecycle_observer: config.lifecycle_observer.clone(),
+    });
     // Connection serial numbers, shared by the worker's TCP and QUIC connections.
     let next_session = Rc::new(Cell::new(1_u64));
     #[cfg(all(target_os = "linux", feature = "http3"))]
@@ -1694,19 +1712,14 @@ async fn worker_loop(
         Some(quic) => match crate::quic::WorkerQuic::start(
             quic,
             crate::quic::WorkerQuicInputs {
-                context: &context,
-                index: config.index,
-                app: &app,
-                acceptor: &acceptor,
-                lifecycle_observer: config.lifecycle_observer.clone(),
-                callback_failure: Arc::clone(&config.callback_failure),
+                env: &env,
                 serial: Rc::clone(&next_session),
             },
         ) {
             Ok(quic) => Some(quic),
             Err(error) => {
                 let _ = started.send(Err(error));
-                context.handle().begin_shutdown();
+                env.context.handle().begin_shutdown();
                 return;
             }
         },
@@ -1734,18 +1747,18 @@ async fn worker_loop(
             Ok(listener) => listener,
             Err(error) => {
                 let _ = started.send(Err(error.to_string()));
-                context.handle().begin_shutdown();
+                env.context.handle().begin_shutdown();
                 return;
             }
         };
         let stop = AcceptStop {
-            draining: Arc::clone(&config.draining),
+            draining: Arc::clone(&env.draining),
             requested: accept_stop.clone(),
         };
         let nodelay = InheritedNodelay {
             inherited: None,
             #[cfg(test)]
-            probe: acceptor.session.nodelay_probe.clone(),
+            probe: env.acceptor.session.nodelay_probe.clone(),
         };
         let task = match config.accept_distribution {
             AcceptDistribution::Worker0 => listener_tasks.spawn_local(round_robin_accept_loop(
@@ -1932,34 +1945,21 @@ async fn worker_loop(
                         probe.confirm(id != 0 && !controls.contains_key(&id));
                     }
                     controls.insert(id, Rc::clone(&slot));
-                    let lifecycle_observer = config.lifecycle_observer.clone();
-                    let context = context.clone();
-                    let app = app.clone();
-                    let acceptor = Rc::clone(&acceptor);
-                    let draining = Arc::clone(&config.draining);
-                    let callback_failure = Arc::clone(&config.callback_failure);
-                    let worker_index = config.index;
+                    let env = Rc::clone(&env);
                     #[cfg(test)]
                     let probe = config.session_retirement_probe.clone();
                     #[cfg(test)]
-                    let gate = probe.as_ref().and_then(|probe| probe.take_gate(worker_index, id));
+                    let gate = probe.as_ref().and_then(|probe| probe.take_gate(config.index, id));
                     let session = async move {
                         let (socket, peer, has_nodelay) = socket.into_session();
                         let connection_id = ConnectionId {
                             worker: worker_id,
                             serial: id,
                         };
-                        let lifecycle = lifecycle_observer.map(|observer| {
-                            ConnectionLifecycle::accepted(
-                                observer,
-                                connection_id,
-                                worker_index,
-                                Arc::clone(&callback_failure),
-                            )
-                        });
+                        let lifecycle = ConnectionLifecycle::accepted(&env, connection_id);
                         #[cfg(test)]
                         let key = SessionRetirementKey {
-                            worker_index,
+                            worker_index: env.index,
                             session_id: id,
                             task_id: tokio::task::id(),
                         };
@@ -1968,16 +1968,11 @@ async fn worker_loop(
                         // Boxed so that the accept's state, which is freed once it completes,
                         // does not size the task for the connection's whole life.
                         let result = match Box::pin(accept_session(
-                            context,
+                            &env,
                             socket,
                             peer,
                             has_nodelay,
-                            app,
                             connection_id,
-                            Rc::clone(&acceptor),
-                            draining,
-                            worker_index,
-                            Arc::clone(&callback_failure),
                         ))
                         .await
                         {
@@ -1993,10 +1988,10 @@ async fn worker_loop(
                                     lifecycle.admitted(accepted.protocol, &accepted.control)
                                 });
                                 slot.replace(Some(accepted.control));
-                                let notification = acceptor.connection_observer.as_ref().map_or(Ok(()), |observer| {
+                                let notification = env.acceptor.connection_observer.as_ref().map_or(Ok(()), |observer| {
                                     invoke_accept_callback(
-                                        &callback_failure,
-                                        worker_index,
+                                        &env.callback_failure,
+                                        env.index,
                                         ServerCallbackStage::AcceptedConnectionObserver,
                                         || observer.on_registered(),
                                     )
@@ -2005,15 +2000,14 @@ async fn worker_loop(
                                     let control = slot.borrow().clone();
                                     if let Some(control) = control {
                                         discard_panicking_value(invoke_accept_callback(
-                                            &callback_failure,
-                                            worker_index,
+                                            &env.callback_failure,
+                                            env.index,
                                             ServerCallbackStage::SessionForceStop,
                                             || control.force_stop(),
                                         ));
                                     }
                                 }
-                                drop(acceptor);
-                                drop(callback_failure);
+                                drop(env);
                                 let result = match lifecycle.as_mut() {
                                     Some(lifecycle) => lifecycle.run(accepted.run).await,
                                     None => accepted.run.await,
@@ -2075,7 +2069,7 @@ async fn worker_loop(
                     if let Some(probe) = &config.session_retirement_probe {
                         probe.publish(
                             SessionRetirementKey {
-                                worker_index,
+                                worker_index: config.index,
                                 session_id: id,
                                 task_id: task.id(),
                             },
@@ -2198,10 +2192,10 @@ async fn worker_loop(
         quic.abort();
         quic.finished().await;
     }
-    if let WorkerApp::Owned(factory) = &app {
+    if let WorkerApp::Owned(factory) = &env.app {
         await_worker_stopping(factory.as_ref(), &config).await;
     }
-    context.handle().begin_shutdown();
+    env.context.handle().begin_shutdown();
 }
 
 #[cfg(not(all(target_os = "linux", feature = "http3")))]

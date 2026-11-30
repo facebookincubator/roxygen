@@ -88,18 +88,16 @@ use rustls::pki_types::PrivateKeyDer;
 use rustls::time_provider::DefaultTimeProvider;
 use socket2::Socket;
 
-use crate::acceptor::AcceptorConfig;
 use crate::acceptor::ConnectionId;
 use crate::acceptor::ConnectionInfo;
 use crate::acceptor::ConnectionLifecycle;
-use crate::acceptor::ConnectionLifecycleObserver;
 use crate::acceptor::ConnectionOutcome;
 use crate::acceptor::HandlerApplication;
 use crate::acceptor::WorkerApp;
+use crate::acceptor::WorkerEnv;
 use crate::acceptor::connection_info;
 use crate::acceptor::invoke_accept_callback;
 use crate::connection::bind_connection;
-use crate::server::CallbackFailure;
 use crate::server::HttpServerError;
 use crate::server::ServerCallbackStage;
 
@@ -364,12 +362,7 @@ pub(crate) struct WorkerQuicConfig {
 
 /// What a worker's QUIC drivers take from the worker.
 pub(crate) struct WorkerQuicInputs<'a> {
-    pub context: &'a WorkerContext,
-    pub index: usize,
-    pub app: &'a WorkerApp,
-    pub acceptor: &'a Rc<AcceptorConfig>,
-    pub lifecycle_observer: Option<Arc<dyn ConnectionLifecycleObserver>>,
-    pub callback_failure: Arc<Mutex<Option<CallbackFailure>>>,
+    pub env: &'a Rc<WorkerEnv>,
     /// The worker's connection serial numbers, shared with its TCP connections.
     pub serial: Rc<Cell<u64>>,
 }
@@ -397,19 +390,14 @@ impl WorkerQuic {
             .shared
             .h3
             .clone()
-            .build_settings(inputs.context.host().clone())
+            .build_settings(inputs.env.context.host().clone())
             .map_err(|error| error.to_string())?;
-        let index = u16::try_from(inputs.index).map_err(|error| error.to_string())?;
+        let index = u16::try_from(inputs.env.index).map_err(|error| error.to_string())?;
         let count = u16::try_from(config.count).map_err(|error| error.to_string())?;
         let tracker = Rc::new(Tracker::default());
         let worker = Rc::new(Worker {
-            context: inputs.context.clone(),
-            index: inputs.index,
+            env: Rc::clone(inputs.env),
             settings,
-            app: inputs.app.clone(),
-            acceptor: Rc::clone(inputs.acceptor),
-            lifecycle_observer: inputs.lifecycle_observer,
-            callback_failure: inputs.callback_failure,
             serial: inputs.serial,
         });
         let mut drivers = Vec::with_capacity(config.sockets.len());
@@ -432,7 +420,7 @@ impl WorkerQuic {
                 builder = builder.steering(Arc::clone(group));
             }
             let handle = builder
-                .spawn(inputs.context)
+                .spawn(&inputs.env.context)
                 .map_err(|error| error.to_string())?;
             drivers.push(handle);
             addresses.push(local);
@@ -440,7 +428,7 @@ impl WorkerQuic {
         Ok(Self {
             drivers,
             addresses,
-            index: inputs.index,
+            index: inputs.env.index,
             tracker,
             shared: config.shared,
         })
@@ -523,13 +511,8 @@ impl Drop for DriverGuard {
 
 /// What a worker's drivers serve their connections with.
 struct Worker {
-    context: WorkerContext,
-    index: usize,
+    env: Rc<WorkerEnv>,
     settings: H3Settings,
-    app: WorkerApp,
-    acceptor: Rc<AcceptorConfig>,
-    lifecycle_observer: Option<Arc<dyn ConnectionLifecycleObserver>>,
-    callback_failure: Arc<Mutex<Option<CallbackFailure>>>,
     serial: Rc<Cell<u64>>,
 }
 
@@ -550,6 +533,7 @@ impl ServerQuicApp {
         options: &mut ConnOptions,
     ) -> Result<Hosted, HttpError> {
         let worker = &*self.worker;
+        let env = &*worker.env;
         let local = SocketAddr::new(
             info.local_ip.unwrap_or_else(|| self.local.ip()),
             self.local.port(),
@@ -564,7 +548,7 @@ impl ServerQuicApp {
             .with_http_protocol(CodecProtocol::Http3),
         );
         let connection = connection_info(CodecProtocol::Http3, context);
-        if let Some(filter) = worker.acceptor.connection_filter.as_ref() {
+        if let Some(filter) = env.acceptor.connection_filter.as_ref() {
             let accepted =
                 catch_unwind(AssertUnwindSafe(|| filter.accept(&connection))).unwrap_or(false);
             if !accepted {
@@ -574,28 +558,28 @@ impl ServerQuicApp {
                 ));
             }
         }
-        if let Some(observer) = worker.acceptor.connection_observer.as_ref() {
+        if let Some(observer) = env.acceptor.connection_observer.as_ref() {
             invoke_accept_callback(
-                &worker.callback_failure,
-                worker.index,
+                &env.callback_failure,
+                env.index,
                 ServerCallbackStage::AcceptedConnectionObserver,
                 || observer.on_accepted(&connection),
             )?;
         }
-        let hosted = match &worker.app {
+        let hosted = match &env.app {
             WorkerApp::Handler(handler) => handler_session(worker, handler, &connection, options)?,
             WorkerApp::Owned(factory) => {
                 let attach = Http3ConnectionAttach {
-                    worker: &worker.context,
-                    worker_index: worker.index,
+                    worker: &env.context,
+                    worker_index: env.index,
                     id,
                     info: &connection,
                     settings: &worker.settings,
                     options,
                 };
                 let attached = invoke_accept_callback(
-                    &worker.callback_failure,
-                    worker.index,
+                    &env.callback_failure,
+                    env.index,
                     ServerCallbackStage::HandlerFactory,
                     || factory.attach_http3(attach),
                 )??;
@@ -605,10 +589,10 @@ impl ServerQuicApp {
                 }
             }
         };
-        if let Some(observer) = worker.acceptor.connection_observer.as_ref() {
+        if let Some(observer) = env.acceptor.connection_observer.as_ref() {
             invoke_accept_callback(
-                &worker.callback_failure,
-                worker.index,
+                &env.callback_failure,
+                env.index,
                 ServerCallbackStage::AcceptedConnectionObserver,
                 || observer.on_registered(),
             )?;
@@ -629,17 +613,10 @@ impl QuicApplication for ServerQuicApp {
         let serial = worker.serial.get();
         worker.serial.set(serial.wrapping_add(1));
         let id = ConnectionId {
-            worker: u32::try_from(worker.index).unwrap_or(u32::MAX),
+            worker: u32::try_from(worker.env.index).unwrap_or(u32::MAX),
             serial,
         };
-        let lifecycle = worker.lifecycle_observer.clone().map(|observer| {
-            ConnectionLifecycle::accepted(
-                observer,
-                id,
-                worker.index,
-                Arc::clone(&worker.callback_failure),
-            )
-        });
+        let lifecycle = ConnectionLifecycle::accepted(&worker.env, id);
         match self.admit(id, info, options) {
             Ok(Hosted { session, cleanup }) => Ok(ServerQuicSession {
                 session,
@@ -686,11 +663,12 @@ fn handler_session(
     let failure = |error: &dyn std::fmt::Display| {
         HttpError::with_message(HttpErrorCode::INTERNAL_ERROR, error.to_string())
     };
-    let mut owner = KeepAliveOwner::new_for_worker((), worker.context.handle())
+    let mut owner = KeepAliveOwner::new_for_worker((), worker.env.context.handle())
         .map_err(|error| failure(&error))?;
     let base = HandlerSessionContext::acquire_with_peer_identity(&owner, None)
         .map_err(|error| failure(&error))?;
     let cleanup = worker
+        .env
         .context
         .register_cleanup_task(async move { owner.finalize().await })
         .map_err(|error| failure(&error))?;

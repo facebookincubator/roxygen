@@ -5186,6 +5186,45 @@ fn lifecycle_balances_when_force_stop_cancels_unstarted_session_task() {
     );
 }
 
+/// A connection reaches the server's drain flag, callback failure slot and lifecycle observer
+/// through its worker, so live sessions do not add references to them, in their TLS handshake or
+/// after it.
+#[test]
+fn live_sessions_leave_server_wide_reference_counts_unchanged() {
+    const CONNECTIONS: usize = 16;
+    let recorder = Arc::new(LifecycleRecorder::default());
+    let (options, certificate) = generated_tls();
+    let config = ServerConfig {
+        session: untimed_session(true),
+        tls_credentials: tls_config(options).tls_credentials,
+        ..lifecycle_config(&recorder)
+    };
+    let server = start_tls(config, Arc::new(HandlerStats::default()), None);
+    let address = server.address().unwrap();
+    let counts = || {
+        (
+            server.shared_state_strong_counts(),
+            Arc::strong_count(&recorder),
+        )
+    };
+    let idle = counts();
+
+    // Half of the connections are served keep-alive sessions, and half never send a ClientHello.
+    let served: Vec<_> = (0..CONNECTIONS / 2)
+        .map(|_| tls_keep_alive_request(address, &certificate))
+        .collect();
+    let silent: Vec<_> = (0..CONNECTIONS / 2)
+        .map(|_| SilentClient::connect(address))
+        .collect();
+    assert!(
+        wait_until(|| recorder.accepted() == CONNECTIONS),
+        "{:?}",
+        recorder.records()
+    );
+    assert_eq!(counts(), idle, "{CONNECTIONS} live sessions against none");
+    drop((served, silent));
+}
+
 /// Counts each connection lifecycle callback, then panics.
 #[derive(Default)]
 struct PanickingLifecycleObserver {
