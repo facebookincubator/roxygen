@@ -766,6 +766,7 @@ dependencies = [
  "mvfstr_tls",
  "rcgen",
  "rustls",
+ "slab",
  "socket2",
  "thiserror",
  "tokio",

@@ -9,8 +9,6 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
@@ -50,10 +48,12 @@ use roxygen_runtime::worker::SubmitError;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerHandle;
 pub use roxygen_runtime::worker::WorkerPollStats;
+#[cfg(test)]
 use roxygen_session::uniplex::UniplexRunSummary;
 #[cfg(test)]
 use roxygen_transport::byte_stream::TransportRetirement;
 use roxygen_transport::tls::TlsServerOptions;
+use slab::Slab;
 use socket2::Domain;
 use socket2::Protocol;
 use socket2::SockAddr;
@@ -154,8 +154,7 @@ pub(crate) enum AdmissionEvent {
         max_capacity: usize,
         held: bool,
         sessions: usize,
-        controls: usize,
-        mappings: usize,
+        slots: usize,
     },
     ListenerReaped {
         key: AdmissionListenerKey,
@@ -222,8 +221,7 @@ impl AdmissionProgress {
                     max_capacity: 1,
                     held: true,
                     sessions: 0,
-                    controls: 0,
-                    mappings: 0,
+                    slots: 0,
                 },
             ) => true,
             (
@@ -387,6 +385,9 @@ pub(crate) struct SessionRetirementKey {
 }
 
 #[cfg(test)]
+type SessionRunResult = Result<UniplexRunSummary, HttpError>;
+
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) enum SessionRunOutcome {
     Returned(Result<UniplexRunSummary, HttpError>),
@@ -396,10 +397,9 @@ pub(crate) enum SessionRunOutcome {
 #[cfg(test)]
 pub(crate) struct SessionReaped {
     pub(crate) outcome: SessionRunOutcome,
-    pub(crate) mapping_removed: bool,
-    pub(crate) control_removed: bool,
+    pub(crate) slot_freed: bool,
     pub(crate) remaining_tasks: usize,
-    pub(crate) remaining_controls: usize,
+    pub(crate) remaining_slots: usize,
 }
 
 #[cfg(test)]
@@ -430,6 +430,7 @@ pub(crate) struct SessionRetirementProbe {
     failed: AtomicBool,
     records: AtomicUsize,
     gate: Mutex<Option<SessionRunGate>>,
+    unreaped: Mutex<Vec<(SessionRetirementKey, Option<SessionRunResult>)>>,
 }
 
 #[cfg(test)]
@@ -444,6 +445,7 @@ impl SessionRetirementProbe {
                 failed: AtomicBool::new(false),
                 records: AtomicUsize::new(0),
                 gate: Mutex::new(gate),
+                unreaped: Mutex::new(Vec::new()),
             }),
             receiver,
         )
@@ -476,6 +478,77 @@ impl SessionRetirementProbe {
             self.sender
                 .try_send(SessionRetirementEvent { key, record })
                 .is_ok(),
+        );
+    }
+
+    fn register(&self, key: SessionRetirementKey) {
+        let registered = self.unreaped.try_lock().is_ok_and(|mut unreaped| {
+            let unique = unreaped.len() < SESSION_RETIREMENT_EVENT_LIMIT
+                && unreaped.iter().all(|(other, _)| {
+                    other.task_id != key.task_id && other.session_id != key.session_id
+                });
+            if unique {
+                unreaped.push((key, None));
+            }
+            unique
+        });
+        self.confirm(registered);
+        self.publish(key, SessionRetirementRecord::Registered);
+    }
+
+    fn run_returned(&self, key: SessionRetirementKey, result: &SessionRunResult) {
+        let recorded = self.unreaped.try_lock().is_ok_and(|mut unreaped| {
+            unreaped
+                .iter_mut()
+                .find(|(other, _)| *other == key)
+                .is_some_and(|(_, returned)| returned.replace(result.clone()).is_none())
+        });
+        self.confirm(recorded);
+        self.publish(key, SessionRetirementRecord::RunReturned);
+    }
+
+    /// Records the worker's reap of a registered session's task, with what is left in `slots`
+    /// and in the worker's task set, `remaining_tasks`.
+    fn reap(
+        &self,
+        completed: &Result<(tokio::task::Id, ()), tokio::task::JoinError>,
+        slots: &Slab<SessionEntry>,
+        remaining_tasks: usize,
+    ) {
+        let task_id = match completed {
+            Ok((task_id, ())) => *task_id,
+            Err(error) => error.id(),
+        };
+        let unreaped = self.unreaped.try_lock().ok().and_then(|mut unreaped| {
+            let index = unreaped
+                .iter()
+                .position(|(key, _)| key.task_id == task_id)?;
+            Some(unreaped.swap_remove(index))
+        });
+        let (key, outcome) = match (completed, unreaped) {
+            (Ok(_), Some((key, Some(result)))) => (key, SessionRunOutcome::Returned(result)),
+            (Err(error), Some((key, _))) => (
+                key,
+                SessionRunOutcome::JoinFailed {
+                    panic: error.is_panic(),
+                    cancelled: error.is_cancelled(),
+                },
+            ),
+            _ => {
+                self.confirm(false);
+                return;
+            }
+        };
+        let slot_freed = slots.iter().all(|(_, entry)| entry.id != key.session_id);
+        self.confirm(slot_freed);
+        self.publish(
+            key,
+            SessionRetirementRecord::Reaped(SessionReaped {
+                outcome,
+                slot_freed,
+                remaining_tasks,
+                remaining_slots: slots.len(),
+            }),
         );
     }
 
@@ -1626,6 +1699,70 @@ impl Drop for HttpServer {
     }
 }
 
+/// A TCP session on its worker: its serial and, once its session starts, its control.
+pub(crate) struct SessionEntry<C = SessionControl> {
+    pub(crate) id: u64,
+    pub(crate) control: Option<C>,
+}
+
+/// A worker's TCP sessions, each under the key of the [`SessionSlot`] that its task owns.
+pub(crate) type SessionSlots<C = SessionControl> = Rc<RefCell<Slab<SessionEntry<C>>>>;
+
+/// A session's entry in its worker's [`SessionSlots`]. Dropping it removes the entry, so the
+/// entry goes when the session's task returns, panics or is aborted.
+pub(crate) struct SessionSlot<C = SessionControl> {
+    slots: SessionSlots<C>,
+    key: usize,
+}
+
+impl<C> SessionSlot<C> {
+    pub(crate) fn insert(slots: &SessionSlots<C>, id: u64) -> Self {
+        let key = slots
+            .borrow_mut()
+            .insert(SessionEntry { id, control: None });
+        Self {
+            slots: Rc::clone(slots),
+            key,
+        }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.slots.borrow()[self.key].id
+    }
+
+    pub(crate) fn set_control(&self, control: C) {
+        self.slots.borrow_mut()[self.key].control = Some(control);
+    }
+
+    pub(crate) fn take_control(&self) -> Option<C> {
+        self.slots.borrow_mut()[self.key].control.take()
+    }
+}
+
+impl<C: Clone> SessionSlot<C> {
+    pub(crate) fn control(&self) -> Option<C> {
+        self.slots.borrow()[self.key].control.clone()
+    }
+}
+
+impl<C> Drop for SessionSlot<C> {
+    fn drop(&mut self) {
+        let entry = self.slots.borrow_mut().try_remove(self.key);
+        // The entry, with the session's control, drops after the borrow ends.
+        drop(entry);
+    }
+}
+
+/// The ids and controls of the started sessions in `slots`, in ascending id order.
+pub(crate) fn sessions_by_id<C: Clone>(slots: &Slab<SessionEntry<C>>) -> Vec<(u64, C)> {
+    let mut sessions: Vec<_> = slots
+        .iter()
+        .filter_map(|(_, entry)| Some((entry.id, entry.control.clone()?)))
+        .collect();
+    sessions.sort_unstable_by_key(|&(id, _)| id);
+    sessions
+}
+
 async fn worker_loop(
     context: WorkerContext,
     mut receiver: mpsc::UnboundedReceiver<WorkerCommand>,
@@ -1823,9 +1960,8 @@ async fn worker_loop(
     let _ = started.send(Ok(()));
 
     let worker_id = u32::try_from(config.index).unwrap_or(u32::MAX);
-    let mut controls: BTreeMap<u64, Rc<RefCell<Option<SessionControl>>>> = BTreeMap::new();
-    let mut task_sessions = HashMap::new();
-    let mut sessions: JoinSet<(u64, Result<UniplexRunSummary, HttpError>)> = JoinSet::new();
+    let slots: SessionSlots = Rc::default();
+    let mut sessions: JoinSet<()> = JoinSet::new();
     let mut drain_requested = false;
     let mut stop_acknowledgements = Vec::new();
     let per_worker_accept = config.accept_distribution == AcceptDistribution::PerWorkerReusePort;
@@ -1853,12 +1989,11 @@ async fn worker_loop(
                             listener_tasks.abort_all();
                         }
                         signal_tasks.abort_all();
-                        for control in controls.values() {
-                            if let Some(control) = control.borrow().as_ref() {
-                                invoke_callback(&config, ServerCallbackStage::SessionDrain, || {
-                                    control.drain();
-                                });
-                            }
+                        let live = sessions_by_id(&slots.borrow());
+                        for (_, control) in &live {
+                            invoke_callback(&config, ServerCallbackStage::SessionDrain, || {
+                                control.drain();
+                            });
                         }
                     }
                     Some(WorkerCommand::ForceStop) => {
@@ -1871,31 +2006,25 @@ async fn worker_loop(
                                 max_capacity: accepted_receiver.max_capacity(),
                                 held: dequeue_held && admission_gate.is_some(),
                                 sessions: sessions.len(),
-                                controls: controls.len(),
-                                mappings: task_sessions.len(),
+                                slots: slots.borrow().len(),
                             });
                         }
                         #[cfg(test)]
                         if let Some(probe) = &config.session_retirement_probe {
-                            probe.confirm(sessions.is_empty() && controls.is_empty() && task_sessions.is_empty());
+                            probe.confirm(sessions.is_empty() && slots.borrow().is_empty());
                         }
                         listener_tasks.abort_all();
                         signal_tasks.abort_all();
-                        for control in controls.values() {
-                            if let Some(control) = control.borrow().as_ref() {
-                                invoke_callback(
-                                    &config,
-                                    ServerCallbackStage::SessionForceStop,
-                                    || {
-                                        control.force_stop();
-                                    },
-                                );
-                            }
+                        let live = sessions_by_id(&slots.borrow());
+                        for (_, control) in &live {
+                            invoke_callback(&config, ServerCallbackStage::SessionForceStop, || {
+                                control.force_stop();
+                            });
                         }
+                        drop(live);
                         sessions.abort_all();
                         while sessions.join_next().await.is_some() {}
-                        controls.clear();
-                        task_sessions.clear();
+                        debug_assert!(slots.borrow().is_empty());
                         #[cfg(test)]
                         if let Some(probe) = &config.admission_probe {
                             observe_accept_reaps(&mut listener_tasks, probe, config.index).await;
@@ -1951,12 +2080,12 @@ async fn worker_loop(
                 if let Some(socket) = accepted {
                     let id = next_session.get();
                     next_session.set(id.wrapping_add(1));
-                    let slot = Rc::new(RefCell::new(None));
                     #[cfg(test)]
                     if let Some(probe) = &config.session_retirement_probe {
-                        probe.confirm(id != 0 && !controls.contains_key(&id));
+                        let fresh = slots.borrow().iter().all(|(_, entry)| entry.id != id);
+                        probe.confirm(id != 0 && fresh);
                     }
-                    controls.insert(id, Rc::clone(&slot));
+                    let slot = SessionSlot::insert(&slots, id);
                     let env = Rc::clone(&env);
                     #[cfg(test)]
                     let probe = config.session_retirement_probe.clone();
@@ -1964,15 +2093,16 @@ async fn worker_loop(
                     let gate = probe.as_ref().and_then(|probe| probe.take_gate(config.index, id));
                     let session = async move {
                         let (socket, peer, has_nodelay) = socket.into_session();
+                        // Read from the slot, so the task does not hold a second copy.
                         let connection_id = ConnectionId {
                             worker: worker_id,
-                            serial: id,
+                            serial: slot.id(),
                         };
                         let lifecycle = ConnectionLifecycle::accepted(&env, connection_id);
                         #[cfg(test)]
                         let key = SessionRetirementKey {
                             worker_index: env.index,
-                            session_id: id,
+                            session_id: connection_id.serial,
                             task_id: tokio::task::id(),
                         };
                         #[cfg(test)]
@@ -1999,7 +2129,7 @@ async fn worker_loop(
                                 let mut lifecycle = lifecycle.map(|lifecycle| {
                                     lifecycle.admitted(accepted.protocol, &accepted.control)
                                 });
-                                slot.replace(Some(accepted.control));
+                                slot.set_control(accepted.control);
                                 let notification = env.acceptor.connection_observer.as_ref().map_or(Ok(()), |observer| {
                                     invoke_accept_callback(
                                         &env.callback_failure,
@@ -2008,23 +2138,22 @@ async fn worker_loop(
                                         || observer.on_registered(),
                                     )
                                 });
-                                if notification.is_err() {
-                                    let control = slot.borrow().clone();
-                                    if let Some(control) = control {
-                                        discard_panicking_value(invoke_accept_callback(
-                                            &env.callback_failure,
-                                            env.index,
-                                            ServerCallbackStage::SessionForceStop,
-                                            || control.force_stop(),
-                                        ));
-                                    }
+                                if notification.is_err()
+                                    && let Some(control) = slot.control()
+                                {
+                                    discard_panicking_value(invoke_accept_callback(
+                                        &env.callback_failure,
+                                        env.index,
+                                        ServerCallbackStage::SessionForceStop,
+                                        || control.force_stop(),
+                                    ));
                                 }
                                 drop(env);
                                 let result = match lifecycle.as_mut() {
                                     Some(lifecycle) => lifecycle.run(accepted.run).await,
                                     None => accepted.run.await,
                                 };
-                                slot.borrow_mut().take();
+                                slot.take_control();
                                 #[cfg(test)]
                                 {
                                     run_returned = true;
@@ -2048,46 +2177,36 @@ async fn worker_loop(
                             }
                         };
                         #[cfg(test)]
+                        if let Some(probe) = &probe
+                            && probe.confirm(run_returned)
                         {
-                            drop(slot);
-                            if let Some(probe) = &probe
-                                && probe.confirm(run_returned)
-                            {
-                                probe.publish(key, SessionRetirementRecord::RunReturned);
-                                if let Some(gate) = gate {
-                                    // Boxed so that this wait does not size the task that
-                                    // `SESSION_TASK_SIZE` measures.
-                                    let release =
-                                        Box::pin(tokio::time::timeout(gate.timeout, gate.release));
-                                    probe.confirm(matches!(release.await, Ok(Ok(()))));
-                                }
+                            probe.run_returned(key, &result);
+                            if let Some(gate) = gate {
+                                // Boxed so that this wait does not size the task that
+                                // `SESSION_TASK_SIZE` measures.
+                                let release =
+                                    Box::pin(tokio::time::timeout(gate.timeout, gate.release));
+                                probe.confirm(matches!(release.await, Ok(Ok(()))));
                             }
                         }
-                        (id, result)
+                        drop(result);
                     };
                     #[cfg(test)]
                     SESSION_TASK_SIZE.store(std::mem::size_of_val(&session), Ordering::Relaxed);
                     let task = sessions.spawn_local(session);
-                    #[cfg(test)]
-                    if let Some(probe) = &config.session_retirement_probe {
-                        probe.confirm(!task_sessions.contains_key(&task.id()));
-                    }
-                    task_sessions.insert(task.id(), id);
                     #[cfg(test)]
                     if let Some(probe) = &config.admission_probe {
                         probe.session_registered();
                     }
                     #[cfg(test)]
                     if let Some(probe) = &config.session_retirement_probe {
-                        probe.publish(
-                            SessionRetirementKey {
-                                worker_index: config.index,
-                                session_id: id,
-                                task_id: task.id(),
-                            },
-                            SessionRetirementRecord::Registered,
-                        );
+                        probe.register(SessionRetirementKey {
+                            worker_index: config.index,
+                            session_id: id,
+                            task_id: task.id(),
+                        });
                     }
+                    drop(task);
                     #[cfg(test)]
                     if let Some(hook) = &config.session_spawned_for_test {
                         hook();
@@ -2106,69 +2225,12 @@ async fn worker_loop(
             }
             completed = sessions.join_next_with_id(), if !sessions.is_empty() => {
                 #[cfg(test)]
-                let observed = config.session_retirement_probe.as_ref().and_then(|probe| {
-                    let (task_id, id, outcome) = match &completed {
-                        Some(Ok((task_id, (id, result)))) => {
-                            (*task_id, *id, SessionRunOutcome::Returned(result.clone()))
-                        }
-                        Some(Err(error)) => {
-                            let task_id = error.id();
-                            let Some(id) = task_sessions.get(&task_id).copied() else {
-                                probe.confirm(false);
-                                return None;
-                            };
-                            (
-                                task_id,
-                                id,
-                                SessionRunOutcome::JoinFailed {
-                                    panic: error.is_panic(),
-                                    cancelled: error.is_cancelled(),
-                                },
-                            )
-                        }
-                        None => return None,
-                    };
-                    let mapping_removed = task_sessions.get(&task_id) == Some(&id);
-                    let control_removed = controls.contains_key(&id);
-                    probe.confirm(mapping_removed && control_removed);
-                    Some((
-                        SessionRetirementKey {
-                            worker_index: config.index,
-                            session_id: id,
-                            task_id,
-                        },
-                        SessionReaped {
-                            outcome,
-                            mapping_removed,
-                            control_removed,
-                            remaining_tasks: 0,
-                            remaining_controls: 0,
-                        },
-                    ))
-                });
-                match completed {
-                    Some(Ok((task_id, (id, _)))) => {
-                        task_sessions.remove(&task_id);
-                        controls.remove(&id);
-                    }
-                    Some(Err(error)) => {
-                        if let Some(id) = task_sessions.remove(&error.id()) {
-                            controls.remove(&id);
-                        }
-                    }
-                    None => {}
-                }
-                #[cfg(test)]
-                if let Some((key, mut reaped)) = observed
-                    && let Some(probe) = &config.session_retirement_probe
+                if let Some(probe) = &config.session_retirement_probe
+                    && let Some(completed) = &completed
                 {
-                    reaped.mapping_removed &= !task_sessions.contains_key(&key.task_id);
-                    reaped.control_removed &= !controls.contains_key(&key.session_id);
-                    reaped.remaining_tasks = task_sessions.len();
-                    reaped.remaining_controls = controls.len();
-                    probe.confirm(reaped.mapping_removed && reaped.control_removed);
-                    probe.publish(key, SessionRetirementRecord::Reaped(reaped));
+                    probe.reap(completed, &slots.borrow(), sessions.len());
                 }
+                drop(completed);
             }
         }
         if drain_requested
@@ -2196,10 +2258,11 @@ async fn worker_loop(
     while signal_tasks.join_next().await.is_some() {}
     #[cfg(test)]
     if let Some(probe) = &config.session_retirement_probe {
-        probe.confirm(sessions.is_empty() && controls.is_empty() && task_sessions.is_empty());
+        probe.confirm(sessions.is_empty() && slots.borrow().is_empty());
     }
     sessions.abort_all();
     while sessions.join_next().await.is_some() {}
+    debug_assert!(slots.borrow().is_empty());
     if let Some(quic) = &quic {
         quic.abort();
         quic.finished().await;

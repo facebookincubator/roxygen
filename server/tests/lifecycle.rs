@@ -87,6 +87,8 @@ use thiserror::Error;
 use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+use tokio::task::LocalSet;
 use tokio::time::timeout;
 
 use crate::AcceptDistribution;
@@ -122,8 +124,11 @@ use crate::server::SessionRetirementProbe;
 use crate::server::SessionRetirementRecord;
 use crate::server::SessionRunGate;
 use crate::server::SessionRunOutcome;
+use crate::server::SessionSlot;
+use crate::server::SessionSlots;
 use crate::server::TlsCredentialProvider;
 use crate::server::accept_retry_delay;
+use crate::server::sessions_by_id;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -997,9 +1002,9 @@ fn registration_panic_or_worker_close_joins_without_serving() {
                     let evidence = trace.sessions[0].as_ref().unwrap();
                     let reaped = evidence.reaped.as_ref().unwrap();
                     assert!(evidence.transport_bound && evidence.run_returned);
-                    assert!(reaped.mapping_removed && reaped.control_removed);
+                    assert!(reaped.slot_freed);
                     assert_eq!(reaped.remaining_tasks, 0);
-                    assert_eq!(reaped.remaining_controls, 0);
+                    assert_eq!(reaped.remaining_slots, 0);
                     assert!(
                         matches!(&reaped.outcome, SessionRunOutcome::Returned(Err(error))
                         if error.code() == HttpErrorCode::INTERNAL_ERROR
@@ -2912,7 +2917,7 @@ impl SessionRetirementTrace {
             .reaped
             .as_ref()
             .ok_or(SessionRetirementEvidenceError::ParentNotReaped(session.key))?;
-        if !session.backend_retired || !reaped.mapping_removed || !reaped.control_removed {
+        if !session.backend_retired || !reaped.slot_freed {
             return Err(SessionRetirementEvidenceError::Unconfirmed);
         }
         Ok(&reaped.outcome)
@@ -2934,10 +2939,10 @@ impl SessionRetirementTrace {
             .reaped
             .as_ref()
             .expect("actual final parent reap");
-        assert_eq!(reaped.remaining_tasks, 0, "actual task mapping is empty");
+        assert_eq!(reaped.remaining_tasks, 0, "the worker's task set is empty");
         assert_eq!(
-            reaped.remaining_controls, 0,
-            "actual control mapping is empty"
+            reaped.remaining_slots, 0,
+            "the worker's session slab is empty"
         );
     }
 }
@@ -3126,6 +3131,90 @@ fn panicked_session_does_not_stop_worker_or_leak_control() {
     assert_eq!(server.state(), HttpServerState::Stopped);
     assert_eq!(observer.stops.load(Ordering::Acquire), 1);
     assert!(!trace.probe.failed());
+}
+
+/// A session's slab entry goes when its task returns, panics or is aborted by a forced stop,
+/// before the worker reaps the task.
+#[test]
+fn a_session_slot_is_freed_when_its_task_returns_panics_or_is_aborted() {
+    let runtime = Builder::new_current_thread().build().unwrap();
+    LocalSet::new().block_on(&runtime, async {
+        let slots: SessionSlots<u64> = Rc::default();
+        let mut tasks = JoinSet::new();
+        let returning = SessionSlot::insert(&slots, 1);
+        let panicking = SessionSlot::insert(&slots, 2);
+        let aborted = SessionSlot::insert(&slots, 3);
+        tasks.spawn_local(async move { returning.set_control(1) });
+        tasks.spawn_local(async move {
+            panicking.set_control(2);
+            panic!("the session task panics");
+        });
+        tasks.spawn_local(async move {
+            aborted.set_control(3);
+            std::future::pending::<()>().await;
+        });
+        assert_eq!(slots.borrow().len(), 3);
+
+        let mut returned = 0;
+        let mut panicked = 0;
+        for _ in 0..2 {
+            match tasks.join_next().await.expect("two tasks end on their own") {
+                Ok(()) => returned += 1,
+                Err(error) => {
+                    assert!(error.is_panic());
+                    panicked += 1;
+                }
+            }
+        }
+        assert_eq!((returned, panicked), (1, 1));
+        assert_eq!(
+            sessions_by_id(&slots.borrow()),
+            [(3, 3)],
+            "only the pending session keeps its slot"
+        );
+
+        tasks.abort_all();
+        let error = tasks
+            .join_next()
+            .await
+            .expect("the pending task is reaped")
+            .expect_err("the forced stop aborts the pending task");
+        assert!(error.is_cancelled());
+        assert!(slots.borrow().is_empty());
+    });
+}
+
+/// Drain and force-stop signal the started sessions in ascending id order, whichever slab slots
+/// they hold, and a session that reuses a slot does not inherit its predecessor's control.
+#[test]
+fn sessions_are_walked_by_id_across_slot_reuse() {
+    let slots: SessionSlots<char> = Rc::default();
+    let first = SessionSlot::insert(&slots, 1);
+    let second = SessionSlot::insert(&slots, 2);
+    let third = SessionSlot::insert(&slots, 3);
+    first.set_control('a');
+    second.set_control('b');
+    third.set_control('c');
+    drop(first);
+    drop(second);
+    // Each new session takes a freed slot, so the slab holds the ids in descending order.
+    let fourth = SessionSlot::insert(&slots, 4);
+    let fifth = SessionSlot::insert(&slots, 5);
+    fifth.set_control('e');
+    let held: Vec<_> = slots
+        .borrow()
+        .iter()
+        .map(|(key, entry)| (key, entry.id))
+        .collect();
+    assert_eq!(held, [(0, 5), (1, 4), (2, 3)]);
+    assert_eq!(
+        sessions_by_id(&slots.borrow()),
+        [(3, 'c'), (5, 'e')],
+        "the session that has not started is skipped"
+    );
+    assert_eq!(fourth.take_control(), None);
+    drop((third, fourth, fifth));
+    assert!(slots.borrow().is_empty());
 }
 
 #[test]
