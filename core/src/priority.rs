@@ -202,6 +202,50 @@ impl Default for PriorityFields {
     }
 }
 
+const INLINE_UNKNOWN_KEYS: usize = 8;
+
+/// Keys already parsed from one dictionary, in which a repeated key is
+/// invalid. The priority keys take one bit each and the first few other keys
+/// stay inline, so a typical header is checked without allocating.
+#[derive(Default)]
+struct SeenKeys<'a> {
+    known: u8,
+    unknown: [&'a [u8]; INLINE_UNKNOWN_KEYS],
+    unknown_len: usize,
+    spilled: Option<HashSet<&'a [u8]>>,
+}
+
+impl<'a> SeenKeys<'a> {
+    /// Records `key` and returns whether it is new.
+    fn insert(&mut self, key: &'a [u8]) -> bool {
+        let bit = match key {
+            b"u" => 1 << 0,
+            b"i" => 1 << 1,
+            b"o" => 1 << 2,
+            b"p" => 1 << 3,
+            b"r" => 1 << 4,
+            _ => return self.insert_unknown(key),
+        };
+        let new = self.known & bit == 0;
+        self.known |= bit;
+        new
+    }
+
+    fn insert_unknown(&mut self, key: &'a [u8]) -> bool {
+        if self.unknown[..self.unknown_len].contains(&key) {
+            return false;
+        }
+        if self.unknown_len < INLINE_UNKNOWN_KEYS {
+            self.unknown[self.unknown_len] = key;
+            self.unknown_len += 1;
+            return true;
+        }
+        // A hash set keeps the check linear for a header with thousands of
+        // distinct keys.
+        self.spilled.get_or_insert_with(HashSet::new).insert(key)
+    }
+}
+
 struct DictionaryParser<'a> {
     input: &'a [u8],
     cursor: usize,
@@ -219,7 +263,7 @@ impl<'a> DictionaryParser<'a> {
         }
 
         let mut fields = PriorityFields::default();
-        let mut keys = HashSet::new();
+        let mut keys = SeenKeys::default();
 
         loop {
             self.skip_optional_whitespace();

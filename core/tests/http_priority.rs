@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use crate::alloc_count::count_allocations;
+use crate::alloc_count::std_allocations_observable;
 use crate::headers::HttpHeaderCode;
 use crate::headers::HttpHeaders;
 use crate::priority::DEFAULT_HTTP_PRIORITY_URGENCY;
@@ -482,4 +484,81 @@ fn explicit_boolean_items_only_parse_as_final_members() {
 fn serializer_uses_source_member_order_and_omission_rules() {
     let priority = HttpPriority::new(2, true, 50, true, 10_000_000);
     assert_eq!(http_priority_to_string(priority), "u=2,i,o=50,p,r=10000000",);
+}
+
+fn with_unknown_keys(count: usize, prefix: &str, suffix: &str) -> String {
+    let mut header = prefix.to_owned();
+    for index in 0..count {
+        header.push_str(&format!(",k{index}"));
+    }
+    header.push_str(suffix);
+    header
+}
+
+#[test]
+fn parser_rejects_duplicate_known_and_unknown_keys() {
+    for header in [
+        "u=1,u=1",
+        "i,i",
+        "o=1,o=2",
+        "p,p",
+        "r=1,r=1",
+        "u=1,i,u=1",
+        "x,u=1,x",
+        "u=1,x=1,y,x=1",
+    ] {
+        assert_eq!(http_priority_from_string(header), None, "{header}");
+    }
+    assert_eq!(
+        http_priority_from_string("u=1,uu,ab,a,i"),
+        Some(HttpPriority::from_urgency_and_incremental(1, true)),
+    );
+}
+
+#[test]
+fn parser_accepts_many_distinct_unknown_keys() {
+    let header = with_unknown_keys(10, "u=0", ",i");
+    assert_eq!(
+        http_priority_from_string(&header),
+        Some(HttpPriority::from_urgency_and_incremental(0, true)),
+    );
+
+    let header = with_unknown_keys(1_000, "u=6", "");
+    assert_eq!(
+        http_priority_from_string(&header),
+        Some(HttpPriority::from_urgency_and_incremental(6, false)),
+    );
+}
+
+#[test]
+fn parser_rejects_duplicates_past_the_inline_unknown_keys() {
+    for duplicate in [",k0", ",k7", ",k8", ",k9", ",u=0", ",i"] {
+        let header = with_unknown_keys(10, "u=0,i", duplicate);
+        assert_eq!(http_priority_from_string(&header), None, "{header}");
+    }
+    let header = with_unknown_keys(1_000, "u=0", ",k999");
+    assert_eq!(http_priority_from_string(&header), None);
+}
+
+#[test]
+fn browser_priority_parses_without_allocating() {
+    let observable = std_allocations_observable();
+    let (browser, browser_allocations) = count_allocations(|| http_priority_from_string("u=0, i"));
+    assert_eq!(
+        browser,
+        Some(HttpPriority::from_urgency_and_incremental(0, true))
+    );
+    let header = with_unknown_keys(8, "u=2", ",i");
+    let (inline, inline_allocations) = count_allocations(|| http_priority_from_string(&header));
+    assert_eq!(
+        inline,
+        Some(HttpPriority::from_urgency_and_incremental(2, true))
+    );
+
+    if observable {
+        assert_eq!(browser_allocations, 0);
+        assert_eq!(inline_allocations, 0, "eight unknown keys stay inline");
+    } else {
+        eprintln!("allocation counts need a statically linked std");
+    }
 }
