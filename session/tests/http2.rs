@@ -20858,8 +20858,8 @@ pub mod h2 {
                 assert_eq!(
                     error.message(),
                     BufQueueError::LimitExceeded {
-                        limit: 7,
-                        current: 0,
+                        limit: 40_000,
+                        current: 39_993,
                         incoming: 13,
                     }
                     .to_string()

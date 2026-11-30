@@ -486,6 +486,65 @@ fn compact_end_of_message_reuses_headers_and_preserves_callbacks() {
 }
 
 #[test]
+fn generated_control_frames_share_the_output_tail() {
+    let frames = || {
+        [
+            EgressFrame::SettingsAck,
+            EgressFrame::PingReply { data: 7 },
+            EgressFrame::WindowUpdate {
+                stream: StreamId::new(0),
+                amount: 1 << 20,
+            },
+            EgressFrame::WindowUpdate {
+                stream: StreamId::new(1),
+                amount: 1 << 16,
+            },
+            EgressFrame::Reset {
+                stream: StreamId::new(1),
+                code: H2ErrorCode::CANCEL,
+            },
+        ]
+    };
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    let mut output = BufQueue::new(1024);
+    let mut trace = Trace::default();
+    for frame in frames() {
+        codec.generate(&mut output, frame, &mut trace).unwrap();
+    }
+    assert_eq!(output.segment_count(), 1);
+    assert_eq!(
+        trace.events,
+        [
+            Seen::Generated(0, FrameType::SETTINGS.as_u8(), 9),
+            Seen::Generated(0, FrameType::PING.as_u8(), 17),
+            Seen::Generated(0, FrameType::WINDOW_UPDATE.as_u8(), 13),
+            Seen::Generated(1, FrameType::WINDOW_UPDATE.as_u8(), 13),
+            Seen::Generated(1, FrameType::RST_STREAM.as_u8(), 13),
+        ]
+    );
+    let mut expected = BufQueue::new(1024);
+    frame::write_settings_ack(&mut expected).unwrap();
+    frame::write_ping(&mut expected, 7, true).unwrap();
+    frame::write_window_update(&mut expected, 0, 1 << 20).unwrap();
+    frame::write_window_update(&mut expected, 1, 1 << 16).unwrap();
+    frame::write_rst_stream(&mut expected, 1, H2ErrorCode::CANCEL).unwrap();
+    assert_eq!(bytes(&output), bytes(&expected));
+
+    // Each frame that does not fit leaves the output and callbacks untouched.
+    let prefix = Bytes::from(b"prefix".to_vec());
+    for frame in frames() {
+        let mut codec = Http2Codec::new(TransportDirection::Downstream);
+        let mut short = BufQueue::from_bytes(prefix.clone(), prefix.len() + 8).unwrap();
+        let mut trace = Trace::default();
+        assert!(codec.generate(&mut short, frame, &mut trace).is_err());
+        assert_eq!(short.segment_count(), 1);
+        assert_eq!(short.front().unwrap().as_ptr(), prefix.as_ptr());
+        assert_eq!(bytes(&short), b"prefix");
+        assert!(trace.events.is_empty());
+    }
+}
+
+#[test]
 fn compact_data_preserves_aliases_and_rejects_invalid_frames_before_mutation() {
     let prefix = Bytes::from(b"prefix".to_vec());
     let payload = Bytes::from(b"body".to_vec());

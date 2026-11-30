@@ -1037,24 +1037,25 @@ pub(crate) fn frame_header_prefix(
     )?))
 }
 
-fn append_frame_header_bytes(output: &mut Vec<u8>, header: FrameHeader, padding: Option<u8>) {
-    output.extend_from_slice(&serialize_frame_header(header));
-    if let Some(padding) = padding {
-        output.push(padding);
-    }
-}
-
-fn frame_header_bytes(
-    length: usize,
-    frame_type: FrameType,
-    flags: u8,
-    stream: u32,
+/// Copies a frame header, the pad-length byte of a padded frame, and up to 8
+/// bytes of fixed payload fields into the output's compact tail.
+fn append_frame_prefix(
+    output: &mut BufQueue,
+    header: FrameHeader,
     padding: Option<u8>,
-) -> Result<(Vec<u8>, u32), FrameError> {
-    let header = frame_header(length, frame_type, flags, stream, padding)?;
-    let mut bytes = Vec::with_capacity(FRAME_HEADER_SIZE + usize::from(padding.is_some() as u8));
-    append_frame_header_bytes(&mut bytes, header, padding);
-    Ok((bytes, header.length))
+    fields: &[u8],
+) -> Result<(), FrameError> {
+    let mut prefix = [0; FRAME_HEADER_SIZE + 1 + FRAME_GOAWAY_SIZE];
+    prefix[..FRAME_HEADER_SIZE].copy_from_slice(&serialize_frame_header(header));
+    let mut length = FRAME_HEADER_SIZE;
+    if let Some(padding) = padding {
+        prefix[length] = padding;
+        length += 1;
+    }
+    prefix[length..length + fields.len()].copy_from_slice(fields);
+    length += fields.len();
+    output.append_compact(&prefix[..length], &BufQueue::new(0))?;
+    Ok(())
 }
 
 fn ensure_output_capacity(output: &BufQueue, length: usize) -> Result<(), FrameError> {
@@ -1079,28 +1080,45 @@ fn append_zero_padding(output: &mut BufQueue, padding: Option<u8>) -> Result<(),
     Ok(())
 }
 
+/// The largest frame that [`write_small_frame`] builds on the stack. A
+/// SETTINGS frame that carries each known setting once fits.
+const SMALL_FRAME_STACK: usize = 64;
+
+/// Writes a frame whose `payload_length`-byte payload `write_payload` fills.
+/// A frame of at most [`SMALL_FRAME_STACK`] bytes is copied into the output's
+/// compact tail; a larger one becomes its own segment.
 fn write_small_frame(
     output: &mut BufQueue,
     frame_type: FrameType,
     flags: u8,
     stream: u32,
-    payload: &[u8],
+    payload_length: usize,
+    write_payload: impl FnOnce(&mut [u8]),
 ) -> Result<usize, FrameError> {
-    let header = frame_header(payload.len(), frame_type, flags, stream, None)?;
+    let header = frame_header(payload_length, frame_type, flags, stream, None)?;
     let total = FRAME_HEADER_SIZE + header.length as usize;
     ensure_output_capacity(output, total)?;
-    let mut frame = Vec::with_capacity(total);
-    append_frame_header_bytes(&mut frame, header, None);
-    frame.extend_from_slice(payload);
-    output.push_vec(frame)?;
+    let write = |frame: &mut [u8]| {
+        frame[..FRAME_HEADER_SIZE].copy_from_slice(&serialize_frame_header(header));
+        write_payload(&mut frame[FRAME_HEADER_SIZE..]);
+    };
+    if total > SMALL_FRAME_STACK {
+        let mut frame = vec![0; total];
+        write(&mut frame);
+        output.push_vec(frame)?;
+    } else {
+        let mut frame = [0; SMALL_FRAME_STACK];
+        write(&mut frame[..total]);
+        output.append_compact(&frame[..total], &BufQueue::new(0))?;
+    }
     Ok(total)
 }
 
 /// Writes a DATA frame while preserving the backing of every payload segment.
 ///
 /// `reuse_payload_headroom` is ignored, because [`Bytes`] cannot safely expose
-/// mutable headroom. Either value appends unpadded metadata to a unique output
-/// tail with room, or uses a separate allocation.
+/// mutable headroom. Either value copies the frame metadata into a unique
+/// output tail that can take it, or into a separate allocation.
 pub fn write_data(
     output: &mut BufQueue,
     data: BufQueue,
@@ -1251,11 +1269,10 @@ fn write_data_header(
         }
         Ok(total)
     } else {
-        let (header, wire_length) =
-            frame_header_bytes(data_length, FrameType::DATA, flags, stream, padding)?;
-        let total = FRAME_HEADER_SIZE + wire_length as usize;
+        let header = frame_header(data_length, FrameType::DATA, flags, stream, padding)?;
+        let total = FRAME_HEADER_SIZE + header.length as usize;
         ensure_output_capacity(output, total)?;
-        output.push_vec(header)?;
+        append_frame_prefix(output, header, padding, &[])?;
         Ok(total)
     }
 }
@@ -1305,16 +1322,16 @@ pub fn write_headers(
     if end_headers {
         flags |= Flags::END_HEADERS;
     }
-    let (header, wire_length) = frame_header_bytes(
+    let header = frame_header(
         header_block.chain_length(),
         FrameType::HEADERS,
         flags,
         stream,
         padding,
     )?;
-    let total = FRAME_HEADER_SIZE + wire_length as usize;
+    let total = FRAME_HEADER_SIZE + header.length as usize;
     ensure_output_capacity(output, total)?;
-    output.push_vec(header)?;
+    append_frame_prefix(output, header, padding, &[])?;
     output.append(&mut header_block)?;
     append_zero_padding(output, padding)?;
     Ok(total)
@@ -1328,10 +1345,18 @@ pub fn write_rfc9218_priority(
 ) -> Result<usize, FrameError> {
     validate_stream(stream, false)?;
     let priority = priority.as_ref();
-    let mut payload = Vec::with_capacity(4 + priority.len());
-    payload.extend_from_slice(&stream.to_be_bytes());
-    payload.extend_from_slice(priority);
-    write_small_frame(output, FrameType::RFC9218_PRIORITY, 0, 0, &payload)
+    write_small_frame(
+        output,
+        FrameType::RFC9218_PRIORITY,
+        0,
+        0,
+        4 + priority.len(),
+        |payload| {
+            let (prioritized, field) = payload.split_at_mut(4);
+            prioritized.copy_from_slice(&stream.to_be_bytes());
+            field.copy_from_slice(priority);
+        },
+    )
 }
 
 /// Writes an RST_STREAM frame.
@@ -1346,7 +1371,8 @@ pub fn write_rst_stream(
         FrameType::RST_STREAM,
         0,
         stream,
-        &error_code.as_u32().to_be_bytes(),
+        FRAME_RST_STREAM_SIZE,
+        |payload| payload.copy_from_slice(&error_code.as_u32().to_be_bytes()),
     )
 }
 
@@ -1359,17 +1385,22 @@ pub fn write_settings(output: &mut BufQueue, settings: &[Setting]) -> Result<usi
     if payload_size > MAX_FRAME_PAYLOAD_LENGTH as usize {
         return Err(FrameError::InvalidInput("settings frame is too large"));
     }
-    let mut payload = Vec::with_capacity(payload_size);
-    for setting in settings {
-        payload.extend_from_slice(&setting.identifier.to_be_bytes());
-        payload.extend_from_slice(&setting.value.to_be_bytes());
-    }
-    write_small_frame(output, FrameType::SETTINGS, 0, 0, &payload)
+    write_small_frame(output, FrameType::SETTINGS, 0, 0, payload_size, |payload| {
+        payload
+            .as_chunks_mut::<6>()
+            .0
+            .iter_mut()
+            .zip(settings)
+            .for_each(|(entry, setting)| {
+                entry[..2].copy_from_slice(&setting.identifier.to_be_bytes());
+                entry[2..].copy_from_slice(&setting.value.to_be_bytes());
+            });
+    })
 }
 
 /// Writes an empty SETTINGS acknowledgement.
 pub fn write_settings_ack(output: &mut BufQueue) -> Result<usize, FrameError> {
-    write_small_frame(output, FrameType::SETTINGS, Flags::ACK, 0, &[])
+    write_small_frame(output, FrameType::SETTINGS, Flags::ACK, 0, 0, |_| {})
 }
 
 pub(crate) fn validate_push_promise_streams(
@@ -1406,17 +1437,16 @@ pub fn write_push_promise(
         .checked_add(block_length)
         .ok_or(FrameError::InvalidInput("push-promise length overflow"))?;
     let flags = if end_headers { Flags::END_HEADERS } else { 0 };
-    let (header, wire_length) = frame_header_bytes(
+    let header = frame_header(
         unpadded_length,
         FrameType::PUSH_PROMISE,
         flags,
         associated_stream,
         padding,
     )?;
-    let total = FRAME_HEADER_SIZE + wire_length as usize;
+    let total = FRAME_HEADER_SIZE + header.length as usize;
     ensure_output_capacity(output, total)?;
-    output.push_vec(header)?;
-    push_bytes(output, promised_stream.to_be_bytes())?;
+    append_frame_prefix(output, header, padding, &promised_stream.to_be_bytes())?;
     output.append(&mut header_block)?;
     append_zero_padding(output, padding)?;
     Ok(total)
@@ -1429,7 +1459,8 @@ pub fn write_ping(output: &mut BufQueue, opaque_data: u64, ack: bool) -> Result<
         FrameType::PING,
         if ack { Flags::ACK } else { 0 },
         0,
-        &opaque_data.to_ne_bytes(),
+        FRAME_PING_SIZE,
+        |payload| payload.copy_from_slice(&opaque_data.to_ne_bytes()),
     )
 }
 
@@ -1450,10 +1481,11 @@ pub fn write_goaway(
     }
     let total = FRAME_HEADER_SIZE + payload_length;
     ensure_output_capacity(output, total)?;
-    let (header, _) = frame_header_bytes(payload_length, FrameType::GOAWAY, 0, 0, None)?;
-    output.push_vec(header)?;
-    push_bytes(output, last_stream.to_be_bytes())?;
-    push_bytes(output, error_code.as_u32().to_be_bytes())?;
+    let header = frame_header(payload_length, FrameType::GOAWAY, 0, 0, None)?;
+    let mut fields = [0; FRAME_GOAWAY_SIZE];
+    fields[..4].copy_from_slice(&last_stream.to_be_bytes());
+    fields[4..].copy_from_slice(&error_code.as_u32().to_be_bytes());
+    append_frame_prefix(output, header, None, &fields)?;
     if let Some(mut debug_data) = debug_data {
         output.append(&mut debug_data)?;
     }
@@ -1477,7 +1509,8 @@ pub fn write_window_update(
         FrameType::WINDOW_UPDATE,
         0,
         stream,
-        &amount.to_be_bytes(),
+        FRAME_WINDOW_UPDATE_SIZE,
+        |payload| payload.copy_from_slice(&amount.to_be_bytes()),
     )
 }
 
@@ -1490,16 +1523,16 @@ pub fn write_continuation(
 ) -> Result<usize, FrameError> {
     validate_stream(stream, false)?;
     let length = header_block.chain_length();
-    let (header, wire_length) = frame_header_bytes(
+    let header = frame_header(
         length,
         FrameType::CONTINUATION,
         if end_headers { Flags::END_HEADERS } else { 0 },
         stream,
         None,
     )?;
-    let total = FRAME_HEADER_SIZE + wire_length as usize;
+    let total = FRAME_HEADER_SIZE + header.length as usize;
     ensure_output_capacity(output, total)?;
-    output.push_vec(header)?;
+    append_frame_prefix(output, header, None, &[])?;
     output.append(&mut header_block)?;
     Ok(total)
 }
@@ -1537,7 +1570,16 @@ pub fn write_alt_svc(
     payload.push(host_length);
     payload.extend_from_slice(host);
     payload.extend_from_slice(origin);
-    write_small_frame(output, FrameType::ALTSVC, 0, stream, &payload)
+    write_small_frame(
+        output,
+        FrameType::ALTSVC,
+        0,
+        stream,
+        payload_length,
+        |frame| {
+            frame.copy_from_slice(&payload);
+        },
+    )
 }
 
 /// Writes a secondary-authentication CERTIFICATE_REQUEST frame, moving the
@@ -1562,10 +1604,8 @@ pub fn write_certificate_request(
     }
     let total = FRAME_HEADER_SIZE + payload_length;
     ensure_output_capacity(output, total)?;
-    let (header, _) =
-        frame_header_bytes(payload_length, FrameType::CERTIFICATE_REQUEST, 0, 0, None)?;
-    output.push_vec(header)?;
-    push_bytes(output, request_id.to_be_bytes())?;
+    let header = frame_header(payload_length, FrameType::CERTIFICATE_REQUEST, 0, 0, None)?;
+    append_frame_prefix(output, header, None, &request_id.to_be_bytes())?;
     if let Some(mut authenticator_request) = authenticator_request {
         output.append(&mut authenticator_request)?;
     }
@@ -1589,7 +1629,7 @@ pub fn write_certificate(
     }
     let total = FRAME_HEADER_SIZE + payload_length;
     ensure_output_capacity(output, total)?;
-    let (header, _) = frame_header_bytes(
+    let header = frame_header(
         payload_length,
         FrameType::CERTIFICATE,
         if to_be_continued {
@@ -1600,8 +1640,7 @@ pub fn write_certificate(
         0,
         None,
     )?;
-    output.push_vec(header)?;
-    push_bytes(output, certificate_id.to_be_bytes())?;
+    append_frame_prefix(output, header, None, &certificate_id.to_be_bytes())?;
     if let Some(mut authenticator) = authenticator {
         output.append(&mut authenticator)?;
     }
@@ -1618,8 +1657,8 @@ pub fn write_padding(
     let body_length = usize::from(requested_size).saturating_sub(FRAME_HEADER_SIZE);
     let total = FRAME_HEADER_SIZE + body_length;
     ensure_output_capacity(output, total)?;
-    let (header, _) = frame_header_bytes(body_length, FrameType::PADDING, 0, stream, None)?;
-    output.push_vec(header)?;
+    let header = frame_header(body_length, FrameType::PADDING, 0, stream, None)?;
+    append_frame_prefix(output, header, None, &[])?;
     if body_length != 0 {
         push_bytes(output, vec![0; body_length])?;
     }

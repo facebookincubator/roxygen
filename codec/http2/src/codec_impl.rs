@@ -2335,10 +2335,7 @@ impl Http2Codec {
         if !self.parallel.stream_allowed(stream) {
             return Ok(GeneratedFrame::default());
         }
-        let mut staged = BufQueue::new(output.remaining_capacity());
-        let written =
-            frame::write_rst_stream(&mut staged, stream, code).map_err(local_frame_error)?;
-        output.append(&mut staged).map_err(buffer_error)?;
+        let written = frame::write_rst_stream(output, stream, code).map_err(local_frame_error)?;
         if self.pending_end_stream == Some(stream) {
             self.pending_end_stream = None;
         }
@@ -2394,10 +2391,8 @@ impl Http2Codec {
         data: Option<u64>,
         callback: &mut dyn HttpCodecCallback,
     ) -> Result<GeneratedFrame, HttpError> {
-        let mut staged = BufQueue::new(output.remaining_capacity());
-        let written = frame::write_ping(&mut staged, data.unwrap_or_else(fresh_ping_token), false)
+        let written = frame::write_ping(output, data.unwrap_or_else(fresh_ping_token), false)
             .map_err(local_frame_error)?;
-        output.append(&mut staged).map_err(buffer_error)?;
         Self::generated_frame(callback, 0, FrameType::PING, written);
         Ok(simple_generated(written))
     }
@@ -2409,9 +2404,7 @@ impl Http2Codec {
         data: u64,
         callback: &mut dyn HttpCodecCallback,
     ) -> Result<GeneratedFrame, HttpError> {
-        let mut staged = BufQueue::new(output.remaining_capacity());
-        let written = frame::write_ping(&mut staged, data, true).map_err(local_frame_error)?;
-        output.append(&mut staged).map_err(buffer_error)?;
+        let written = frame::write_ping(output, data, true).map_err(local_frame_error)?;
         Self::generated_frame(callback, 0, FrameType::PING, written);
         Ok(simple_generated(written))
     }
@@ -2453,10 +2446,7 @@ impl Http2Codec {
                 value,
             });
         }
-        let mut staged = BufQueue::new(output.remaining_capacity());
-        let written =
-            frame::write_settings(&mut staged, &wire_settings).map_err(local_frame_error)?;
-        output.append(&mut staged).map_err(buffer_error)?;
+        let written = frame::write_settings(output, &wire_settings).map_err(local_frame_error)?;
         self.pending_table_max_size = next_pending_table_max_size;
         if let Some(maximum) = next_max_uncompressed {
             self.hpack.set_max_uncompressed(maximum);
@@ -2471,9 +2461,7 @@ impl Http2Codec {
         output: &mut BufQueue,
         callback: &mut dyn HttpCodecCallback,
     ) -> Result<GeneratedFrame, HttpError> {
-        let mut staged = BufQueue::new(output.remaining_capacity());
-        let written = frame::write_settings_ack(&mut staged).map_err(local_frame_error)?;
-        output.append(&mut staged).map_err(buffer_error)?;
+        let written = frame::write_settings_ack(output).map_err(local_frame_error)?;
         Self::generated_frame(callback, 0, FrameType::SETTINGS, written);
         Ok(simple_generated(written))
     }
@@ -2491,11 +2479,9 @@ impl Http2Codec {
         if !self.parallel.stream_allowed(stream) {
             return Ok(GeneratedFrame::default());
         }
-        let mut staged = BufQueue::new(output.remaining_capacity());
         let written =
-            frame::write_rfc9218_priority(&mut staged, stream, http_priority_to_string(priority))
+            frame::write_rfc9218_priority(output, stream, http_priority_to_string(priority))
                 .map_err(local_frame_error)?;
-        output.append(&mut staged).map_err(buffer_error)?;
         Self::generated_frame(callback, stream, FrameType::RFC9218_PRIORITY, written);
         Ok(simple_generated(written))
     }
@@ -2872,10 +2858,8 @@ impl HttpCodec for Http2Codec {
                 if !self.parallel.stream_allowed(stream) {
                     return Ok(GeneratedFrame::default());
                 }
-                let mut staged = BufQueue::new(output.remaining_capacity());
-                let written = frame::write_window_update(&mut staged, stream, amount)
+                let written = frame::write_window_update(output, stream, amount)
                     .map_err(local_frame_error)?;
-                output.append(&mut staged).map_err(buffer_error)?;
                 Self::generated_frame(callback, stream, FrameType::WINDOW_UPDATE, written);
                 Ok(simple_generated(written))
             }

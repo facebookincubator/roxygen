@@ -10,6 +10,7 @@ use std::panic::catch_unwind;
 use bytes::Bytes;
 use roxygen_codec::H2ErrorCode;
 use roxygen_core::buf_queue::BufQueue;
+use roxygen_core::buf_queue::COMPACT_WRITE_LIMIT;
 
 use crate::constants::FRAME_CERTIFICATE_REQUEST_SIZE_BASE;
 use crate::constants::FRAME_CERTIFICATE_SIZE_BASE;
@@ -771,6 +772,124 @@ fn headers_and_incremental_data_preserve_exact_boundaries() {
     assert_eq!(begin.data_length, 7);
     assert_eq!(begin.padding, 4);
     assert_eq!(parse_data_end(&queue(&[&[0], &[0, 0]]), 3, 3), Ok(3));
+}
+
+#[test]
+fn consecutive_control_frames_share_one_segment() {
+    let settings = [
+        Setting {
+            identifier: 1,
+            value: 4096,
+        },
+        Setting {
+            identifier: 4,
+            value: 1 << 20,
+        },
+    ];
+    let mut wire = BufQueue::new(4096);
+    write_settings(&mut wire, &settings).unwrap();
+    write_settings_ack(&mut wire).unwrap();
+    write_ping(&mut wire, 42, true).unwrap();
+    write_window_update(&mut wire, 0, 1 << 20).unwrap();
+    write_window_update(&mut wire, 1, 1 << 16).unwrap();
+    write_rst_stream(&mut wire, 3, H2ErrorCode::CANCEL).unwrap();
+    write_rfc9218_priority(&mut wire, 5, b"u=1").unwrap();
+    assert_eq!(wire.segment_count(), 1);
+
+    let mut types = Vec::new();
+    while let Some(parsed) = parse_frame(&mut wire).unwrap() {
+        types.push(parsed.header.frame_type);
+    }
+    assert!(wire.is_empty());
+    assert_eq!(
+        types,
+        [
+            FrameType::SETTINGS,
+            FrameType::SETTINGS,
+            FrameType::PING,
+            FrameType::WINDOW_UPDATE,
+            FrameType::WINDOW_UPDATE,
+            FrameType::RST_STREAM,
+            FrameType::RFC9218_PRIORITY,
+        ]
+    );
+
+    // 200 PING acknowledgements: 120 fill one 2 KiB segment and the rest
+    // start a second.
+    let mut flood = BufQueue::new(4096);
+    for data in 0..200 {
+        write_ping(&mut flood, data, true).unwrap();
+    }
+    assert_eq!(flood.chain_length(), 200 * 17);
+    assert_eq!(flood.segment_count(), 2);
+    assert!(
+        flood
+            .segments()
+            .all(|segment| segment.len() <= COMPACT_WRITE_LIMIT)
+    );
+}
+
+#[test]
+fn a_control_frame_after_a_shared_payload_starts_a_compact_tail() {
+    let aliased = Bytes::from(vec![b'p'; 100]);
+    for payload in [Bytes::from_static(&[b'p'; 100]), aliased.clone()] {
+        let pointer = payload.as_ptr();
+        let mut wire = BufQueue::new(4096);
+        wire.push_bytes(payload).unwrap();
+        write_window_update(&mut wire, 1, 100).unwrap();
+        write_rst_stream(&mut wire, 1, H2ErrorCode::CANCEL).unwrap();
+
+        let segments = wire.segments().collect::<Vec<_>>();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].as_ptr(), pointer);
+        assert_eq!(segments[0].as_ref(), &[b'p'; 100]);
+        assert_eq!(segments[1].len(), 26);
+
+        wire.trim_start(100).unwrap();
+        assert!(matches!(
+            parsed(wire.split_at_most(13)).frame,
+            Frame::WindowUpdate(100)
+        ));
+        assert!(matches!(
+            parsed(wire).frame,
+            Frame::RstStream(code) if code == H2ErrorCode::CANCEL
+        ));
+    }
+    assert_eq!(aliased.as_ref(), &[b'p'; 100]);
+}
+
+#[test]
+fn fixed_frame_fields_share_the_header_segment() {
+    let debug = Bytes::from_static(b"debug");
+    let mut wire = BufQueue::new(64);
+    write_goaway(
+        &mut wire,
+        7,
+        H2ErrorCode::NO_ERROR,
+        Some(BufQueue::from_bytes(debug.clone(), debug.len()).unwrap()),
+    )
+    .unwrap();
+    let segments = wire.segments().collect::<Vec<_>>();
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].len(), FRAME_HEADER_SIZE + FRAME_GOAWAY_SIZE);
+    assert_eq!(segments[1].as_ptr(), debug.as_ptr());
+
+    let block = Bytes::from_static(b"block");
+    let mut wire = BufQueue::new(64);
+    write_push_promise(
+        &mut wire,
+        1,
+        2,
+        BufQueue::from_bytes(block.clone(), block.len()).unwrap(),
+        Some(3),
+        true,
+    )
+    .unwrap();
+    let segments = wire.segments().collect::<Vec<_>>();
+    assert_eq!(segments.len(), 3);
+    assert_eq!(segments[0].len(), FRAME_HEADER_SIZE + 1 + 4);
+    assert_eq!(segments[1].as_ptr(), block.as_ptr());
+    assert_eq!(segments[2].as_ref(), &[0; 3]);
 }
 
 #[test]
