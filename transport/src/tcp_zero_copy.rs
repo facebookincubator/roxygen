@@ -19,11 +19,17 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 #[cfg(target_os = "linux")]
 use std::future::Future;
+#[cfg(target_os = "linux")]
+use std::future::poll_fn;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::mem::MaybeUninit;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::FromRawFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::rc::Weak;
 use std::sync::Arc;
@@ -33,10 +39,24 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
+#[cfg(target_os = "linux")]
+use std::task::Waker;
+#[cfg(target_os = "linux")]
+use std::task::ready;
 
 use roxygen_core::buf_queue::BufQueue;
 use roxygen_runtime::worker::WorkerCleanupRegistration;
+#[cfg(target_os = "linux")]
+use roxygen_runtime::worker::WorkerCleanupTaskRegistration;
 use roxygen_runtime::worker::WorkerContext;
+#[cfg(target_os = "linux")]
+use roxygen_runtime::worker::WorkerId;
+#[cfg(target_os = "linux")]
+use tokio::io::Interest;
+#[cfg(target_os = "linux")]
+use tokio::io::unix::AsyncFd;
+#[cfg(target_os = "linux")]
+use tokio::task::coop;
 
 const IOV_MAX: usize = 1024;
 /// Iovecs that one `sendmsg` passes from the stack. A write of more segments
@@ -44,6 +64,9 @@ const IOV_MAX: usize = 1024;
 #[cfg(target_os = "linux")]
 const INLINE_IOVECS: usize = 64;
 const COMPLETION_BATCH: usize = 64;
+/// Most write epoll events that one `epoll_wait` returns.
+#[cfg(target_os = "linux")]
+const WRITE_EVENT_BATCH: usize = 64;
 const LOAN_BUDGET: usize = 64 * 1024 * 1024;
 
 static QUARANTINED_LOANS: OnceLock<Mutex<Vec<RetainedLoan>>> = OnceLock::new();
@@ -493,6 +516,8 @@ pub(crate) struct TcpZeroCopy {
     control: Rc<RefCell<CompletionControl>>,
     stop: Option<tokio::sync::watch::Sender<bool>>,
     cleanup: Option<WorkerCleanupRegistration>,
+    #[cfg(target_os = "linux")]
+    write: Option<WriteRegistration>,
 }
 
 impl TcpZeroCopy {
@@ -501,6 +526,8 @@ impl TcpZeroCopy {
             control: Rc::new(RefCell::new(CompletionControl::new())),
             stop: None,
             cleanup: None,
+            #[cfg(target_os = "linux")]
+            write: None,
         }
     }
 
@@ -547,11 +574,18 @@ impl TcpZeroCopy {
             let Some(completion) = completion_descriptor(descriptor) else {
                 return Ok(false);
             };
-            self.control.borrow_mut().completion = Some(Rc::new(completion));
+            let completion = Rc::new(completion);
+            let Some(write) = WriteEpoll::for_worker(context)
+                .and_then(|epoll| epoll.register(Rc::clone(&completion)))
+            else {
+                return Ok(false);
+            };
+            self.control.borrow_mut().completion = Some(completion);
             if !self.start_completion_pump(context) {
                 self.control.borrow_mut().completion.take();
                 return Ok(false);
             }
+            self.write = Some(write);
             self.control.borrow_mut().state.enable(threshold);
             Ok(true)
         }
@@ -574,6 +608,8 @@ impl TcpZeroCopy {
         !control.terminal && control.state.policy == SubmissionPolicy::Disabled
     }
 
+    /// Writes `data` once the socket is writable. Once zero copy is enabled,
+    /// the worker's write epoll reports when the socket is writable.
     pub(crate) fn poll_write(
         &mut self,
         stream: &tokio::net::TcpStream,
@@ -581,6 +617,15 @@ impl TcpZeroCopy {
         data: &BufQueue,
         zero_copy: bool,
     ) -> Poll<io::Result<usize>> {
+        #[cfg(target_os = "linux")]
+        if let Some(write) = self.write.as_ref().filter(|write| write.is_open()) {
+            return self.poll_write_with(
+                data,
+                zero_copy,
+                || write.poll_ready(context),
+                |use_zero_copy| write.send(stream, data, use_zero_copy),
+            );
+        }
         self.poll_write_with(
             data,
             zero_copy,
@@ -590,7 +635,7 @@ impl TcpZeroCopy {
     }
 
     fn poll_write_with(
-        &mut self,
+        &self,
         data: &BufQueue,
         zero_copy: bool,
         ready: impl FnMut() -> Poll<io::Result<()>>,
@@ -679,7 +724,7 @@ impl TcpZeroCopy {
     }
 
     fn write_after_ready(
-        &mut self,
+        &self,
         data: &BufQueue,
         zero_copy: bool,
         mut send: impl FnMut(bool) -> io::Result<usize>,
@@ -890,8 +935,8 @@ impl Drop for TcpZeroCopy {
     }
 }
 
-/// Writes `data` as `TcpZeroCopy::poll_write` does without zero copy, for a
-/// stream that holds no zero-copy state.
+/// Writes `data` as `TcpZeroCopy::poll_write` does before zero copy is
+/// enabled, for a stream that holds no zero-copy state.
 pub(crate) fn poll_write_ordinary(
     stream: &tokio::net::TcpStream,
     context: &mut Context<'_>,
@@ -915,7 +960,7 @@ fn poll_send(
         }
         match write() {
             SendOutcome::Written(written) => return Poll::Ready(Ok(written)),
-            // try_io cleared readiness: poll again to register the waker.
+            // The failed send cleared readiness: poll again to register the waker.
             SendOutcome::Wait => continue,
             SendOutcome::Error(error) => return Poll::Ready(Err(error)),
             SendOutcome::RetryOrdinary => {
@@ -1096,6 +1141,371 @@ fn completion_descriptor(
     }
 }
 
+#[cfg(target_os = "linux")]
+std::thread_local! {
+    static WRITE_EPOLLS: RefCell<Vec<Weak<WriteEpoll>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The epoll instance on which a worker's zero-copy sockets wait to write.
+///
+/// The kernel raises `EPOLLERR` on every epoll registration of a socket at
+/// each zero-copy completion, and Tokio records `EPOLLERR` as a final
+/// write-closed state, so after the first completion a socket's Tokio
+/// registration reports it writable even while its send buffer is full. Each
+/// zero-copy socket's completion descriptor is added here instead,
+/// edge-triggered for `EPOLLOUT`, and a task on the worker wakes the socket's
+/// writer at each event. The instance stays open from the worker's first
+/// zero-copy socket until the worker shuts down.
+#[cfg(target_os = "linux")]
+struct WriteEpoll {
+    worker: WorkerId,
+    epoll: AsyncFd<OwnedFd>,
+    sockets: RefCell<WriteSockets>,
+    dispatcher: RefCell<Option<Waker>>,
+    closed: Cell<bool>,
+    cleanup: Cell<Option<WorkerCleanupRegistration>>,
+}
+
+/// Each registered socket's write readiness, by the slot that its epoll
+/// events carry.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WriteSockets {
+    slots: Vec<Option<WriteSocket>>,
+    free: Vec<usize>,
+}
+
+#[cfg(target_os = "linux")]
+struct WriteSocket {
+    writable: bool,
+    waker: Option<Waker>,
+}
+
+#[cfg(target_os = "linux")]
+impl WriteSockets {
+    fn insert(&mut self) -> usize {
+        let socket = Some(WriteSocket {
+            writable: true,
+            waker: None,
+        });
+        match self.free.pop() {
+            Some(slot) => {
+                self.slots[slot] = socket;
+                slot
+            }
+            None => {
+                self.slots.push(socket);
+                self.slots.len() - 1
+            }
+        }
+    }
+
+    fn remove(&mut self, slot: usize) -> Option<WriteSocket> {
+        self.free.push(slot);
+        self.slots[slot].take()
+    }
+
+    fn socket(&mut self, slot: usize) -> &mut WriteSocket {
+        self.slots[slot]
+            .as_mut()
+            .expect("a registered socket keeps its slot")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl WriteEpoll {
+    /// The open write epoll of `context`'s worker, created if it has none.
+    fn for_worker(context: &WorkerContext) -> Option<Rc<Self>> {
+        let worker = context.worker_id();
+        WRITE_EPOLLS
+            .with(|epolls| {
+                epolls
+                    .borrow()
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .find(|epoll| epoll.worker == worker && !epoll.closed.get())
+            })
+            .or_else(|| Self::create(context))
+    }
+
+    fn create(context: &WorkerContext) -> Option<Rc<Self>> {
+        // SAFETY: `epoll_create1` takes no pointers.
+        let descriptor = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if descriptor < 0 {
+            return None;
+        }
+        // SAFETY: `descriptor` is a new open descriptor that nothing else owns.
+        let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+        // SAFETY: the `AsyncFd` owns `descriptor`, which therefore stays open
+        // and unmodified, with a stable `as_raw_fd`, for the `AsyncFd`'s
+        // lifetime.
+        let epoll =
+            unsafe { AsyncFd::register_with_interest(descriptor, Interest::READABLE) }.ok()?;
+        let epoll = Rc::new(Self {
+            worker: context.worker_id(),
+            epoll,
+            sockets: RefCell::default(),
+            dispatcher: RefCell::new(None),
+            closed: Cell::new(false),
+            cleanup: Cell::new(None),
+        });
+        let weak = Rc::downgrade(&epoll);
+        let cleanup_weak = weak.clone();
+        let cleanup = context
+            .register_cleanup(move || {
+                if let Some(epoll) = cleanup_weak.upgrade() {
+                    epoll.close();
+                }
+            })
+            .ok()?;
+        epoll.cleanup.set(Some(cleanup));
+        // Unlike a scope, a cleanup task does not hold graceful quiescence. The
+        // dispatcher finishes when the cleanup above closes the epoll.
+        let dispatcher = WriteDispatcher(Rc::clone(&epoll));
+        context
+            .register_cleanup_task(poll_fn(move |task| dispatcher.poll(task)))
+            .and_then(WorkerCleanupTaskRegistration::activate)
+            .ok()?
+            .detach();
+        WRITE_EPOLLS.with(|epolls| epolls.borrow_mut().push(weak));
+        Some(epoll)
+    }
+
+    fn register(self: &Rc<Self>, descriptor: Rc<AsyncFd<OwnedFd>>) -> Option<WriteRegistration> {
+        let slot = self.sockets.borrow_mut().insert();
+        let mut event = libc::epoll_event {
+            events: (libc::EPOLLOUT | libc::EPOLLET) as u32,
+            u64: slot as u64,
+        };
+        // SAFETY: both descriptors are open, and `event` is initialized and
+        // outlives this synchronous call.
+        let result = unsafe {
+            libc::epoll_ctl(
+                self.epoll.as_raw_fd(),
+                libc::EPOLL_CTL_ADD,
+                descriptor.as_raw_fd(),
+                &mut event,
+            )
+        };
+        if result != 0 {
+            let removed = self.sockets.borrow_mut().remove(slot);
+            drop(removed);
+            return None;
+        }
+        Some(WriteRegistration {
+            epoll: Rc::clone(self),
+            slot,
+            descriptor,
+        })
+    }
+
+    /// Marks each socket that an event reports writable and wakes its writer,
+    /// until the epoll has no events left.
+    fn poll_dispatch(&self, context: &mut Context<'_>) -> Poll<()> {
+        if self.closed.get() {
+            return Poll::Ready(());
+        }
+        register_waker(&mut self.dispatcher.borrow_mut(), context);
+        loop {
+            let mut ready = match self.epoll.poll_read_ready(context) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(ready)) => ready,
+                Poll::Ready(Err(_)) => {
+                    self.close();
+                    return Poll::Ready(());
+                }
+            };
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; WRITE_EVENT_BATCH];
+            // SAFETY: `events` is writable for `WRITE_EVENT_BATCH` entries, and
+            // a zero timeout does not block.
+            let count = unsafe {
+                libc::epoll_wait(
+                    self.epoll.as_raw_fd(),
+                    events.as_mut_ptr(),
+                    WRITE_EVENT_BATCH as libc::c_int,
+                    0,
+                )
+            };
+            let Ok(count) = usize::try_from(count) else {
+                self.close();
+                return Poll::Ready(());
+            };
+            if count < WRITE_EVENT_BATCH {
+                ready.clear_ready();
+            }
+            // An event with neither `EPOLLOUT` nor `EPOLLHUP` reports only a
+            // zero-copy completion on a socket that is still full.
+            events[..count]
+                .iter()
+                .filter(|event| event.events & (libc::EPOLLOUT | libc::EPOLLHUP) as u32 != 0)
+                .for_each(|event| self.wake_writer(event.u64 as usize));
+        }
+    }
+
+    fn wake_writer(&self, slot: usize) {
+        let waker = self
+            .sockets
+            .borrow_mut()
+            .slots
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .and_then(|socket| {
+                socket.writable = true;
+                socket.waker.take()
+            });
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Stops dispatch and wakes every waiting writer. Writers then wait on
+    /// their sockets' Tokio registrations.
+    fn close(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        let writers = self
+            .sockets
+            .borrow_mut()
+            .slots
+            .iter_mut()
+            .flatten()
+            .filter_map(|socket| socket.waker.take())
+            .collect::<Vec<_>>();
+        self.dispatcher
+            .take()
+            .into_iter()
+            .chain(writers)
+            .for_each(Waker::wake);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for WriteEpoll {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            let _ = cleanup.disarm();
+        }
+        let _ = WRITE_EPOLLS.try_with(|epolls| {
+            if let Ok(mut epolls) = epolls.try_borrow_mut() {
+                epolls.retain(|epoll| epoll.strong_count() != 0);
+            }
+        });
+    }
+}
+
+/// The worker task that dispatches a write epoll's events. Dropping it
+/// closes the epoll.
+#[cfg(target_os = "linux")]
+struct WriteDispatcher(Rc<WriteEpoll>);
+
+#[cfg(target_os = "linux")]
+impl WriteDispatcher {
+    fn poll(&self, context: &mut Context<'_>) -> Poll<()> {
+        self.0.poll_dispatch(context)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for WriteDispatcher {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// A zero-copy socket's slot in its worker's write epoll. It holds the
+/// registered completion descriptor open until its drop removes the
+/// registration, because closing that duplicate alone leaves the registration
+/// in place while the socket stays open.
+#[cfg(target_os = "linux")]
+struct WriteRegistration {
+    epoll: Rc<WriteEpoll>,
+    slot: usize,
+    descriptor: Rc<AsyncFd<OwnedFd>>,
+}
+
+#[cfg(target_os = "linux")]
+impl WriteRegistration {
+    fn is_open(&self) -> bool {
+        !self.epoll.closed.get()
+    }
+
+    /// Polls for an event that has reported the socket writable since its last
+    /// `WouldBlock`, spending Tokio's cooperative budget as its write readiness
+    /// does.
+    fn poll_ready(&self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let budget = ready!(coop::poll_proceed(context));
+        let mut sockets = self.epoll.sockets.borrow_mut();
+        let socket = sockets.socket(self.slot);
+        if socket.writable {
+            budget.made_progress();
+            return Poll::Ready(Ok(()));
+        }
+        register_waker(&mut socket.waker, context);
+        Poll::Pending
+    }
+
+    fn send(
+        &self,
+        stream: &tokio::net::TcpStream,
+        data: &BufQueue,
+        zero_copy: bool,
+    ) -> io::Result<usize> {
+        let result = send_queue(stream, data, zero_copy);
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        {
+            self.epoll.sockets.borrow_mut().socket(self.slot).writable = false;
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for WriteRegistration {
+    fn drop(&mut self) {
+        // SAFETY: `descriptor` is still open, so this removes this socket's
+        // registration and not that of a reused descriptor number.
+        unsafe {
+            libc::epoll_ctl(
+                self.epoll.epoll.as_raw_fd(),
+                libc::EPOLL_CTL_DEL,
+                self.descriptor.as_raw_fd(),
+                std::ptr::null_mut(),
+            );
+        }
+        let removed = self.epoll.sockets.borrow_mut().remove(self.slot);
+        drop(removed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn register_waker(registered: &mut Option<Waker>, context: &Context<'_>) {
+    if registered
+        .as_ref()
+        .is_none_or(|waker| !waker.will_wake(context.waker()))
+    {
+        *registered = Some(context.waker().clone());
+    }
+}
+
+/// The descriptors registered with `worker`'s write epoll, or `None` if the
+/// worker has no open write epoll.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn write_epoll_targets_for_test(worker: WorkerId) -> Option<usize> {
+    let epoll = WRITE_EPOLLS.with(|epolls| {
+        epolls
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|epoll| epoll.worker == worker && !epoll.closed.get())
+    })?;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", epoll.epoll.as_raw_fd()))
+        .expect("an open epoll descriptor has fdinfo");
+    Some(info.lines().filter(|line| line.starts_with("tfd:")).count())
+}
+
 #[derive(Clone, Copy)]
 struct Completion {
     first: u32,
@@ -1106,6 +1516,7 @@ struct Completion {
 #[cfg(all(test, target_os = "linux"))]
 std::thread_local! {
     static SEND_IOVEC_ARRAYS: Cell<usize> = const { Cell::new(0) };
+    static SEND_QUEUE_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1119,6 +1530,12 @@ pub(crate) fn send_iovec_arrays_for_test() -> usize {
     SEND_IOVEC_ARRAYS.with(Cell::get)
 }
 
+/// `send_queue` calls on this thread.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn send_queue_calls_for_test() -> usize {
+    SEND_QUEUE_CALLS.with(Cell::get)
+}
+
 #[cfg(target_os = "linux")]
 fn send_queue(
     stream: &tokio::net::TcpStream,
@@ -1127,6 +1544,8 @@ fn send_queue(
 ) -> io::Result<usize> {
     use std::os::fd::AsRawFd;
 
+    #[cfg(test)]
+    SEND_QUEUE_CALLS.with(|count| count.set(count.get() + 1));
     let count = data.segment_count().min(IOV_MAX);
     let mut inline = [MaybeUninit::<libc::iovec>::uninit(); INLINE_IOVECS];
     let mut spilled = Vec::<libc::iovec>::new();
@@ -1483,7 +1902,7 @@ mod tests {
     #[test]
     fn would_block_repolls_readiness_before_returning_pending() {
         for mode in 0..3 {
-            let (mut controller, budget) = controller(4096);
+            let (controller, budget) = controller(4096);
             let data = BufQueue::copy_from_slice(b"again", 5).unwrap();
             let mut ready_polls = 0;
             let mut sends = Vec::new();

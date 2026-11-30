@@ -5215,4 +5215,359 @@ mod byte_stream {
             });
         }
     }
+
+    /// Writes on a zero-copy TCP socket after its first zero-copy completion,
+    /// over loopback against a peer with small buffers that reads only when a
+    /// test drains it.
+    #[cfg(target_os = "linux")]
+    mod zero_copy_writes {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        use roxygen_runtime::managed::RuntimeConfig;
+        use roxygen_runtime::managed::RuntimeOwner;
+        use tokio::net::TcpSocket;
+
+        use super::*;
+        use crate::tcp::AcceptedTcpStream;
+        use crate::tcp::TokioByteStream;
+        use crate::tcp_zero_copy::send_queue_calls_for_test;
+        use crate::tcp_zero_copy::write_epoll_targets_for_test;
+
+        const WRITE: usize = 64 * 1024;
+        const SOCKET_BUFFER: u32 = 16 * 1024;
+
+        std::thread_local! {
+            static ESCAPED_SOCKET: RefCell<Option<(AcceptedTcpStream, std::net::TcpStream)>> =
+                const { RefCell::new(None) };
+        }
+
+        fn run_tcp_worker<F, Fut>(test: F)
+        where
+            F: FnOnce(WorkerContext) -> Fut + Send + 'static,
+            Fut: Future<Output = ()> + 'static,
+        {
+            Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("current-thread runtime")
+                .block_on(LocalSet::new().run_until(async move {
+                    let (worker, driver) = WorkerDriver::new(32).unwrap();
+                    let call = worker.call_local(test).unwrap();
+                    let driver_task = tokio::task::spawn_local(driver);
+                    call.await.unwrap();
+                    worker.begin_shutdown();
+                    driver_task.await.unwrap();
+                }));
+        }
+
+        /// A zero-copy socket and its peer, after one zero-copy write whose
+        /// completion has been drained.
+        async fn completed_zero_copy_socket(
+            context: &WorkerContext,
+        ) -> (AcceptedTcpStream, std::net::TcpStream) {
+            let listener = TcpSocket::new_v4().unwrap();
+            listener.set_send_buffer_size(SOCKET_BUFFER).unwrap();
+            listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = listener.listen(1).unwrap();
+            let peer = TcpSocket::new_v4().unwrap();
+            peer.set_recv_buffer_size(SOCKET_BUFFER).unwrap();
+            let (peer, accepted) = tokio::join!(
+                peer.connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            let peer = peer.unwrap().into_std().unwrap();
+            let mut stream = AcceptedTcpStream::new(accepted.unwrap().0);
+            assert!(
+                stream.enable_zero_copy(context, 1).unwrap(),
+                "loopback TCP supports zero copy",
+            );
+            let data = BufQueue::from_vec(repeated(b'z', 4_096), 4_096).unwrap();
+            assert!(stream.begin_owned_write(4_096));
+            assert!(matches!(
+                stream.poll_write_owned(&mut Context::from_waker(Waker::noop()), &data, true),
+                Poll::Ready(Ok(4_096)),
+            ));
+            assert_eq!(
+                stream.zero_copy_pending_for_test(),
+                1,
+                "the write used zero copy"
+            );
+            time::timeout(Duration::from_secs(10), async {
+                while stream.zero_copy_pending_for_test() != 0 {
+                    time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the zero-copy completion arrives");
+            (stream, peer)
+        }
+
+        /// Writes until a poll returns `Pending` and returns that poll's sends.
+        fn fill(stream: &mut AcceptedTcpStream, waker: &Waker) -> usize {
+            let data = queue(&[&repeated(b'f', WRITE)], WRITE);
+            let mut context = Context::from_waker(waker);
+            for _ in 0..1_024 {
+                let zero_copy = stream.begin_owned_write(WRITE);
+                let sends = send_queue_calls_for_test();
+                match stream.poll_write_owned(&mut context, &data, zero_copy) {
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(error)) => panic!("loopback write failed: {error}"),
+                    Poll::Pending => return send_queue_calls_for_test() - sends,
+                }
+            }
+            panic!("a socket whose peer does not read fills");
+        }
+
+        /// Fills the socket, then fills it again after any wake within 100 ms,
+        /// longer than a delayed acknowledgment, so that the peer's reads are
+        /// what make it writable.
+        async fn fill_and_settle(stream: &mut AcceptedTcpStream, signal: &Arc<WakeSignal>) {
+            let waker = Waker::from(Arc::clone(signal));
+            for _ in 0..100 {
+                fill(stream, &waker);
+                time::sleep(Duration::from_millis(100)).await;
+                if !signal.take() {
+                    return;
+                }
+            }
+            panic!("a socket whose peer does not read stays full");
+        }
+
+        /// Reads everything the peer has until `signal` records a wake.
+        async fn drain_until_woken(peer: &mut std::net::TcpStream, signal: &WakeSignal) {
+            let mut buffer = vec![0; 256 * 1024];
+            time::timeout(Duration::from_secs(10), async {
+                while !signal.take() {
+                    loop {
+                        match peer.read(&mut buffer) {
+                            Ok(0) => panic!("the writer keeps its side open"),
+                            Ok(_) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(error) => panic!("peer read failed: {error}"),
+                        }
+                    }
+                    time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("draining the peer wakes the writer");
+        }
+
+        /// The completion leaves the socket's Tokio registration write-closed.
+        /// A write that finds the socket full sends once and waits, and polls
+        /// before the socket drains do not send.
+        #[test]
+        fn a_full_zero_copy_socket_sends_once_until_it_drains() {
+            run_tcp_worker(|context| async move {
+                let (mut stream, _peer) = completed_zero_copy_socket(&context).await;
+                tokio::task::yield_now().await;
+                let signal = Arc::new(WakeSignal::default());
+                let waker = Waker::from(Arc::clone(&signal));
+                assert_eq!(
+                    fill(&mut stream, &waker),
+                    1,
+                    "the poll that finds the socket full sends once",
+                );
+                assert!(!signal.take(), "a full socket does not wake its writer");
+                let sends = send_queue_calls_for_test();
+                let data = queue(&[&repeated(b'f', WRITE)], WRITE);
+                for _ in 0..3 {
+                    assert!(
+                        stream
+                            .poll_write_owned(&mut Context::from_waker(&waker), &data, false)
+                            .is_pending()
+                    );
+                }
+                assert_eq!(
+                    send_queue_calls_for_test(),
+                    sends,
+                    "a poll before the socket drains does not send",
+                );
+                assert!(!signal.take());
+            });
+        }
+
+        #[test]
+        fn a_backpressured_write_on_a_zero_copy_socket_resumes_when_the_peer_reads() {
+            run_tcp_worker(|context| async move {
+                let (mut stream, mut peer) = completed_zero_copy_socket(&context).await;
+                let signal = Arc::new(WakeSignal::default());
+                let waker = Waker::from(Arc::clone(&signal));
+                fill(&mut stream, &waker);
+                drain_until_woken(&mut peer, &signal).await;
+                let data = queue(&[&repeated(b'r', WRITE)], WRITE);
+                let zero_copy = stream.begin_owned_write(WRITE);
+                assert!(matches!(
+                    stream.poll_write_owned(&mut Context::from_waker(&waker), &data, zero_copy),
+                    Poll::Ready(Ok(written)) if written > 0,
+                ));
+            });
+        }
+
+        /// Both sockets share the worker's write epoll, and an edge on one
+        /// wakes only that socket's writer.
+        #[test]
+        fn zero_copy_sockets_on_one_worker_wake_only_their_own_writers() {
+            run_tcp_worker(|context| async move {
+                let (mut first, mut first_peer) = completed_zero_copy_socket(&context).await;
+                let (mut second, mut second_peer) = completed_zero_copy_socket(&context).await;
+                assert_eq!(write_epoll_targets_for_test(context.worker_id()), Some(2));
+                let first_signal = Arc::new(WakeSignal::default());
+                let second_signal = Arc::new(WakeSignal::default());
+                fill_and_settle(&mut first, &first_signal).await;
+                fill_and_settle(&mut second, &second_signal).await;
+
+                drain_until_woken(&mut first_peer, &first_signal).await;
+                time::sleep(Duration::from_millis(20)).await;
+                // A late acknowledgment can still give the second socket an
+                // edge of its own, so a wake is checked against its socket.
+                if second_signal.take() {
+                    let data = queue(&[&repeated(b'f', WRITE)], WRITE);
+                    let second_waker = Waker::from(Arc::clone(&second_signal));
+                    let mut second_context = Context::from_waker(&second_waker);
+                    assert!(
+                        matches!(
+                            second.poll_write_owned(&mut second_context, &data, false),
+                            Poll::Ready(Ok(written)) if written > 0,
+                        ),
+                        "the second socket's writer is woken only when its socket can write",
+                    );
+                    fill(&mut second, &second_waker);
+                }
+                drain_until_woken(&mut second_peer, &second_signal).await;
+            });
+        }
+
+        /// The worker's write epoll and its dispatch task outlive the worker's
+        /// zero-copy sockets, and a later socket joins the same epoll.
+        #[test]
+        fn dropping_a_zero_copy_socket_removes_it_from_the_worker_epoll() {
+            run_tcp_worker(|context| async move {
+                let worker = context.worker_id();
+                assert_eq!(write_epoll_targets_for_test(worker), None);
+                let (first, _first_peer) = completed_zero_copy_socket(&context).await;
+                let (second, _second_peer) = completed_zero_copy_socket(&context).await;
+                assert_eq!(write_epoll_targets_for_test(worker), Some(2));
+                drop(second);
+                assert_eq!(write_epoll_targets_for_test(worker), Some(1));
+                drop(first);
+                assert_eq!(
+                    write_epoll_targets_for_test(worker),
+                    Some(0),
+                    "the write epoll stays open without zero-copy sockets",
+                );
+
+                let tasks = context.handle().poll_stats().cleanups_registered;
+                let (third, _third_peer) = completed_zero_copy_socket(&context).await;
+                assert_eq!(write_epoll_targets_for_test(worker), Some(1));
+                assert_eq!(
+                    context.handle().poll_stats().cleanups_registered,
+                    tasks,
+                    "a later zero-copy socket does not start another dispatch task",
+                );
+                drop(third);
+            });
+        }
+
+        #[test]
+        fn a_write_epoll_does_not_hold_graceful_quiescence() {
+            let mut owner = RuntimeOwner::start(RuntimeConfig {
+                workers: 1,
+                command_capacity: 32,
+            })
+            .expect("managed runtime starts");
+            let handle = owner.handle();
+            let initialized = handle
+                .worker(0)
+                .unwrap()
+                .call_local(|context| async move {
+                    let (stream, _peer) = completed_zero_copy_socket(&context).await;
+                    drop(stream);
+                    assert_eq!(write_epoll_targets_for_test(context.worker_id()), Some(0));
+                })
+                .expect("zero-copy initializer admitted");
+            Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("root runtime")
+                .block_on(async {
+                    time::timeout(Duration::from_secs(10), async {
+                        initialized.await.expect("zero-copy socket was dropped");
+                        handle
+                            .quiesce(Duration::from_secs(30))
+                            .await
+                            .expect("the worker quiesces");
+                    })
+                    .await
+                    .expect("quiescence does not wait out its grace for the write epoll");
+                });
+            let report = owner.join().expect("owner joins");
+            assert_eq!(report.workers_forced, 0);
+            assert_eq!(report.workers_joined, 1);
+        }
+
+        /// A reset from the peer wakes a writer that waits on a full zero-copy
+        /// socket, and its next write fails.
+        #[test]
+        fn a_reset_wakes_a_writer_waiting_on_a_full_zero_copy_socket() {
+            run_tcp_worker(|context| async move {
+                let (mut stream, peer) = completed_zero_copy_socket(&context).await;
+                let signal = Arc::new(WakeSignal::default());
+                fill_and_settle(&mut stream, &signal).await;
+                // A zero linger time makes the close send a reset.
+                let linger = libc::linger {
+                    l_onoff: 1,
+                    l_linger: 0,
+                };
+                // SAFETY: `peer` is an open socket, and `linger` is initialized
+                // and readable for its reported length during this call.
+                let result = unsafe {
+                    libc::setsockopt(
+                        peer.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_LINGER,
+                        (&raw const linger).cast(),
+                        size_of::<libc::linger>() as libc::socklen_t,
+                    )
+                };
+                assert_eq!(result, 0, "SO_LINGER is set");
+                drop(peer);
+
+                time::timeout(Duration::from_secs(10), signal.wait())
+                    .await
+                    .expect("the reset wakes the writer");
+                let data = queue(&[&repeated(b'r', WRITE)], WRITE);
+                let zero_copy = stream.begin_owned_write(WRITE);
+                let waker = Waker::from(Arc::clone(&signal));
+                match stream.poll_write_owned(&mut Context::from_waker(&waker), &data, zero_copy) {
+                    Poll::Ready(Err(error)) => assert!(
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                        ),
+                        "the write after a reset fails: {error}",
+                    ),
+                    Poll::Ready(Ok(written)) => panic!("a reset socket accepted {written} bytes"),
+                    Poll::Pending => panic!("the write after a reset waits"),
+                }
+            });
+        }
+
+        /// A socket that outlives its worker's task is still registered at
+        /// shutdown, which closes the write epoll and wakes the waiting writer.
+        #[test]
+        fn worker_shutdown_wakes_writers_waiting_on_the_write_epoll() {
+            let signal = Arc::new(WakeSignal::default());
+            let worker_signal = Arc::clone(&signal);
+            run_tcp_worker(move |context| async move {
+                let (mut stream, peer) = completed_zero_copy_socket(&context).await;
+                fill(&mut stream, &Waker::from(Arc::clone(&worker_signal)));
+                assert!(!worker_signal.take());
+                ESCAPED_SOCKET.set(Some((stream, peer)));
+            });
+            assert!(signal.take(), "worker shutdown wakes the waiting writer");
+            drop(ESCAPED_SOCKET.take());
+        }
+    }
 }
