@@ -29,9 +29,15 @@ pub(crate) struct PriorityEntry {
 }
 
 #[derive(Default)]
+struct UrgencyLevel {
+    ordered: BTreeSet<OrderedStream>,
+    incremental: VecDeque<StreamId>,
+}
+
+#[derive(Default)]
 pub(crate) struct PriorityQueue {
-    ordered: [BTreeSet<OrderedStream>; URGENCY_LEVELS],
-    incremental: [VecDeque<StreamId>; URGENCY_LEVELS],
+    /// Allocated when the urgency first receives a queued stream, and kept afterwards.
+    levels: [Option<Box<UrgencyLevel>>; URGENCY_LEVELS],
     nonempty_urgencies: u8,
     /// The only queued stream, held outside the urgency queues while they are empty.
     solo: Option<(StreamId, HttpPriority)>,
@@ -132,9 +138,18 @@ impl Http2PriorityScheduler {
     /// The streams held in the urgency queues.
     #[cfg(test)]
     pub(crate) fn urgency_queue_entries_for_test(&self) -> usize {
-        let queues = &self.queues;
-        queues.ordered.iter().map(BTreeSet::len).sum::<usize>()
-            + queues.incremental.iter().map(VecDeque::len).sum::<usize>()
+        self.queues
+            .levels
+            .iter()
+            .flatten()
+            .map(|level| level.ordered.len() + level.incremental.len())
+            .sum()
+    }
+
+    /// The urgency levels that hold an allocation.
+    #[cfg(test)]
+    pub(crate) fn allocated_urgency_levels_for_test(&self) -> usize {
+        self.queues.levels.iter().flatten().count()
     }
 }
 
@@ -187,10 +202,13 @@ impl PriorityQueue {
         while urgencies != 0 {
             let urgency = urgencies.trailing_zeros() as usize;
             urgencies &= urgencies - 1;
-            if let Some(entry) = self.ordered[urgency].first() {
+            let Some(level) = self.levels[urgency].as_deref() else {
+                continue;
+            };
+            if let Some(entry) = level.ordered.first() {
                 return Some(entry.stream);
             }
-            if let Some(stream) = self.incremental[urgency].front() {
+            if let Some(stream) = level.incremental.front() {
                 return Some(*stream);
             }
         }
@@ -208,14 +226,19 @@ impl PriorityQueue {
         while urgencies != 0 {
             let urgency = urgencies.trailing_zeros() as usize;
             urgencies &= urgencies - 1;
-            if let Some(stream) = self.ordered[urgency]
+            let Some(level) = self.levels[urgency].as_deref() else {
+                continue;
+            };
+            if let Some(stream) = level
+                .ordered
                 .iter()
                 .map(|entry| entry.stream)
                 .find(|stream| eligible(*stream))
             {
                 return Some(stream);
             }
-            if let Some(stream) = self.incremental[urgency]
+            if let Some(stream) = level
+                .incremental
                 .iter()
                 .copied()
                 .find(|stream| eligible(*stream))
@@ -235,7 +258,11 @@ impl PriorityQueue {
         if !entry.enqueued || bytes == 0 || !entry.priority.incremental || self.solo.is_some() {
             return entry.enqueued;
         }
-        let queue = &mut self.incremental[usize::from(entry.priority.urgency.min(7))];
+        let urgency = usize::from(entry.priority.urgency.min(7));
+        let Some(level) = self.levels[urgency].as_deref_mut() else {
+            return true;
+        };
+        let queue = &mut level.incremental;
         if let Some(position) = queue.iter().position(|queued| *queued == stream) {
             queue.remove(position);
             queue.push_back(stream);
@@ -267,14 +294,15 @@ impl PriorityQueue {
 
     fn insert_queued(&mut self, stream: StreamId, priority: HttpPriority, front: bool) {
         let urgency = usize::from(priority.urgency.min(7));
+        let level = self.levels[urgency].get_or_insert_with(Box::default);
         if priority.incremental {
             if front {
-                self.incremental[urgency].push_front(stream);
+                level.incremental.push_front(stream);
             } else {
-                self.incremental[urgency].push_back(stream);
+                level.incremental.push_back(stream);
             }
         } else {
-            self.ordered[urgency].insert(OrderedStream {
+            level.ordered.insert(OrderedStream {
                 order_id: priority.order_id,
                 stream,
             });
@@ -290,20 +318,23 @@ impl PriorityQueue {
             return;
         }
         let urgency = usize::from(priority.urgency.min(7));
+        let Some(level) = self.levels[urgency].as_deref_mut() else {
+            return;
+        };
         if priority.incremental {
-            let queue = &mut self.incremental[urgency];
+            let queue = &mut level.incremental;
             if queue.front() == Some(&stream) {
                 queue.pop_front();
             } else if let Some(index) = queue.iter().position(|queued| *queued == stream) {
                 queue.remove(index);
             }
         } else {
-            self.ordered[urgency].remove(&OrderedStream {
+            level.ordered.remove(&OrderedStream {
                 order_id: priority.order_id,
                 stream,
             });
         }
-        if self.ordered[urgency].is_empty() && self.incremental[urgency].is_empty() {
+        if level.ordered.is_empty() && level.incremental.is_empty() {
             self.nonempty_urgencies &= !(1 << urgency);
         }
     }

@@ -102,6 +102,7 @@ pub mod h2 {
     use crate::http2::rate_limit::RateLimitKind;
     use crate::http2::rate_limit::RateLimitSample;
     use crate::http2::scheduler::Http2PriorityScheduler;
+    use crate::http2::scheduler::PriorityQueue;
     use crate::http2::stats::Http2SessionStats;
     use crate::session::LifecycleEvent;
     use crate::session::LifecycleObserver;
@@ -18662,6 +18663,63 @@ pub mod h2 {
         );
         assert!(scheduler.remove(incremental));
         assert_eq!(scheduler.next(), None);
+    }
+
+    /// The queue holds its urgency levels out of line. A lone queued stream allocates none, and
+    /// a level that a second queued stream allocates is kept and reused after it drains.
+    #[test]
+    fn priority_scheduler_allocates_an_urgency_level_on_first_use() {
+        let size = size_of::<PriorityQueue>();
+        assert!(size < 128, "the queue takes {size} bytes inline");
+
+        let mut scheduler = Http2PriorityScheduler::new();
+        let first = StreamId::new(1);
+        let second = StreamId::new(3);
+        let urgent = StreamId::new(5);
+        let priority = HttpPriority::from_urgency_and_incremental;
+        assert!(scheduler.insert(first, priority(3, true)));
+        assert!(scheduler.insert(second, priority(3, false)));
+        assert!(scheduler.insert(urgent, priority(1, true)));
+
+        assert!(scheduler.enqueue(first));
+        assert!(scheduler.consume(first, 1));
+        assert!(scheduler.dequeue(first));
+        assert!(scheduler.enqueue(first));
+        assert!(scheduler.update(first, priority(5, false)));
+        assert_eq!(scheduler.next(), Some(first));
+        assert_eq!(
+            scheduler.allocated_urgency_levels_for_test(),
+            0,
+            "a lone queued stream allocates no urgency level"
+        );
+
+        assert!(scheduler.update(first, priority(3, true)));
+        assert!(scheduler.enqueue(second));
+        assert_eq!(scheduler.next(), Some(second));
+        assert_eq!(
+            scheduler.allocated_urgency_levels_for_test(),
+            1,
+            "two streams at one urgency share its level"
+        );
+        assert!(scheduler.dequeue(second));
+        assert!(scheduler.dequeue(first));
+        assert_eq!(scheduler.next(), None);
+        assert_eq!(
+            scheduler.allocated_urgency_levels_for_test(),
+            1,
+            "a drained level stays allocated"
+        );
+
+        assert!(scheduler.enqueue(first));
+        assert!(scheduler.enqueue(second));
+        assert!(scheduler.enqueue(urgent));
+        assert_eq!(scheduler.next(), Some(urgent));
+        assert_eq!(scheduler.allocated_urgency_levels_for_test(), 2);
+        for stream in [urgent, second, first] {
+            assert!(scheduler.remove(stream));
+        }
+        assert_eq!(scheduler.next(), None);
+        assert_eq!(scheduler.allocated_urgency_levels_for_test(), 2);
     }
 
     #[test]
