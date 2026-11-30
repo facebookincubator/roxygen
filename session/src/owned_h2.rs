@@ -18,7 +18,7 @@ pub mod upstream;
 use std::any::Any;
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
@@ -1439,6 +1439,10 @@ where
 thread_local! {
     /// Full refreshes of a flow index on this thread, for tests.
     pub(crate) static FLOW_FULL_REFRESHES: Cell<usize> = const { Cell::new(0) };
+    /// Sorted id lists built by the stream tables on this thread, for tests.
+    pub(crate) static STREAM_ID_SORTS: Cell<usize> = const { Cell::new(0) };
+    /// `StreamTable::remove` calls on this thread, for tests.
+    pub(crate) static STREAM_REMOVALS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The streams the `flow` slot can wait for, tracked per stream instead of by a pass over every
@@ -1521,18 +1525,10 @@ where
 
     #[inline(always)]
     fn remove(&mut self, id: &StreamId) -> Option<Box<Stream<E, UPSTREAM>>> {
+        #[cfg(test)]
+        STREAM_REMOVALS.with(|count| count.set(count.get() + 1));
         self.touch(*id);
         self.map.remove(id)
-    }
-
-    #[inline(always)]
-    fn insert(
-        &mut self,
-        id: StreamId,
-        stream: Box<Stream<E, UPSTREAM>>,
-    ) -> Option<Box<Stream<E, UPSTREAM>>> {
-        self.touch(id);
-        self.map.insert(id, stream)
     }
 
     fn iter_mut(
@@ -1586,6 +1582,8 @@ where
     }
 
     fn ids_in_order(&self) -> Vec<StreamId> {
+        #[cfg(test)]
+        STREAM_ID_SORTS.with(|count| count.set(count.get() + 1));
         let mut ids: Vec<_> = self.map.keys().copied().collect();
         ids.sort_unstable();
         ids
@@ -2069,7 +2067,7 @@ struct ConnectionState {
     consumed_streams: usize,
     /// Streams this session refused itself, kept until their header block completes. A codec
     /// error for one is ignored, since the refusal already reset it.
-    discarded: BTreeMap<StreamId, bool>,
+    discarded: BTreeSet<StreamId>,
     rejected_credit: usize,
     draining: bool,
     ingress_grace: bool,
@@ -2617,7 +2615,7 @@ where
                         zero_write_pending: false,
                         awaiting_ingress: 0,
                         consumed_streams: 0,
-                        discarded: BTreeMap::new(),
+                        discarded: BTreeSet::new(),
                         rejected_credit: 0,
                         draining: false,
                         ingress_grace: false,
@@ -2712,7 +2710,10 @@ where
             teardown_panicked(&self.context, panic);
         }
         if !self.transport_reset
-            && let Err(panic) = guarded(|| self.reset_transport())
+            && let Err(panic) = guarded(|| {
+                let ids = self.streams.ids_in_order();
+                self.reset_transport(&ids)
+            })
         {
             teardown_panicked(&self.context, panic);
         }
@@ -4487,7 +4488,7 @@ where
                 if self.state.control.active_incoming.get() as u64 >= self.state.incoming_limit
                     || (self.state.draining && !self.state.ingress_grace)
                 {
-                    self.state.discarded.insert(stream, false);
+                    self.state.discarded.insert(stream);
                     #[cfg(test)]
                     DISCARDED_STREAMS.with(|streams| {
                         let (current, peak) = streams.get();
@@ -4516,7 +4517,7 @@ where
                 // Once its header block completes, a refused stream is ownerless like any
                 // unknown one: its DATA returns credit, and its trailers, END_STREAM and codec
                 // errors are ignored.
-                if self.state.discarded.remove(&stream).is_some() {
+                if self.state.discarded.remove(&stream) {
                     if let Some(observation) = self.state.observation.as_deref() {
                         observe_rejected_head(observation, stream, &mut message);
                     }
@@ -4636,7 +4637,7 @@ where
                 padding,
             } => {
                 let length = body.chain_length();
-                if self.state.discarded.contains_key(&stream) {
+                if self.state.discarded.contains(&stream) {
                     self.return_rejected_credit(length);
                     return actions.into();
                 }
@@ -4676,7 +4677,7 @@ where
                 }
             }
             CodecEvent::TrailersComplete { stream, trailers } => {
-                if self.state.discarded.contains_key(&stream) {
+                if self.state.discarded.contains(&stream) {
                     return actions.into();
                 }
                 let Some(owner) = self
@@ -4717,7 +4718,7 @@ where
                 }
             }
             CodecEvent::MessageComplete { stream, .. } => {
-                if self.state.discarded.remove(&stream).is_some() {
+                if self.state.discarded.remove(&stream) {
                     return actions.into();
                 }
                 if let Some(owner) = self.streams.get_mut(&stream) {
@@ -5073,7 +5074,7 @@ where
     }
 
     fn ingress_stream_state(&self, stream: StreamId) -> IngressStreamState {
-        if self.state.discarded.contains_key(&stream) {
+        if self.state.discarded.contains(&stream) {
             return IngressStreamState::Discarded;
         }
         match self.streams.get(&stream) {
@@ -5994,7 +5995,8 @@ where
         peer: bool,
         wire: Option<H2ErrorCode>,
     ) {
-        let Some(mut stream) = self.streams.remove(&id) else {
+        let (streams, mut connection) = self.stream_connection();
+        let Some(stream) = streams.get_mut(&id) else {
             return;
         };
         let (error, peer, wire) = if UPSTREAM {
@@ -6012,15 +6014,7 @@ where
         } else {
             (error, peer, wire)
         };
-        let reset = catch_unwind(AssertUnwindSafe(|| {
-            self.stream_connection()
-                .1
-                .reset_owner(id, &mut stream, &error, peer, wire)
-        }));
-        self.streams.insert(id, stream);
-        if let Err(panic) = reset {
-            resume_unwind(panic);
-        }
+        connection.reset_owner(id, stream, &error, peer, wire);
     }
 
     /// Aborts the stream whose header block breached the header rate limit, without a reset,
@@ -6036,19 +6030,12 @@ where
     /// write RST_STREAM.
     #[cold]
     fn abort_stream_without_wire(&mut self, id: StreamId, error: HttpError) {
-        let Some(mut stream) = self.streams.remove(&id) else {
-            return;
-        };
-        let aborted = catch_unwind(AssertUnwindSafe(|| {
-            if !stream.reset {
-                let mut connection = self.stream_connection().1;
-                connection.cancel_owner(id, &mut stream, &error, false);
-                connection.fence_reset(id, &mut stream);
-            }
-        }));
-        self.streams.insert(id, stream);
-        if let Err(panic) = aborted {
-            resume_unwind(panic);
+        let (streams, mut connection) = self.stream_connection();
+        if let Some(stream) = streams.get_mut(&id)
+            && !stream.reset
+        {
+            connection.cancel_owner(id, stream, &error, false);
+            connection.fence_reset(id, stream);
         }
     }
 
@@ -6164,8 +6151,9 @@ where
     A: OwnedApplication,
     A::Exchange: ExchangeStorage<UPSTREAM>,
 {
+    /// Resets the transport and wakes the owners of `ids`, the live streams in id order.
     #[cold]
-    fn reset_transport(&mut self) {
+    fn reset_transport(&mut self, ids: &[StreamId]) {
         self.read_wake.ready.store(true, Ordering::Release);
         self.write_wake.ready.store(true, Ordering::Release);
         let site = PanicSite::Transport;
@@ -6182,9 +6170,13 @@ where
                 self.transport.close_with_reset(&self.context)
             });
         }
-        let control = &self.connection.state.control;
-        for id in self.streams.ids_in_order() {
-            let stream = &self.streams[&id];
+        self.schedule_streams(ids);
+    }
+
+    fn schedule_streams(&mut self, ids: &[StreamId]) {
+        let (control, site) = (&self.connection.state.control, PanicSite::Transport);
+        for id in ids {
+            let stream = &self.streams[id];
             contain(&self.context, &mut self.failure, site, None, || {
                 control.schedule(&stream.wake)
             });
@@ -6208,13 +6200,8 @@ where
                 let _ = self.transport.close_with_reset(&self.context);
             }
         });
-        let control = &self.connection.state.control;
-        for id in self.streams.ids_in_order() {
-            let stream = &self.streams[&id];
-            contain(&self.context, &mut self.failure, site, None, || {
-                control.schedule(&stream.wake)
-            });
-        }
+        let ids = self.streams.ids_in_order();
+        self.schedule_streams(&ids);
         true
     }
 
@@ -6247,7 +6234,8 @@ where
         );
         let wire = protocol::connection_error_goaway_code(error.code());
         let generated = self.generate_goaway(wire);
-        for id in self.streams.ids_in_order() {
+        let ids = self.streams.ids_in_order();
+        for &id in &ids {
             self.reset_stream(id, error.clone(), false, None);
         }
         if let Some(observer) = self.connection.state.observer.as_deref() {
@@ -6260,12 +6248,24 @@ where
             );
         }
         if generated.is_err() {
-            self.abort(error);
+            self.abort_streams(error, &ids);
         }
     }
 
     #[cold]
     fn abort(&mut self, error: HttpError) {
+        let ids = self.streams.ids_in_order();
+        self.abort_streams(error, &ids);
+    }
+
+    /// Aborts the connection; `ids` holds every live stream, in id order.
+    #[cold]
+    fn abort_streams(&mut self, error: HttpError, ids: &[StreamId]) {
+        debug_assert_eq!(
+            ids.len(),
+            self.streams.len(),
+            "the ids are the live streams"
+        );
         if self.failure.fatal.is_none() {
             self.failure.fatal = Some(error.clone());
             if let Some(observation) = self.connection.state.observation.as_deref_mut() {
@@ -6282,8 +6282,8 @@ where
             );
         }
         self.failure.failures.clear();
-        self.reset_transport();
-        for id in self.streams.ids_in_order() {
+        self.reset_transport(ids);
+        for &id in ids {
             self.reset_stream(id, error.clone(), false, None);
         }
         self.egress = BufQueue::new(self.connection.state.config.buffer_limit);
@@ -6320,11 +6320,7 @@ where
                         && !owner.response_complete
                         && owner.peer_reset.is_none()
                 }),
-            discarded: self
-                .connection
-                .state
-                .discarded
-                .contains_key(&problem.stream)
+            discarded: self.connection.state.discarded.contains(&problem.stream)
                 || owner.is_some_and(|owner| owner.reset || owner.ingress_rejected),
             protocol_stream_present: owner.is_some_and(|owner| owner.protocol_active()),
         }
@@ -6350,26 +6346,16 @@ where
                 }
             }
             CodecFailureDisposition::Response(status) => {
-                let Some(mut stream) = self.streams.remove(&problem.stream) else {
+                let (streams, mut connection) = self.stream_connection();
+                let Some(stream) = streams.get_mut(&problem.stream) else {
                     return;
                 };
-                let response = catch_unwind(AssertUnwindSafe(|| {
-                    if let Some(mut message) = problem.error.take_http_message()
-                        && let Some(source) = &stream.source
-                    {
-                        source.initialize_body_only(&mut message, false);
-                    }
-                    self.stream_connection().1.respond_with_error(
-                        problem.stream,
-                        &mut stream,
-                        status,
-                        &problem.error,
-                    );
-                }));
-                self.streams.insert(problem.stream, stream);
-                if let Err(panic) = response {
-                    resume_unwind(panic);
+                if let Some(mut message) = problem.error.take_http_message()
+                    && let Some(source) = &stream.source
+                {
+                    source.initialize_body_only(&mut message, false);
                 }
+                connection.respond_with_error(problem.stream, stream, status, &problem.error);
             }
         }
     }

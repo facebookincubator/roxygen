@@ -48,6 +48,8 @@ use crate::owned_h2::OwnedH2UpstreamHandle;
 use crate::owned_h2::OwnedH2UpstreamRequest;
 use crate::owned_h2::OwnedH2UpstreamSession;
 use crate::owned_h2::OwnedH2UpstreamSubmission;
+use crate::owned_h2::STREAM_ID_SORTS;
+use crate::owned_h2::STREAM_REMOVALS;
 use crate::owned_h2::TURN_BUDGET;
 use crate::owned_h2::byte_event_observers;
 use crate::owned_h2::fault_next_run_poll;
@@ -15263,6 +15265,132 @@ fn wake_all_polls_owners_in_id_order() {
             assert_eq!(
                 order.dropped.borrow().as_slice(),
                 ORDER_STREAMS.map(|stream| (stream, false))
+            );
+        })
+    });
+}
+
+/// The stream-id sorts and `StreamTable::remove` calls on this thread so far.
+fn stream_table_counts() -> (usize, usize) {
+    (
+        STREAM_ID_SORTS.with(Cell::get),
+        STREAM_REMOVALS.with(Cell::get),
+    )
+}
+
+/// `abort` sorts the live stream ids once for both its wakes and its resets, and resets each
+/// stream where the stream table holds it.
+#[test]
+fn abort_sorts_stream_ids_once_and_resets_streams_in_place() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let order = Rc::new(StreamOrderProbe::default());
+            let mut peer = Http2Codec::new(TransportDirection::Upstream);
+            let requests = order_requests(&mut peer, &[], ORDER_STREAMS.len(), true);
+            let (sorts, removals) = stream_table_counts();
+            let (_, run) =
+                ordered_owner_failure(context, Rc::clone(&order), requests, None, false).await;
+            assert_eq!(run, Err(HttpErrorCode::CORO_CANCELLED));
+            let (sorted, removed) = stream_table_counts();
+            assert_eq!(sorted - sorts, 1, "the abort sorts the stream ids once");
+            assert_eq!(
+                removed - removals,
+                0,
+                "the resets keep each stream in place"
+            );
+            assert_eq!(order.cancelled.borrow().as_slice(), &ORDER_STREAMS);
+            assert_eq!(
+                order.dropped.borrow().as_slice(),
+                ORDER_STREAMS.map(|stream| (stream, false))
+            );
+        })
+    });
+}
+
+/// With `abort_streams_on_eof`, an EOF while 8 endless responses fill the egress buffer fails
+/// the connection, and its GOAWAY does not fit, so the failure falls into `abort`. The failure
+/// and the abort share one sort of the stream ids, every stream is reset in place, and the
+/// exchanges are cancelled in id order, once each.
+#[test]
+fn a_failure_that_falls_into_abort_sorts_stream_ids_once() {
+    const STREAMS: usize = 8;
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let order = Rc::new(StreamOrderProbe::default());
+            let eof = Arc::new(tokio::sync::Notify::new());
+            let write_gate = Arc::new(tokio::sync::Notify::new());
+            let mut peer = Http2Codec::new(TransportDirection::Upstream);
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::Data(order_requests(&mut peer, &[], STREAMS, true)),
+                FixtureRead::WaitDataEof(Arc::clone(&eof), Vec::new()),
+            ]);
+            state.borrow_mut().write_gate = Some(Arc::clone(&write_gate));
+            let (mut application, probes) = Application::new(vec![Reply::Body(1 << 20); STREAMS]);
+            application.stream_order = Some(Rc::clone(&order));
+            let mut config = options(context, transport);
+            config.io.buffer_limit = 1 << 15;
+            config.io.ingress_buffer_limit = 1 << 14;
+            config.io.maximum_write_size = 1 << 15;
+            config.io.maximum_read_size = 1 << 14;
+            config.io.read_allocation_size = 4096;
+            config.http2.abort_streams_on_eof = true;
+            let streams: Vec<u64> = (0..STREAMS as u64).map(|index| 1 + 2 * index).collect();
+            assert_seed_reorders(&streams);
+            let (session, _handle) = OwnedH2Session::new(application, config).unwrap();
+            let session = session.with_stream_seed(ORDER_SEED);
+            let before = Cell::new((0, 0));
+            let script = async {
+                let mut produced = 0;
+                loop {
+                    for _ in 0..64 {
+                        tokio::task::yield_now().await;
+                    }
+                    let now = probes
+                        .borrow()
+                        .iter()
+                        .map(|probe| probe.produced_bytes.get())
+                        .sum::<usize>();
+                    if now != 0 && now == produced && state.borrow().write_gate_pending.is_some() {
+                        break;
+                    }
+                    produced = now;
+                }
+                assert_eq!(probes.borrow().len(), STREAMS, "every request has an owner");
+                before.set(stream_table_counts());
+                eof.notify_one();
+                for _ in 0..256 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    state.borrow().close,
+                    FixtureClose::Reset,
+                    "the abort resets the transport while the first write is held"
+                );
+                write_gate.notify_one();
+            };
+            let (run, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(session.run(), script)
+            })
+            .await
+            .expect("the run ends once the held write completes");
+            assert_eq!(
+                run.err().map(|error| error.code()),
+                Some(HttpErrorCode::TRANSPORT_EOF)
+            );
+            let ((sorts, removals), (sorted, removed)) = (before.get(), stream_table_counts());
+            assert_eq!(sorted - sorts, 1, "the failure sorts the stream ids once");
+            assert_eq!(
+                removed - removals,
+                0,
+                "the resets keep each stream in place"
+            );
+            assert_eq!(order.cancelled.borrow().as_slice(), streams.as_slice());
+            assert_eq!(
+                order.dropped.borrow().as_slice(),
+                streams
+                    .iter()
+                    .map(|stream| (*stream, false))
+                    .collect::<Vec<_>>()
             );
         })
     });
