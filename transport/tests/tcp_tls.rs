@@ -934,6 +934,10 @@ mod tcp_tls {
         fn wants_write(&self) -> bool {
             self.wants_write
         }
+
+        fn decrypted_plaintext(&mut self) -> io::Result<&[u8]> {
+            Ok(&[])
+        }
     }
 
     struct ZeroCopyLifecycleStream {
@@ -5570,9 +5574,9 @@ mod tcp_tls {
             }));
     }
 
-    /// A TLS read returns its plaintext copy as one segment, in the queue the backend built,
-    /// however small its allocation size. One 12_000-byte record comes back as one 12_000-byte
-    /// segment backed by exactly those bytes.
+    /// A TLS read returns each record's plaintext copy as one segment, in the queue the backend
+    /// built, however small its allocation size. One 12_000-byte record comes back as one
+    /// 12_000-byte segment backed by exactly those bytes.
     #[test]
     fn a_tls_read_returns_its_plaintext_as_one_segment() {
         Builder::new_current_thread()
@@ -6171,10 +6175,10 @@ mod tcp_tls {
             Ok(eof) => {
                 assert!(amount <= maximum);
                 assert_eq!(eof, amount == 0);
-                assert_eq!(held, amount, "TLS makes one exact-size copy");
+                assert_eq!(held, amount, "TLS makes exact-size copies");
                 assert_eq!(data.chain_length(), amount);
                 assert_eq!(data.backing_capacity_upper_bound(), Some(amount));
-                if let Some(segment) = data.front() {
+                if let Some(segment) = data.segments().last() {
                     assert_eq!(segment.as_ptr(), allocation);
                 }
                 Ok(data)
@@ -6320,6 +6324,236 @@ mod tcp_tls {
     #[test]
     fn native_tls_server_owned_reads_allocate_only_available_plaintext() {
         native_tls_owned_read_cases(true);
+    }
+
+    /// One owned read of an `OwnedTlsStream`: its segments, whether it returned EOF, how many
+    /// times it was polled, and how many ciphertext reads those polls made.
+    struct TlsRecordRead {
+        segments: Vec<Vec<u8>>,
+        eof: bool,
+        polls: usize,
+        ciphertext_reads: usize,
+    }
+
+    async fn read_tls_records<T: TlsStreamAccess>(
+        tls: T,
+        arrived: impl Future<Output = ()>,
+        maximums: &[usize],
+    ) -> Vec<TlsRecordRead> {
+        let mut stream = OwnedTlsStream::new(tls);
+        arrived.await;
+        let mut reads = Vec::new();
+        for &maximum in maximums {
+            let ciphertext_reads = stream.ciphertext_reads_for_test();
+            let mut polls = 0;
+            let mut read = OwnedRead::new(maximum);
+            let eof = poll_fn(|context| {
+                polls += 1;
+                stream.poll_read_owned(context, maximum, 1, &mut read)
+            })
+            .await
+            .unwrap();
+            let data = read.into_data().unwrap();
+            assert_eq!(
+                data.backing_capacity_upper_bound(),
+                Some(data.chain_length()),
+                "each buffer is exactly as long as the plaintext that it holds",
+            );
+            reads.push(TlsRecordRead {
+                segments: data.segments().map(|segment| segment.to_vec()).collect(),
+                eof,
+                polls,
+                ciphertext_reads: stream.ciphertext_reads_for_test() - ciphertext_reads,
+            });
+        }
+        reads
+    }
+
+    /// Reads `maximums` from an `OwnedTlsStream` whose peer has sent each of `records` as its own
+    /// TLS record, then close_notify if `close_notify`, in one TCP write that has fully arrived.
+    /// The reader is the TLS server if `server_side`.
+    async fn read_records_sent_at_once(
+        server_side: bool,
+        records: &[Vec<u8>],
+        close_notify: bool,
+        maximums: &[usize],
+    ) -> Vec<TlsRecordRead> {
+        use std::io::Write as _;
+
+        let (certificate, server_config) = tls_fixture();
+        let mut server_config = Arc::unwrap_or_clone(server_config);
+        // Session tickets would reach a client reader in the same read as the records.
+        server_config.send_tls13_tickets = 0;
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(certificate)).unwrap();
+        let client_config =
+            ClientConfig::builder_with_provider(Arc::new(builtin_crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_config));
+        let name = ServerName::try_from("localhost").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let peer = async {
+            let (mut tcp, mut connection): (TcpStream, rustls::Connection) = if server_side {
+                let tcp = TcpStream::connect(destination).await.unwrap();
+                let tls = connector.connect(name.clone(), tcp).await.unwrap();
+                let (tcp, connection) = tls.into_inner();
+                (tcp, connection.into())
+            } else {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let (tcp, connection) = acceptor.accept(tcp).await.unwrap().into_inner();
+                (tcp, connection.into())
+            };
+            ready_rx.await.unwrap();
+            for record in records {
+                connection.writer().write_all(record).unwrap();
+            }
+            if close_notify {
+                connection.send_close_notify();
+            }
+            let mut wire = Vec::new();
+            while connection.wants_write() {
+                connection.write_tls(&mut wire).unwrap();
+            }
+            tcp.write_all(&wire).await.unwrap();
+            sent_tx.send(wire.len()).unwrap();
+            done_rx.await.unwrap();
+        };
+        let reader = async {
+            let tcp = if server_side {
+                listener.accept().await.unwrap().0
+            } else {
+                TcpStream::connect(destination).await.unwrap()
+            };
+            let tcp = tcp.into_std().unwrap();
+            let probe = tcp.try_clone().unwrap();
+            let wire = OwnedCiphertextStream::new(TcpStream::from_std(tcp).unwrap());
+            let background = wire.background_for_test();
+            // The peer sends once the reader's handshake is done, so that its records do not
+            // arrive in a handshake read.
+            let arrived = async {
+                ready_tx.send(()).unwrap();
+                let length = sent_rx.await.unwrap();
+                let mut queued = vec![0; length];
+                while probe.peek(&mut queued).unwrap_or(0) < length {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let reads = if server_side {
+                let tls = drive_tls_owned_read_handshake(acceptor.accept(wire), background).await;
+                read_tls_records(tls, arrived, maximums).await
+            } else {
+                let handshake = connector.connect(name.clone(), wire);
+                let tls = drive_tls_owned_read_handshake(handshake, background).await;
+                read_tls_records(tls, arrived, maximums).await
+            };
+            done_tx.send(()).unwrap();
+            reads
+        };
+        tokio::join!(reader, peer).0
+    }
+
+    /// `read_records_sent_at_once` with the reader as the TLS client, then as the TLS server.
+    fn tls_reads_of_records_sent_at_once(
+        records: &[Vec<u8>],
+        close_notify: bool,
+        maximums: &[usize],
+    ) -> [Vec<TlsRecordRead>; 2] {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        [false, true].map(|server_side| {
+            runtime.block_on(async {
+                time::timeout(
+                    Duration::from_secs(5),
+                    read_records_sent_at_once(server_side, records, close_notify, maximums),
+                )
+                .await
+                .expect("TLS record reads remain bounded")
+            })
+        })
+    }
+
+    #[test]
+    fn tls_read_returns_every_buffered_record() {
+        let records: Vec<_> = (0..10)
+            .map(|index| pattern(20 + usize::from(index), index))
+            .collect();
+        for reads in tls_reads_of_records_sent_at_once(&records, false, &[256 * 1024]) {
+            let [read] = &reads[..] else {
+                unreachable!("one read was requested");
+            };
+            assert!(!read.eof);
+            assert!(
+                read.segments == records,
+                "one read returns the 10 records, each as its own segment",
+            );
+        }
+    }
+
+    #[test]
+    fn tls_read_stops_at_maximum() {
+        let records: Vec<_> = (0..10).map(|index| pattern(100, index)).collect();
+        for reads in tls_reads_of_records_sent_at_once(&records, false, &[250; 4]) {
+            assert!(reads.iter().all(|read| !read.eof));
+            assert_eq!(
+                reads
+                    .iter()
+                    .map(|read| read.segments.iter().map(Vec::len).collect::<Vec<_>>())
+                    .collect::<Vec<_>>(),
+                [
+                    [100, 100, 50],
+                    [50, 100, 100],
+                    [100, 100, 50],
+                    [50, 100, 100]
+                ],
+                "each read stops at 250 bytes, inside a record, and the next read resumes there",
+            );
+            assert!(
+                reads
+                    .iter()
+                    .flat_map(|read| read.segments.concat())
+                    .collect::<Vec<_>>()
+                    == records.concat(),
+                "the reads return the records' bytes in order",
+            );
+        }
+    }
+
+    #[test]
+    fn tls_read_leaves_close_notify_for_the_next_read() {
+        let records: Vec<_> = (0..3).map(|index| pattern(30, index)).collect();
+        for reads in tls_reads_of_records_sent_at_once(&records, true, &[256 * 1024; 2]) {
+            let [records_read, eof] = &reads[..] else {
+                unreachable!("two reads were requested");
+            };
+            assert!(!records_read.eof, "the records come back without EOF");
+            assert!(records_read.segments == records);
+            assert!(eof.eof, "close_notify ends the next read");
+            assert!(eof.segments.is_empty());
+        }
+    }
+
+    #[test]
+    fn tls_read_does_not_poll_the_socket_after_its_first_record() {
+        let records: Vec<_> = (0..10).map(|index| pattern(20, index)).collect();
+        for reads in tls_reads_of_records_sent_at_once(&records, false, &[256 * 1024]) {
+            let [read] = &reads[..] else {
+                unreachable!("one read was requested");
+            };
+            assert_eq!(read.segments.len(), 10);
+            assert_eq!(
+                read.ciphertext_reads, read.polls,
+                "each poll of the read reads ciphertext once, for its first record, and the \
+                 records after it do not read ciphertext",
+            );
+        }
     }
 
     mod h1 {

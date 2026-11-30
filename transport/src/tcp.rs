@@ -247,6 +247,22 @@ impl OwnedRead {
         self.tail = bytes.to_vec();
     }
 
+    /// Appends an exact-size copy of `bytes` as the read's next buffer.
+    pub(crate) fn push_copy(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.push_tail()?;
+        self.tail = bytes.to_vec();
+        Ok(())
+    }
+
+    fn push_tail(&mut self) -> io::Result<()> {
+        if !self.tail.is_empty() {
+            self.filled
+                .push_vec(std::mem::take(&mut self.tail))
+                .map_err(|_| io::Error::other("owned read exceeded its queue bound"))?;
+        }
+        Ok(())
+    }
+
     /// Makes `bytes`, a view of an allocation of `backing` bytes that a
     /// reader's [`ReadRoom`] handed out, the read's first buffer.
     fn push_first(&mut self, bytes: Bytes, backing: usize) -> io::Result<()> {
@@ -307,11 +323,7 @@ impl OwnedRead {
     where
         S: AsyncRead + Unpin + ?Sized,
     {
-        if !self.tail.is_empty() {
-            self.filled
-                .push_vec(std::mem::take(&mut self.tail))
-                .map_err(|_| io::Error::other("owned read exceeded its queue bound"))?;
-        }
+        self.push_tail()?;
         self.tail.reserve_exact(capacity);
         let spare = &mut self.tail.spare_capacity_mut()[..capacity];
         let start = spare.as_ptr().cast::<u8>();

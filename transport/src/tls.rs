@@ -515,6 +515,8 @@ pub(crate) struct OwnedCiphertextStream<S: TokioByteStream> {
     shutdown_waiting: bool,
     #[cfg(test)]
     staged_batches: Rc<Cell<usize>>,
+    #[cfg(test)]
+    ciphertext_reads: Cell<usize>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -949,6 +951,8 @@ where
             shutdown_waiting: false,
             #[cfg(test)]
             staged_batches: Rc::new(Cell::new(0)),
+            #[cfg(test)]
+            ciphertext_reads: Cell::new(0),
         }
     }
 
@@ -1060,6 +1064,11 @@ where
     #[cfg(test)]
     pub(crate) fn staged_batches_for_test(&self) -> usize {
         self.staged_batches.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ciphertext_reads_for_test(&self) -> usize {
+        self.ciphertext_reads.get()
     }
 
     #[cfg(test)]
@@ -1277,6 +1286,8 @@ where
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        #[cfg(test)]
+        self.ciphertext_reads.set(self.ciphertext_reads.get() + 1);
         let mut state = self.state.borrow_mut();
         if let Some(error) = &state.error {
             return Poll::Ready(Err(error.to_io_error()));
@@ -1338,6 +1349,10 @@ pub(crate) trait TlsStreamAccess: AsyncBufRead + AsyncWrite + Unpin + 'static {
     fn transport_mut(&mut self) -> &mut OwnedCiphertextStream<Self::Tcp>;
 
     fn wants_write(&self) -> bool;
+
+    /// The first chunk of the plaintext that rustls has already decrypted, as its reader returns
+    /// it. It does not read ciphertext.
+    fn decrypted_plaintext(&mut self) -> io::Result<&[u8]>;
 }
 
 impl<S> TlsStreamAccess for ClientTlsStream<OwnedCiphertextStream<S>>
@@ -1357,6 +1372,10 @@ where
     fn wants_write(&self) -> bool {
         self.get_ref().1.wants_write()
     }
+
+    fn decrypted_plaintext(&mut self) -> io::Result<&[u8]> {
+        self.get_mut().1.reader().into_first_chunk()
+    }
 }
 
 impl<S> TlsStreamAccess for ServerTlsStream<OwnedCiphertextStream<S>>
@@ -1375,6 +1394,10 @@ where
 
     fn wants_write(&self) -> bool {
         self.get_ref().1.wants_write()
+    }
+
+    fn decrypted_plaintext(&mut self) -> io::Result<&[u8]> {
+        self.get_mut().1.reader().into_first_chunk()
     }
 }
 
@@ -1494,6 +1517,13 @@ where
             .as_ref()
             .map_or_else(Vec::new, |tls| tls.transport().pending_segments_for_test())
     }
+
+    #[cfg(test)]
+    pub(crate) fn ciphertext_reads_for_test(&self) -> usize {
+        self.tls
+            .as_ref()
+            .map_or(0, |tls| tls.transport().ciphertext_reads_for_test())
+    }
 }
 
 impl<T> AsyncRead for OwnedTlsStream<T>
@@ -1582,6 +1612,28 @@ fn poll_shutdown_without_close_notify<T: TlsStreamAccess>(
     )
 }
 
+/// Copies at most `remaining` more bytes of the plaintext that rustls has already decrypted into
+/// `read`, one exactly sized buffer per rustls chunk, which holds at most one record. It stops at
+/// the end of the plaintext that rustls holds, and leaves close_notify or an error for the next
+/// read.
+fn push_decrypted_plaintext<T: TlsStreamAccess>(
+    tls: &mut T,
+    mut remaining: usize,
+    read: &mut OwnedRead,
+) -> io::Result<()> {
+    while remaining != 0 {
+        let plaintext = match tls.decrypted_plaintext() {
+            Ok(plaintext) if !plaintext.is_empty() => plaintext,
+            _ => break,
+        };
+        let amount = remaining.min(plaintext.len());
+        read.push_copy(&plaintext[..amount])?;
+        Pin::new(&mut *tls).consume(amount);
+        remaining -= amount;
+    }
+    Ok(())
+}
+
 impl<T> TokioByteStream for OwnedTlsStream<T>
 where
     T: TlsStreamAccess,
@@ -1614,7 +1666,13 @@ where
                 let amount = maximum.min(available.len());
                 read.copy_from_slice(&available[..amount]);
                 Pin::new(&mut *tls).consume(amount);
-                Poll::Ready(Ok(amount == 0))
+                if amount == 0 {
+                    Poll::Ready(Ok(true))
+                } else {
+                    Poll::Ready(
+                        push_decrypted_plaintext(tls, maximum - amount, read).map(|()| false),
+                    )
+                }
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Pending => Poll::Pending,
