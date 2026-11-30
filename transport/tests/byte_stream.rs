@@ -5238,8 +5238,9 @@ mod byte_stream {
         const SOCKET_BUFFER: u32 = 16 * 1024;
 
         std::thread_local! {
-            static ESCAPED_SOCKET: RefCell<Option<(AcceptedTcpStream, std::net::TcpStream)>> =
-                const { RefCell::new(None) };
+            static ESCAPED_SOCKET: RefCell<
+                Option<(AcceptedTcpStream, std::net::TcpStream, WorkerContext)>,
+            > = const { RefCell::new(None) };
         }
 
         fn run_tcp_worker<F, Fut>(test: F)
@@ -5332,6 +5333,28 @@ mod byte_stream {
                 }
             }
             panic!("a socket whose peer does not read stays full");
+        }
+
+        /// Closes `peer` with a reset.
+        fn reset(peer: std::net::TcpStream) {
+            // A zero linger time makes the close send a reset.
+            let linger = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            // SAFETY: `peer` is an open socket, and `linger` is initialized
+            // and readable for its reported length during this call.
+            let result = unsafe {
+                libc::setsockopt(
+                    peer.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    (&raw const linger).cast(),
+                    size_of::<libc::linger>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(result, 0, "SO_LINGER is set");
+            drop(peer);
         }
 
         /// Reads everything the peer has until `signal` records a wake.
@@ -5515,24 +5538,7 @@ mod byte_stream {
                 let (mut stream, peer) = completed_zero_copy_socket(&context).await;
                 let signal = Arc::new(WakeSignal::default());
                 fill_and_settle(&mut stream, &signal).await;
-                // A zero linger time makes the close send a reset.
-                let linger = libc::linger {
-                    l_onoff: 1,
-                    l_linger: 0,
-                };
-                // SAFETY: `peer` is an open socket, and `linger` is initialized
-                // and readable for its reported length during this call.
-                let result = unsafe {
-                    libc::setsockopt(
-                        peer.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_LINGER,
-                        (&raw const linger).cast(),
-                        size_of::<libc::linger>() as libc::socklen_t,
-                    )
-                };
-                assert_eq!(result, 0, "SO_LINGER is set");
-                drop(peer);
+                reset(peer);
 
                 time::timeout(Duration::from_secs(10), signal.wait())
                     .await
@@ -5554,8 +5560,54 @@ mod byte_stream {
             });
         }
 
+        /// The worker's write epoll drains the completion of a socket that does
+        /// not write again, so the socket does not need a task of its own.
+        #[test]
+        fn an_idle_zero_copy_socket_drains_its_completion_without_a_task() {
+            run_tcp_worker(|context| async move {
+                let commands = context.handle().poll_stats().commands_live;
+                let (_stream, _peer) = completed_zero_copy_socket(&context).await;
+                assert_eq!(
+                    context.handle().poll_stats().commands_live,
+                    commands,
+                    "the zero-copy socket does not run a command of its own",
+                );
+            });
+        }
+
+        /// A reset sets the socket's error, so the socket's events report
+        /// `EPOLLERR` even while its error queue is empty. Those events do not
+        /// leave a wake pending on the worker.
+        #[test]
+        fn an_error_event_on_an_empty_error_queue_does_not_schedule_a_retry() {
+            run_tcp_worker(|context| async move {
+                let (mut stream, peer) = completed_zero_copy_socket(&context).await;
+                let signal = Arc::new(WakeSignal::default());
+                fill_and_settle(&mut stream, &signal).await;
+                reset(peer);
+                time::timeout(Duration::from_secs(10), signal.wait())
+                    .await
+                    .expect("the reset wakes the writer");
+
+                // This task runs outside the worker, so its sleep does not poll
+                // the worker's driver.
+                let handle = context.handle().clone();
+                let polls = tokio::task::spawn_local(async move {
+                    let before = handle.poll_stats().driver_polls;
+                    time::sleep(Duration::from_millis(50)).await;
+                    handle.poll_stats().driver_polls - before
+                });
+                assert_eq!(
+                    polls.await.unwrap(),
+                    0,
+                    "the worker's driver is not polled after the error event",
+                );
+            });
+        }
+
         /// A socket that outlives its worker's task is still registered at
-        /// shutdown, which closes the write epoll and wakes the waiting writer.
+        /// shutdown, which closes the write epoll, wakes the waiting writer and
+        /// tears down the socket's zero-copy state.
         #[test]
         fn worker_shutdown_wakes_writers_waiting_on_the_write_epoll() {
             let signal = Arc::new(WakeSignal::default());
@@ -5564,10 +5616,15 @@ mod byte_stream {
                 let (mut stream, peer) = completed_zero_copy_socket(&context).await;
                 fill(&mut stream, &Waker::from(Arc::clone(&worker_signal)));
                 assert!(!worker_signal.take());
-                ESCAPED_SOCKET.set(Some((stream, peer)));
+                ESCAPED_SOCKET.set(Some((stream, peer, context)));
             });
             assert!(signal.take(), "worker shutdown wakes the waiting writer");
-            drop(ESCAPED_SOCKET.take());
+            let (mut stream, peer, context) = ESCAPED_SOCKET.take().unwrap();
+            assert!(
+                !stream.enable_zero_copy(&context, 1).unwrap(),
+                "zero copy stays off after worker shutdown tore it down",
+            );
+            drop((stream, peer, context));
         }
     }
 }

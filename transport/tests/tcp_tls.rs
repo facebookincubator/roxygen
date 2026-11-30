@@ -6732,7 +6732,7 @@ mod tcp_tls {
                             }
                         })
                         .await
-                        .expect("the idle completion pump releases submitted backing");
+                        .expect("the worker's write epoll releases the idle socket's backing");
                         transport.close(&context).unwrap();
                     })
                     .unwrap();
@@ -9168,7 +9168,7 @@ mod tcp_tls {
                     .write_queue(&context, 1024, Duration::ZERO, CancellationToken::never())
                     .unwrap()
                     .unwrap();
-                // Before the completion pump exists, which the yield would run first.
+                // Before zero copy starts the write epoll's task, which the yield would run first.
                 observe_writability().await;
                 assert!(
                     transport.enable_zero_copy(&context, 1).unwrap(),
@@ -9192,7 +9192,7 @@ mod tcp_tls {
                     }
                 })
                 .await
-                .expect("the completion pump releases the submitted bytes");
+                .expect("the worker's write epoll releases the submitted bytes");
                 transport.close(&context).unwrap();
             });
         }

@@ -13,12 +13,11 @@
     )
 )]
 
+#[cfg(target_os = "linux")]
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-#[cfg(target_os = "linux")]
-use std::future::Future;
 #[cfg(target_os = "linux")]
 use std::future::poll_fn;
 use std::io;
@@ -31,6 +30,7 @@ use std::os::fd::FromRawFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
+#[cfg(target_os = "linux")]
 use std::rc::Weak;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -45,6 +45,7 @@ use std::task::Waker;
 use std::task::ready;
 
 use roxygen_core::buf_queue::BufQueue;
+#[cfg(target_os = "linux")]
 use roxygen_runtime::worker::WorkerCleanupRegistration;
 #[cfg(target_os = "linux")]
 use roxygen_runtime::worker::WorkerCleanupTaskRegistration;
@@ -382,8 +383,6 @@ fn quarantine_queue(queue: RetainedLoan) {
 
 struct CompletionControl {
     state: ZeroCopyState,
-    #[cfg(target_os = "linux")]
-    completion: Option<Rc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>>,
     drain_waker: Option<std::task::Waker>,
     terminal: bool,
 }
@@ -398,8 +397,6 @@ impl CompletionControl {
     fn new() -> Self {
         Self {
             state: ZeroCopyState::new(),
-            #[cfg(target_os = "linux")]
-            completion: None,
             drain_waker: None,
             terminal: false,
         }
@@ -422,11 +419,13 @@ impl CompletionControl {
     }
 
     #[cfg(target_os = "linux")]
-    fn drain_nonblocking(&mut self) -> Option<DrainOutcome> {
-        let Some(completion) = self.completion.clone() else {
-            return Some(DrainOutcome::Drained(0));
-        };
-        self.drain_with(|| receive_completions(completion.get_ref().as_raw_fd()))
+    fn drain_nonblocking(&mut self, completion: Option<i32>) -> Option<DrainOutcome> {
+        match completion {
+            Some(completion) if !self.terminal => {
+                self.drain_with(|| receive_completions(completion))
+            }
+            _ => Some(DrainOutcome::Drained(0)),
+        }
     }
 
     fn drain_with(
@@ -471,7 +470,7 @@ impl CompletionControl {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn drain_nonblocking(&mut self) -> Option<DrainOutcome> {
+    fn drain_nonblocking(&mut self, _completion: Option<i32>) -> Option<DrainOutcome> {
         Some(DrainOutcome::Drained(0))
     }
 
@@ -481,41 +480,26 @@ impl CompletionControl {
         }
         self.terminal = true;
         self.state.disable();
-        #[cfg(target_os = "linux")]
-        drop(self.completion.take());
         self.state.quarantine();
         self.wake_drain();
     }
 
-    fn force_teardown(&mut self) {
+    fn force_teardown(&mut self, completion: Option<i32>) {
         if self.terminal {
             return;
         }
         self.state.disable();
-        if self.drain_nonblocking().is_none() {
+        if self.drain_nonblocking(completion).is_none() {
             return;
         }
         self.terminal = true;
-        #[cfg(target_os = "linux")]
-        drop(self.completion.take());
         self.state.quarantine();
         self.wake_drain();
     }
 }
 
-std::thread_local! {
-    static NEXT_COMPLETION_PUMP_ID: Cell<u64> = const { Cell::new(1) };
-    static COMPLETION_PUMP_REGISTRY: RefCell<Vec<(
-        u64,
-        Weak<RefCell<CompletionControl>>,
-        tokio::sync::watch::Receiver<bool>,
-    )>> = const { RefCell::new(Vec::new()) };
-}
-
 pub(crate) struct TcpZeroCopy {
     control: Rc<RefCell<CompletionControl>>,
-    stop: Option<tokio::sync::watch::Sender<bool>>,
-    cleanup: Option<WorkerCleanupRegistration>,
     #[cfg(target_os = "linux")]
     write: Option<WriteRegistration>,
 }
@@ -524,8 +508,6 @@ impl TcpZeroCopy {
     pub(crate) fn new() -> Self {
         Self {
             control: Rc::new(RefCell::new(CompletionControl::new())),
-            stop: None,
-            cleanup: None,
             #[cfg(target_os = "linux")]
             write: None,
         }
@@ -537,7 +519,7 @@ impl TcpZeroCopy {
             not(target_os = "linux"),
             expect(
                 unused_variables,
-                reason = "the completion pump only runs for Linux zero-copy support"
+                reason = "the write epoll only exists for Linux zero-copy support"
             )
         )]
         context: &WorkerContext,
@@ -564,7 +546,7 @@ impl TcpZeroCopy {
             if self.control.borrow().terminal {
                 return Ok(false);
             }
-            if self.control.borrow().completion.is_some() {
+            if self.write.is_some() {
                 self.control.borrow_mut().state.enable(threshold);
                 return Ok(true);
             }
@@ -574,17 +556,11 @@ impl TcpZeroCopy {
             let Some(completion) = completion_descriptor(descriptor) else {
                 return Ok(false);
             };
-            let completion = Rc::new(completion);
             let Some(write) = WriteEpoll::for_worker(context)
-                .and_then(|epoll| epoll.register(Rc::clone(&completion)))
+                .and_then(|epoll| epoll.register(completion, Rc::downgrade(&self.control)))
             else {
                 return Ok(false);
             };
-            self.control.borrow_mut().completion = Some(completion);
-            if !self.start_completion_pump(context) {
-                self.control.borrow_mut().completion.take();
-                return Ok(false);
-            }
             self.write = Some(write);
             self.control.borrow_mut().state.enable(threshold);
             Ok(true)
@@ -660,67 +636,14 @@ impl TcpZeroCopy {
     }
 
     pub(crate) fn force_teardown(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(true);
-        }
-        self.control.borrow_mut().force_teardown();
-        if let Some(cleanup) = self.cleanup.take() {
-            let _ = cleanup.disarm();
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn start_completion_pump(&mut self, context: &WorkerContext) -> bool {
-        let Some(id) = NEXT_COMPLETION_PUMP_ID.with(|next| {
-            let id = next.get();
-            next.set(id.checked_add(1)?);
-            Some(id)
-        }) else {
-            return false;
-        };
-        let (stop, receiver) = tokio::sync::watch::channel(false);
-        let weak = Rc::downgrade(&self.control);
-        let cleanup_weak = weak.clone();
-        let cleanup_stop = stop.clone();
-        let Ok(cleanup) = context.register_cleanup(move || {
-            let _ = cleanup_stop.send(true);
-            if let Some(control) = cleanup_weak.upgrade() {
-                control.borrow_mut().force_teardown();
-            }
-        }) else {
-            return false;
-        };
-        COMPLETION_PUMP_REGISTRY.with(|registry| {
-            registry.borrow_mut().push((id, weak, receiver));
-        });
-        let spawned = context.handle().spawn_local(move |_context| async move {
-            let entry = COMPLETION_PUMP_REGISTRY.with(|registry| {
-                let mut registry = registry.borrow_mut();
-                registry
-                    .iter()
-                    .position(|(candidate, _, _)| *candidate == id)
-                    .map(|index| registry.swap_remove(index))
-            });
-            if let Some((_, control, receiver)) = entry {
-                completion_pump(control, receiver).await;
-            }
-        });
-        if spawned.is_err() {
-            COMPLETION_PUMP_REGISTRY.with(|registry| {
-                let mut registry = registry.borrow_mut();
-                if let Some(index) = registry
-                    .iter()
-                    .position(|(candidate, _, _)| *candidate == id)
-                {
-                    registry.swap_remove(index);
-                }
-            });
-            let _ = cleanup.disarm();
-            return false;
-        }
-        self.stop = Some(stop);
-        self.cleanup = Some(cleanup);
-        true
+        #[cfg(target_os = "linux")]
+        let completion = self
+            .write
+            .as_ref()
+            .map(|write| write.descriptor.as_raw_fd());
+        #[cfg(not(target_os = "linux"))]
+        let completion = None;
+        self.control.borrow_mut().force_teardown(completion);
     }
 
     fn write_after_ready(
@@ -996,69 +919,6 @@ fn try_send(stream: &tokio::net::TcpStream, data: &BufQueue, zero_copy: bool) ->
 }
 
 #[cfg(target_os = "linux")]
-async fn completion_pump(
-    control: Weak<RefCell<CompletionControl>>,
-    stop: tokio::sync::watch::Receiver<bool>,
-) {
-    completion_pump_with(stop, || drain_when_ready(&control)).await;
-}
-
-#[cfg(target_os = "linux")]
-async fn drain_when_ready(control: &Weak<RefCell<CompletionControl>>) -> Option<DrainOutcome> {
-    let completion = control.upgrade()?.borrow().completion.clone()?;
-    let ready = completion.ready(tokio::io::Interest::ERROR).await;
-    let Ok(mut ready) = ready else {
-        if let Some(control) = control.upgrade() {
-            control.borrow_mut().force_teardown();
-        }
-        return None;
-    };
-    let control = control.upgrade()?;
-    let drain = control.borrow_mut().drain_nonblocking();
-    if !matches!(drain, Some(DrainOutcome::More)) {
-        ready.clear_ready();
-    }
-    drain
-}
-
-#[cfg(target_os = "linux")]
-async fn completion_pump_with<F, D>(mut stop: tokio::sync::watch::Receiver<bool>, mut drain: D)
-where
-    F: Future<Output = Option<DrainOutcome>>,
-    D: FnMut() -> F,
-{
-    loop {
-        if *stop.borrow() {
-            return;
-        }
-        let outcome = tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    return;
-                }
-                continue;
-            }
-            outcome = drain() => outcome,
-        };
-        match outcome {
-            Some(DrainOutcome::Drained(0)) => {
-                // ERROR readiness may recur before a completion is available.
-                // Keep loans live and bound retries without starving shutdown.
-                tokio::select! {
-                    biased;
-                    _ = stop.changed() => {}
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
-                }
-            }
-            Some(DrainOutcome::Drained(_)) => {}
-            Some(DrainOutcome::More) => tokio::task::yield_now().await,
-            None => return,
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn enable_socket_zero_copy(descriptor: i32) -> bool {
     enable_socket_zero_copy_with(
         || {
@@ -1123,22 +983,16 @@ fn enable_socket_zero_copy_with(
     }
 }
 
+/// A duplicate of the socket's descriptor, which keeps its completions
+/// drainable after the stream closes the socket's own descriptor.
 #[cfg(target_os = "linux")]
-fn completion_descriptor(
-    descriptor: i32,
-) -> Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+fn completion_descriptor(descriptor: i32) -> Option<OwnedFd> {
     use std::os::fd::BorrowedFd;
 
     // SAFETY: the caller keeps the stream owning `descriptor` alive throughout
     // this function. The borrow is used only to create an independent owned fd.
     let borrowed = unsafe { BorrowedFd::borrow_raw(descriptor) };
-    let duplicate = borrowed.try_clone_to_owned().ok()?;
-    // SAFETY: `duplicate` is a freshly cloned `OwnedFd`, so it is a valid
-    // open descriptor. Ownership moves into the `AsyncFd`, keeping it open
-    // and unmodified (and `as_raw_fd` stable) for the `AsyncFd` lifetime.
-    unsafe {
-        tokio::io::unix::AsyncFd::register_with_interest(duplicate, tokio::io::Interest::ERROR).ok()
-    }
+    borrowed.try_clone_to_owned().ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -1146,16 +1000,18 @@ std::thread_local! {
     static WRITE_EPOLLS: RefCell<Vec<Weak<WriteEpoll>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The epoll instance on which a worker's zero-copy sockets wait to write.
+/// The epoll instance on which a worker's zero-copy sockets wait to write and
+/// receive their completions.
 ///
 /// The kernel raises `EPOLLERR` on every epoll registration of a socket at
 /// each zero-copy completion, and Tokio records `EPOLLERR` as a final
 /// write-closed state, so after the first completion a socket's Tokio
 /// registration reports it writable even while its send buffer is full. Each
 /// zero-copy socket's completion descriptor is added here instead,
-/// edge-triggered for `EPOLLOUT`, and a task on the worker wakes the socket's
-/// writer at each event. The instance stays open from the worker's first
-/// zero-copy socket until the worker shuts down.
+/// edge-triggered for `EPOLLOUT` and `EPOLLERR`. At each event a task on the
+/// worker drains the socket's completions, wakes its writer, or both. The
+/// instance stays open from the worker's first zero-copy socket until the
+/// worker shuts down.
 #[cfg(target_os = "linux")]
 struct WriteEpoll {
     worker: WorkerId,
@@ -1166,8 +1022,9 @@ struct WriteEpoll {
     cleanup: Cell<Option<WorkerCleanupRegistration>>,
 }
 
-/// Each registered socket's write readiness, by the slot that its epoll
-/// events carry.
+/// Each registered socket's write readiness and completion state, by the slot
+/// that its epoll events carry. A slot is removed before its
+/// `WriteRegistration` closes the descriptor that the slot names.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct WriteSockets {
@@ -1179,14 +1036,18 @@ struct WriteSockets {
 struct WriteSocket {
     writable: bool,
     waker: Option<Waker>,
+    control: Weak<RefCell<CompletionControl>>,
+    descriptor: i32,
 }
 
 #[cfg(target_os = "linux")]
 impl WriteSockets {
-    fn insert(&mut self) -> usize {
+    fn insert(&mut self, control: Weak<RefCell<CompletionControl>>, descriptor: i32) -> usize {
         let socket = Some(WriteSocket {
             writable: true,
             waker: None,
+            control,
+            descriptor,
         });
         match self.free.pop() {
             Some(slot) => {
@@ -1271,10 +1132,17 @@ impl WriteEpoll {
         Some(epoll)
     }
 
-    fn register(self: &Rc<Self>, descriptor: Rc<AsyncFd<OwnedFd>>) -> Option<WriteRegistration> {
-        let slot = self.sockets.borrow_mut().insert();
+    fn register(
+        self: &Rc<Self>,
+        descriptor: OwnedFd,
+        control: Weak<RefCell<CompletionControl>>,
+    ) -> Option<WriteRegistration> {
+        let slot = self
+            .sockets
+            .borrow_mut()
+            .insert(control, descriptor.as_raw_fd());
         let mut event = libc::epoll_event {
-            events: (libc::EPOLLOUT | libc::EPOLLET) as u32,
+            events: (libc::EPOLLOUT | libc::EPOLLERR | libc::EPOLLET) as u32,
             u64: slot as u64,
         };
         // SAFETY: both descriptors are open, and `event` is initialized and
@@ -1299,8 +1167,7 @@ impl WriteEpoll {
         })
     }
 
-    /// Marks each socket that an event reports writable and wakes its writer,
-    /// until the epoll has no events left.
+    /// Dispatches each event to its socket until the epoll has no events left.
     fn poll_dispatch(&self, context: &mut Context<'_>) -> Poll<()> {
         if self.closed.get() {
             return Poll::Ready(());
@@ -1333,50 +1200,75 @@ impl WriteEpoll {
             if count < WRITE_EVENT_BATCH {
                 ready.clear_ready();
             }
-            // An event with neither `EPOLLOUT` nor `EPOLLHUP` reports only a
-            // zero-copy completion on a socket that is still full.
             events[..count]
                 .iter()
-                .filter(|event| event.events & (libc::EPOLLOUT | libc::EPOLLHUP) as u32 != 0)
-                .for_each(|event| self.wake_writer(event.u64 as usize));
+                .for_each(|event| self.dispatch(event.u64 as usize, event.events));
         }
     }
 
-    fn wake_writer(&self, slot: usize) {
-        let waker = self
-            .sockets
-            .borrow_mut()
-            .slots
-            .get_mut(slot)
-            .and_then(Option::as_mut)
-            .and_then(|socket| {
-                socket.writable = true;
-                socket.waker.take()
-            });
-        if let Some(waker) = waker {
-            waker.wake();
+    fn dispatch(&self, slot: usize, events: u32) {
+        let mut sockets = self.sockets.borrow_mut();
+        let Some(socket) = sockets.slots.get_mut(slot).and_then(Option::as_mut) else {
+            return;
+        };
+        let descriptor = socket.descriptor;
+        let control = if events & libc::EPOLLERR as u32 != 0 {
+            socket.control.upgrade()
+        } else {
+            None
+        };
+        // An event with neither `EPOLLOUT` nor `EPOLLHUP` reports only a
+        // zero-copy completion on a socket that is still full.
+        let writer = if events & (libc::EPOLLOUT | libc::EPOLLHUP) as u32 != 0 {
+            socket.writable = true;
+            socket.waker.take()
+        } else {
+            None
+        };
+        drop(sockets);
+        // A drain that stops at its batch bound leaves completions queued.
+        // The kernel raises `EPOLLERR` again at each dequeue that leaves one
+        // behind, so a later event drains the rest.
+        if let Some(control) = control {
+            control.borrow_mut().drain_nonblocking(Some(descriptor));
+        }
+        if let Some(writer) = writer {
+            writer.wake();
         }
     }
 
-    /// Stops dispatch and wakes every waiting writer. Writers then wait on
-    /// their sockets' Tokio registrations.
+    /// Stops dispatch, tears down each socket's completion state, because the
+    /// sockets' completions are not drained after this, and wakes every
+    /// waiting writer. Writers then wait on their sockets' Tokio registrations.
     fn close(&self) {
         if self.closed.replace(true) {
             return;
         }
-        let writers = self
+        let sockets = self
             .sockets
             .borrow_mut()
             .slots
             .iter_mut()
             .flatten()
-            .filter_map(|socket| socket.waker.take())
+            .map(|socket| {
+                (
+                    socket.control.upgrade(),
+                    socket.descriptor,
+                    socket.waker.take(),
+                )
+            })
             .collect::<Vec<_>>();
-        self.dispatcher
-            .take()
-            .into_iter()
-            .chain(writers)
-            .for_each(Waker::wake);
+        if let Some(dispatcher) = self.dispatcher.take() {
+            dispatcher.wake();
+        }
+        for (control, descriptor, writer) in sockets {
+            if let Some(control) = control {
+                control.borrow_mut().force_teardown(Some(descriptor));
+            }
+            if let Some(writer) = writer {
+                writer.wake();
+            }
+        }
     }
 }
 
@@ -1421,7 +1313,7 @@ impl Drop for WriteDispatcher {
 struct WriteRegistration {
     epoll: Rc<WriteEpoll>,
     slot: usize,
-    descriptor: Rc<AsyncFd<OwnedFd>>,
+    descriptor: OwnedFd,
 }
 
 #[cfg(target_os = "linux")]
@@ -1602,8 +1494,9 @@ fn receive_completions(descriptor: i32) -> io::Result<Vec<Completion>> {
     message.msg_iovlen = 1;
     message.msg_control = control.as_mut_ptr().cast();
     message.msg_controllen = std::mem::size_of_val(&control);
-    // SAFETY: the descriptor is owned by the controller, and every mutable
-    // pointer in `message` names initialized stack storage of the stated size.
+    // SAFETY: a live `WriteRegistration` holds `descriptor` open, and every
+    // mutable pointer in `message` names initialized stack storage of the
+    // stated size.
     let result = unsafe {
         libc::recvmsg(
             descriptor,
@@ -2153,52 +2046,40 @@ mod tests {
         assert!(control.state.is_empty());
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
-    #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "current_thread")]
-    async fn empty_error_wakes_preserve_loans_until_completion() {
+
+    #[test]
+    fn empty_error_wakes_preserve_loans_until_completion() {
         let (controller, budget) = controller(4096);
         let data = BufQueue::copy_from_slice(b"loan", 4).unwrap();
-        {
-            let mut control = controller.control.borrow_mut();
-            let prepared = control.state.prepare(&data).unwrap();
-            control.state.finish_submission(prepared, Ok(4));
-        }
-        let (_stop, receiver) = tokio::sync::watch::channel(false);
-        let mut wakes = 0;
-        completion_pump_with(receiver, || {
-            wakes += 1;
-            let mut control = controller.control.borrow_mut();
+        let mut control = controller.control.borrow_mut();
+        let prepared = control.state.prepare(&data).unwrap();
+        control.state.finish_submission(prepared, Ok(4));
+        for _ in 0..3 {
+            assert_eq!(
+                control.drain_with(|| Err(io::ErrorKind::WouldBlock.into())),
+                Some(DrainOutcome::Drained(0))
+            );
             assert!(!control.terminal);
-            let outcome = if wakes <= 3 {
-                assert_eq!(budget.used.load(Ordering::Acquire), 1156);
-                control.drain_with(|| Err(io::ErrorKind::WouldBlock.into()))
-            } else if wakes == 4 {
-                let mut completion = Some(vec![Completion {
-                    first: 0,
-                    last: 0,
-                    copied: false,
-                }]);
-                control.drain_with(|| completion.take().ok_or(io::ErrorKind::WouldBlock.into()))
-            } else {
-                None
-            };
-            std::future::ready(outcome)
-        })
-        .await;
-        assert_eq!(wakes, 5);
-        assert!(controller.control.borrow().state.is_empty());
+            assert_eq!(budget.used.load(Ordering::Acquire), 1156);
+        }
+        let mut completion = Some(vec![Completion {
+            first: 0,
+            last: 0,
+            copied: false,
+        }]);
+        assert_eq!(
+            control.drain_with(|| completion.take().ok_or(io::ErrorKind::WouldBlock.into())),
+            Some(DrainOutcome::Drained(1))
+        );
+        assert!(control.state.is_empty());
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
 
+    /// The shared control and the write epoll slot are all that a zero-copy
+    /// socket keeps in its boxed state.
     #[cfg(target_os = "linux")]
-    #[tokio::test(flavor = "current_thread")]
-    async fn stop_interrupts_empty_error_wake_delay() {
-        let (stop, receiver) = tokio::sync::watch::channel(false);
-        let mut pump = Box::pin(completion_pump_with(receiver, || {
-            stop.send(true).unwrap();
-            std::future::ready(Some(DrainOutcome::Drained(0)))
-        }));
-        let mut context = Context::from_waker(std::task::Waker::noop());
-        assert!(pump.as_mut().poll(&mut context).is_ready());
+    #[test]
+    fn zero_copy_state_holds_its_control_and_write_slot() {
+        assert_eq!(size_of::<TcpZeroCopy>(), 4 * size_of::<usize>());
     }
 }
