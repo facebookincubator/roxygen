@@ -56,9 +56,10 @@ pub(crate) struct OwnedSession<D: OwnedDriver> {
     cleanup: Cleanup<D>,
 }
 
-/// A worker cleanup task reserved at construction, activated when the run ends or when the
-/// session or its run future is dropped. It finishes an abandoned (already cancelled) run,
-/// then runs the application's finalization.
+/// A worker cleanup task reserved at construction. When the run ends, it finishes inline if it
+/// can complete at once and is activated otherwise; dropping the session or its run future
+/// activates it. It finishes an abandoned (already cancelled) run, then runs the application's
+/// finalization.
 struct Cleanup<D: OwnedDriver> {
     registration: WorkerCleanupTaskRegistration,
     shared: Rc<RunShared>,
@@ -242,7 +243,10 @@ impl<D: OwnedDriver, R: OwnedRun> Future for OwnedSessionRun<D, R> {
                 .take()
                 .expect("a running session owns its cleanup");
             cleanup.shared.finished.set(true);
-            match cleanup.registration.activate() {
+            let Err(registration) = cleanup.registration.try_finish_inline() else {
+                return Poll::Ready(result);
+            };
+            match registration.activate() {
                 Ok(task) => {
                     this.result = Some(result);
                     this.finalizing = Some(task);
@@ -276,6 +280,8 @@ impl<D: OwnedDriver, R: OwnedRun> Drop for OwnedSessionRun<D, R> {
 
 #[cfg(test)]
 mod tests {
+    use std::task::Waker;
+
     use roxygen_runtime::managed::RuntimeConfig;
     use roxygen_runtime::managed::RuntimeOwner;
 
@@ -320,6 +326,83 @@ mod tests {
         fn run(self) -> impl OwnedRun {
             self.0
         }
+    }
+
+    /// A driver whose run is ready at its first poll.
+    struct ReadyDriver;
+
+    impl OwnedDriver for ReadyDriver {
+        type Handle = CancelFlag;
+
+        const PANIC_SITE: &'static str = "ready_run";
+
+        fn cancel(handle: &CancelFlag) {
+            handle.0.set(true);
+        }
+
+        fn run(self) -> impl OwnedRun {
+            std::future::ready(Ok(UniplexRunSummary::default()))
+        }
+    }
+
+    /// A run whose finalization can complete at once returns in the poll that ends it, so its
+    /// cleanup is never activated. One whose finalization waits activates the cleanup and
+    /// completes once it finishes.
+    #[test]
+    fn a_run_finalizes_in_its_last_poll_unless_finalization_waits() {
+        let mut owner = RuntimeOwner::start(RuntimeConfig {
+            workers: 1,
+            command_capacity: 4,
+        })
+        .expect("owner starts");
+        let worker = owner.handle().worker(0).expect("worker exists");
+        let call = worker
+            .call_local(|context| async move {
+                let mut noop = Context::from_waker(Waker::noop());
+                let finalized = Rc::new(Cell::new(false));
+                let (session, _, finished) = OwnedSession::with_cleanup(
+                    &context,
+                    {
+                        let finalized = Rc::clone(&finalized);
+                        async move { finalized.set(true) }
+                    },
+                    |_| Ok((ReadyDriver, CancelFlag::default())),
+                )
+                .expect("the session is built");
+                let mut run = session.run();
+                assert!(matches!(
+                    Pin::new(&mut run).poll(&mut noop),
+                    Poll::Ready(Ok(_))
+                ));
+                assert!(finished.get() && finalized.get());
+
+                let (release, released) = tokio::sync::oneshot::channel::<()>();
+                let (session, _, _) = OwnedSession::with_cleanup(
+                    &context,
+                    async move {
+                        let _ = released.await;
+                    },
+                    |_| Ok((ReadyDriver, CancelFlag::default())),
+                )
+                .expect("the session is built");
+                let active = context.handle().poll_stats().cleanups_active;
+                let mut run = session.run();
+                assert!(Pin::new(&mut run).poll(&mut noop).is_pending());
+                assert_eq!(context.handle().poll_stats().cleanups_active, active + 1);
+                release.send(()).expect("the cleanup waits");
+                run.await
+            })
+            .expect("the call is admitted");
+        let outcome = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime to wait on")
+            .block_on(call)
+            .expect("the call completes");
+        assert_eq!(
+            outcome.expect("the run completes once its finalization finishes"),
+            UniplexRunSummary::default()
+        );
+        owner.shutdown_and_join().expect("the worker joins");
     }
 
     /// An abandoned run that holds its own `RunFinished` is dropped when its cleanup task is

@@ -1403,7 +1403,10 @@ impl WorkerContext {
         let mut batch = woken.spare.take();
         self.local.shared.take_ready_cleanups(&mut batch);
         woken.take_owner_ready(&mut batch);
-        let mut pass = CleanupPass::default();
+        let mut pass = CleanupPass {
+            panic: self.local.hosted_panic.borrow_mut().take(),
+            ..CleanupPass::default()
+        };
         if finish_reserved {
             batch.clear();
             let keys = self.local.hosted_cleanups.borrow().keys_by_id();
@@ -1561,7 +1564,7 @@ impl WorkerContext {
         }
         self.local.hosted_aborting.set(true);
         let taken = std::mem::take(&mut *self.local.hosted_cleanups.borrow_mut());
-        let mut first_panic = None;
+        let mut first_panic = self.local.hosted_panic.borrow_mut().take();
         for (_, state) in taken.into_sorted() {
             let phase = std::mem::replace(
                 &mut *state.phase.borrow_mut(),
@@ -1633,6 +1636,8 @@ struct OwnerState {
     hosted_tasks: Option<RefCell<TaskGroup>>,
     hosted_shutdown_started: Cell<bool>,
     hosted_aborting: Cell<bool>,
+    /// A cleanup panic that a hosted cleanup task or an inline finish caught, for the next
+    /// cleanup pass to report.
     hosted_panic: RefCell<Option<PanicPayload>>,
     /// Woken-only command and cleanup polling. Cleanups stay in
     /// `hosted_cleanups`.
@@ -1721,15 +1726,15 @@ pub(crate) struct HostedCleanup {
     handle: WorkerHandle,
 }
 
-impl HostedCleanup {
-    #[cold]
-    #[inline(never)]
-    fn record_panic(&self, payload: PanicPayload) {
-        if let Some(local) = self.state.local.upgrade() {
-            retain_first_panic(&mut local.hosted_panic.borrow_mut(), Some(payload));
-        }
-        self.handle.begin_shutdown();
+/// Keeps a cleanup panic that the driver did not catch, for its next cleanup pass to report, and
+/// starts shutdown, as a panic that the driver catches does.
+#[cold]
+#[inline(never)]
+fn record_cleanup_panic(local: &Weak<OwnerState>, handle: &WorkerHandle, payload: PanicPayload) {
+    if let Some(local) = local.upgrade() {
+        retain_first_panic(&mut local.hosted_panic.borrow_mut(), Some(payload));
     }
+    handle.begin_shutdown();
 }
 
 impl Future for HostedCleanup {
@@ -1750,7 +1755,7 @@ impl Future for HostedCleanup {
                 let (pending, panic) =
                     poll_tracked_cleanup(&self.state, self.slot, future, context);
                 if let Some(panic) = panic {
-                    self.record_panic(panic);
+                    record_cleanup_panic(&self.state.local, &self.handle, panic);
                 }
                 if pending {
                     Poll::Pending
@@ -1778,7 +1783,7 @@ impl Drop for HostedCleanup {
         if let TrackedCleanupPhase::Active(future) = phase
             && let Some(panic) = drop_slotted_cleanup(&self.state, self.slot, future)
         {
-            self.record_panic(panic);
+            record_cleanup_panic(&self.state.local, &self.handle, panic);
         }
     }
 }
@@ -2077,6 +2082,45 @@ impl WorkerCleanupTaskRegistration {
             owner_thread: self.owner_thread,
             _not_send: PhantomData,
         })
+    }
+
+    /// Polls the reserved cleanup once with a no-op waker, on the owner thread of an open
+    /// worker. A cleanup that completes retires as a finished one does, without an activation,
+    /// and a panic in the poll fails the worker as it would in a driver poll. The poll is not
+    /// counted in `cleanup_polls`.
+    ///
+    /// In every other case this returns the registration unchanged. Its activation, explicit or
+    /// by drop, schedules another poll, so a wake that reached only the no-op waker is not lost.
+    pub fn try_finish_inline(mut self) -> Result<(), Self> {
+        if current_id() != self.owner_thread || self.handle.state() != WorkerState::Open {
+            return Err(self);
+        }
+        let Some(state) = self.state.take() else {
+            return Err(self);
+        };
+        let phase = std::mem::replace(&mut *state.phase.borrow_mut(), TrackedCleanupPhase::Polling);
+        let TrackedCleanupPhase::Reserved(mut future) = phase else {
+            *state.phase.borrow_mut() = phase;
+            self.state = Some(state);
+            return Err(self);
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            future
+                .task
+                .as_mut()
+                .expect("registered cleanup retains its future")
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+        }));
+        if matches!(&result, Ok(Poll::Pending)) {
+            *state.phase.borrow_mut() = TrackedCleanupPhase::Reserved(future);
+            self.state = Some(state);
+            return Err(self);
+        }
+        if let (_, Some(panic)) = finish_polled_cleanup(&state, self.slot, future, result) {
+            record_cleanup_panic(&self.local, &self.handle, panic);
+        }
+        Ok(())
     }
 
     /// Removes an unused cleanup reservation without running its future.

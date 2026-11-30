@@ -32,6 +32,7 @@ mod woken_cleanup {
     use tokio::task::LocalSet;
 
     use crate::driver::WorkerDriver;
+    use crate::host::Host;
     use crate::tokio_host::ManagedWorker;
     use crate::worker::WorkerCleanupObserver;
     use crate::worker::WorkerCleanupTask;
@@ -793,6 +794,280 @@ mod woken_cleanup {
             foreign.await.expect("foreign task joins");
             assert!(handle.begin_shutdown());
             driver.await.expect("driver completes");
+        });
+    }
+
+    #[test]
+    fn reserved_cleanup_that_completes_inline_finishes_its_slot() {
+        let mut worker = Worker::start();
+        let probe = Probe::alone();
+        probe.ready.set(true);
+        let registration = probe.reserve(&worker.context);
+        let observer = registration.observe();
+        let (before, locks, wakes) = (worker.stats(), worker.handle.queue_locks(), worker.wakes());
+        assert_eq!(before.cleanups_registered, 1);
+
+        assert!(registration.try_finish_inline().is_ok());
+        assert_eq!(probe.polls(), 1);
+        assert!(observed(&observer), "observers see the cleanup retired");
+        assert_eq!(worker.context.armed_hosted_cleanups(), 0);
+        assert_eq!(worker.handle.queue_locks(), locks, "the lock is not taken");
+        assert_eq!(worker.wakes(), wakes, "the driver is not woken");
+        let after = worker.stats();
+        assert_eq!(
+            (after.cleanups_registered, after.cleanups_active),
+            (0, 0),
+            "{after:?}"
+        );
+        assert_eq!(after.cleanup_polls, before.cleanup_polls);
+        let delta = worker.counted_turn();
+        assert_eq!(
+            (delta.ready_entries, delta.cleanup_polls),
+            (0, 0),
+            "{delta:?}"
+        );
+        assert_eq!(probe.polls(), 1);
+        worker.shut_down();
+    }
+
+    #[test]
+    fn reserved_cleanup_that_pends_stays_reserved() {
+        let mut worker = Worker::start();
+        let probe = Probe::alone();
+        let registration = probe.reserve(&worker.context);
+        let observer = registration.observe();
+        let wakes = worker.wakes();
+
+        let registration = registration
+            .try_finish_inline()
+            .expect_err("a pending cleanup stays reserved");
+        assert_eq!(probe.polls(), 1);
+        assert!(!observed(&observer));
+        assert_eq!(worker.wakes(), wakes, "the driver is not woken");
+        let stats = worker.stats();
+        assert_eq!((stats.cleanups_registered, stats.cleanups_active), (1, 0));
+        probe.wake();
+        assert_eq!(
+            worker.counted_turn().cleanup_polls,
+            0,
+            "an open pass does not poll a reserved cleanup"
+        );
+
+        let task = registration
+            .activate()
+            .expect("cleanup activates while open");
+        assert_eq!(worker.counted_turn().cleanup_polls, 1);
+        assert_eq!(probe.polls(), 2, "the activation polls the cleanup again");
+        probe.finish();
+        assert_eq!(
+            worker.counted_turn().cleanup_polls,
+            1,
+            "the cleanup keeps the driver's waker"
+        );
+        assert!(task.is_finished());
+        assert!(observed(&observer));
+        worker.shut_down();
+    }
+
+    #[test]
+    fn a_closing_worker_leaves_a_reserved_cleanup_to_its_driver() {
+        let mut worker = Worker::start();
+        let probe = Probe::alone();
+        probe.ready.set(true);
+        let registration = probe.reserve(&worker.context);
+        assert!(worker.handle.begin_shutdown());
+        let registration = registration
+            .try_finish_inline()
+            .expect_err("shutdown polls the reserved cleanup itself");
+        assert_eq!(probe.polls(), 0);
+        assert!(worker.turn().is_ready());
+        assert_eq!(probe.polls(), 1);
+        drop(registration);
+    }
+
+    #[test]
+    fn a_cleanup_that_panics_inline_fails_the_worker() {
+        let mut worker = Worker::start();
+        let registration = worker
+            .context
+            .register_cleanup_task(PanicCleanup)
+            .expect("cleanup reserved");
+        let observer = registration.observe();
+        assert!(registration.try_finish_inline().is_ok());
+        assert!(observed(&observer), "the panicked cleanup is retired");
+        assert_eq!(worker.handle.state(), WorkerState::Closing);
+        let panic = catch_unwind(AssertUnwindSafe(|| worker.turn()))
+            .expect_err("shutdown resumes the cleanup panic");
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"woken cleanup poll panic")
+        );
+        assert_eq!(worker.handle.state(), WorkerState::Closed);
+        let stats = worker.stats();
+        assert_eq!(
+            (
+                stats.cleanups_registered,
+                stats.cleanups_active,
+                stats.cleanup_polls
+            ),
+            (0, 0, 0),
+            "{stats:?}"
+        );
+    }
+
+    /// Sets `outer` to finish `registration` inline in its next poll. The returned cell holds
+    /// whether that finish completed and the worker state after it.
+    fn finish_inline_in_poll(
+        outer: &Probe,
+        registration: WorkerCleanupTaskRegistration,
+        handle: &WorkerHandle,
+    ) -> Rc<Cell<Option<(bool, WorkerState)>>> {
+        let outcome = Rc::new(Cell::new(None));
+        let mut registration = Some(registration);
+        outer.set_hook({
+            let outcome = Rc::clone(&outcome);
+            let handle = handle.clone();
+            move |_| {
+                if let Some(registration) = registration.take() {
+                    let finished = registration.try_finish_inline().is_ok();
+                    outcome.set(Some((finished, handle.state())));
+                }
+            }
+        });
+        outcome
+    }
+
+    /// A panic in an inline finish that a driver-polled cleanup runs comes after its pass has
+    /// taken the kept cleanup panic, so the shutdown pass that the panic starts reports it,
+    /// whether or not the outer cleanup finishes in the same poll.
+    fn assert_an_inline_panic_in_a_driver_poll_fails_the_worker(outer_finishes_at_once: bool) {
+        let mut worker = Worker::start();
+        let outer = Probe::alone();
+        outer.ready.set(outer_finishes_at_once);
+        let inner = worker
+            .context
+            .register_cleanup_task(PanicCleanup)
+            .expect("cleanup reserved");
+        let observer = inner.observe();
+        let outcome = finish_inline_in_poll(&outer, inner, &worker.handle);
+        let _task = outer.activate(&worker.context);
+
+        if !outer_finishes_at_once {
+            assert!(worker.turn().is_pending());
+            assert_eq!(
+                outer.polls(),
+                2,
+                "the shutdown pass polls the outer cleanup"
+            );
+            assert_eq!(worker.handle.state(), WorkerState::Closing);
+            outer.finish();
+        }
+        let panic = catch_unwind(AssertUnwindSafe(|| worker.turn()))
+            .expect_err("shutdown resumes the inline cleanup panic");
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"woken cleanup poll panic")
+        );
+        assert_eq!(outcome.get(), Some((true, WorkerState::Closing)));
+        assert!(observed(&observer), "the panicked cleanup is retired");
+        assert_eq!(worker.handle.state(), WorkerState::Closed);
+        let stats = worker.stats();
+        assert_eq!(
+            (
+                stats.cleanups_registered,
+                stats.cleanups_active,
+                stats.cleanup_polls
+            ),
+            (0, 0, outer.polls() as u64),
+            "only the outer cleanup's polls count: {stats:?}"
+        );
+    }
+
+    #[test]
+    fn a_cleanup_that_panics_inline_in_a_finishing_driver_poll_fails_the_worker() {
+        assert_an_inline_panic_in_a_driver_poll_fails_the_worker(true);
+    }
+
+    #[test]
+    fn a_cleanup_that_panics_inline_in_a_pending_driver_poll_fails_the_worker() {
+        assert_an_inline_panic_in_a_driver_poll_fails_the_worker(false);
+    }
+
+    #[test]
+    fn a_cleanup_that_completes_inline_in_a_driver_poll_frees_its_slot() {
+        let mut worker = Worker::start();
+        let outer = Probe::alone();
+        let inner = Probe::alone();
+        inner.ready.set(true);
+        let registration = inner.reserve(&worker.context);
+        let observer = registration.observe();
+        let outcome = finish_inline_in_poll(&outer, registration, &worker.handle);
+        let task = outer.activate(&worker.context);
+        assert_eq!(worker.context.armed_hosted_cleanups(), 2);
+
+        let delta = worker.counted_turn();
+        assert_eq!(outcome.get(), Some((true, WorkerState::Open)));
+        assert_eq!((outer.polls(), inner.polls()), (1, 1));
+        assert!(observed(&observer));
+        assert_eq!(
+            worker.handle.state(),
+            WorkerState::Open,
+            "the outer pass did not catch a panic"
+        );
+        assert_eq!(worker.context.armed_hosted_cleanups(), 1);
+        assert_eq!(delta.cleanup_polls, 1, "{delta:?}");
+        let stats = worker.stats();
+        assert_eq!(
+            (stats.cleanups_registered, stats.cleanups_active),
+            (1, 1),
+            "only the outer cleanup is left: {stats:?}"
+        );
+
+        outer.finish();
+        assert!(worker.turn().is_pending());
+        assert!(task.is_finished());
+        assert_eq!(inner.polls(), 1);
+        worker.shut_down();
+    }
+
+    #[test]
+    fn a_hosted_worker_finishes_a_reserved_cleanup_inline() {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        LocalSet::new().block_on(&runtime, async {
+            let (handle, driver) =
+                WorkerDriver::with_host(4, Host::tokio()).expect("worker starts");
+            let probe = Probe::alone();
+            probe.ready.set(true);
+            let registration = probe.reserve(driver.context());
+            let observer = registration.observe();
+            assert!(registration.try_finish_inline().is_ok());
+            assert!(observed(&observer));
+            assert_eq!(driver.context().armed_hosted_cleanups(), 0);
+
+            let panicking = driver
+                .context()
+                .register_cleanup_task(PanicCleanup)
+                .expect("cleanup reserved");
+            assert!(panicking.try_finish_inline().is_ok());
+            assert_eq!(handle.state(), WorkerState::Closing);
+            let joined = tokio::task::spawn_local(driver).await;
+            assert!(
+                joined.is_err_and(|error| error.is_panic()),
+                "shutdown resumes the cleanup panic"
+            );
+            let stats = handle.poll_stats();
+            assert_eq!(
+                (
+                    stats.cleanups_registered,
+                    stats.cleanups_active,
+                    stats.cleanup_polls
+                ),
+                (0, 0, 0),
+                "{stats:?}"
+            );
         });
     }
 

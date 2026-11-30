@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::cell::RefCell;
 use std::io::Read;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -45,6 +46,9 @@ use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::ServerName;
 
+use crate::ConnectionId;
+use crate::ConnectionLifecycleObserver;
+use crate::ConnectionOutcome;
 use crate::acceptor::ServerSessionConfig;
 use crate::connection::ServeTransportOptions;
 use crate::connection::serve_transport;
@@ -112,9 +116,16 @@ fn eventually(what: &str, condition: impl Fn() -> bool) {
 }
 
 fn closing_request(address: SocketAddr) {
+    closing_request_to(address, "/");
+}
+
+fn closing_request_to(address: SocketAddr, target: &str) {
     let mut stream = connect(address);
     stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(
+            format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .expect("request written");
     let mut response = Vec::new();
     stream
@@ -392,6 +403,122 @@ fn woken_exchanges_do_not_poll_idle_connections() {
     );
     let few_idle = active_exchanges_beside_idle_connections(2, REQUESTS as usize);
     assert!(few_idle.cleanup_polls <= 4 * REQUESTS + 8, "{few_idle:?}");
+}
+
+/// Reports the id of each connection that closes.
+struct ClosedConnections(mpsc::Sender<ConnectionId>);
+
+impl ConnectionLifecycleObserver for ClosedConnections {
+    fn on_socket_closed(&self, id: ConnectionId, _outcome: &ConnectionOutcome<'_>) {
+        let _ = self.0.send(id);
+    }
+}
+
+/// Starts a one-worker owned HTTP/1.1 server whose lifecycle observer reports each closed
+/// connection on the returned receiver.
+fn owned_http1_server(factory: HandlerFactory) -> (ScopedHttpServer, mpsc::Receiver<ConnectionId>) {
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let config = ServerConfig {
+        session: ServerSessionConfig {
+            stream_read_timeout: Duration::ZERO,
+            connection_idle_timeout: Duration::ZERO,
+            write_timeout: Duration::ZERO,
+            owned_http1: true,
+            ..ServerSessionConfig::default()
+        },
+        lifecycle_observer: Some(Arc::new(ClosedConnections(closed_tx))),
+        ..ServerConfig::default()
+    };
+    let server = ScopedHttpServer::start(config, factory, None).expect("server starts");
+    (server, closed_rx)
+}
+
+/// An owned connection whose contexts are all released when its run ends is finalized in the
+/// run's last poll, without activating its worker cleanup. The server resets this connection
+/// after its error response, so a transport close drain does not poll a cleanup either.
+#[test]
+fn owned_close_without_held_contexts_polls_no_cleanup() {
+    let (server, closed) = owned_http1_server(ok_factory());
+    let mut stream = connect(server.address().expect("one listener"));
+    stream
+        .write_all(b"NOT HTTP\r\n\r\n")
+        .expect("request written");
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    assert!(response.starts_with(b"HTTP/1.1 400 "), "{response:?}");
+    closed.recv_timeout(TIMEOUT).expect("the connection closes");
+
+    let stats = server.worker_poll_stats()[0];
+    assert_eq!(
+        (stats.cleanup_polls, stats.ready_entries),
+        (0, 0),
+        "{stats:?}"
+    );
+    assert_eq!(
+        (stats.cleanups_registered, stats.cleanups_active),
+        (0, 0),
+        "{stats:?}"
+    );
+}
+
+/// Keeps the context of a `/hold` request until the next request, as an application that keeps
+/// a request's context past its connection does.
+struct HoldingHandler {
+    held: Rc<RefCell<Option<HandlerSessionContext>>>,
+}
+
+impl HttpHandler for HoldingHandler {
+    fn handle_request(
+        &self,
+        context: HandlerSessionContext,
+        mut request: HttpSourceHolder,
+    ) -> LocalHandlerFuture {
+        let held = Rc::clone(&self.held);
+        Box::pin(async move {
+            let head = request.read_header_event().await?;
+            let hold = head.headers().request_url() == Some(b"/hold".as_slice());
+            drop(held.replace(hold.then_some(context)));
+            let body = BufQueue::from_bytes(Bytes::from_static(b"OK"), 2)
+                .expect("fixed response body is bounded");
+            Ok(HttpSourceHolder::new(Box::new(
+                HttpFixedSource::make_fixed_response(200, Some(body))
+                    .expect("status and body are valid"),
+            )))
+        })
+    }
+}
+
+/// A context that a handler keeps after its connection's run ends still delays that
+/// connection's finalization, and so its close, until the handler releases it.
+#[test]
+fn held_handler_context_still_delays_finalization() {
+    let factory: HandlerFactory = Arc::new(|_| {
+        Rc::new(HoldingHandler {
+            held: Rc::default(),
+        }) as HttpHandlerRef
+    });
+    let (server, closed) = owned_http1_server(factory);
+    let address = server.address().expect("one listener");
+    closing_request_to(address, "/hold");
+    assert_eq!(
+        closed.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "the held context delays the close"
+    );
+    eventually("only the held connection's cleanup stays active", || {
+        server.worker_poll_stats()[0].cleanups_active == 1
+    });
+
+    closing_request(address);
+    let first = closed.recv_timeout(TIMEOUT).expect("a connection closes");
+    let second = closed
+        .recv_timeout(TIMEOUT)
+        .expect("both connections close");
+    assert_ne!(first, second);
+    eventually("every cleanup finishes", || {
+        let stats = server.worker_poll_stats()[0];
+        (stats.cleanups_registered, stats.cleanups_active) == (0, 0)
+    });
 }
 
 struct DropOrderHandler {
