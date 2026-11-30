@@ -427,29 +427,20 @@ fn counts(handle: &WorkerHandle) -> WakeupCounts {
     wait(handle.call(|_| wakeup_counts()).expect("command admitted")).expect("command returns")
 }
 
-/// Runs commands on `handle`'s worker, one after another, until its
-/// supervisor has run at least `polls` more times. A command's completion
-/// wakes the supervisor through its wake gate, but commands that complete
-/// before the supervisor runs share that run, so how many commands it takes
-/// varies.
-fn run_commands(handle: &WorkerHandle, polls: usize) {
-    let since = counts(handle).supervisor_polls;
-    let deadline = Instant::now() + TEST_TIMEOUT;
-    while counts(handle).supervisor_polls - since < polls {
-        assert!(
-            Instant::now() < deadline,
-            "the supervisor runs {polls} times within the test timeout"
-        );
-    }
+/// Wakes `handle`'s worker supervisor until it has run at least `polls` more
+/// times.
+fn wake_supervisor(handle: &WorkerHandle, polls: usize) {
+    poll_supervisor(handle, counts(handle), polls);
 }
 
-/// Runs commands on `handle`'s worker until its supervisor has been polled
-/// at least `polls` times since `since` was taken, and returns the counts
-/// then. Commands that the worker runs within one `LocalSet` tick share the
-/// supervisor poll after it, so how many commands that takes varies.
+/// Wakes `handle`'s worker supervisor through its wake gate until it has been
+/// polled at least `polls` times since `since` was taken, and returns the
+/// counts then. Wakes that come before the supervisor runs share that run, so
+/// how many wakes that takes varies.
 fn poll_supervisor(handle: &WorkerHandle, since: WakeupCounts, polls: usize) -> WakeupCounts {
     let deadline = Instant::now() + TEST_TIMEOUT;
     loop {
+        handle.wake_supervisor();
         let now = counts(handle);
         if now.supervisor_polls - since.supervisor_polls >= polls {
             return now;
@@ -478,7 +469,7 @@ fn a_supervisor_poll_with_no_wheel_work_polls_no_sleep() {
     assert_eq!(fire.expiry, Expiry::Elapsed);
 
     let emptied = counts(&handle);
-    run_commands(&handle, 200);
+    wake_supervisor(&handle, 200);
     let after_emptied = counts(&handle);
 
     wait(
@@ -495,7 +486,7 @@ fn a_supervisor_poll_with_no_wheel_work_polls_no_sleep() {
     )
     .expect("command returns");
     let armed = counts(&handle);
-    run_commands(&handle, 200);
+    wake_supervisor(&handle, 200);
     let after_armed = counts(&handle);
     wait(
         handle
@@ -507,7 +498,7 @@ fn a_supervisor_poll_with_no_wheel_work_polls_no_sleep() {
     assert!(
         after_emptied.supervisor_polls - emptied.supervisor_polls >= 200
             && after_armed.supervisor_polls - armed.supervisor_polls >= 200,
-        "every command polled the supervisor: {emptied:?} {after_emptied:?} {armed:?} {after_armed:?}"
+        "the supervisor ran 200 times in each window: {emptied:?} {after_emptied:?} {armed:?} {after_armed:?}"
     );
     assert_eq!(
         after_emptied.sleep_polls - emptied.sleep_polls,
@@ -610,7 +601,7 @@ fn a_worker_with_no_timers_allocates_no_sleep() {
     let hosted = hosted_worker("rox-wheel-untimed");
     let managed = ManagedWorker::new(4).expect("managed worker starts");
     for handle in [hosted.handle(), managed.handle()] {
-        run_commands(&handle, 50);
+        wake_supervisor(&handle, 50);
         wait(
             handle
                 .call(|context| {
@@ -816,7 +807,7 @@ fn a_supervisor_poll_with_no_wheel_calls_no_wheel_step() {
     let hosted = hosted_worker("rox-wheel-absent");
     let managed = ManagedWorker::new(4).expect("managed worker starts");
     for handle in [hosted.handle(), managed.handle()] {
-        run_commands(&handle, 50);
+        wake_supervisor(&handle, 50);
         let counts = counts(&handle);
         assert!(counts.supervisor_polls >= 50, "{counts:?}");
         assert_eq!(counts.wheel_drives, 0, "wheel step calls: {counts:?}");
@@ -1613,8 +1604,8 @@ fn a_wheel_expiry_wakes_its_cleanup_under_woken_polling() {
         );
         std::thread::yield_now();
     };
-    // Lets the worker finish the pass and the supervisor run that the command's
-    // completion woke, so that only the arm can wake the supervisor next.
+    // Lets the worker finish the pass, so that only the arm can wake the
+    // supervisor next.
     std::thread::sleep(ms(50));
     waker.wake();
     let fire = fired_rx

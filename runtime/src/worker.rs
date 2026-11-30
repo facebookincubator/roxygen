@@ -174,7 +174,13 @@ impl Drop for WorkCompletion {
         let waker = {
             let mut queue = self.shared.queue();
             queue.outstanding_work -= 1;
-            queue.supervisor_waker.take()
+            // Only a quiescing supervisor acts on outstanding work. `begin_quiesce`
+            // sets the deadline and takes the waker under this same lock.
+            if queue.quiesce_deadline.is_some() {
+                queue.supervisor_waker.take()
+            } else {
+                None
+            }
         };
         #[cfg(test)]
         if let Some(hook) = WORK_RELEASE_HOOK.get() {
@@ -700,7 +706,13 @@ impl WorkerHandle {
 
     pub(crate) fn quiesce_snapshot(&self, waker: &Waker) -> (Option<QuiesceDeadline>, usize) {
         let mut queue = self.shared.queue();
-        queue.supervisor_waker = Some(waker.clone());
+        if !queue
+            .supervisor_waker
+            .as_ref()
+            .is_some_and(|stored| stored.will_wake(waker))
+        {
+            queue.supervisor_waker = Some(waker.clone());
+        }
         (queue.quiesce_deadline, queue.outstanding_work)
     }
 
@@ -861,6 +873,16 @@ impl WorkerHandle {
     #[cfg(test)]
     pub(crate) fn quiescing_registry_locks(&self) -> usize {
         self.shared.quiescing.token().registry_locks()
+    }
+
+    /// Takes and wakes the supervisor's waker, as a release while quiescing
+    /// does.
+    #[cfg(test)]
+    pub(crate) fn wake_supervisor(&self) {
+        let waker = self.shared.queue().supervisor_waker.take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
     /// Admitted commands and scopes whose `WorkCompletion` is unreleased.
@@ -1154,19 +1176,14 @@ impl WorkerContext {
     where
         F: Future<Output = ()> + 'static,
     {
-        self.register_cleanup_task_inner(
-            TrackedTask {
-                task: Some(Box::pin(cleanup)),
-                completion: None,
-                destruction_failed: None,
-            },
-            None,
-        )
+        self.register_cleanup_task_inner(Box::pin(cleanup), None)
     }
 
+    /// A scope passes its `destruction_failed` flag and counts as outstanding
+    /// work until its cleanup finishes.
     fn register_cleanup_task_inner(
         &self,
-        cleanup: TrackedTask,
+        cleanup: LocalTask,
         destruction_failed: Option<Rc<Cell<bool>>>,
     ) -> Result<WorkerCleanupTaskRegistration, CleanupRegistrationError> {
         let actual = current_id();
@@ -1175,7 +1192,7 @@ impl WorkerContext {
             return Err(CleanupRegistrationError::WrongOwnerThread { expected, actual });
         }
 
-        let queue = self.handle.shared.queue();
+        let mut queue = self.handle.shared.queue();
         if queue.lifecycle != WorkerState::Open {
             return Err(CleanupRegistrationError::Closed);
         }
@@ -1184,11 +1201,21 @@ impl WorkerContext {
             return Err(CleanupRegistrationError::IdentifierExhausted);
         };
         self.local.next_cleanup_id.set(next_id);
+        let completion = destruction_failed.is_some().then(|| {
+            queue.outstanding_work += 1;
+            WorkCompletion {
+                shared: Arc::clone(&self.handle.shared),
+            }
+        });
         let state = Rc::new(TrackedCleanupState {
             id,
             local: Rc::downgrade(&self.local),
             scheduled: Cell::new(false),
-            phase: RefCell::new(TrackedCleanupPhase::Reserved(cleanup)),
+            phase: RefCell::new(TrackedCleanupPhase::Reserved(TrackedTask {
+                task: Some(cleanup),
+                completion,
+                destruction_failed: destruction_failed.clone(),
+            })),
             completion_waker: RefCell::new(None),
             destruction_failed,
             publisher: CleanupPublisher::new(),
@@ -1232,28 +1259,7 @@ impl WorkerContext {
     where
         F: Future<Output = ()> + 'static,
     {
-        let actual = current_id();
-        let expected = self.owner_thread();
-        if actual != expected {
-            return Err(CleanupRegistrationError::WrongOwnerThread { expected, actual });
-        }
-        let mut queue = self.handle.shared.queue();
-        if queue.lifecycle != WorkerState::Open {
-            return Err(CleanupRegistrationError::Closed);
-        }
-        queue.outstanding_work += 1;
-        drop(queue);
-        let destruction_failed = Rc::new(Cell::new(false));
-        self.register_cleanup_task_inner(
-            TrackedTask {
-                task: Some(Box::pin(cleanup)),
-                completion: Some(WorkCompletion {
-                    shared: Arc::clone(&self.handle.shared),
-                }),
-                destruction_failed: Some(Rc::clone(&destruction_failed)),
-            },
-            Some(destruction_failed),
-        )
+        self.register_cleanup_task_inner(Box::pin(cleanup), Some(Rc::new(Cell::new(false))))
     }
 
     pub(crate) fn drain_cleanups(&self) -> Option<PanicPayload> {

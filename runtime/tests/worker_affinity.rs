@@ -31,6 +31,7 @@ mod worker {
     use std::task::Wake;
     use std::task::Waker;
     use std::thread::ThreadId;
+    use std::time::Duration;
     use std::time::Instant;
 
     use futures::task::noop_waker;
@@ -49,6 +50,7 @@ mod worker {
     use crate::task_group::TaskGroupError;
     use crate::tokio_host::ManagedWorker;
     use crate::worker::CleanupRegistrationError;
+    use crate::worker::QuiesceDeadline;
     use crate::worker::SubmitError;
     use crate::worker::WorkerCall;
     use crate::worker::WorkerCallError;
@@ -581,7 +583,13 @@ mod worker {
                 RetirementWakePanic::None
             };
             let (supervisor_waker, supervisor_calls) = retirement_waker(supervisor_panic);
-            assert_eq!(handle.quiesce_snapshot(&supervisor_waker), (None, 1));
+            // A release wakes the supervisor only while the worker quiesces.
+            let deadline = QuiesceDeadline::new(Duration::from_secs(60));
+            handle.begin_quiesce(deadline);
+            assert_eq!(
+                handle.quiesce_snapshot(&supervisor_waker),
+                (Some(deadline), 1)
+            );
             let (observer_waker, observer_calls) =
                 retirement_waker(RetirementWakePanic::Message("retirement wake panic"));
             let mut waiting = Box::pin(observer.wait());

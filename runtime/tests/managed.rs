@@ -26,6 +26,8 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::task::Context;
 use std::task::Poll;
+use std::task::RawWaker;
+use std::task::RawWakerVTable;
 use std::task::Wake;
 use std::task::Waker;
 use std::thread::ThreadId;
@@ -49,11 +51,15 @@ use crate::managed::WorkerFailure;
 use crate::task_group::TaskGroup;
 use crate::task_group::TaskGroupError;
 use crate::tokio_host::BlockingPoolLimits;
+use crate::tokio_host::HostedWorker;
+use crate::tokio_host::HostedWorkerOptions;
 use crate::tokio_host::ManagedWorker;
 use crate::tokio_host::ManagedWorkerError;
 use crate::tokio_host::ManagedWorkerOptions;
+use crate::tokio_host::supervisor_polls_on_this_thread;
 use crate::wait::TimedBaton;
 use crate::wait::WaitStatus;
+use crate::worker::CleanupRegistrationError;
 use crate::worker::QuiesceDeadline;
 use crate::worker::SubmitError;
 use crate::worker::WorkerCallError;
@@ -849,6 +855,185 @@ fn notification_panic_does_not_skip_driver_or_supervisor_wake() {
     }
 }
 
+thread_local! {
+    static SUPERVISOR_CLONES: Cell<usize> = const { Cell::new(0) };
+    static SUPERVISOR_WAKES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A supervisor waker that counts its clones and wakes on this thread. Any two
+/// such wakers `will_wake` each other.
+fn counting_supervisor_waker() -> Waker {
+    fn clone(_: *const ()) -> RawWaker {
+        SUPERVISOR_CLONES.set(SUPERVISOR_CLONES.get() + 1);
+        raw()
+    }
+    fn wake(_: *const ()) {
+        SUPERVISOR_WAKES.set(SUPERVISOR_WAKES.get() + 1);
+    }
+    fn noop(_: *const ()) {}
+    fn raw() -> RawWaker {
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake, noop);
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    // SAFETY: the vtable never dereferences its data pointer and owns no
+    // resources.
+    unsafe { Waker::from_raw(raw()) }
+}
+
+/// Outside a quiesce, a scope's completion leaves the supervisor's waker
+/// stored and unwoken, so `begin_quiesce` finds it. Once the deadline is set,
+/// the last scope's completion wakes the supervisor.
+#[test]
+fn scope_completion_wakes_the_supervisor_only_while_quiescing() {
+    let (handle, mut driver) = WorkerDriver::new(1).expect("worker driver starts");
+    let owner = driver.context().clone();
+    let supervisor = counting_supervisor_waker();
+    let waker = futures::task::noop_waker();
+    let mut context = Context::from_waker(&waker);
+    SUPERVISOR_CLONES.set(0);
+    SUPERVISOR_WAKES.set(0);
+
+    drop(owner.register_scope(async {}).expect("scope reserved"));
+    assert_eq!(handle.quiesce_snapshot(&supervisor), (None, 1));
+    assert_eq!(handle.quiesce_snapshot(&supervisor), (None, 1));
+    assert_eq!(
+        SUPERVISOR_CLONES.get(),
+        1,
+        "a stored waker that will_wake the new one is kept"
+    );
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    assert_eq!(handle.outstanding_work(), 0);
+    assert_eq!(SUPERVISOR_WAKES.get(), 0, "a completion outside a quiesce");
+
+    let (release, released) = oneshot::channel::<()>();
+    drop(
+        owner
+            .register_scope(async move {
+                let _ = released.await;
+            })
+            .expect("scope reserved"),
+    );
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    let deadline = QuiesceDeadline::new(Duration::from_secs(60));
+    handle.begin_quiesce(deadline);
+    assert_eq!(
+        SUPERVISOR_WAKES.get(),
+        1,
+        "begin_quiesce takes the stored waker"
+    );
+    assert_eq!(handle.quiesce_snapshot(&supervisor), (Some(deadline), 1));
+    assert_eq!(SUPERVISOR_CLONES.get(), 2);
+    release.send(()).expect("the scope waits for its release");
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    assert_eq!(handle.outstanding_work(), 0);
+    assert_eq!(
+        SUPERVISOR_WAKES.get(),
+        2,
+        "the last completion while quiescing"
+    );
+
+    assert!(handle.begin_shutdown());
+    assert!(Pin::new(&mut driver).poll(&mut context).is_ready());
+}
+
+#[test]
+fn scope_completion_without_quiesce_does_not_poll_the_supervisor() {
+    const SCOPES: usize = 8;
+    let hosted = HostedWorker::spawn(HostedWorkerOptions {
+        command_capacity: NonZeroUsize::new(2).expect("nonzero capacity"),
+        thread_name: "rox-scope-supervisor-polls".to_owned(),
+        on_owner_thread_stop: None,
+    })
+    .expect("hosted worker starts");
+    let managed = ManagedWorker::new(2).expect("managed worker starts");
+    let polls: Vec<_> = [("hosted", hosted.handle()), ("managed", managed.handle())]
+        .into_iter()
+        .map(|(kind, handle)| {
+            let polls = wait(
+                handle
+                    .call_local(|context| async move {
+                        let before = supervisor_polls_on_this_thread();
+                        for _ in 0..SCOPES {
+                            let scope = context.register_scope(async {}).expect("scope reserved");
+                            let retired = scope.observe();
+                            drop(scope);
+                            retired.wait().await.expect("scope retires");
+                            // Lets the supervisor run if the completion woke it.
+                            tokio::task::yield_now().await;
+                        }
+                        supervisor_polls_on_this_thread() - before
+                    })
+                    .expect("command admitted"),
+            )
+            .expect("command completes");
+            (kind, polls)
+        })
+        .collect();
+    assert_eq!(
+        polls,
+        [("hosted", 0), ("managed", 0)],
+        "{SCOPES} scope completions run the worker supervisor no times"
+    );
+}
+
+/// A scope that completes before a quiesce leaves the supervisor's waker in
+/// place, and the last scope's completion during the quiesce begins shutdown
+/// long before the grace period ends.
+#[test]
+fn quiesce_begins_shutdown_when_the_last_scope_completes() {
+    let hosted = HostedWorker::spawn(HostedWorkerOptions {
+        command_capacity: NonZeroUsize::new(2).expect("nonzero capacity"),
+        thread_name: "rox-last-scope-quiesce".to_owned(),
+        on_owner_thread_stop: None,
+    })
+    .expect("hosted worker starts");
+    let managed = ManagedWorker::new(2).expect("managed worker starts");
+    for (kind, handle, mut completion) in [
+        ("hosted", hosted.handle(), hosted.completion()),
+        ("managed", managed.handle(), managed.completion()),
+    ] {
+        let (release_first, first) = oneshot::channel::<()>();
+        let (release_last, last) = oneshot::channel::<()>();
+        let retired = wait(
+            handle
+                .call_local(move |context| async move {
+                    [first, last].map(|gate| {
+                        let scope = context
+                            .register_scope(async move {
+                                let _ = gate.await;
+                            })
+                            .expect("scope reserved");
+                        let retired = scope.observe();
+                        drop(scope);
+                        retired
+                    })
+                })
+                .expect("command admitted"),
+        )
+        .expect("command completes");
+        release_first.send(()).expect("the first scope waits");
+        wait(retired[0].wait()).expect("the first scope retires");
+
+        // Longer than the test timeout: only the last completion's wake ends
+        // the worker in time.
+        handle.begin_quiesce(QuiesceDeadline::new(TEST_TIMEOUT * 6));
+        // Lets the supervisor run with the deadline before the last scope
+        // completes.
+        std::thread::sleep(Duration::from_millis(50));
+        release_last.send(()).expect("the last scope waits");
+        let result = wait(async move {
+            completion
+                .wait_for(Option::is_some)
+                .await
+                .expect("the owner thread publishes completion")
+                .clone()
+        });
+        assert_eq!(result, Some(Ok(())), "{kind}");
+        assert!(!handle.was_forced(), "{kind}: nothing was left to force");
+        assert_eq!(handle.state(), WorkerState::Closed, "{kind}");
+    }
+}
+
 fn is_accepting_on_another_thread(handle: &WorkerHandle) -> bool {
     let handle = handle.clone();
     std::thread::spawn(move || handle.is_accepting())
@@ -934,6 +1119,31 @@ fn is_accepting_does_not_lock_the_command_queue() {
     assert!(!handle.is_accepting());
     assert_eq!(handle.queue_locks(), locks, "a closing worker");
     drop(driver);
+}
+
+#[test]
+fn register_scope_takes_the_queue_lock_once() {
+    let (handle, mut driver) = WorkerDriver::new(1).expect("worker driver starts");
+    let owner = driver.context().clone();
+    let locks = handle.queue_locks();
+    let scope = owner.register_scope(async {}).expect("scope reserved");
+    assert_eq!(handle.queue_locks(), locks + 1, "an open worker");
+    assert_eq!(handle.outstanding_work(), 1);
+    drop(scope);
+    let waker = futures::task::noop_waker();
+    let mut context = Context::from_waker(&waker);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    assert_eq!(handle.outstanding_work(), 0);
+
+    assert!(handle.begin_shutdown());
+    let locks = handle.queue_locks();
+    assert_eq!(
+        owner.register_scope(async {}).err(),
+        Some(CleanupRegistrationError::Closed)
+    );
+    assert_eq!(handle.queue_locks(), locks + 1, "a closing worker");
+    assert_eq!(handle.outstanding_work(), 0);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_ready());
 }
 
 /// A command that pends until released and logs its id at each poll and at

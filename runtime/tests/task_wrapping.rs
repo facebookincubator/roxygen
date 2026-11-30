@@ -59,6 +59,7 @@ mod task_wrapping {
     use crate::tokio_host::HostedWorker;
     use crate::tokio_host::HostedWorkerOptions;
     use crate::worker::CleanupRegistrationError;
+    use crate::worker::QuiesceDeadline;
     use crate::worker::WorkerCall;
     use crate::worker::WorkerContext;
     use crate::worker::WorkerHandle;
@@ -1541,9 +1542,12 @@ mod task_wrapping {
             }
         }
 
-        /// Registers a supervisor waker, as a quiescing `HostedWorker` does,
-        /// that panics when the next `WorkCompletion` release wakes it.
+        /// Starts a quiesce and registers a supervisor waker, as a quiescing
+        /// `HostedWorker` does, that panics when the next `WorkCompletion`
+        /// release wakes it.
         fn panic_at_release(&self) {
+            self.handle
+                .begin_quiesce(QuiesceDeadline::new(Duration::from_secs(60)));
             let waker = Waker::from(Arc::new(PanickingWake("supervisor")));
             let (_, outstanding) = self.handle.quiesce_snapshot(&waker);
             note(format!("supervisor waits, outstanding={outstanding}"));
