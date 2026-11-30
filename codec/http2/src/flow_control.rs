@@ -252,6 +252,58 @@ impl FlowControlledCodec {
             notification.on_connection_send_window_closed();
         }
     }
+
+    /// Accounts for DATA and checks WINDOW_UPDATE before generating either, and forwards any
+    /// other frame unchanged. Kept apart from `generate`, where a by-value match makes rustc
+    /// copy every forwarded frame.
+    #[inline(never)]
+    fn generate_flow_frame(
+        &mut self,
+        output: &mut BufQueue,
+        frame: EgressFrame<'_>,
+        callback: &mut dyn HttpCodecCallback,
+    ) -> Result<GeneratedFrame, HttpError> {
+        match frame {
+            EgressFrame::Body {
+                stream,
+                body,
+                padding,
+                end_stream,
+            } => {
+                let amount =
+                    (body.chain_length() as u32).wrapping_add(u32::from(padding.unwrap_or(0)));
+                Self::reserve_egress_body(&self.state, self.notification.as_ref(), amount);
+                let result = HttpCodec::generate(
+                    self.codec.as_mut(),
+                    output,
+                    EgressFrame::Body {
+                        stream,
+                        body,
+                        padding,
+                        end_stream,
+                    },
+                    callback,
+                );
+                if result.is_err() {
+                    self.state.borrow_mut().error = true;
+                }
+                result
+            }
+            EgressFrame::WindowUpdate { stream, amount } => {
+                assert!(
+                    !stream.is_unspecified(),
+                    "connection receive window is managed by FlowControlledCodec"
+                );
+                HttpCodec::generate(
+                    self.codec.as_mut(),
+                    output,
+                    EgressFrame::WindowUpdate { stream, amount },
+                    callback,
+                )
+            }
+            other => HttpCodec::generate(self.codec.as_mut(), output, other, callback),
+        }
+    }
 }
 
 struct FlowControlGenerateInterceptor {
@@ -441,6 +493,27 @@ impl FlowControlledCallback<'_> {
         self.intercept_actions(&mut actions);
         actions
     }
+
+    /// Accounts for DATA and WINDOW_UPDATE and forwards any other event unchanged. Kept apart
+    /// from `on_ingress_event`, where a by-value match makes rustc copy every forwarded event.
+    #[inline(never)]
+    fn flow_ingress_event(&mut self, event: CodecEvent<'_>) -> CodecCallbackActions {
+        match event {
+            CodecEvent::Body {
+                stream,
+                body,
+                padding,
+            } => self.process_body(stream, body, padding, true),
+            CodecEvent::WindowUpdate { stream, amount } => {
+                self.process_window_update(stream, amount, true)
+            }
+            other => {
+                let mut actions = self.callback.on_ingress_event(other);
+                self.intercept_actions(&mut actions);
+                actions
+            }
+        }
+    }
 }
 
 impl HttpCodecCallback for FlowControlledCallback<'_> {
@@ -461,21 +534,15 @@ impl HttpCodecCallback for FlowControlledCallback<'_> {
     }
 
     fn on_ingress_event(&mut self, event: CodecEvent<'_>) -> CodecCallbackActions {
-        match event {
-            CodecEvent::Body {
-                stream,
-                body,
-                padding,
-            } => self.process_body(stream, body, padding, true),
-            CodecEvent::WindowUpdate { stream, amount } => {
-                self.process_window_update(stream, amount, true)
-            }
-            other => {
-                let mut actions = self.callback.on_ingress_event(other);
-                self.intercept_actions(&mut actions);
-                actions
-            }
+        if matches!(
+            event,
+            CodecEvent::Body { .. } | CodecEvent::WindowUpdate { .. }
+        ) {
+            return self.flow_ingress_event(event);
         }
+        let mut actions = self.callback.on_ingress_event(event);
+        self.intercept_actions(&mut actions);
+        actions
     }
 
     fn num_outgoing_streams(&self) -> u32 {
@@ -590,46 +657,13 @@ impl HttpCodec for FlowControlledCodec {
         frame: EgressFrame<'_>,
         callback: &mut dyn HttpCodecCallback,
     ) -> Result<GeneratedFrame, HttpError> {
-        match frame {
-            EgressFrame::Body {
-                stream,
-                body,
-                padding,
-                end_stream,
-            } => {
-                let amount =
-                    (body.chain_length() as u32).wrapping_add(u32::from(padding.unwrap_or(0)));
-                Self::reserve_egress_body(&self.state, self.notification.as_ref(), amount);
-                let result = HttpCodec::generate(
-                    self.codec.as_mut(),
-                    output,
-                    EgressFrame::Body {
-                        stream,
-                        body,
-                        padding,
-                        end_stream,
-                    },
-                    callback,
-                );
-                if result.is_err() {
-                    self.state.borrow_mut().error = true;
-                }
-                result
-            }
-            EgressFrame::WindowUpdate { stream, amount } => {
-                assert!(
-                    !stream.is_unspecified(),
-                    "connection receive window is managed by FlowControlledCodec"
-                );
-                HttpCodec::generate(
-                    self.codec.as_mut(),
-                    output,
-                    EgressFrame::WindowUpdate { stream, amount },
-                    callback,
-                )
-            }
-            other => HttpCodec::generate(self.codec.as_mut(), output, other, callback),
+        if matches!(
+            frame,
+            EgressFrame::Body { .. } | EgressFrame::WindowUpdate { .. }
+        ) {
+            return self.generate_flow_frame(output, frame, callback);
         }
+        HttpCodec::generate(self.codec.as_mut(), output, frame, callback)
     }
 }
 

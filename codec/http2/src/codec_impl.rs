@@ -530,6 +530,8 @@ impl Http2Codec {
         .unwrap_or(MAX_FRAME_PAYLOAD_LENGTH_MIN)
     }
 
+    /// Out of line because inlining it at each of its many call sites grows the frame parsers.
+    #[inline(never)]
     fn dispatch(
         &mut self,
         callback: &mut dyn HttpCodecCallback,
@@ -566,6 +568,18 @@ impl Http2Codec {
         }) {
             return;
         }
+        self.forward_ingress(callback, callback_egress, result, event);
+    }
+
+    /// Out of line because rustc copies an event that the same function borrows or drops.
+    #[inline(never)]
+    fn forward_ingress(
+        &mut self,
+        callback: &mut dyn HttpCodecCallback,
+        callback_egress: &mut BufQueue,
+        result: &mut CodecIngressResult,
+        event: CodecEvent<'_>,
+    ) {
         let actions = callback.on_ingress_event(event);
         if actions.is_empty() {
             return;
@@ -1482,30 +1496,39 @@ impl Http2Codec {
                         },
                     );
                 } else {
-                    self.dispatch(
-                        callback,
-                        callback_egress,
-                        result,
-                        CodecEvent::MessageBegin {
-                            stream: StreamId::new(u64::from(stream)),
-                            message: &mut message,
-                        },
-                    );
+                    // The check repeats before each event because applying the previous
+                    // event's actions can generate a GOAWAY that excludes `stream`.
+                    if self.parallel.stream_allowed(stream) {
+                        self.forward_ingress(
+                            callback,
+                            callback_egress,
+                            result,
+                            CodecEvent::MessageBegin {
+                                stream: StreamId::new(u64::from(stream)),
+                                message: &mut message,
+                            },
+                        );
+                    }
                     if !end_stream {
                         message.set_chunked(true);
                     }
-                    self.dispatch(
-                        callback,
-                        callback_egress,
-                        result,
-                        CodecEvent::HeadersComplete {
-                            stream: StreamId::new(u64::from(stream)),
-                            message,
-                        },
-                    );
+                    if self.parallel.stream_allowed(stream) {
+                        self.forward_ingress(
+                            callback,
+                            callback_egress,
+                            result,
+                            CodecEvent::HeadersComplete {
+                                stream: StreamId::new(u64::from(stream)),
+                                message,
+                            },
+                        );
+                    }
                 }
-                if end_stream && self.pending_end_stream.take() == Some(stream) {
-                    self.dispatch(
+                if end_stream
+                    && self.pending_end_stream.take() == Some(stream)
+                    && self.parallel.stream_allowed(stream)
+                {
+                    self.forward_ingress(
                         callback,
                         callback_egress,
                         result,

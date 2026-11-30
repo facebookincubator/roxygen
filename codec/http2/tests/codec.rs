@@ -4519,6 +4519,98 @@ fn egress_goaway_suppresses_later_peer_stream_callbacks_and_admission() {
     assert_eq!(codec.last_incoming_stream_id(), StreamId::UNSPECIFIED);
 }
 
+/// After a GOAWAY with last stream 3, a request on stream 3 still produces its events, while
+/// requests on streams 5 and 7, with and without END_STREAM, produce only frame headers.
+#[test]
+fn headers_above_the_goaway_last_stream_yield_no_events() {
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    open(&mut codec, &mut Trace::default());
+    codec
+        .generate(
+            &mut BufQueue::new(1024),
+            EgressFrame::Goaway {
+                last_stream: StreamId::new(3),
+                code: H2ErrorCode::NO_ERROR,
+                debug_data: None,
+            },
+            &mut Trace::default(),
+        )
+        .unwrap();
+    let wire = [(3, true), (5, false), (7, true)]
+        .into_iter()
+        .flat_map(|(stream, end_stream)| {
+            encoded_headers(stream, &request_fields(b"/late"), end_stream)
+        })
+        .collect::<Vec<_>>();
+    let mut trace = Trace::default();
+    assert_eq!(
+        ingress_one(&mut codec, &wire, &mut trace).consumed,
+        wire.len()
+    );
+    assert_eq!(
+        without_frame_headers(&trace.events),
+        [
+            &Seen::Begin(3),
+            &Seen::Headers(3, true, 0, b"/late".to_vec()),
+            &Seen::Complete(3),
+        ]
+    );
+    assert_eq!(
+        trace
+            .events
+            .iter()
+            .filter(|event| matches!(event, Seen::Frame(..)))
+            .count(),
+        3,
+        "each HEADERS frame header is still observed"
+    );
+}
+
+/// Records events as [`Trace`] does and answers MessageBegin with a GOAWAY that excludes every
+/// peer stream.
+struct GoawayOnBegin(Trace);
+
+impl HttpCodecCallback for GoawayOnBegin {
+    fn on_event(&mut self, event: CodecEvent<'_>) {
+        self.0.on_event(event);
+    }
+
+    fn on_ingress_event(&mut self, event: CodecEvent<'_>) -> CodecCallbackActions {
+        let begin = matches!(event, CodecEvent::MessageBegin { .. });
+        self.0.on_event(event);
+        if !begin {
+            return CodecCallbackActions::new();
+        }
+        vec![CodecCallbackAction::Generate(OwnedEgressFrame::Goaway {
+            last_stream: StreamId::new(0),
+            code: H2ErrorCode::NO_ERROR,
+            debug_data: None,
+        })]
+        .into()
+    }
+}
+
+#[test]
+fn goaway_generated_for_message_begin_suppresses_the_rest_of_the_stream() {
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    open(&mut codec, &mut Trace::default());
+    let wire = encoded_headers(1, &request_fields(b"/drained"), true);
+    let mut callback = GoawayOnBegin(Trace::default());
+    let mut egress = BufQueue::new(1024);
+    let result = codec.on_ingress(&queue(&wire), &mut callback, &mut egress);
+    assert_eq!(result.consumed, wire.len());
+    assert!(result.egress_results.iter().all(Result::is_ok));
+    assert_eq!(
+        without_frame_headers(&callback.0.events),
+        [
+            &Seen::Begin(1),
+            &Seen::Generated(0, FrameType::GOAWAY.as_u8(), 17),
+        ],
+        "neither HeadersComplete nor MessageComplete follows the GOAWAY"
+    );
+    assert_eq!(egress.chain_length(), 17);
+}
+
 #[test]
 fn goaway_reply() {
     let mut codec = Http2Codec::new(TransportDirection::Downstream);
