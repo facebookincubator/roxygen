@@ -922,7 +922,9 @@ impl AcceptStats {
     }
 }
 
-/// One worker's live accept counters.
+/// One worker's live accept counters. Every accept writes them, so each worker's counters fill a
+/// 128-byte block of their own: a pair of cache lines, which x86 prefetches together.
+#[repr(align(128))]
 #[derive(Default)]
 struct AcceptCounters {
     accepted: AtomicU64,
@@ -930,6 +932,8 @@ struct AcceptCounters {
     pending_handoff: AtomicU64,
     closed_at_force_stop: AtomicU64,
 }
+
+const _: () = assert!(align_of::<AcceptCounters>() == 128);
 
 impl AcceptCounters {
     fn snapshot(&self) -> AcceptStats {
