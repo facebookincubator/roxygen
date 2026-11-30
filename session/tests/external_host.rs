@@ -15,8 +15,13 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::rc::Weak;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
+use std::task::RawWaker;
+use std::task::RawWakerVTable;
 use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
@@ -475,6 +480,58 @@ pub(crate) fn panic_text(payload: Box<dyn Any + Send>) -> String {
 
 pub(crate) fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Counts the clones and wakes of the wakers that `counted_waker` makes from it, which a waker
+/// built from an `Arc<impl Wake>` does not expose.
+#[derive(Default)]
+pub(crate) struct WakerCounts {
+    clones: AtomicUsize,
+    wakes: AtomicUsize,
+}
+
+impl WakerCounts {
+    pub(crate) fn clones(&self) -> usize {
+        self.clones.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn wakes(&self) -> usize {
+        self.wakes.load(Ordering::SeqCst)
+    }
+}
+
+/// A waker whose data is an `Arc::into_raw` pointer to `counts`. Each waker owns one count.
+pub(crate) fn counted_waker(counts: &Arc<WakerCounts>) -> Waker {
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+    unsafe fn clone(data: *const ()) -> RawWaker {
+        // SAFETY: the waker being cloned owns a count, so `data` is live, and the new waker owns
+        // the count taken here.
+        let counts = unsafe {
+            Arc::increment_strong_count(data.cast::<WakerCounts>());
+            &*data.cast::<WakerCounts>()
+        };
+        counts.clones.fetch_add(1, Ordering::SeqCst);
+        RawWaker::new(data, &VTABLE)
+    }
+    unsafe fn wake(data: *const ()) {
+        // SAFETY: the woken waker's count keeps `data` live until `drop_waker` releases it.
+        unsafe {
+            wake_by_ref(data);
+            drop_waker(data);
+        }
+    }
+    unsafe fn wake_by_ref(data: *const ()) {
+        // SAFETY: the waker owns a count, so `data` is live.
+        let counts = unsafe { &*data.cast::<WakerCounts>() };
+        counts.wakes.fetch_add(1, Ordering::SeqCst);
+    }
+    unsafe fn drop_waker(data: *const ()) {
+        // SAFETY: this releases the count that the dropped waker owned.
+        drop(unsafe { Arc::from_raw(data.cast::<WakerCounts>()) });
+    }
+    let data = Arc::into_raw(Arc::clone(counts)).cast::<()>();
+    // SAFETY: the waker owns the count taken here, and the vtable keeps one count per waker.
+    unsafe { Waker::from_raw(RawWaker::new(data, &VTABLE)) }
 }
 
 fn body(bytes: &'static [u8]) -> BufQueue {

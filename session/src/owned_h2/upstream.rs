@@ -590,11 +590,17 @@ impl OwnedH2UpstreamSubmission {
                 }));
             }
         }
-        let previous = self
-            .status
-            .waiter
-            .borrow_mut()
-            .replace(context.waker().clone());
+        let previous = {
+            let mut waiter = self.status.waiter.borrow_mut();
+            if waiter
+                .as_ref()
+                .is_some_and(|waiter| waiter.will_wake(context.waker()))
+            {
+                None
+            } else {
+                waiter.replace(context.waker().clone())
+            }
+        };
         drop(previous);
         Poll::Pending
     }

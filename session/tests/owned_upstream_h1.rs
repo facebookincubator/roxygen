@@ -23,7 +23,9 @@ use thiserror::Error;
 
 use super::*;
 use crate::experimental::OwnedRequestProgressExt;
+use crate::external_host_tests::WakerCounts;
 use crate::external_host_tests::after_forced_teardown;
+use crate::external_host_tests::counted_waker;
 use crate::external_host_tests::forced_teardown_of_scope;
 use crate::external_host_tests::panic_text;
 use crate::external_host_tests::poll_once;
@@ -447,6 +449,63 @@ fn capacity_is_one() {
                 assert_eq!(read_response(&mut source).await.body, b"ok");
             });
             run.unwrap();
+        })
+    });
+}
+
+/// Repeated polls of a pending submission with the same waker store one clone, and commitment
+/// wakes only the most recent distinct waker.
+#[test]
+fn pending_submission_keeps_a_repeated_waker_and_wakes_only_the_latest() {
+    run_on_host(|context| {
+        Box::pin(async move {
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (transport, _state) = ScriptedTransport::new([
+                ReadAction::WaitData(Arc::clone(&gate), OK_RESPONSE.to_vec()),
+                ReadAction::Eof,
+            ]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
+            let mut submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let first = Arc::new(WakerCounts::default());
+            let first_waker = counted_waker(&first);
+            for _ in 0..3 {
+                assert!(
+                    Pin::new(&mut submission)
+                        .poll(&mut Context::from_waker(&first_waker))
+                        .is_pending()
+                );
+            }
+            assert_eq!(first.clones(), 1, "only the first poll stores a clone");
+
+            let second = Arc::new(WakerCounts::default());
+            let second_waker = counted_waker(&second);
+            assert!(
+                Pin::new(&mut submission)
+                    .poll(&mut Context::from_waker(&second_waker))
+                    .is_pending()
+            );
+            assert_eq!(second.clones(), 1);
+            assert_eq!(
+                Arc::strong_count(&first),
+                2,
+                "the second waker replaced the first's stored clone"
+            );
+
+            let (run, ()) = futures::join!(session.run(), async {
+                yield_until(|| second.wakes() == 1).await;
+                assert_eq!(first.wakes(), 0);
+                let (_stream, mut source, _control) = submission.await.unwrap().into_source_parts();
+                gate.notify_one();
+                assert_eq!(read_response(&mut source).await.body, b"ok");
+            });
+            run.unwrap();
+            assert_eq!(first.wakes(), 0);
+            assert_eq!(second.wakes(), 1);
         })
     });
 }
