@@ -8,6 +8,7 @@
 //! Worker-local upstream session pooling and destination cache.
 
 mod session_list;
+mod waiter_queue;
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -55,6 +56,8 @@ pub(crate) use session_list::Slot as SessionSlot;
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio::sync::watch;
+#[cfg(test)]
+pub(crate) use waiter_queue::take_waiter_search_skips_for_test;
 
 use crate::connector::CertVerifyLogFn;
 use crate::connector::ClientSession;
@@ -75,6 +78,8 @@ use crate::experimental::owned::worker_admits;
 use crate::pool::session_list::Class;
 use crate::pool::session_list::Linked;
 use crate::pool::session_list::SessionList;
+use crate::pool::waiter_queue::CreditList;
+use crate::pool::waiter_queue::WaiterQueue;
 
 const DEFAULT_MAX_POOLS: usize = 10;
 const DEFAULT_REAP_SCAN: usize = 5;
@@ -872,11 +877,15 @@ impl SessionEntry {
 /// started it.
 struct ConnectCredit {
     waiters: Cell<u32>,
+    /// The credited waiters still in the pool's queue, in its order.
+    queued: CreditList,
 }
 
 struct Waiter {
+    /// Names the waiter's node in the pool's queue and that node's use, so a claim that
+    /// outlives the waiter's time in the queue does not match a later waiter.
     id: u64,
-    baton: Rc<CancellableBaton>,
+    baton: CancellableBaton,
     /// Whether the pool's waiter queue holds this waiter. Every removal from the queue
     /// clears it.
     queued: Cell<bool>,
@@ -887,6 +896,18 @@ struct Waiter {
 }
 
 impl Waiter {
+    /// A waiter that the queue is about to hold.
+    fn new(id: u64, credit: Option<Rc<ConnectCredit>>) -> Self {
+        Self {
+            id,
+            baton: CancellableBaton::new(),
+            queued: Cell::new(true),
+            error: RefCell::new(None),
+            handoff: RefCell::new(None),
+            credit,
+        }
+    }
+
     fn signal(&self) {
         self.baton.signal();
     }
@@ -1206,7 +1227,7 @@ pub(crate) struct PoolState {
     selection: OwnedSessionSelection,
     index: SessionIndex,
     idle_sessions: usize,
-    waiters: VecDeque<Rc<Waiter>>,
+    waiters: WaiterQueue,
     connects_in_progress: u32,
     connect_credits: Vec<Rc<ConnectCredit>>,
     /// Streams the last credited session admitted when it attached.
@@ -1244,7 +1265,6 @@ pub(crate) struct PoolState {
     force_scans: Cell<bool>,
     /// The counters an owned pool reports, except `waiters`, which is the queue's length.
     stats: OwnedPoolStats,
-    next_waiter_id: u64,
     pooling_enabled: bool,
     draining: bool,
     reload: Option<ReloadConfig>,
@@ -1692,9 +1712,7 @@ impl PoolState {
     fn take_claimer(&mut self, session: Option<&PooledSession>) -> Option<Rc<Waiter>> {
         session
             .and_then(PooledSession::claimant)
-            .and_then(|id| self.waiters.iter().position(|waiter| waiter.id == id))
-            .and_then(|index| self.waiters.remove(index))
-            .inspect(|waiter| waiter.queued.set(false))
+            .and_then(|id| self.waiters.remove(id))
     }
 
     /// `notify_session_event`'s pass for an indexed release, on `session` alone: its move to
@@ -1903,33 +1921,20 @@ impl PoolState {
         Some(Rc::clone(credit))
     }
 
-    fn take_credited_waiters(&mut self, credit: &Rc<ConnectCredit>) -> Vec<Rc<Waiter>> {
-        let (credited, waiters): (VecDeque<_>, _) = std::mem::take(&mut self.waiters)
-            .into_iter()
-            .partition(|waiter| {
-                waiter
-                    .credit
-                    .as_ref()
-                    .is_some_and(|own| Rc::ptr_eq(own, credit))
-            });
-        self.waiters = waiters;
-        credited.iter().for_each(|waiter| waiter.queued.set(false));
-        credited.into()
+    fn take_credited_waiters(&mut self, credit: &ConnectCredit) -> Vec<Rc<Waiter>> {
+        self.waiters.take_credited(credit)
     }
 
     /// Removes the first waiter that a pending connect is not expected to serve.
     fn take_uncovered_waiter(&mut self) -> Option<Rc<Waiter>> {
-        let index = self.waiters.iter().position(|waiter| {
+        self.waiters.take_first(|waiter| {
             waiter.credit.as_ref().is_none_or(|credit| {
                 !self
                     .connect_credits
                     .iter()
                     .any(|pending| Rc::ptr_eq(pending, credit))
             })
-        })?;
-        self.waiters
-            .remove(index)
-            .inspect(|waiter| waiter.queued.set(false))
+        })
     }
 
     fn active_sessions(&self) -> u64 {
@@ -1965,29 +1970,16 @@ impl PoolState {
     }
 
     fn take_waiters(&mut self, count: usize) -> Vec<Rc<Waiter>> {
-        let count = count.min(self.waiters.len());
-        self.waiters
-            .drain(..count)
-            .inspect(|waiter| waiter.queued.set(false))
-            .collect()
+        self.waiters.take_front(count)
     }
 
     fn take_all_waiters(&mut self) -> Vec<Rc<Waiter>> {
-        self.waiters
-            .drain(..)
-            .inspect(|waiter| waiter.queued.set(false))
-            .collect()
+        self.waiters.take_front(usize::MAX)
     }
 
     /// Removes `waiter` from the queue, if it still waits there.
-    fn take_waiter(&mut self, waiter: &Rc<Waiter>) -> Option<Rc<Waiter>> {
-        let index = self
-            .waiters
-            .iter()
-            .position(|queued| Rc::ptr_eq(queued, waiter))?;
-        self.waiters
-            .remove(index)
-            .inspect(|waiter| waiter.queued.set(false))
+    fn take_waiter(&mut self, waiter: &Waiter) -> Option<Rc<Waiter>> {
+        self.waiters.remove(waiter.id)
     }
 
     /// Stamps when each session became idle, for idle retirement and the
@@ -2217,15 +2209,15 @@ fn count_batch_pass() {
 
 #[cfg(test)]
 thread_local! {
-    /// This thread's searches of a pool's waiter queue for the waiter of a dropped
-    /// `WaiterRegistration`.
-    static REGISTRATION_SCANS: Cell<u64> = const { Cell::new(0) };
+    /// This thread's dropped `WaiterRegistration`s that took their waiter out of a pool's
+    /// waiter queue.
+    static REGISTRATION_REMOVALS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Takes this thread's count of waiter queue searches by dropped registrations, resetting it.
+/// Takes this thread's count of waiter removals by dropped registrations, resetting it.
 #[cfg(test)]
-pub(crate) fn take_registration_scans_for_test() -> u64 {
-    REGISTRATION_SCANS.replace(0)
+pub(crate) fn take_registration_removals_for_test() -> u64 {
+    REGISTRATION_REMOVALS.replace(0)
 }
 
 fn signal_waiters(waiters: Vec<Rc<Waiter>>) {
@@ -2529,7 +2521,7 @@ impl Drop for WaiterRegistration {
             && let Some(state) = self.state.upgrade()
         {
             #[cfg(test)]
-            REGISTRATION_SCANS.set(REGISTRATION_SCANS.get() + 1);
+            REGISTRATION_REMOVALS.set(REGISTRATION_REMOVALS.get() + 1);
             let _ = state.borrow_mut().take_waiter(&self.waiter);
         }
     }
@@ -2917,7 +2909,7 @@ impl HttpSessionPool {
                 selection: OwnedSessionSelection::FirstAvailable,
                 index: SessionIndex::new(indexed),
                 idle_sessions: 0,
-                waiters: VecDeque::new(),
+                waiters: WaiterQueue::new(),
                 connects_in_progress: 0,
                 connect_credits: Vec::new(),
                 observed_capacity: None,
@@ -2943,7 +2935,6 @@ impl HttpSessionPool {
                 #[cfg(test)]
                 force_scans: Cell::default(),
                 stats: OwnedPoolStats::default(),
-                next_waiter_id: 1,
                 pooling_enabled,
                 draining: false,
                 reload: None,
@@ -4327,22 +4318,14 @@ fn next_step(
             let credit = if !waits && pool.pending_connect_credit() > 1 {
                 let credit = Rc::new(ConnectCredit {
                     waiters: Cell::new(1),
+                    queued: CreditList::default(),
                 });
                 pool.connect_credits.push(Rc::clone(&credit));
                 Some(credit)
             } else {
                 absorbed
             };
-            let waiter = Rc::new(Waiter {
-                id: pool.next_waiter_id,
-                baton: Rc::new(CancellableBaton::new()),
-                queued: Cell::new(true),
-                error: RefCell::new(None),
-                handoff: RefCell::new(None),
-                credit: credit.clone(),
-            });
-            pool.next_waiter_id = pool.next_waiter_id.wrapping_add(1);
-            pool.waiters.push_back(Rc::clone(&waiter));
+            let waiter = pool.waiters.push_back(credit.clone());
             pool.stats.peak_waiters = pool.stats.peak_waiters.max(pool.waiters.len());
             if let Some(session) = &claim {
                 session.claim(waiter.id);

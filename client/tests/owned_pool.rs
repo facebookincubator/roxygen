@@ -101,7 +101,8 @@ use crate::pool::PoolError;
 use crate::pool::PoolParams;
 use crate::pool::SessionReuseOrder;
 use crate::pool::take_batch_passes_for_test;
-use crate::pool::take_registration_scans_for_test;
+use crate::pool::take_registration_removals_for_test;
+use crate::pool::take_waiter_search_skips_for_test;
 use crate::pool::take_waits_for_wakeup_for_test;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -5154,7 +5155,7 @@ fn acquisitions_dial_past_a_returning_session_whose_slot_is_reserved() {
 /// An acquisition waits for a returning HTTP/1.1 session while another waits for its dial. A
 /// reservation then taken on that session's handle takes the slot, whose retirement does not
 /// announce capacity, so the reservation wakes the waiting acquisition, which dials. The wake
-/// and each dial's hand-over take their waiter from the queue, so an ended wait does not search it.
+/// and each dial's hand-over take their waiter from the queue, so the registrations do not.
 #[test]
 fn a_reservation_on_a_claimed_returning_session_wakes_the_acquisition_waiting_for_it() {
     let cases = [
@@ -5167,7 +5168,7 @@ fn a_reservation_on_a_claimed_returning_session_wakes_the_acquisition_waiting_fo
         .map(|(selection, router)| {
             let origin = Origin::start(CodecProtocol::Http11);
             let address = origin.address;
-            let (attempts, served, scans) = run_on_worker(move |context| async move {
+            let (attempts, served, removals) = run_on_worker(move |context| async move {
                 let (params, session) = if router {
                     router_http1()
                 } else {
@@ -5183,7 +5184,7 @@ fn a_reservation_on_a_claimed_returning_session_wakes_the_acquisition_waiting_fo
                 until(|| first.request.capacity_released() && second.request.capacity_released())
                     .await;
                 let attempts = pool.connection_attempts_for_test();
-                take_registration_scans_for_test();
+                take_registration_removals_for_test();
                 let mut earlier =
                     pin!(pool.get_session_with_reservation(CancellationToken::never()));
                 assert!(
@@ -5225,7 +5226,7 @@ fn a_reservation_on_a_claimed_returning_session_wakes_the_acquisition_waiting_fo
                 (
                     [claimed, pool.connection_attempts_for_test() - attempts],
                     served,
-                    take_registration_scans_for_test(),
+                    take_registration_removals_for_test(),
                 )
             });
             (
@@ -5233,7 +5234,7 @@ fn a_reservation_on_a_claimed_returning_session_wakes_the_acquisition_waiting_fo
                 router,
                 attempts,
                 served,
-                scans,
+                removals,
                 origin.accepted(),
             )
         })
@@ -5245,8 +5246,8 @@ fn a_reservation_on_a_claimed_returning_session_wakes_the_acquisition_waiting_fo
     assert_eq!(
         observed, expected,
         "(selection, router parameters, attempts once the second acquisition waits and in all, \
-         each served on a connection other than the returning session's, waiter queue \
-         searches, connections)"
+         each served on a connection other than the returning session's, waiters removed by \
+         their registrations, connections)"
     );
 }
 
@@ -5410,18 +5411,18 @@ fn a_released_session_wakes_its_waiter_in_one_pool_batch_pass() {
 }
 
 /// A woken waiter has left the queue by the time its wait ends, so dropping its
-/// registration does not search the queue. The first acquisition's dial hands it the one
+/// registration does not go back to the queue. The first acquisition's dial hands it the one
 /// session of one stream, and eight acquisitions wait behind it. Four releases each wake
 /// the oldest, which takes the session, and the pool's drain fails the other four.
 #[test]
-fn woken_waiters_drop_without_scanning_the_queue() {
+fn woken_waiters_drop_without_touching_the_queue() {
     const WAITERS: usize = 8;
     for protocol in PROTOCOLS {
         let origin = Origin::start(protocol);
         let address = origin.address;
-        let (served, drained, waiting, scans) = run_on_worker(move |context| async move {
+        let (served, drained, waiting, removals) = run_on_worker(move |context| async move {
             let pool = pool_with(&context, address, protocol, params(1), one_stream(protocol));
-            take_registration_scans_for_test();
+            take_registration_removals_for_test();
             let mut held = acquire(&pool).await;
             let mut waiters: Vec<_> = (0..WAITERS)
                 .map(|_| Box::pin(pool.get_session_with_reservation(CancellationToken::never())))
@@ -5449,13 +5450,13 @@ fn woken_waiters_drop_without_scanning_the_queue() {
                 served,
                 drained,
                 pool.stats().waiters,
-                take_registration_scans_for_test(),
+                take_registration_removals_for_test(),
             )
         });
         assert_eq!(
-            (served, drained, waiting, scans),
+            (served, drained, waiting, removals),
             (WAITERS / 2, WAITERS / 2, 0, 0),
-            "{protocol:?}: (served, drained, waiting, queue searches)"
+            "{protocol:?}: (served, drained, waiting, waiters removed by their registrations)"
         );
     }
 }
@@ -5467,7 +5468,7 @@ fn a_cancelled_waiter_still_leaves_the_queue() {
     for protocol in PROTOCOLS {
         let origin = Origin::start(protocol);
         let address = origin.address;
-        let (waiting, scans, same) = run_on_worker(move |context| async move {
+        let (waiting, removals, same) = run_on_worker(move |context| async move {
             let pool = pool_with(&context, address, protocol, params(1), one_stream(protocol));
             let held = acquire(&pool).await;
             let cancellation = CancellationSource::new();
@@ -5479,22 +5480,88 @@ fn a_cancelled_waiter_still_leaves_the_queue() {
             assert!(poll_once(dropped.as_mut()).await.is_pending());
             assert!(poll_once(last.as_mut()).await.is_pending());
             assert_eq!(pool.stats().waiters, 3);
-            take_registration_scans_for_test();
+            take_registration_removals_for_test();
             cancellation.request_cancellation();
             assert!(matches!(cancelled.await, Err(PoolError::Cancelled)));
             drop(dropped);
             let waiting = pool.stats().waiters;
-            let scans = take_registration_scans_for_test();
+            let removals = take_registration_removals_for_test();
             drop(held.reservation);
             let last = last
                 .await
                 .expect("the last waiter takes the released session");
-            (waiting, scans, local(&held.session) == local(&last.session))
+            (
+                waiting,
+                removals,
+                local(&held.session) == local(&last.session),
+            )
         });
         assert_eq!(
-            (waiting, scans, same),
+            (waiting, removals, same),
             (1, 2, true),
-            "{protocol:?}: (waiting, queue searches, the last waiter took the released session)"
+            "{protocol:?}: (waiting, waiters removed by their registrations, the last waiter \
+             took the released session)"
+        );
+    }
+}
+
+/// A cancelled or dropped waiter's registration unlinks it without passing over the waiters
+/// ahead of it, wherever it waits, and the others are still served in arrival order. Sixteen
+/// acquisitions wait for the pool's one session of one stream. The newest and the middle
+/// one are cancelled and the second is dropped. Each release then serves the oldest of the
+/// thirteen left.
+#[test]
+fn cancelling_one_of_many_waiters_is_constant_time() {
+    const WAITERS: usize = 16;
+    const REMOVED: [usize; 3] = [WAITERS - 1, WAITERS / 2, 1];
+    for protocol in PROTOCOLS {
+        let origin = Origin::start(protocol);
+        let address = origin.address;
+        let (waiting, removals, skips, served) = run_on_worker(move |context| async move {
+            let pool = pool_with(&context, address, protocol, params(1), one_stream(protocol));
+            let mut held = acquire(&pool).await;
+            let cancellations: Vec<_> = (0..WAITERS).map(|_| CancellationSource::new()).collect();
+            let mut waiters: Vec<_> = cancellations
+                .iter()
+                .map(|cancellation| {
+                    Some(Box::pin(
+                        pool.get_session_with_reservation(cancellation.token()),
+                    ))
+                })
+                .collect();
+            for waiter in waiters.iter_mut().flatten() {
+                assert!(poll_once(waiter.as_mut()).await.is_pending());
+            }
+            take_registration_removals_for_test();
+            take_waiter_search_skips_for_test();
+            for index in [REMOVED[0], REMOVED[1]] {
+                cancellations[index].request_cancellation();
+                let cancelled = waiters[index].take().expect("a waiting acquisition");
+                assert!(matches!(cancelled.await, Err(PoolError::Cancelled)));
+            }
+            drop(waiters[REMOVED[2]].take());
+            let waiting = pool.stats().waiters;
+            let removals = take_registration_removals_for_test();
+            let skips = take_waiter_search_skips_for_test();
+            let mut served = Vec::new();
+            for (index, waiter) in waiters.into_iter().enumerate() {
+                let Some(waiter) = waiter else { continue };
+                drop(held.reservation);
+                held = waiter
+                    .await
+                    .expect("the oldest waiter takes the released session");
+                served.push(index);
+            }
+            (waiting, removals, skips, served)
+        });
+        let expected: Vec<_> = (0..WAITERS)
+            .filter(|index| !REMOVED.contains(index))
+            .collect();
+        assert_eq!(
+            (waiting, removals, skips, served),
+            (WAITERS - REMOVED.len(), 3, 0, expected),
+            "{protocol:?}: (waiting, waiters removed by their registrations, waiters that queue \
+             searches passed over, the waiters served in order)"
         );
     }
 }
