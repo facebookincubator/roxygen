@@ -8,7 +8,6 @@
 use std::any::Any;
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
@@ -820,7 +819,10 @@ pub struct OwnedWriteQueue {
     /// and its progress cell, which counts each write's progress in turn.
     operation: WriteOperation,
     held: Held,
-    receipts: VecDeque<QueuedReceipt>,
+    /// The oldest undelivered receipt. `later_receipts` holds the newer ones in
+    /// order and is empty while this is `None`.
+    first_receipt: Option<QueuedReceipt>,
+    later_receipts: Vec<QueuedReceipt>,
 }
 
 /// What withholds an [`OwnedWriteQueue`]'s capacity, from a submission's start
@@ -845,7 +847,9 @@ impl OwnedWriteQueue {
     /// here is what arms the owned HTTP/2 writer for every write the queue
     /// holds (`UniplexWriteQueue::can_write`).
     pub fn can_write(&self, _bytes: usize) -> bool {
-        self.held == Held::Free && self.receipts.len() < WRITE_QUEUE_RECEIPTS
+        self.held == Held::Free
+            && usize::from(self.first_receipt.is_some()) + self.later_receipts.len()
+                < WRITE_QUEUE_RECEIPTS
     }
 
     /// Submits `data`. The queue must have capacity and `data` must fit the
@@ -890,23 +894,20 @@ impl OwnedWriteQueue {
             } => {
                 self.operation.restart(operation, expected, progress);
                 self.held = Held::Writing;
-                self.receipts
-                    .push_back(QueuedReceipt::Writing(requested_bytes));
+                self.push_receipt(QueuedReceipt::Writing(requested_bytes));
             }
             WriteStart::WrittenThrough(result) => {
                 self.held = Held::WrittenThrough;
-                self.receipts
-                    .push_back(QueuedReceipt::Done(QueuedWriteCompletion {
-                        requested_bytes,
-                        result,
-                    }));
+                self.push_receipt(QueuedReceipt::Done(QueuedWriteCompletion {
+                    requested_bytes,
+                    result,
+                }));
             }
             WriteStart::Finished(result) => {
-                self.receipts
-                    .push_back(QueuedReceipt::Done(QueuedWriteCompletion {
-                        requested_bytes,
-                        result,
-                    }));
+                self.push_receipt(QueuedReceipt::Done(QueuedWriteCompletion {
+                    requested_bytes,
+                    result,
+                }));
             }
             WriteStart::Unwinding {
                 operation,
@@ -916,12 +917,19 @@ impl OwnedWriteQueue {
             } => {
                 self.operation.restart(operation, expected, progress);
                 self.held = Held::Writing;
-                self.receipts
-                    .push_back(QueuedReceipt::Writing(requested_bytes));
+                self.push_receipt(QueuedReceipt::Writing(requested_bytes));
                 resume_unwind(panic);
             }
         }
         Ok(())
+    }
+
+    fn push_receipt(&mut self, receipt: QueuedReceipt) {
+        if self.first_receipt.is_none() {
+            self.first_receipt = Some(receipt);
+        } else {
+            self.later_receipts.push(receipt);
+        }
     }
 
     /// Drives the outstanding write with `context`'s waker and yields the
@@ -933,8 +941,9 @@ impl OwnedWriteQueue {
                 Poll::Ready(result) => {
                     self.held = Held::Free;
                     let receipt = self
-                        .receipts
-                        .back_mut()
+                        .later_receipts
+                        .last_mut()
+                        .or(self.first_receipt.as_mut())
                         .expect("an outstanding write keeps its receipt");
                     let QueuedReceipt::Writing(requested_bytes) = *receipt else {
                         unreachable!("only the newest receipt can be outstanding");
@@ -953,10 +962,13 @@ impl OwnedWriteQueue {
             Held::WrittenThrough => self.held = Held::Free,
             Held::Free => {}
         }
-        if !matches!(self.receipts.front(), Some(QueuedReceipt::Done(_))) {
+        if !matches!(self.first_receipt, Some(QueuedReceipt::Done(_))) {
             return Poll::Pending;
         }
-        let Some(QueuedReceipt::Done(completion)) = self.receipts.pop_front() else {
+        let next = (!self.later_receipts.is_empty()).then(|| self.later_receipts.remove(0));
+        let Some(QueuedReceipt::Done(completion)) =
+            std::mem::replace(&mut self.first_receipt, next)
+        else {
             unreachable!("the oldest receipt is done");
         };
         Poll::Ready(completion)
@@ -964,7 +976,13 @@ impl OwnedWriteQueue {
 
     /// Whether every receipt was consumed.
     pub fn is_idle(&self) -> bool {
-        self.receipts.is_empty()
+        self.first_receipt.is_none() && self.later_receipts.is_empty()
+    }
+
+    /// The capacity allocated for receipts behind the oldest one.
+    #[cfg(test)]
+    pub(crate) fn later_receipt_capacity_for_test(&self) -> usize {
+        self.later_receipts.capacity()
     }
 
     /// Whether bytes submitted now would wait behind bytes the transport has
@@ -3063,7 +3081,8 @@ impl ByteStreamTransport for OwnedByteStream {
                 WriteProgress::new(0),
             ),
             held: Held::Free,
-            receipts: VecDeque::with_capacity(WRITE_QUEUE_RECEIPTS),
+            first_receipt: None,
+            later_receipts: Vec::new(),
         }))
     }
 

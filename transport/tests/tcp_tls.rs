@@ -9248,6 +9248,109 @@ mod tcp_tls {
         }
 
         #[test]
+        fn receipt_storage_is_allocated_only_for_a_second_pending_receipt() {
+            let size = size_of::<crate::byte_stream::OwnedWriteQueue>();
+            assert!(
+                size <= 256,
+                "the boxed queue fits a 256-byte allocation; it takes {size} bytes"
+            );
+            with_accepted_tcp(limits(), |context, transport, mut peer| async move {
+                let mut writer = transport
+                    .write_queue(&context, 1024, Duration::ZERO, CancellationToken::never())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(writer.later_receipt_capacity_for_test(), 0);
+                for payload in [&b"first "[..], b"second"] {
+                    writer.start_write(queue(&[payload])).unwrap();
+                    let receipt = poll_fn(|context| writer.poll_complete(context)).await;
+                    assert_eq!(receipt.result.unwrap().bytes_written, payload.len());
+                }
+                writer.start_write(BufQueue::new(0)).unwrap();
+                assert_eq!(
+                    writer.later_receipt_capacity_for_test(),
+                    0,
+                    "one pending receipt at a time needs no storage"
+                );
+                writer.start_write(BufQueue::new(0)).unwrap();
+                assert!(
+                    writer.later_receipt_capacity_for_test() > 0,
+                    "a second pending receipt allocates the storage"
+                );
+                for _ in 0..2 {
+                    let receipt = poll_fn(|context| writer.poll_complete(context)).await;
+                    assert_eq!(receipt.result.unwrap().bytes_written, 0);
+                }
+                assert!(writer.is_idle());
+                let mut received = [0; 12];
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, b"first second");
+                transport.close(&context).unwrap();
+            });
+        }
+
+        /// Seven empty submissions finish at entry, then a write larger than the socket buffers
+        /// stays outstanding as the eighth receipt. A reset completes that write behind the
+        /// older receipts, which frees its slot for another submission, and every receipt is
+        /// delivered in submission order.
+        #[test]
+        fn a_write_outstanding_behind_finished_receipts_completes_in_order() {
+            fn poll_now(
+                writer: &mut crate::byte_stream::OwnedWriteQueue,
+            ) -> Poll<crate::byte_stream::QueuedWriteCompletion> {
+                writer.poll_complete(&mut Context::from_waker(Waker::noop()))
+            }
+            let limits = ByteStreamLimits::new(64, STALLING_WRITE, 8).unwrap();
+            with_accepted_tcp(limits, |context, transport, _peer| async move {
+                let mut writer = transport
+                    .write_queue(
+                        &context,
+                        STALLING_WRITE,
+                        Duration::ZERO,
+                        CancellationToken::never(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                for _ in 0..7 {
+                    writer.start_write(BufQueue::new(0)).unwrap();
+                }
+                writer
+                    .start_write(queue(&[&pattern(STALLING_WRITE, 13)]))
+                    .unwrap();
+                let refused = writer.start_write(BufQueue::new(0)).unwrap_err();
+                assert_eq!(refused.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
+
+                transport.close_with_reset(&context).unwrap();
+                let Poll::Ready(first) = poll_now(&mut writer) else {
+                    panic!("a finished receipt is delivered at once");
+                };
+                assert_eq!(first.requested_bytes, 0);
+                assert!(
+                    writer.can_write(4),
+                    "the reset write returned its capacity behind the older receipts"
+                );
+                writer.start_write(queue(&[b"late"])).unwrap();
+                assert!(!writer.can_write(0), "eight receipts are pending again");
+
+                let receipts: Vec<_> = std::iter::from_fn(|| match poll_now(&mut writer) {
+                    Poll::Ready(receipt) => Some((
+                        receipt.requested_bytes,
+                        receipt
+                            .result
+                            .map(|info| info.bytes_written)
+                            .map_err(|error| error.code()),
+                    )),
+                    Poll::Pending => None,
+                })
+                .collect();
+                let failed = Err(HttpErrorCode::TRANSPORT_WRITE_ERROR);
+                let mut expected = vec![(0, Ok(0)); 6];
+                expected.extend([(STALLING_WRITE, failed), (4, failed)]);
+                assert_eq!(receipts, expected);
+                assert!(writer.is_idle());
+            });
+        }
+
+        #[test]
         fn a_write_shut_transport_saturates_the_queue_and_fails_submissions() {
             with_accepted_tcp(limits(), |context, transport, _peer| async move {
                 let mut writer = transport
