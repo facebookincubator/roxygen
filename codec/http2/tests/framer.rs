@@ -988,6 +988,99 @@ fn borrowed_frame_cursor_preserves_boundaries_and_padding() {
     assert_eq!(wire.front().unwrap().as_ptr(), backing.slice(14..).as_ptr());
 }
 
+fn headers_payload(flags: u8, padding: u8, block: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    if flags & Flags::PADDED != 0 {
+        payload.push(padding);
+    }
+    if flags & Flags::PRIORITY != 0 {
+        payload.extend_from_slice(&[0x80, 0, 0, 3, 15]);
+    }
+    payload.extend_from_slice(block);
+    payload.resize(payload.len() + usize::from(padding), 0);
+    payload
+}
+
+#[test]
+fn headers_block_parses_for_each_prefix_flag_across_two_segments() {
+    for (flags, padding) in [
+        (0, 0),
+        (Flags::PADDED, 2),
+        (Flags::PADDED, 0),
+        (Flags::PRIORITY, 0),
+        (Flags::PADDED | Flags::PRIORITY, 2),
+        (Flags::PADDED | Flags::PRIORITY, 0),
+    ] {
+        let payload = headers_payload(flags, padding, b"abcdef");
+        let header = FrameHeader {
+            length: payload.len() as u32,
+            stream: 1,
+            frame_type: FrameType::HEADERS,
+            flags: flags | Flags::END_HEADERS,
+        };
+        // A trailing byte past the frame length must stay out of the block.
+        let mut input = payload.clone();
+        input.push(0xff);
+        for split in 0..=input.len() {
+            let block = parse_headers(&queue(&[&input[..split], &input[split..]]), &header)
+                .unwrap_or_else(|error| {
+                    panic!("flags {flags:#x} padding {padding} split {split}: {error}")
+                });
+            assert_eq!(
+                bytes(&block),
+                b"abcdef",
+                "flags {flags:#x} padding {padding} split {split}"
+            );
+        }
+
+        let truncated = queue(&[&payload[..payload.len() - 1]]);
+        assert_eq!(
+            parse_headers(&truncated, &header).unwrap_err(),
+            FrameError::Incomplete {
+                needed: payload.len(),
+                available: payload.len() - 1,
+            },
+        );
+        let stream_zero = FrameHeader {
+            stream: 0,
+            ..header
+        };
+        assert_eq!(
+            parse_headers(&truncated, &stream_zero).unwrap_err(),
+            FrameError::Peer(H2ErrorCode::PROTOCOL_ERROR),
+        );
+    }
+
+    let malformed: [(u8, &[u8], H2ErrorCode); 5] = [
+        (
+            Flags::PRIORITY,
+            &[0, 0, 0, 3],
+            H2ErrorCode::FRAME_SIZE_ERROR,
+        ),
+        (
+            Flags::PADDED | Flags::PRIORITY,
+            &[0, 0, 0, 0, 3],
+            H2ErrorCode::FRAME_SIZE_ERROR,
+        ),
+        (Flags::PADDED, &[], H2ErrorCode::FRAME_SIZE_ERROR),
+        (Flags::PADDED, &[3, b'a', 0], H2ErrorCode::PROTOCOL_ERROR),
+        (Flags::PADDED, &[1, b'a', 1], H2ErrorCode::PROTOCOL_ERROR),
+    ];
+    for (flags, payload, code) in malformed {
+        let header = FrameHeader {
+            length: payload.len() as u32,
+            stream: 1,
+            frame_type: FrameType::HEADERS,
+            flags,
+        };
+        assert_eq!(
+            parse_headers(&queue(&[payload]), &header).unwrap_err(),
+            FrameError::Peer(code),
+            "flags {flags:#x} payload {payload:?}",
+        );
+    }
+}
+
 /// Splits `data` after byte `boundary` for every set bit `boundary - 1` of `mask`.
 fn segmented(data: &[u8], mask: u64) -> Vec<&[u8]> {
     let mut parts = Vec::new();

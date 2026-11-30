@@ -975,7 +975,7 @@ impl Http2Codec {
     fn process_frame_payload(
         &mut self,
         header: FrameHeader,
-        payload: SegmentCursor<'_>,
+        mut payload: SegmentCursor<'_>,
         callback: &mut dyn HttpCodecCallback,
         callback_egress: &mut BufQueue,
         result: &mut CodecIngressResult,
@@ -1007,9 +1007,14 @@ impl Http2Codec {
 
         match header.frame_type {
             FrameType::HEADERS => {
-                let fragment =
-                    frame::parse_headers_cursor(payload, &header).map_err(frame_error)?;
-                self.process_headers_start(header, fragment, callback, callback_egress, result)?;
+                frame::parse_headers_cursor(&mut payload, &header).map_err(frame_error)?;
+                self.process_headers_start(
+                    header,
+                    &mut payload,
+                    callback,
+                    callback_egress,
+                    result,
+                )?;
             }
             FrameType::WINDOW_UPDATE => {
                 let amount =
@@ -1109,7 +1114,7 @@ impl Http2Codec {
                         b"PUSH_PROMISE received while push is disabled",
                     ));
                 }
-                let (promised, fragment) =
+                let (promised, mut fragment) =
                     frame::parse_push_promise_cursor(payload, &header).map_err(frame_error)?;
                 self.check_new_stream(promised, false)?;
                 let push_begin_emitted = if header.flags & Flags::END_HEADERS == 0 {
@@ -1129,7 +1134,7 @@ impl Http2Codec {
                         associated_stream: header.stream,
                         promised_stream: promised,
                     },
-                    fragment,
+                    &mut fragment,
                     header.flags & Flags::END_HEADERS != 0,
                     false,
                     push_begin_emitted,
@@ -1251,7 +1256,7 @@ impl Http2Codec {
     fn process_headers_start(
         &mut self,
         header: FrameHeader,
-        fragment: SegmentCursor<'_>,
+        fragment: &mut SegmentCursor<'_>,
         callback: &mut dyn HttpCodecCallback,
         callback_egress: &mut BufQueue,
         result: &mut CodecIngressResult,
@@ -1299,7 +1304,7 @@ impl Http2Codec {
     fn start_header_block(
         &mut self,
         kind: HeaderBlockKind,
-        mut fragment: SegmentCursor<'_>,
+        fragment: &mut SegmentCursor<'_>,
         end_headers: bool,
         rejected: bool,
         push_begin_emitted: bool,

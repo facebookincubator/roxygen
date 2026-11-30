@@ -326,9 +326,14 @@ impl<'a> SegmentCursor<'a> {
     }
 
     fn bounded(mut self, length: usize) -> Result<Self, FrameError> {
+        self.limit(length)?;
+        Ok(self)
+    }
+
+    fn limit(&mut self, length: usize) -> Result<(), FrameError> {
         self.require(length)?;
         self.remaining = length;
-        Ok(self)
+        Ok(())
     }
 
     pub(crate) fn take(&mut self, length: usize) -> Result<Self, FrameError> {
@@ -381,6 +386,19 @@ impl<'a> SegmentCursor<'a> {
             }
         }
         self.read_into_segmented(output)
+    }
+
+    /// Consumes and returns the next `N` bytes when the current segment holds them all.
+    #[inline]
+    fn read_in_segment<const N: usize>(&mut self) -> Option<&'a [u8; N]> {
+        if N > self.remaining {
+            return None;
+        }
+        self.skip_empty_segments();
+        let bytes = self.segment?[self.offset..].first_chunk()?;
+        self.offset += N;
+        self.remaining -= N;
+        Some(bytes)
     }
 
     #[inline(never)]
@@ -567,18 +585,26 @@ pub fn parse_frame_header(input: &BufQueue) -> Result<FrameHeader, FrameError> {
 pub(crate) fn parse_frame_header_cursor(
     cursor: &mut SegmentCursor<'_>,
 ) -> Result<FrameHeader, FrameError> {
+    if let Some(bytes) = cursor.read_in_segment() {
+        return Ok(decode_frame_header(bytes));
+    }
     let mut bytes = [0; FRAME_HEADER_SIZE];
-    cursor.read_into(&mut bytes)?;
-    let [l0, l1, l2, frame_type, flags, s0, s1, s2, s3] = bytes;
+    cursor.read_into_segmented(&mut bytes)?;
+    Ok(decode_frame_header(&bytes))
+}
+
+#[inline]
+fn decode_frame_header(bytes: &[u8; FRAME_HEADER_SIZE]) -> FrameHeader {
+    let [l0, l1, l2, frame_type, flags, stream @ ..] = *bytes;
     let length = u32::from_be_bytes([0, l0, l1, l2]) & MAX_FRAME_PAYLOAD_LENGTH;
     let frame_type = FrameType::from_u8(frame_type);
-    let stream = u32::from_be_bytes([s0, s1, s2, s3]) & MAX_STREAM_ID;
-    Ok(FrameHeader {
+    let stream = u32::from_be_bytes(stream) & MAX_STREAM_ID;
+    FrameHeader {
         length,
         stream,
         frame_type,
         flags,
-    })
+    }
 }
 
 /// Parses a DATA payload, verifies zero padding, and preserves payload segments.
@@ -644,19 +670,24 @@ pub(crate) fn parse_data_end_cursor(
 
 /// Parses a HEADERS payload and returns only its encoded header block.
 pub fn parse_headers(input: &BufQueue, header: &FrameHeader) -> Result<BufQueue, FrameError> {
-    let mut block = parse_headers_cursor(SegmentCursor::from_queue(input), header)?;
+    let mut block = SegmentCursor::from_queue(input);
+    parse_headers_cursor(&mut block, header)?;
     block.read_queue(block.remaining())
 }
 
-pub(crate) fn parse_headers_cursor<'a>(
-    input: SegmentCursor<'a>,
+/// Narrows `cursor` from the start of a HEADERS payload to that payload's header block.
+pub(crate) fn parse_headers_cursor(
+    cursor: &mut SegmentCursor<'_>,
     header: &FrameHeader,
-) -> Result<SegmentCursor<'a>, FrameError> {
+) -> Result<(), FrameError> {
     if header.stream == 0 {
         return Err(peer(H2ErrorCode::PROTOCOL_ERROR));
     }
-    let mut cursor = input.bounded(header.length as usize)?;
-    let (padding, mut header_length) = parse_padding(&mut cursor, header)?;
+    cursor.limit(header.length as usize)?;
+    if header.flags & (Flags::PADDED | Flags::PRIORITY) == 0 {
+        return Ok(());
+    }
+    let (padding, mut header_length) = parse_padding(cursor, header)?;
     if header.flags & Flags::PRIORITY != 0 {
         if header_length < FRAME_PRIORITY_SIZE {
             return Err(peer(H2ErrorCode::FRAME_SIZE_ERROR));
@@ -664,9 +695,13 @@ pub(crate) fn parse_headers_cursor<'a>(
         cursor.advance(FRAME_PRIORITY_SIZE)?;
         header_length -= FRAME_PRIORITY_SIZE;
     }
+    if padding == 0 {
+        return Ok(());
+    }
     let header_block = cursor.take(header_length)?;
     cursor.skip_zeroes(usize::from(padding))?;
-    Ok(header_block)
+    *cursor = header_block;
+    Ok(())
 }
 
 /// Parses an RFC 9218 PRIORITY_UPDATE payload.

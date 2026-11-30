@@ -3661,6 +3661,157 @@ fn frame_too_large() {
     )));
 }
 
+fn run_downstream_split(wire: &[u8], split: usize) -> (Http2Codec, Trace, usize) {
+    let mut input = BufQueue::new(wire.len());
+    for part in [&wire[..split], &wire[split..]] {
+        input.push_bytes(Bytes::copy_from_slice(part)).unwrap();
+    }
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    let mut trace = Trace::default();
+    open(&mut codec, &mut trace);
+    trace.events.clear();
+    let consumed = codec
+        .on_ingress(&input, &mut trace, &mut BufQueue::new(64 * 1024))
+        .consumed;
+    (codec, trace, consumed)
+}
+
+fn window_update_wire() -> Vec<u8> {
+    let mut output = BufQueue::new(64);
+    frame::write_window_update(&mut output, 0, 1000).unwrap();
+    bytes(&output)
+}
+
+fn headers_frame(flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
+    let mut wire = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+    wire.extend_from_slice(&[FrameType::HEADERS.as_u8(), flags, 0, 0, 0, stream]);
+    wire.extend_from_slice(payload);
+    wire
+}
+
+fn headers_with_prefix_flags(flags: u8, padding: u8, block: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    if flags & Flags::PADDED != 0 {
+        payload.push(padding);
+    }
+    if flags & Flags::PRIORITY != 0 {
+        payload.extend_from_slice(&[0, 0, 0, 0, 15]);
+    }
+    payload.extend_from_slice(block);
+    payload.resize(payload.len() + usize::from(padding), 0);
+    headers_frame(flags | Flags::END_HEADERS | Flags::END_STREAM, 1, &payload)
+}
+
+// Each wire has one frame header at offset 0 and one mid-segment, and the splits cover
+// every offset within both.
+#[test]
+fn headers_with_each_prefix_flag_parse_across_two_segments() {
+    let block = HpackCodec::new().encode(&request_fields(b"/split"));
+    for (flags, padding) in [
+        (0, 0),
+        (Flags::PADDED, 3),
+        (Flags::PADDED, 0),
+        (Flags::PRIORITY, 0),
+        (Flags::PADDED | Flags::PRIORITY, 3),
+        (Flags::PADDED | Flags::PRIORITY, 0),
+    ] {
+        let headers = headers_with_prefix_flags(flags, padding, &block);
+        let mut wire = window_update_wire();
+        wire.extend_from_slice(&headers);
+        let (_, expected, consumed) = run_downstream_wire(&wire);
+        assert_eq!(consumed, wire.len());
+        assert_eq!(
+            expected.events,
+            [
+                Seen::Frame(0, FrameType::WINDOW_UPDATE.as_u8(), 4),
+                Seen::Window(0, 1000),
+                Seen::Frame(
+                    1,
+                    FrameType::HEADERS.as_u8(),
+                    (headers.len() - FRAME_HEADER_SIZE) as u32
+                ),
+                Seen::Begin(1),
+                Seen::Headers(1, true, 0, b"/split".to_vec()),
+                Seen::Complete(1),
+            ],
+            "flags {flags:#x} padding {padding}"
+        );
+        for split in 0..=wire.len() {
+            let (codec, trace, consumed) = run_downstream_split(&wire, split);
+            let context = format!("flags {flags:#x} padding {padding} split {split}");
+            assert_eq!(consumed, wire.len(), "{context}");
+            assert_eq!(trace.events, expected.events, "{context}");
+            assert!(codec.is_reusable(), "{context}");
+        }
+    }
+}
+
+#[test]
+fn malformed_headers_prefix_is_connection_error() {
+    let block = HpackCodec::new().encode(&request_fields(b"/bad"));
+    let mut nonzero_padding = headers_with_prefix_flags(Flags::PADDED, 3, &block);
+    *nonzero_padding.last_mut().unwrap() = 1;
+    let cases = [
+        (
+            headers_frame(Flags::END_HEADERS, 0, &block),
+            H2ErrorCode::PROTOCOL_ERROR,
+        ),
+        (nonzero_padding, H2ErrorCode::PROTOCOL_ERROR),
+        (
+            headers_frame(Flags::PADDED | Flags::END_HEADERS, 1, &[2, 0]),
+            H2ErrorCode::PROTOCOL_ERROR,
+        ),
+        (
+            headers_frame(Flags::PRIORITY | Flags::END_HEADERS, 1, &[0; 4]),
+            H2ErrorCode::FRAME_SIZE_ERROR,
+        ),
+    ];
+    for (wire, code) in cases {
+        let (codec, trace, consumed) = run_downstream_wire(&wire);
+        assert_eq!(consumed, wire.len());
+        assert!(!codec.is_reusable());
+        assert!(
+            !trace
+                .events
+                .iter()
+                .any(|event| matches!(event, Seen::Begin(_) | Seen::Headers(..)))
+        );
+        assert!(
+            trace.events.iter().any(
+                |event| matches!(event, Seen::Error(0, Some(seen), _, false) if *seen == code)
+            ),
+            "{wire:?}: {:?}",
+            trace.events
+        );
+    }
+}
+
+#[test]
+fn oversized_frame_length_is_frame_size_error_across_two_segments() {
+    let mut wire = window_update_wire();
+    let prefix = wire.len();
+    wire.extend_from_slice(&[0, 0x80, 0, FrameType::HEADERS.as_u8(), 0, 0, 0, 0, 1]);
+    for split in 0..=wire.len() {
+        let (codec, trace, consumed) = run_downstream_split(&wire, split);
+        assert_eq!(consumed, prefix + FRAME_HEADER_SIZE, "split {split}");
+        assert!(!codec.is_reusable());
+        assert!(
+            !trace
+                .events
+                .iter()
+                .any(|event| matches!(event, Seen::Begin(_)))
+        );
+        assert!(
+            trace.events.iter().any(|event| matches!(
+                event,
+                Seen::Error(0, Some(H2ErrorCode::FRAME_SIZE_ERROR), _, false)
+            )),
+            "split {split}: {:?}",
+            trace.events
+        );
+    }
+}
+
 #[test]
 fn data_frame_zero_length_with_eom() {
     let mut output = BufQueue::new(1024);
