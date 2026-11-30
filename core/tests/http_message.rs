@@ -8,6 +8,8 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::alloc_count::count_allocations;
+use crate::alloc_count::std_allocations_observable;
 use crate::headers::HttpHeaderCode;
 use crate::headers::HttpHeaders;
 use crate::http::HttpHeaderSize;
@@ -765,6 +767,52 @@ fn httpmessage_test_set_client_address() {
         .unwrap();
     assert_eq!(message.client_ip().unwrap().as_ref(), b"74.125.127.8");
     assert_eq!(message.client_port().unwrap().as_ref(), b"1988");
+}
+
+#[test]
+fn socket_address_equality_and_debug_depend_on_the_host_bytes() {
+    let default = SocketAddress::default();
+    let empty = SocketAddress::new("", 0);
+    assert_eq!(default.host(), b"");
+    assert_eq!(empty.host(), b"");
+    assert_eq!(default, SocketAddress::default());
+    assert_eq!(empty, SocketAddress::new(Vec::new(), 0));
+    assert_ne!(empty, default, "only `new` initializes an address");
+    assert_eq!(
+        format!("{default:?}"),
+        "SocketAddress { host: [], port: 0, initialized: false }"
+    );
+    assert_eq!(
+        format!("{empty:?}"),
+        "SocketAddress { host: [], port: 0, initialized: true }"
+    );
+
+    let address = SocketAddress::new("10.0.0.1", 80);
+    assert_eq!(address, SocketAddress::new("10.0.0.1", 80));
+    assert_ne!(address, SocketAddress::new("10.0.0.2", 80));
+    assert_ne!(address, SocketAddress::new("10.0.0.1", 81));
+    assert_eq!(
+        format!("{address:?}"),
+        "SocketAddress { host: [49, 48, 46, 48, 46, 48, 46, 49], port: 80, initialized: true }"
+    );
+}
+
+#[test]
+fn socket_address_clones_share_one_host_allocation() {
+    assert_eq!(std::mem::size_of::<SocketAddress>(), 24);
+    let observable = std_allocations_observable();
+    let (address, created) = count_allocations(|| SocketAddress::new(b"2001:db8::1", 443));
+    let (clone, cloned) = count_allocations(|| address.clone());
+    let (_, empty) = count_allocations(|| (SocketAddress::default(), SocketAddress::new("", 0)));
+    assert_eq!(clone, address);
+    assert_eq!(clone.host().as_ptr(), address.host().as_ptr());
+    if observable {
+        assert_eq!(created, 1, "the shared host bytes");
+        assert_eq!(cloned, 0);
+        assert_eq!(empty, 0);
+    } else {
+        eprintln!("allocation counts need a statically linked std");
+    }
 }
 
 #[test]

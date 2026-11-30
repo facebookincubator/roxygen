@@ -822,7 +822,11 @@ fn socket_address(address: SocketAddr) -> SocketAddress {
         IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
         ip => ip,
     };
-    SocketAddress::new(ip.to_string(), address.port())
+    let mut host = [0; 46];
+    let mut unwritten = &mut host[..];
+    write!(unwritten, "{ip}").expect("an IP address fits INET6_ADDRSTRLEN bytes");
+    let unused = unwritten.len();
+    SocketAddress::new(&host[..host.len() - unused], address.port())
 }
 
 /// An accepted HTTP/3 connection, for
@@ -885,6 +889,7 @@ mod tests {
     use std::mem::MaybeUninit;
     use std::net::Ipv4Addr;
     use std::net::Ipv6Addr;
+    use std::net::SocketAddrV6;
     use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
 
@@ -893,6 +898,7 @@ mod tests {
     use socket2::Type;
 
     use super::*;
+    use crate::allocation_count;
     use crate::h3_client::localhost_certificate;
 
     fn listener(address: SocketAddr) -> QuicListenerConfig {
@@ -900,6 +906,34 @@ mod tests {
         QuicListenerConfig {
             bind_addresses: vec![address],
             ..QuicListenerConfig::new(QuicTls::Certificate { chain, key })
+        }
+    }
+
+    #[test]
+    fn a_socket_address_renders_its_ip_into_one_allocation() {
+        let scoped = SocketAddrV6::new("fe80::1".parse().unwrap(), 8443, 7, 3);
+        let cases: [(SocketAddr, &[u8]); 5] = [
+            ("192.0.2.1:80".parse().unwrap(), b"192.0.2.1"),
+            ("[2001:db8::1]:443".parse().unwrap(), b"2001:db8::1"),
+            (
+                SocketAddr::from((Ipv6Addr::from([0xffff; 8]), 2)),
+                b"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            ),
+            ("[::ffff:192.0.2.1]:8080".parse().unwrap(), b"192.0.2.1"),
+            (SocketAddr::V6(scoped), b"fe80::1"),
+        ];
+        for (address, host) in cases {
+            allocation_count::start_counting();
+            let rendered = socket_address(address);
+            let allocations = allocation_count::stop_counting();
+            assert_eq!(
+                rendered,
+                SocketAddress::new(host, address.port()),
+                "{address}"
+            );
+            if allocation_count::COUNTS_EVERY_CRATE {
+                assert_eq!(allocations, 1, "{address}");
+            }
         }
     }
 

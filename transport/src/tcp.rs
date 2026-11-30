@@ -3149,11 +3149,17 @@ fn validate_context(context: &WorkerContext) -> Result<(), HttpError> {
 }
 
 pub(crate) fn socket_address(address: std::net::SocketAddr) -> SocketAddress {
+    use std::io::Write as _;
+
     let ip = match address.ip() {
         IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
         ip => ip,
     };
-    SocketAddress::new(ip.to_string(), address.port())
+    let mut host = [0; 46];
+    let mut unwritten = &mut host[..];
+    write!(unwritten, "{ip}").expect("an IP address fits INET6_ADDRSTRLEN bytes");
+    let unused = unwritten.len();
+    SocketAddress::new(&host[..host.len() - unused], address.port())
 }
 
 fn connect_io_error(error: io::Error) -> HttpError {

@@ -14,6 +14,9 @@ use std::future::poll_fn;
 use std::io;
 use std::io::IoSlice;
 use std::marker::PhantomPinned;
+use std::net::Ipv6Addr;
+use std::net::SocketAddr;
+use std::net::SocketAddrV6;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::pin::Pin;
@@ -89,6 +92,7 @@ use crate::tcp::StreamAttachment;
 use crate::tcp::TokioByteStream;
 use crate::tcp::owned_from_stream;
 use crate::tcp::owned_from_stream_with_completion;
+use crate::tcp::socket_address;
 
 fn on_worker<Factory, Work>(factory: Factory)
 where
@@ -645,6 +649,29 @@ fn ordinary_eof_has_no_synthetic_io_cause() {
 }
 
 #[test]
+fn socket_addresses_render_the_ip_as_text() {
+    let scoped = SocketAddrV6::new("fe80::1".parse().unwrap(), 8443, 7, 3);
+    let cases: [(SocketAddr, &[u8]); 6] = [
+        ("192.0.2.1:80".parse().unwrap(), b"192.0.2.1"),
+        ("255.255.255.255:1".parse().unwrap(), b"255.255.255.255"),
+        ("[2001:db8::1]:443".parse().unwrap(), b"2001:db8::1"),
+        (
+            SocketAddr::from((Ipv6Addr::from([0xffff; 8]), 2)),
+            b"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ),
+        ("[::ffff:192.0.2.1]:8080".parse().unwrap(), b"192.0.2.1"),
+        (SocketAddr::V6(scoped), b"fe80::1"),
+    ];
+    for (address, host) in cases {
+        assert_eq!(
+            socket_address(address),
+            SocketAddress::new(host, address.port()),
+            "{address}"
+        );
+    }
+}
+
+#[test]
 fn established_io_preserves_bytes() {
     on_worker(|context| async move {
         let (stream, mut peer) = duplex(4);
@@ -664,6 +691,11 @@ fn established_io_preserves_bytes() {
         .expect("duplex attachment");
         assert_eq!(transport.local_address(&context).unwrap(), local);
         assert_eq!(transport.peer_address(&context).unwrap(), remote);
+        assert_eq!(
+            transport.peer_address(&context).unwrap().host().as_ptr(),
+            remote.host().as_ptr(),
+            "the transport shares the adopted endpoint's host bytes"
+        );
         assert_eq!(transport.peer_identity(&context).unwrap(), Some(identity));
         let exchange = async {
             let mut received = Vec::new();

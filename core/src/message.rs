@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -33,24 +34,25 @@ use crate::url::parse_components;
 
 pub type QueryParamMap = BTreeMap<Vec<u8>, Vec<u8>>;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Default)]
 pub struct SocketAddress {
-    host: Box<[u8]>,
+    host: Option<Arc<[u8]>>,
     port: u16,
     initialized: bool,
 }
 
 impl SocketAddress {
     pub fn new(host: impl AsRef<[u8]>, port: u16) -> Self {
+        let host = host.as_ref();
         Self {
-            host: host.as_ref().to_vec().into_boxed_slice(),
+            host: (!host.is_empty()).then(|| Arc::from(host)),
             port,
             initialized: true,
         }
     }
 
     pub fn host(&self) -> &[u8] {
-        &self.host
+        self.host.as_deref().unwrap_or_default()
     }
 
     pub const fn port(&self) -> u16 {
@@ -62,10 +64,31 @@ impl SocketAddress {
     }
 
     pub fn is_ipv6(&self) -> bool {
-        std::str::from_utf8(&self.host)
+        std::str::from_utf8(self.host())
             .ok()
             .and_then(|host| host.parse::<IpAddr>().ok())
             .is_some_and(|address| address.is_ipv6())
+    }
+}
+
+impl PartialEq for SocketAddress {
+    fn eq(&self, other: &Self) -> bool {
+        self.host() == other.host()
+            && self.port == other.port
+            && self.initialized == other.initialized
+    }
+}
+
+impl Eq for SocketAddress {}
+
+impl fmt::Debug for SocketAddress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SocketAddress")
+            .field("host", &self.host())
+            .field("port", &self.port)
+            .field("initialized", &self.initialized)
+            .finish()
     }
 }
 
@@ -161,7 +184,7 @@ fn copy_boxed_bytes(bytes: &[u8]) -> Box<[u8]> {
 #[inline(always)]
 fn clone_socket_address(address: &SocketAddress) -> SocketAddress {
     SocketAddress {
-        host: clone_boxed_bytes(&address.host),
+        host: clone_rare(&address.host),
         port: address.port,
         initialized: address.initialized,
     }
