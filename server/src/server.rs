@@ -57,6 +57,7 @@ use roxygen_transport::tls::TlsServerOptions;
 use socket2::Domain;
 use socket2::Protocol;
 use socket2::SockAddr;
+use socket2::SockRef;
 use socket2::Socket;
 use socket2::Type;
 use thiserror::Error;
@@ -947,16 +948,23 @@ impl AcceptCounters {
 struct PendingSocket {
     stream: Option<TcpStream>,
     peer: SocketAddr,
+    has_nodelay: bool,
     counters: Arc<AcceptCounters>,
 }
 
 impl PendingSocket {
-    fn accepted(stream: TcpStream, peer: SocketAddr, counters: &Arc<AcceptCounters>) -> Self {
+    fn accepted(
+        stream: TcpStream,
+        peer: SocketAddr,
+        has_nodelay: bool,
+        counters: &Arc<AcceptCounters>,
+    ) -> Self {
         counters.accepted.fetch_add(1, Ordering::Relaxed);
         counters.pending_handoff.fetch_add(1, Ordering::Relaxed);
         Self {
             stream: Some(stream),
             peer,
+            has_nodelay,
             counters: Arc::clone(counters),
         }
     }
@@ -979,9 +987,11 @@ impl PendingSocket {
         (stream, self.peer)
     }
 
-    /// Hands the socket and its peer's address to the session task that has just started for it.
-    fn into_session(mut self) -> (TcpStream, SocketAddr) {
-        self.leave()
+    /// Hands the socket, its peer's address and whether it already has `TCP_NODELAY` to the
+    /// session task that has just started for it.
+    fn into_session(mut self) -> (TcpStream, SocketAddr, bool) {
+        let (stream, peer) = self.leave();
+        (stream, peer, self.has_nodelay)
     }
 
     /// Closes the socket because its worker could not take it.
@@ -1214,6 +1224,9 @@ impl HttpServer {
             bind_listeners(&config.socket)?
         } else {
             let listeners = std::mem::take(&mut config.socket.prebound_listeners);
+            listeners
+                .iter()
+                .for_each(|listener| set_listener_nodelay(&SockRef::from(listener)));
             if config.socket.use_zero_copy {
                 listeners.iter().for_each(enable_zero_copy_best_effort);
             }
@@ -1238,6 +1251,12 @@ impl HttpServer {
         }
         for listener in listeners.iter().chain(worker_listeners.iter().flatten()) {
             listener.set_nonblocking(true)?;
+            #[cfg(test)]
+            if let Some(probe) = &config.session.nodelay_probe
+                && probe.listeners_without_nodelay
+            {
+                SockRef::from(listener).set_tcp_nodelay(false)?;
+            }
         }
         let addresses = listeners
             .iter()
@@ -1719,6 +1738,11 @@ async fn worker_loop(
             draining: Arc::clone(&config.draining),
             requested: accept_stop.clone(),
         };
+        let nodelay = InheritedNodelay {
+            inherited: None,
+            #[cfg(test)]
+            probe: acceptor.session.nodelay_probe.clone(),
+        };
         let task = match config.accept_distribution {
             AcceptDistribution::Worker0 => listener_tasks.spawn_local(round_robin_accept_loop(
                 listener,
@@ -1727,6 +1751,7 @@ async fn worker_loop(
                     next: Arc::clone(&round_robin),
                     counters: Arc::clone(&config.accept_counters),
                 },
+                nodelay,
                 stop,
                 #[cfg(test)]
                 config.admission_probe.clone(),
@@ -1738,6 +1763,7 @@ async fn worker_loop(
                     listener,
                     accepted_senders[0].clone(),
                     Arc::clone(&config.accept_counters[config.index]),
+                    nodelay,
                     stop,
                 ))
             }
@@ -1914,7 +1940,7 @@ async fn worker_loop(
                     #[cfg(test)]
                     let gate = probe.as_ref().and_then(|probe| probe.take_gate(worker_index, id));
                     let session = async move {
-                        let (socket, peer) = socket.into_session();
+                        let (socket, peer, has_nodelay) = socket.into_session();
                         let connection_id = ConnectionId {
                             worker: worker_id,
                             serial: id,
@@ -1941,6 +1967,7 @@ async fn worker_loop(
                             context,
                             socket,
                             peer,
+                            has_nodelay,
                             app,
                             connection_id,
                             Rc::clone(&acceptor),
@@ -2300,11 +2327,41 @@ fn accept_nonblocking(listener: &TcpListener) -> io::Result<(TcpStream, SocketAd
     Ok((stream, peer))
 }
 
+/// Sets `TCP_NODELAY` on a listening socket. Linux copies it into each connection that the
+/// listener creates. When the listener's first accepted socket lacks it, it is set on each socket
+/// that the listener accepts.
+fn set_listener_nodelay(socket: &Socket) {
+    let _ = socket.set_tcp_nodelay(true);
+}
+
+/// Whether the sockets that one listener accepts inherit its `TCP_NODELAY`. The first accepted
+/// socket is read, since a prebound listener can hold connections from before it had the option,
+/// and the rest are taken to match it.
+struct InheritedNodelay {
+    inherited: Option<bool>,
+    #[cfg(test)]
+    probe: Option<Arc<crate::acceptor::NodelayProbe>>,
+}
+
+impl InheritedNodelay {
+    /// Returns whether `stream`, which this listener accepted, already has `TCP_NODELAY`.
+    fn has_nodelay(&mut self, stream: &TcpStream) -> bool {
+        *self.inherited.get_or_insert_with(|| {
+            #[cfg(test)]
+            if let Some(probe) = &self.probe {
+                probe.reads.fetch_add(1, Ordering::Relaxed);
+            }
+            stream.nodelay().unwrap_or(false)
+        })
+    }
+}
+
 /// Accepts on worker 0's `listener` and hands each socket to the next worker in turn. A socket
 /// whose worker's queue is full or closed is dropped, which closes it.
 async fn round_robin_accept_loop(
     listener: AsyncFd<TcpListener>,
     handoff: RoundRobinHandoff,
+    mut nodelay: InheritedNodelay,
     stop: AcceptStop,
     #[cfg(test)] admission_probe: Option<Arc<AdmissionProbe>>,
     #[cfg(test)] worker_index: usize,
@@ -2321,7 +2378,9 @@ async fn round_robin_accept_loop(
             Ok((stream, peer)) => {
                 let worker_accepted = &handoff.senders;
                 let index = handoff.next.fetch_add(1, Ordering::Relaxed) % worker_accepted.len();
-                let socket = PendingSocket::accepted(stream, peer, &handoff.counters[index]);
+                let has_nodelay = nodelay.has_nodelay(&stream);
+                let socket =
+                    PendingSocket::accepted(stream, peer, has_nodelay, &handoff.counters[index]);
                 #[cfg(test)]
                 if let Some(probe) = &admission_probe {
                     let local = socket.stream().local_addr().ok();
@@ -2380,6 +2439,7 @@ async fn per_worker_accept_loop(
     listener: AsyncFd<TcpListener>,
     queue: mpsc::Sender<PendingSocket>,
     counters: Arc<AcceptCounters>,
+    mut nodelay: InheritedNodelay,
     stop: AcceptStop,
 ) {
     let (draining, requested) = stop.split();
@@ -2392,7 +2452,13 @@ async fn per_worker_accept_loop(
         };
         match accepted {
             Ok((stream, peer)) => {
-                let send = queue.send(PendingSocket::accepted(stream, peer, &counters));
+                let has_nodelay = nodelay.has_nodelay(&stream);
+                let send = queue.send(PendingSocket::accepted(
+                    stream,
+                    peer,
+                    has_nodelay,
+                    &counters,
+                ));
                 tokio::pin!(send);
                 let sent = tokio::select! {
                     biased;
@@ -2608,6 +2674,7 @@ fn bind_listener(
     if let Some(max_segment) = config.tcp_max_segment {
         set_tcp_max_segment(&socket, max_segment)?;
     }
+    set_listener_nodelay(&socket);
     if config.use_zero_copy {
         enable_zero_copy_best_effort(&socket);
     }

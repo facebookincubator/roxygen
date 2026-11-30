@@ -15,6 +15,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -302,6 +304,17 @@ impl SessionLifecycle {
 #[cfg(test)]
 type AcceptedSocketProfile = dyn Fn(&std::net::TcpStream) -> Result<(), HttpError> + Send + Sync;
 
+/// Counts the `TCP_NODELAY` reads and sets on accepted sockets.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct NodelayProbe {
+    /// Clears `TCP_NODELAY` on the listeners when the server starts, so their sockets do not
+    /// inherit it.
+    pub(crate) listeners_without_nodelay: bool,
+    pub(crate) reads: AtomicUsize,
+    pub(crate) sets: AtomicUsize,
+}
+
 #[derive(Clone)]
 pub struct ServerSessionConfig {
     pub settings: Vec<CodecSetting>,
@@ -445,6 +458,8 @@ pub struct ServerSessionConfig {
     pub add_date_header_to_response: bool,
     #[cfg(test)]
     pub(crate) accepted_socket_profile: Option<Arc<AcceptedSocketProfile>>,
+    #[cfg(test)]
+    pub(crate) nodelay_probe: Option<Arc<NodelayProbe>>,
 }
 
 impl Default for ServerSessionConfig {
@@ -493,6 +508,8 @@ impl Default for ServerSessionConfig {
             add_date_header_to_response: true,
             #[cfg(test)]
             accepted_socket_profile: None,
+            #[cfg(test)]
+            nodelay_probe: None,
         }
     }
 }
@@ -791,6 +808,7 @@ pub(crate) async fn accept_session(
     context: WorkerContext,
     socket: std::net::TcpStream,
     peer: std::net::SocketAddr,
+    has_nodelay: bool,
     app: WorkerApp,
     id: ConnectionId,
     config: Rc<AcceptorConfig>,
@@ -798,10 +816,16 @@ pub(crate) async fn accept_session(
     worker_index: usize,
     callback_failure: Arc<Mutex<Option<CallbackFailure>>>,
 ) -> Result<AcceptedSession, AcceptFailure> {
-    socket.set_nodelay(true).map_err(|error| {
-        HttpError::with_message(HttpErrorCode::CONNECT_ERROR, error.to_string().as_bytes())
-            .with_cause(Arc::new(error))
-    })?;
+    if !has_nodelay {
+        #[cfg(test)]
+        if let Some(probe) = config.session.nodelay_probe.as_ref() {
+            probe.sets.fetch_add(1, Ordering::Relaxed);
+        }
+        socket.set_nodelay(true).map_err(|error| {
+            HttpError::with_message(HttpErrorCode::CONNECT_ERROR, error.to_string().as_bytes())
+                .with_cause(Arc::new(error))
+        })?;
+    }
     #[cfg(test)]
     if let Some(profile) = config.session.accepted_socket_profile.as_ref() {
         invoke_accept_callback(

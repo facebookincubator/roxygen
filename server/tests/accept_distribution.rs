@@ -62,6 +62,7 @@ use crate::StopAccepting;
 use crate::acceptor::ConnectionId;
 use crate::acceptor::ConnectionLifecycleObserver;
 use crate::acceptor::ConnectionOutcome;
+use crate::acceptor::NodelayProbe;
 use crate::server::DequeueHoldForTest;
 use crate::server::HandlerFactory;
 use crate::server::HttpServer;
@@ -1263,6 +1264,120 @@ fn connections_report_the_addresses_they_were_accepted_with() {
         |address| SocketAddr::new("127.0.0.1".parse().unwrap(), address.port()),
         "IPv4-mapped",
     );
+}
+
+/// Serves one request on each of four connections to `config`'s server, with `probe` counting
+/// its `TCP_NODELAY` reads and sets. The first connection is `early` when given, a client that
+/// sent its request before the server started. Returns whether each accepted socket had
+/// `TCP_NODELAY` when its transport setup began, and the number of listeners that accepted a
+/// socket.
+fn serve_recording_nodelay(
+    mut config: ServerConfig,
+    probe: &Arc<NodelayProbe>,
+    mut early: Option<TcpStream>,
+) -> (Vec<bool>, usize) {
+    let nodelay = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&nodelay);
+    config.session.accepted_socket_profile = Some(Arc::new(move |socket: &TcpStream| {
+        recorded
+            .lock()
+            .unwrap()
+            .push(socket.nodelay().expect("getsockopt reads TCP_NODELAY"));
+        Ok(())
+    }));
+    config.session.nodelay_probe = Some(Arc::clone(probe));
+    let per_worker = config.socket.accept_distribution == AcceptDistribution::PerWorkerReusePort;
+    let server = HttpServer::start(config, ok_factory(), None).unwrap();
+    let address = server.address().expect("one listener address");
+    for _ in 0..4 {
+        let response = match early.take() {
+            Some(mut stream) => {
+                let mut response = Vec::new();
+                stream.read_to_end(&mut response).unwrap();
+                response
+            }
+            None => get(address),
+        };
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"), "{response:?}");
+    }
+    // Worker 0 accepts on its one listener. A per-worker socket counts toward the worker whose
+    // listener accepted it.
+    let listeners = if per_worker {
+        accepted(&server).iter().filter(|&&count| count > 0).count()
+    } else {
+        1
+    };
+    assert!(server.force_stop().unwrap());
+    let nodelay = nodelay.lock().unwrap().clone();
+    (nodelay, listeners)
+}
+
+/// Every accepted socket has `TCP_NODELAY` from its listener. Only the first socket of each
+/// listener is read, and the option is not set on any socket.
+#[test]
+fn accepted_sockets_inherit_tcp_nodelay_from_their_listener() {
+    let mut configs = Vec::new();
+    for mode in [
+        AcceptDistribution::Worker0,
+        AcceptDistribution::PerWorkerReusePort,
+    ] {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let mut config = config(mode, 2);
+            config.socket.bind_addresses = vec![bind.parse().unwrap()];
+            configs.push((format!("{mode:?} {bind}"), config));
+        }
+    }
+    let mut config = config(AcceptDistribution::Worker0, 2);
+    config.socket.prebound_listeners = vec![TcpListener::bind("127.0.0.1:0").unwrap()];
+    configs.push(("prebound".to_owned(), config));
+    for (label, config) in configs {
+        let probe = Arc::new(NodelayProbe::default());
+        let (nodelay, listeners) = serve_recording_nodelay(config, &probe, None);
+        assert_eq!(nodelay, [true; 4], "{label}");
+        assert_eq!(probe.reads.load(Ordering::Relaxed), listeners, "{label}");
+        assert_eq!(probe.sets.load(Ordering::Relaxed), 0, "{label}");
+    }
+}
+
+/// The sockets of a listener without `TCP_NODELAY` do not inherit it, which the first socket's
+/// read shows, so the option is set on each socket.
+#[test]
+fn a_listener_without_tcp_nodelay_has_it_set_on_each_socket() {
+    for mode in [
+        AcceptDistribution::Worker0,
+        AcceptDistribution::PerWorkerReusePort,
+    ] {
+        let probe = Arc::new(NodelayProbe {
+            listeners_without_nodelay: true,
+            ..NodelayProbe::default()
+        });
+        let (nodelay, listeners) = serve_recording_nodelay(config(mode, 2), &probe, None);
+        assert_eq!(nodelay, [true; 4], "{mode:?}");
+        assert_eq!(probe.reads.load(Ordering::Relaxed), listeners, "{mode:?}");
+        assert_eq!(probe.sets.load(Ordering::Relaxed), 4, "{mode:?}");
+    }
+}
+
+/// A connection that completed before its prebound listener had `TCP_NODELAY` lacks the option.
+/// Its listener accepts it first, so the option is set on each socket of that listener.
+#[test]
+fn a_connection_queued_before_its_listener_has_tcp_nodelay_has_it_set() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut early = connect(listener.local_addr().unwrap());
+    early
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut config = config(AcceptDistribution::Worker0, 2);
+    config.socket.prebound_listeners = vec![listener];
+    let probe = Arc::new(NodelayProbe::default());
+    let (nodelay, _) = serve_recording_nodelay(config, &probe, Some(early));
+    assert_eq!(nodelay, [true; 4]);
+    assert_eq!(
+        probe.reads.load(Ordering::Relaxed),
+        1,
+        "only the early socket is read"
+    );
+    assert_eq!(probe.sets.load(Ordering::Relaxed), 4);
 }
 
 /// The kind of each closed connection's outcome, in close order.
