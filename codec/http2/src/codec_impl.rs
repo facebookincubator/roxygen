@@ -1883,6 +1883,11 @@ impl Http2Codec {
         self.decoder_template_copies
     }
 
+    #[cfg(test)]
+    pub(crate) fn closed_stream_capacity(&self) -> usize {
+        self.closed_streams.capacity()
+    }
+
     /// Returns and resets the number of header blocks copied into the decoder memo on this thread.
     #[cfg(test)]
     pub(crate) fn take_memo_copies() -> usize {

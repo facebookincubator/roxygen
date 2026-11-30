@@ -11174,6 +11174,64 @@ fn forgotten_closed_streams_are_ignored() {
     );
 }
 
+/// A connection whose streams all complete allocates no record of closed streams. The first
+/// reset allocates room for the whole record, which later resets do not grow.
+#[test]
+fn closed_streams_allocate_once_at_the_first_reset() {
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    let mut trace = Trace::default();
+    open(&mut codec, &mut trace);
+    let streams: Vec<u32> = (0..200).map(|index| 2 * index + 1).collect();
+    let wire: Vec<u8> = streams
+        .iter()
+        .flat_map(|stream| encoded_headers(*stream, &request_fields(b"/"), true))
+        .collect();
+    let mut egress = BufQueue::new(1 << 20);
+    assert_eq!(
+        codec
+            .on_ingress(&queue(&wire), &mut trace, &mut egress)
+            .consumed,
+        wire.len()
+    );
+    for stream in &streams {
+        codec
+            .generate(
+                &mut egress,
+                EgressFrame::Headers {
+                    stream: StreamId::new(u64::from(*stream)),
+                    message: &response(200),
+                    end_stream: true,
+                    extra_headers: None,
+                },
+                &mut trace,
+            )
+            .unwrap();
+    }
+    assert_eq!(codec.closed_stream_capacity(), 0);
+
+    let wire = reset_frame(1);
+    assert_eq!(
+        codec
+            .on_ingress(&queue(&wire), &mut trace, &mut egress)
+            .consumed,
+        wire.len()
+    );
+    assert_eq!(codec.closed_stream_capacity(), 128);
+    for stream in &streams[1..] {
+        codec
+            .generate(
+                &mut egress,
+                EgressFrame::Reset {
+                    stream: StreamId::new(u64::from(*stream)),
+                    code: H2ErrorCode::CANCEL,
+                },
+                &mut trace,
+            )
+            .unwrap();
+    }
+    assert_eq!(codec.closed_stream_capacity(), 128);
+}
+
 /// After its final GOAWAY a server ignores the peer's new streams, so DATA on a stream above the
 /// last one it accepted is ignored rather than treated as DATA on an idle stream.
 #[test]
