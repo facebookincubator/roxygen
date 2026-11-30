@@ -152,6 +152,7 @@ mod tcp_tls {
     use crate::tcp::socket_address;
     use crate::tcp::tcp_first_reservations_for_test;
     use crate::tcp::tcp_queue_checks_for_test;
+    use crate::tcp::write_iovec_vecs_for_test;
     use crate::tcp_zero_copy::SendOutcome;
     use crate::tcp_zero_copy::TcpZeroCopy;
     use crate::tls::CiphertextBackgroundForTest;
@@ -6928,6 +6929,207 @@ mod tcp_tls {
                 "each poll of the read reads ciphertext once, for its first record, and the \
                  records after it do not read ciphertext",
             );
+        }
+    }
+
+    /// `count` segments of `length` bytes each; segment `index` holds
+    /// `pattern(length, index % 251)`.
+    fn patterned_segments(count: usize, length: usize) -> BufQueue {
+        let mut data = BufQueue::new(count * length);
+        for index in 0..count {
+            data.push_copy(&pattern(length, (index % 251) as u8))
+                .unwrap();
+        }
+        data
+    }
+
+    fn leading_bytes(data: &BufQueue, length: usize) -> Vec<u8> {
+        data.segments()
+            .flat_map(|segment| segment.iter().copied())
+            .take(length)
+            .collect()
+    }
+
+    #[test]
+    fn default_owned_write_keeps_up_to_64_iovecs_on_the_stack() {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut stream = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (mut peer, _) = listener.accept().await.unwrap();
+                let mut context = Context::from_waker(Waker::noop());
+                for (count, passed, vecs) in
+                    [(1, 1, 0), (64, 64, 0), (65, 65, 1), (1_100, 1_024, 1)]
+                {
+                    let data = patterned_segments(count, 8);
+                    let before = write_iovec_vecs_for_test();
+                    let Poll::Ready(Ok(written)) =
+                        stream.poll_write_owned(&mut context, &data, false)
+                    else {
+                        panic!("a fresh loopback socket accepts the write");
+                    };
+                    assert_eq!(
+                        written,
+                        passed * 8,
+                        "one write passes the first {passed} of {count} segments",
+                    );
+                    assert_eq!(
+                        write_iovec_vecs_for_test() - before,
+                        vecs,
+                        "a write of {count} segments builds {vecs} heap iovec vectors",
+                    );
+                    let mut received = vec![0; written];
+                    peer.read_exact(&mut received).await.unwrap();
+                    assert!(received == leading_bytes(&data, written));
+                }
+            });
+    }
+
+    /// Writes `data` with one poll of an owned write of an `OwnedTlsStream` client over loopback,
+    /// then flushes it. Returns the plaintext that the write accepted, the heap iovec vectors
+    /// that the write and the flush built, and the plaintext of each TLS record that the server
+    /// received.
+    async fn tls_records_of_one_owned_write(data: &BufQueue) -> (usize, usize, Vec<Vec<u8>>) {
+        let (certificate, server_config) = tls_fixture();
+        let acceptor = TlsAcceptor::from(server_config);
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(certificate)).unwrap();
+        let client_config =
+            ClientConfig::builder_with_provider(Arc::new(builtin_crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+
+        let client = async {
+            let wire = OwnedCiphertextStream::new(TcpStream::connect(destination).await.unwrap());
+            let background = wire.background_for_test();
+            let handshake = connector.connect(ServerName::try_from("localhost").unwrap(), wire);
+            let tls = drive_tls_owned_read_handshake(handshake, background.clone()).await;
+            accepted_rx.await.unwrap();
+            let mut stream = OwnedTlsStream::new(tls);
+            let vecs = write_iovec_vecs_for_test();
+            assert!(!stream.begin_owned_write(data.chain_length()));
+            let mut context = Context::from_waker(Waker::noop());
+            let Poll::Ready(Ok(written)) = stream.poll_write_owned(&mut context, data, false)
+            else {
+                panic!("the ciphertext of one write fits the staging queue");
+            };
+            poll_fn(|context| {
+                let _ = background.poll(context);
+                Pin::new(&mut stream).poll_flush(context)
+            })
+            .await
+            .unwrap();
+            written_tx.send(written).unwrap();
+            (written, write_iovec_vecs_for_test() - vecs, stream)
+        };
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (mut tcp, mut connection) = acceptor.accept(tcp).await.unwrap().into_inner();
+            accepted_tx.send(()).unwrap();
+            let written = written_rx.await.unwrap();
+            let mut wire = Vec::new();
+            let mut records = Vec::new();
+            while records.iter().map(Vec::len).sum::<usize>() < written {
+                let length = (wire.len() >= 5)
+                    .then(|| 5 + usize::from(u16::from_be_bytes([wire[3], wire[4]])))
+                    .filter(|&length| wire.len() >= length);
+                let Some(length) = length else {
+                    let mut chunk = [0; 4096];
+                    let read = tcp.read(&mut chunk).await.unwrap();
+                    assert_ne!(read, 0, "the client keeps its connection open");
+                    wire.extend_from_slice(&chunk[..read]);
+                    continue;
+                };
+                let mut record = &wire[..length];
+                while !record.is_empty() {
+                    connection.read_tls(&mut record).unwrap();
+                }
+                let state = connection.process_new_packets().unwrap();
+                let mut plaintext = vec![0; state.plaintext_bytes_to_read()];
+                connection.reader().read_exact(&mut plaintext).unwrap();
+                records.push(plaintext);
+                wire.drain(..length);
+            }
+            records
+        };
+        let ((written, vecs, _stream), records) = tokio::join!(client, server);
+        (written, vecs, records)
+    }
+
+    fn tls_records_of_owned_writes<const N: usize>(
+        writes: [&BufQueue; N],
+    ) -> [(usize, usize, Vec<Vec<u8>>); N] {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        writes.map(|data| {
+            runtime.block_on(async {
+                time::timeout(Duration::from_secs(5), tls_records_of_one_owned_write(data))
+                    .await
+                    .expect("a TLS write and flush over loopback remain bounded")
+            })
+        })
+    }
+
+    #[test]
+    fn tls_write_with_few_segments_builds_no_iovec_vec() {
+        let writes = [1, 3, 64].map(|count| patterned_segments(count, 100));
+        for (data, (written, vecs, records)) in writes
+            .iter()
+            .zip(tls_records_of_owned_writes(writes.each_ref()))
+        {
+            let count = data.segment_count();
+            assert_eq!(
+                written,
+                count * 100,
+                "one write passes all {count} segments"
+            );
+            assert_eq!(
+                vecs, 0,
+                "a write of {count} segments and its flush keep their iovecs on the stack",
+            );
+            assert!(
+                records == [leading_bytes(data, written)],
+                "rustls cuts one record"
+            );
+        }
+    }
+
+    #[test]
+    fn tls_write_of_more_than_64_segments_passes_up_to_1024_of_them() {
+        let writes = [65, 1_100].map(|count| patterned_segments(count, 20));
+        // rustls cuts records of at most 16 KiB from the plaintext of one write.
+        let expected = [(65, &[1_300][..]), (1_024, &[16_384, 4_096][..])];
+        for ((data, (written, vecs, records)), (passed, record_lengths)) in writes
+            .iter()
+            .zip(tls_records_of_owned_writes(writes.each_ref()))
+            .zip(expected)
+        {
+            let count = data.segment_count();
+            assert_eq!(
+                written,
+                passed * 20,
+                "one write passes the first {passed} of {count} segments",
+            );
+            assert_eq!(
+                vecs, 1,
+                "only the write of {count} segments builds a heap vector"
+            );
+            assert_eq!(
+                records.iter().map(Vec::len).collect::<Vec<_>>(),
+                record_lengths,
+            );
+            assert!(records.concat() == leading_bytes(data, written));
         }
     }
 

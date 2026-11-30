@@ -714,6 +714,53 @@ fn vectored_iteration_preserves_segments_without_coalescing() {
 }
 
 #[test]
+fn fill_iovecs_fills_a_prefix() {
+    let inline = BufQueue::from_bytes(Bytes::from_static(b"inline"), 8).unwrap();
+    let many = queue_with_segments(32, &[b"one", b"two", b"three"]);
+    for queue in [&inline, &many] {
+        let mut iovecs = [IoSlice::new(b"untouched"); 4];
+        let filled = queue.fill_iovecs(&mut iovecs);
+        assert_eq!(filled, queue.segment_count());
+        for (iovec, segment) in iovecs.iter().zip(queue.segments()) {
+            assert_eq!(
+                iovec.as_ptr(),
+                segment.as_ptr(),
+                "the slot borrows the segment"
+            );
+            assert_eq!(iovec.len(), segment.len());
+        }
+        assert!(
+            iovecs[filled..]
+                .iter()
+                .all(|iovec| iovec.as_ref() == b"untouched"),
+            "the slots past the segments are unchanged",
+        );
+    }
+}
+
+#[test]
+fn fill_iovecs_with_a_short_destination() {
+    let queue = queue_with_segments(32, &[b"one", b"two", b"three"]);
+    let mut iovecs = [IoSlice::new(&[]); 2];
+    assert_eq!(queue.fill_iovecs(&mut iovecs), 2);
+    assert_eq!(iovecs.map(|iovec| iovec.to_vec()), [b"one", b"two"]);
+    assert_eq!(queue.fill_iovecs(&mut []), 0);
+    assert_eq!(queue.segment_count(), 3);
+}
+
+#[test]
+fn fill_iovecs_of_an_empty_queue() {
+    let empty = BufQueue::new(8);
+    let mut trimmed = queue_with_segments(32, &[b"one", b"two"]);
+    trimmed.trim_start(6).unwrap();
+    for queue in [&empty, &trimmed] {
+        let mut iovecs = [IoSlice::new(b"untouched"); 2];
+        assert_eq!(queue.fill_iovecs(&mut iovecs), 0);
+        assert!(iovecs.iter().all(|iovec| iovec.as_ref() == b"untouched"));
+    }
+}
+
+#[test]
 fn take_empties_source_and_preserves_chain_length() {
     let mut queue = queue_with_segments(32, &[b"Hello", b", ", b"World"]);
     let pointers: Vec<_> = queue.segments().map(|segment| segment.as_ptr()).collect();

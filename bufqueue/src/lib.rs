@@ -817,6 +817,15 @@ impl BufQueue {
             .map(|segment| IoSlice::new(segment.as_ref()))
     }
 
+    /// Fills `dst` with the leading segments as `IoSlice`s, in queue order,
+    /// and returns how many it filled. Slots past that count are unchanged.
+    pub fn fill_iovecs<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
+        dst.iter_mut()
+            .zip(self.iovecs())
+            .for_each(|(slot, iovec)| *slot = iovec);
+        dst.len().min(self.segment_count())
+    }
+
     /// Appends `bytes` while preserving its shared backing storage.
     pub fn push_bytes(&mut self, bytes: Bytes) -> Result<(), BufQueueError> {
         let new_length = self.checked_new_length(bytes.len())?;

@@ -109,6 +109,7 @@ use crate::tcp::owned_from_stream;
 use crate::tcp::prepare_accepted_stream;
 use crate::tcp::set_congestion_flavor_best_effort;
 use crate::tcp::setup_future;
+use crate::tcp::with_write_iovecs;
 
 pub(crate) mod backend;
 
@@ -1722,9 +1723,10 @@ where
         let Some(tls) = self.tls.as_mut() else {
             return Poll::Ready(Err(Self::closed_error()));
         };
-        let buffers = data.iovecs().take(1024).collect::<Vec<IoSlice<'_>>>();
         let previous = tls.transport().set_foreground_role(ForegroundRole::Write);
-        let result = Pin::new(&mut *tls).poll_write_vectored(context, &buffers);
+        let result = with_write_iovecs(data, |buffers| {
+            Pin::new(&mut *tls).poll_write_vectored(context, buffers)
+        });
         tls.transport().set_foreground_role(previous);
         match result {
             Poll::Ready(Ok(0)) if !data.is_empty() => {

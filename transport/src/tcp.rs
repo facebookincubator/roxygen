@@ -720,6 +720,32 @@ std::thread_local! {
     static IO_READ_FUTURES: Cell<usize> = const { Cell::new(0) };
     static HELD_QUEUED_WRITES: Cell<usize> = const { Cell::new(0) };
     static CLOSE_DRAIN_ACTIVATIONS: Cell<usize> = const { Cell::new(0) };
+    static WRITE_IOVEC_VECS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Heap iovec vectors that `with_write_iovecs` built on this thread.
+#[cfg(test)]
+pub(crate) fn write_iovec_vecs_for_test() -> usize {
+    WRITE_IOVEC_VECS.with(Cell::get)
+}
+
+/// Most segments that one vectored write passes.
+const WRITE_IOVECS: usize = 1024;
+/// Segments that a vectored write passes from a stack array. 64 matches the
+/// stack array in folly's `AsyncSocket`.
+const INLINE_WRITE_IOVECS: usize = 64;
+
+/// Calls `write` with the first [`WRITE_IOVECS`] segments of `data`, from a
+/// stack array when `data` holds at most [`INLINE_WRITE_IOVECS`].
+pub(crate) fn with_write_iovecs<R>(data: &BufQueue, write: impl FnOnce(&[IoSlice<'_>]) -> R) -> R {
+    if data.segment_count() <= INLINE_WRITE_IOVECS {
+        let mut inline = [IoSlice::new(&[]); INLINE_WRITE_IOVECS];
+        let filled = data.fill_iovecs(&mut inline);
+        return write(&inline[..filled]);
+    }
+    #[cfg(test)]
+    WRITE_IOVEC_VECS.with(|count| count.set(count.get() + 1));
+    write(&data.iovecs().take(WRITE_IOVECS).collect::<Vec<_>>())
 }
 
 /// `OwnedWriteQueue` writes whose state a backend held on this thread.
@@ -872,8 +898,9 @@ pub(crate) trait TokioByteStream: AsyncRead + AsyncWrite + Unpin + 'static {
         data: &BufQueue,
         _zero_copy: bool,
     ) -> Poll<io::Result<usize>> {
-        let buffers = data.iovecs().take(1024).collect::<Vec<_>>();
-        Pin::new(self).poll_write_vectored(context, &buffers)
+        with_write_iovecs(data, |buffers| {
+            Pin::new(self).poll_write_vectored(context, buffers)
+        })
     }
 
     fn abandon_zero_copy(&mut self) {}
