@@ -1700,11 +1700,12 @@ mod worker {
     impl Future for CallJob {
         type Output = CallOutput;
 
-        fn poll(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<CallOutput> {
+        fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<CallOutput> {
             let job = self.into_ref().get_ref();
             job.record_address();
             let polls = job.polls.replace(job.polls.get() + 1);
             if polls < job.plan.pending_polls {
+                context.waker().wake_by_ref();
                 return Poll::Pending;
             }
             match job.plan.end {

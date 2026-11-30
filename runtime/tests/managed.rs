@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::future::Future;
 use std::future::pending;
@@ -19,10 +20,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::task::Context;
+use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 use std::thread::ThreadId;
@@ -931,6 +934,445 @@ fn is_accepting_does_not_lock_the_command_queue() {
     assert!(!handle.is_accepting());
     assert_eq!(handle.queue_locks(), locks, "a closing worker");
     drop(driver);
+}
+
+/// A command that pends until released and logs its id at each poll and at
+/// its drop, with whether the drop ran during an unwind.
+#[derive(Clone, Default)]
+struct ParkedCommand {
+    released: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum CommandStep {
+    Polled(usize),
+    Dropped { id: usize, panicking: bool },
+}
+
+type CommandLog = Arc<Mutex<Vec<CommandStep>>>;
+
+struct LogDrop(usize, CommandLog);
+
+impl Drop for LogDrop {
+    fn drop(&mut self) {
+        self.1.lock().unwrap().push(CommandStep::Dropped {
+            id: self.0,
+            panicking: std::thread::panicking(),
+        });
+    }
+}
+
+impl ParkedCommand {
+    fn spawn(&self, handle: &WorkerHandle, id: usize, log: &CommandLog) {
+        let parked = self.clone();
+        let log = Arc::clone(log);
+        let dropped = LogDrop(id, Arc::clone(&log));
+        handle
+            .spawn_local(move |_| {
+                poll_fn(move |context| {
+                    let _dropped = &dropped;
+                    log.lock().unwrap().push(CommandStep::Polled(id));
+                    *parked.waker.lock().unwrap() = Some(context.waker().clone());
+                    if parked.released.load(Ordering::SeqCst) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+            })
+            .expect("command admitted");
+    }
+
+    fn wake(&self) {
+        self.waker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the command was polled")
+            .wake_by_ref();
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+
+    fn wake_from_another_thread(&self) {
+        let parked = self.clone();
+        std::thread::spawn(move || parked.wake())
+            .join()
+            .expect("waking thread joins");
+    }
+}
+
+fn counting_waker() -> (Waker, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let waker = Waker::from(Arc::new(NotificationWake {
+        count: Arc::clone(&count),
+        panic_message: None,
+    }));
+    (waker, count)
+}
+
+fn take_steps(log: &CommandLog) -> Vec<CommandStep> {
+    std::mem::take(&mut *log.lock().unwrap())
+}
+
+#[test]
+fn a_cleanup_wake_polls_none_of_a_hundred_pending_calls() {
+    let (handle, mut driver) = WorkerDriver::new(100).expect("worker driver starts");
+    let mut calls: Vec<_> = (0..100)
+        .map(|_| {
+            handle
+                .call_local(|_| pending::<()>())
+                .expect("call admitted")
+        })
+        .collect();
+    let cleanup_waker = Rc::new(RefCell::new(None::<Waker>));
+    let kept = Rc::clone(&cleanup_waker);
+    let cancelled = handle.clone();
+    let _cleanup = driver
+        .context()
+        .register_cleanup_task(poll_fn(move |context| {
+            *kept.borrow_mut() = Some(context.waker().clone());
+            if cancelled.is_cancelled() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }))
+        .expect("cleanup registers")
+        .activate()
+        .expect("cleanup activates");
+    let waker = futures::task::noop_waker();
+    let mut context = Context::from_waker(&waker);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    let start = handle.poll_stats();
+    assert_eq!((start.command_polls, start.cleanup_polls), (100, 1));
+    assert_eq!(start.commands_live, 100);
+
+    cleanup_waker
+        .borrow()
+        .as_ref()
+        .expect("the cleanup was polled")
+        .wake_by_ref();
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    let delta = handle.poll_stats().since(&start);
+    assert_eq!(
+        (delta.driver_polls, delta.command_polls, delta.cleanup_polls),
+        (1, 0, 1)
+    );
+
+    assert!(handle.begin_shutdown());
+    assert!(Pin::new(&mut driver).poll(&mut context).is_ready());
+    for call in &mut calls {
+        assert_eq!(
+            Pin::new(call).poll(&mut context),
+            Poll::Ready(Err(WorkerCallError::Cancelled))
+        );
+    }
+}
+
+#[test]
+fn a_command_woken_from_another_thread_is_polled_in_the_next_pass() {
+    let (handle, mut driver) = WorkerDriver::new(2).expect("worker driver starts");
+    let log = CommandLog::default();
+    let (idle, woken) = (ParkedCommand::default(), ParkedCommand::default());
+    idle.spawn(&handle, 0, &log);
+    woken.spawn(&handle, 1, &log);
+    let (waker, driver_wakes) = counting_waker();
+    let mut context = Context::from_waker(&waker);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    assert_eq!(
+        take_steps(&log),
+        [CommandStep::Polled(0), CommandStep::Polled(1)]
+    );
+
+    let locks = handle.queue_locks();
+    woken.wake_from_another_thread();
+    assert_eq!(handle.queue_locks(), locks + 1, "the locked list");
+    assert_eq!(driver_wakes.load(Ordering::SeqCst), 1);
+    let start = handle.poll_stats();
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    assert_eq!(handle.poll_stats().since(&start).command_polls, 1);
+    assert_eq!(take_steps(&log), [CommandStep::Polled(1)]);
+
+    let parked = woken.clone();
+    std::thread::spawn(move || parked.release())
+        .join()
+        .expect("releasing thread joins");
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    assert_eq!(
+        take_steps(&log),
+        [
+            CommandStep::Polled(1),
+            CommandStep::Dropped {
+                id: 1,
+                panicking: false
+            }
+        ]
+    );
+    assert_eq!(handle.poll_stats().commands_live, 1);
+    assert!(handle.begin_shutdown());
+    assert!(Pin::new(&mut driver).poll(&mut context).is_ready());
+}
+
+#[test]
+fn owner_thread_command_wakes_take_no_queue_lock_and_wake_the_driver_once() {
+    let (handle, mut driver) = WorkerDriver::new(2).expect("worker driver starts");
+    let log = CommandLog::default();
+    let parked = ParkedCommand::default();
+    parked.spawn(&handle, 0, &log);
+    let (waker, driver_wakes) = counting_waker();
+    let mut context = Context::from_waker(&waker);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    assert_eq!(take_steps(&log), [CommandStep::Polled(0)]);
+
+    let locks = handle.queue_locks();
+    parked.wake();
+    parked.wake();
+    assert_eq!(handle.queue_locks(), locks);
+    assert_eq!(driver.context().queued_owner_command_wakes(), Some(1));
+    assert_eq!(driver_wakes.load(Ordering::SeqCst), 1);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    assert_eq!(take_steps(&log), [CommandStep::Polled(0)]);
+    assert_eq!(driver.context().queued_owner_command_wakes(), Some(0));
+    assert_eq!(driver_wakes.load(Ordering::SeqCst), 1);
+    assert!(handle.begin_shutdown());
+    assert!(Pin::new(&mut driver).poll(&mut context).is_ready());
+}
+
+/// Commands woken in any order, on either list, and a command admitted in
+/// the same pass are each polled once, in admission order, and released
+/// commands finish in that order.
+#[test]
+fn woken_commands_are_polled_once_each_in_admission_order() {
+    let (handle, mut driver) = WorkerDriver::new(4).expect("worker driver starts");
+    let log = CommandLog::default();
+    let parked: Vec<_> = (0..4).map(|_| ParkedCommand::default()).collect();
+    for (id, command) in parked.iter().enumerate().take(3) {
+        command.spawn(&handle, id, &log);
+    }
+    let waker = futures::task::noop_waker();
+    let mut context = Context::from_waker(&waker);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    take_steps(&log);
+
+    parked[2].wake_from_another_thread();
+    parked[0].wake();
+    parked[1].wake_from_another_thread();
+    parked[2].wake();
+    parked[3].spawn(&handle, 3, &log);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    assert_eq!(
+        take_steps(&log),
+        (0..4).map(CommandStep::Polled).collect::<Vec<_>>()
+    );
+
+    for command in parked.iter().rev() {
+        command.release();
+    }
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    let finished: Vec<_> = (0..4)
+        .flat_map(|id| {
+            [
+                CommandStep::Polled(id),
+                CommandStep::Dropped {
+                    id,
+                    panicking: false,
+                },
+            ]
+        })
+        .collect();
+    assert_eq!(take_steps(&log), finished);
+    assert_eq!(handle.poll_stats().commands_live, 0);
+    assert!(handle.begin_shutdown());
+    assert!(Pin::new(&mut driver).poll(&mut context).is_ready());
+}
+
+/// Shutdown drops a queued command first and then every pending command in
+/// admission order, without polling one that was woken.
+#[test]
+fn shutdown_drops_pending_commands_in_admission_order_without_polling_them() {
+    let (handle, mut driver) = WorkerDriver::new(4).expect("worker driver starts");
+    let log = CommandLog::default();
+    let parked: Vec<_> = (0..4).map(|_| ParkedCommand::default()).collect();
+    for (id, command) in parked.iter().enumerate().take(3) {
+        command.spawn(&handle, id, &log);
+    }
+    let waker = futures::task::noop_waker();
+    let mut context = Context::from_waker(&waker);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    take_steps(&log);
+
+    parked[1].wake();
+    parked[3].spawn(&handle, 3, &log);
+    assert!(handle.begin_shutdown());
+    assert!(Pin::new(&mut driver).poll(&mut context).is_ready());
+    let dropped: Vec<_> = [3, 0, 1, 2]
+        .into_iter()
+        .map(|id| CommandStep::Dropped {
+            id,
+            panicking: false,
+        })
+        .collect();
+    assert_eq!(take_steps(&log), dropped);
+}
+
+/// Wakes the parked command when dropped.
+struct WakeOnDrop(ParkedCommand);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.wake();
+    }
+}
+
+/// While a cleanup keeps shutdown pending, neither a command woken on the
+/// owner thread before shutdown nor one woken by an earlier command's drop
+/// stays queued or wakes the driver, and a later wake of a dropped command
+/// does not take the queue lock.
+#[test]
+fn shutdown_discards_command_wakes_while_a_cleanup_drains() {
+    let (handle, mut driver) = WorkerDriver::new(3).expect("worker driver starts");
+    let log = CommandLog::default();
+    let (woken, later) = (ParkedCommand::default(), ParkedCommand::default());
+    woken.spawn(&handle, 0, &log);
+    let guards = (LogDrop(1, Arc::clone(&log)), WakeOnDrop(later.clone()));
+    handle
+        .spawn_local(move |_| {
+            poll_fn(move |_| {
+                let _guards = &guards;
+                Poll::<()>::Pending
+            })
+        })
+        .expect("command admitted");
+    later.spawn(&handle, 2, &log);
+    let released = Rc::new(Cell::new(false));
+    let cleanup_released = Rc::clone(&released);
+    let _cleanup = driver
+        .context()
+        .register_cleanup_task(poll_fn(move |_| {
+            if cleanup_released.get() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }))
+        .expect("cleanup registers")
+        .activate()
+        .expect("cleanup activates");
+    let (waker, driver_wakes) = counting_waker();
+    let mut context = Context::from_waker(&waker);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    take_steps(&log);
+
+    woken.wake();
+    assert_eq!(driver.context().queued_owner_command_wakes(), Some(1));
+    assert!(handle.begin_shutdown());
+    let wakes = driver_wakes.load(Ordering::SeqCst);
+    for _ in 0..2 {
+        assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+        assert_eq!(driver_wakes.load(Ordering::SeqCst), wakes);
+        assert_eq!(driver.context().queued_owner_command_wakes(), Some(0));
+    }
+    let dropped: Vec<_> = (0..3)
+        .map(|id| CommandStep::Dropped {
+            id,
+            panicking: false,
+        })
+        .collect();
+    assert_eq!(take_steps(&log), dropped);
+
+    let locks = handle.queue_locks();
+    later.wake_from_another_thread();
+    assert_eq!(handle.queue_locks(), locks);
+    assert_eq!(driver_wakes.load(Ordering::SeqCst), wakes);
+    released.set(true);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_ready());
+}
+
+/// A command that panics is dropped, and its work released, before the panic
+/// leaves the driver's poll, and a later wake of it is discarded. The driver
+/// is woken for the command that was woken behind it, and the next pass polls
+/// that command before an older command woken since.
+#[test]
+fn a_command_panic_leaves_the_rest_of_its_pass_to_the_next() {
+    let (handle, mut driver) = WorkerDriver::new(3).expect("worker driver starts");
+    let log = CommandLog::default();
+    let older = ParkedCommand::default();
+    older.spawn(&handle, 0, &log);
+    let panicking = Arc::new(Mutex::new(None::<Waker>));
+    let kept = Arc::clone(&panicking);
+    let dropped = LogDrop(1, Arc::clone(&log));
+    let panic_log = Arc::clone(&log);
+    handle
+        .spawn_local(move |_| {
+            poll_fn(move |context| {
+                let _dropped = &dropped;
+                panic_log.lock().unwrap().push(CommandStep::Polled(1));
+                if kept
+                    .lock()
+                    .unwrap()
+                    .replace(context.waker().clone())
+                    .is_some()
+                {
+                    panic_any("woken command panic");
+                }
+                Poll::<()>::Pending
+            })
+        })
+        .expect("command admitted");
+    let behind = ParkedCommand::default();
+    behind.spawn(&handle, 2, &log);
+    let (waker, driver_wakes) = counting_waker();
+    let mut context = Context::from_waker(&waker);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    take_steps(&log);
+
+    let wake_panicking = || {
+        panicking
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the command was polled")
+            .wake_by_ref();
+    };
+    behind.wake();
+    wake_panicking();
+    let wakes = driver_wakes.load(Ordering::SeqCst);
+    let payload = catch_unwind(AssertUnwindSafe(|| {
+        Pin::new(&mut driver).poll(&mut context)
+    }))
+    .expect_err("the command panic leaves the driver's poll");
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"woken command panic"));
+    assert_eq!(
+        take_steps(&log),
+        [
+            CommandStep::Polled(1),
+            CommandStep::Dropped {
+                id: 1,
+                panicking: false
+            }
+        ]
+    );
+    assert_eq!(handle.outstanding_work(), 2);
+    assert_eq!(handle.poll_stats().commands_live, 2);
+    assert_eq!(handle.state(), WorkerState::Open);
+    assert_eq!(driver_wakes.load(Ordering::SeqCst), wakes + 1);
+    wake_panicking();
+    assert_eq!(driver.context().queued_owner_command_wakes(), Some(0));
+
+    older.wake();
+    assert_eq!(driver_wakes.load(Ordering::SeqCst), wakes + 1);
+    assert!(Pin::new(&mut driver).poll(&mut context).is_pending());
+    assert_eq!(
+        take_steps(&log),
+        [CommandStep::Polled(2), CommandStep::Polled(0)]
+    );
+    assert!(handle.begin_shutdown());
+    assert!(Pin::new(&mut driver).poll(&mut context).is_ready());
 }
 
 struct ParkedWorker {

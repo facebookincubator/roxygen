@@ -2697,11 +2697,13 @@ fn a_server_run_cancelled_while_draining_reports_the_cancellation() {
             peer.write_all(b"GET /pending HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .await
                 .expect("request written");
+            // Another task sets `invoked` without waking this one, so the wait wakes itself.
             std::future::poll_fn(|poll_context| {
                 assert!(run.as_mut().poll(poll_context).is_pending());
                 if invoked.get() {
                     Poll::Ready(())
                 } else {
+                    poll_context.waker().wake_by_ref();
                     Poll::Pending
                 }
             })

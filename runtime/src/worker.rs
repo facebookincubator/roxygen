@@ -53,9 +53,10 @@ mod woken;
 pub(crate) use poll_stats::PassStats;
 use poll_stats::PollCounters;
 pub use poll_stats::WorkerPollStats;
-use woken::ReadyEntry;
-use woken::WokenCleanups;
-use woken::WokenHandle;
+pub(crate) use woken::ReadyEntry;
+use woken::ReadyKind;
+pub(crate) use woken::WokenHandle;
+use woken::WokenTasks;
 
 static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -397,6 +398,9 @@ struct QueueState {
     supervisor_waker: Option<Waker>,
     driver_waker: Option<Waker>,
     closed_wakers: Vec<Waker>,
+    /// Commands woken since the last open pass drained the list, each at most
+    /// once.
+    ready_commands: Vec<ReadyEntry>,
     /// Cleanups woken since the last woken pass drained the list, each at
     /// most once.
     ready: Vec<ReadyEntry>,
@@ -427,10 +431,15 @@ impl WorkerShared {
     }
 
     /// Registers the driver's waker and, while the worker is `Open`, moves the
-    /// queued commands to `intake`. A stored waker that `will_wake` this one is
-    /// kept. A replaced one is dropped outside the queue lock, before the
-    /// commands are taken.
-    pub(crate) fn take_open_commands(&self, waker: &Waker, intake: &mut Vec<WorkerCommand>) {
+    /// queued commands to `intake` and the woken commands' entries to `woken`.
+    /// A stored waker that `will_wake` this one is kept. A replaced one is
+    /// dropped outside the queue lock, before the commands are taken.
+    pub(crate) fn take_open_commands(
+        &self,
+        waker: &Waker,
+        intake: &mut Vec<WorkerCommand>,
+        woken: &mut Vec<ReadyEntry>,
+    ) {
         let mut queue = self.queue();
         if !queue
             .driver_waker
@@ -446,6 +455,7 @@ impl WorkerShared {
         }
         if queue.lifecycle == WorkerState::Open {
             intake.extend(queue.commands.drain(..));
+            woken.append(&mut queue.ready_commands);
         }
     }
 
@@ -460,18 +470,22 @@ impl WorkerShared {
         }
     }
 
-    /// Queues a woken cleanup for the next woken pass and wakes the driver.
-    /// Every pass registers the driver waker before it drains the list, and
-    /// any code that takes the waker wakes it. So when no waker is stored, the
-    /// driver is already due to poll again, as is a driver not yet polled,
-    /// and that poll drains this entry. A closed worker drops the entry.
-    fn push_ready_cleanup(&self, entry: ReadyEntry) {
+    /// Queues a woken command or cleanup for the next pass and wakes the
+    /// driver. Every pass registers the driver waker before it drains the
+    /// lists, and any code that takes the waker wakes it. So when no waker is
+    /// stored, the driver is already due to poll again, as is a driver not yet
+    /// polled, and that poll drains this entry. A closed worker drops the
+    /// entry.
+    fn push_ready(&self, kind: ReadyKind, entry: ReadyEntry) {
         let driver = {
             let mut queue = self.queue();
             if queue.lifecycle == WorkerState::Closed {
                 return;
             }
-            queue.ready.push(entry);
+            match kind {
+                ReadyKind::Command => queue.ready_commands.push(entry),
+                ReadyKind::Cleanup => queue.ready.push(entry),
+            }
             queue.driver_waker.take()
         };
         if let Some(driver) = driver {
@@ -493,6 +507,7 @@ impl WorkerShared {
             let mut queue = self.queue();
             queue.lifecycle = WorkerState::Closed;
             self.accepting.store(false, Ordering::Release);
+            queue.ready_commands = Vec::new();
             queue.ready = Vec::new();
             (
                 std::mem::take(&mut queue.closed_wakers),
@@ -597,6 +612,7 @@ impl WorkerHandle {
                     supervisor_waker: None,
                     driver_waker: None,
                     closed_wakers: Vec::new(),
+                    ready_commands: Vec::new(),
                     ready: Vec::new(),
                 }),
                 accepting: AtomicBool::new(true),
@@ -984,7 +1000,7 @@ impl WorkerContext {
     }
 
     fn create(handle: WorkerHandle, host: Host, independently_scheduled: bool) -> Self {
-        let woken = (!independently_scheduled).then(|| WokenCleanups::new(&handle.shared));
+        let woken = (!independently_scheduled).then(|| WokenTasks::new(&handle.shared));
         Self {
             local: Rc::new(OwnerState {
                 shared: Arc::clone(&handle.shared),
@@ -1310,16 +1326,40 @@ impl WorkerContext {
         self.local
             .woken
             .as_ref()
-            .is_some_and(WokenCleanups::holds_owner_ready)
+            .is_some_and(WokenTasks::holds_owner_ready)
     }
 
-    pub(crate) fn begin_cleanup_pass(&self, waker: &Waker) {
+    /// The commands woken on the owner thread and still queued, for a
+    /// non-hosted driver.
+    #[cfg(test)]
+    pub(crate) fn queued_owner_command_wakes(&self) -> Option<usize> {
+        Some(self.local.woken.as_ref()?.owner_commands())
+    }
+
+    /// The handle of a command that a non-hosted driver admits at `entry` and
+    /// polls in the same pass.
+    pub(crate) fn command_handle(&self, entry: ReadyEntry) -> WokenHandle {
+        self.local
+            .woken
+            .as_ref()
+            .expect("a non-hosted driver keeps ready lists")
+            .command_handle(&self.local.shared, entry)
+    }
+
+    /// Appends the commands woken on the owner thread to `batch`.
+    pub(crate) fn take_owner_commands(&self, batch: &mut Vec<ReadyEntry>) {
+        if let Some(woken) = &self.local.woken {
+            woken.take_owner_commands(batch);
+        }
+    }
+
+    pub(crate) fn begin_woken_pass(&self, waker: &Waker) {
         if let Some(woken) = &self.local.woken {
             woken.begin_pass(waker);
         }
     }
 
-    pub(crate) fn end_cleanup_pass(&self, waker: &Waker) {
+    pub(crate) fn end_woken_pass(&self, waker: &Waker) {
         if let Some(woken) = &self.local.woken {
             woken.end_pass(waker);
         }
@@ -1353,11 +1393,7 @@ impl WorkerContext {
     /// shutdown starts, every unfinished cleanup in registration order. A
     /// registry borrow is never held across a poll. The driver registered its
     /// waker before its commands ran.
-    fn poll_woken_cleanup_tasks(
-        &self,
-        woken: &WokenCleanups,
-        finish_reserved: bool,
-    ) -> CleanupPass {
+    fn poll_woken_cleanup_tasks(&self, woken: &WokenTasks, finish_reserved: bool) -> CleanupPass {
         let mut batch = woken.spare.take();
         self.local.shared.take_ready_cleanups(&mut batch);
         woken.take_owner_ready(&mut batch);
@@ -1592,8 +1628,9 @@ struct OwnerState {
     hosted_shutdown_started: Cell<bool>,
     hosted_aborting: Cell<bool>,
     hosted_panic: RefCell<Option<PanicPayload>>,
-    /// Woken-only cleanup polling, which keeps cleanups in `hosted_cleanups`.
-    woken: Option<WokenCleanups>,
+    /// Woken-only command and cleanup polling. Cleanups stay in
+    /// `hosted_cleanups`.
+    woken: Option<WokenTasks>,
     host: Host,
 }
 

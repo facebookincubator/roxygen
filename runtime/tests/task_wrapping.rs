@@ -570,6 +570,23 @@ mod task_wrapping {
         }
     }
 
+    /// A probe that wakes itself each time it pends. The owner driver polls a
+    /// command only when its waker fires, so this command is polled on every
+    /// turn, as the manual host polls every pending task on each run.
+    struct Rewoken(Probe);
+
+    impl Future for Rewoken {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+            let polled = Pin::new(&mut self.0).poll(context);
+            if polled.is_pending() {
+                context.waker().wake_by_ref();
+            }
+            polled
+        }
+    }
+
     /// Cross-thread progress of a probe on a `HostedWorker`.
     #[derive(Clone, Default)]
     struct Signal(Arc<(Mutex<SignalState>, Condvar)>);
@@ -1479,7 +1496,8 @@ mod task_wrapping {
             let cast = self.cast;
             let submitted = act("submit", || {
                 under(&cast.submitter, Some(&cast.submitter_observer), || {
-                    self.handle.spawn_local(factory)
+                    self.handle
+                        .spawn_local(move |context| Rewoken(factory(context)))
                 })
             });
             if let Some(submitted) = submitted {
@@ -1497,7 +1515,8 @@ mod task_wrapping {
             let cast = self.cast;
             let Some(submitted) = act("submit", || {
                 under(&cast.submitter, Some(&cast.submitter_observer), || {
-                    self.handle.call_local(factory)
+                    self.handle
+                        .call_local(move |context| Rewoken(factory(context)))
                 })
             }) else {
                 return;
@@ -7626,19 +7645,19 @@ mod task_wrapping {
             #58 enter t6: c76c9a29 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
             #59 exit t6: e285f75f driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled)); run in a child process without leak detection\n\
             #60 try_close t6: 6562c1b2 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
-            #61 clone t7: 98c98cae driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
-            #62 enter t7: adf888fa driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
-            #63 exit t7: 516fd2f6 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled)); run in a child process without leak detection\n\
-            #64 try_close t7: d62a7300 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
-            #65 clone t7: 677b3946 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
+            #61 clone t7: 27d230df driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
+            #62 enter t7: a6f9c95c driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
+            #63 exit t7: 1046f67c driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled)); run in a child process without leak detection\n\
+            #64 try_close t7: 2cb031df driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
+            #65 clone t7: 5a85e35d driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
             #66 enter t7: left out; aborts after 66bc38f5, as a child process shows\n\
-            #67 try_close t7: 978edf8c driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
-            #68 exit t7: b0edc622 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
-            #69 enter t7: abae9cfb driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
-            #70 record t7 outcome=success: 3c1a99d0 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
-            #71 try_close t7: 552c5dbd driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
-            #72 exit t7: 7bb72689 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
-            #73 try_close t7 closes: 81ac88e8 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
+            #67 try_close t7: 6ad38721 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
+            #68 exit t7: dc776ba5 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
+            #69 enter t7: 38232141 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
+            #70 record t7 outcome=success: d41f6d7e driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
+            #71 try_close t7: 0d55883f driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
+            #72 exit t7: 465ec304 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
+            #73 try_close t7 closes: db3f9026 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
             #74 clone t8: 2eb5398b driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
             #75 enter t8: 405c9cd2 driver poll panicked: payload subscriber; call after call Ready(Err(Cancelled))\n\
             #76 exit t8: 03788955 driver poll panicked: payload subscriber; call after call Ready(Ok(())); run in a child process without leak detection\n\

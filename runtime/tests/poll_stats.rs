@@ -300,13 +300,15 @@ mod poll_stats {
         assert_eq!(delta.max_command_polls_per_driver_poll, 3);
         assert_eq!(delta.commands_live, 3);
 
-        // The short command makes this pass's fourth poll and finishes in it.
+        // The short command is this pass's only poll, since the long-lived
+        // commands were not woken.
         let start = handle.poll_stats();
         handle.submit(|_| {}).expect("command admitted");
         assert!(turn(&mut driver).is_pending());
         let delta = handle.poll_stats().since(&start);
-        assert_eq!(delta.command_polls_per_driver_poll, histogram(&[(3, 1)]));
-        assert_eq!(delta.max_command_polls_per_driver_poll, 4);
+        assert_eq!(delta.command_polls, 1);
+        assert_eq!(delta.command_polls_per_driver_poll, histogram(&[(1, 1)]));
+        assert_eq!(delta.max_command_polls_per_driver_poll, 3);
         assert_eq!(delta.commands_live, 3);
 
         assert!(handle.begin_shutdown());

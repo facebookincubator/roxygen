@@ -5,19 +5,21 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Per-cleanup wakers for the non-hosted driver's woken-only cleanup polling.
+//! Per-task wakers for the non-hosted driver's woken-only polling of commands
+//! and cleanups.
 //!
-//! Each activated cleanup gets its own `Send + Sync` waker. A wake records the
-//! cleanup's `(slot, id)` once in a ready list, and an open driver pass, after
-//! its commands, polls only the cleanups that it drains from the ready lists.
-//! A wake from another thread uses the worker's locked list and wakes the
-//! driver. A wake on the owner thread uses an owner-local list without the
-//! lock. Between passes the first such wake wakes the driver; during a pass
-//! these wakes do not wake it, and a pass that leaves entries in that list
-//! wakes the driver as it ends. A pass drains the locked list first. The
-//! cleanup's `queued` flag is cleared immediately before each poll and set by
-//! a wake, as `FuturesUnordered` does, so a wake that races a poll is never
-//! lost and a cleanup appears in the lists at most once.
+//! Each command and each activated cleanup gets its own `Send + Sync` waker. A
+//! wake records the task's `(slot, id)` once in a ready list of its kind. An
+//! open driver pass polls the commands it admits and those it drains from the
+//! command lists, and then only the cleanups it drains from the cleanup lists.
+//! A wake from another thread uses the worker's locked lists and wakes the
+//! driver. A wake on the owner thread uses owner-local lists without the lock.
+//! Between passes the first such wake wakes the driver; during a pass these
+//! wakes do not wake it, and a pass that leaves entries in those lists wakes
+//! the driver as it ends. A pass drains the locked list of a kind first. The
+//! task's `queued` flag is cleared immediately before each poll and set by a
+//! wake, as `FuturesUnordered` does, so a wake that races a poll is never lost
+//! and a task appears in the lists at most once.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -35,30 +37,38 @@ use super::WorkerId;
 use super::WorkerShared;
 
 thread_local! {
-    /// The owner-local ready list of the open non-hosted worker that this
+    /// The owner-local ready lists of the open non-hosted worker that this
     /// thread drives. A second such worker on the thread uses only the locked
-    /// list.
+    /// lists.
     static OWNER_READY: RefCell<Option<Rc<OwnerReady>>> = const { RefCell::new(None) };
 }
 
-/// A cleanup's registry key. Identifiers are never reused, so a stale entry
-/// never resolves to the cleanup that reused its slot.
+/// A command's or cleanup's registry key. Identifiers are never reused, so a
+/// stale entry never resolves to the task that reused its slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct ReadyEntry {
-    pub(super) slot: usize,
-    pub(super) id: u64,
+pub(crate) struct ReadyEntry {
+    pub(crate) slot: usize,
+    pub(crate) id: u64,
 }
 
-/// One cleanup's waker.
-pub(super) struct CleanupWakeNode {
+/// Which ready lists a wake node's entry joins.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReadyKind {
+    Command,
+    Cleanup,
+}
+
+/// One command's or cleanup's waker.
+pub(crate) struct WakeNode {
     entry: ReadyEntry,
+    kind: ReadyKind,
     /// Set by a wake, cleared by the driver immediately before it polls the
-    /// cleanup, and latched set once the cleanup finishes.
-    pub(super) queued: AtomicBool,
+    /// task, and latched set once the task finishes or is dropped.
+    pub(crate) queued: AtomicBool,
     shared: Arc<WorkerShared>,
 }
 
-impl Wake for CleanupWakeNode {
+impl Wake for WakeNode {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
@@ -67,22 +77,38 @@ impl Wake for CleanupWakeNode {
         if self.queued.swap(true, Ordering::SeqCst) {
             return;
         }
-        if !OwnerReady::push(self.shared.id, self.entry) {
-            self.shared.push_ready_cleanup(self.entry);
+        if !OwnerReady::push(self.shared.id, self.kind, self.entry) {
+            self.shared.push_ready(self.kind, self.entry);
         }
     }
 }
 
-/// A cleanup's wake node and the waker used for each of its polls.
-pub(super) struct WokenHandle {
-    pub(super) node: Arc<CleanupWakeNode>,
-    pub(super) waker: Waker,
+/// A task's wake node and the waker used for each of its polls.
+pub(crate) struct WokenHandle {
+    pub(crate) node: Arc<WakeNode>,
+    pub(crate) waker: Waker,
 }
 
-/// The ready list for wakes on a worker's owner thread.
+impl WokenHandle {
+    fn new(shared: &Arc<WorkerShared>, kind: ReadyKind, entry: ReadyEntry, queued: bool) -> Self {
+        let node = Arc::new(WakeNode {
+            entry,
+            kind,
+            queued: AtomicBool::new(queued),
+            shared: Arc::clone(shared),
+        });
+        Self {
+            waker: Waker::from(Arc::clone(&node)),
+            node,
+        }
+    }
+}
+
+/// The ready lists for wakes on a worker's owner thread.
 struct OwnerReady {
     worker: WorkerId,
-    entries: RefCell<Vec<ReadyEntry>>,
+    commands: RefCell<Vec<ReadyEntry>>,
+    cleanups: RefCell<Vec<ReadyEntry>>,
     /// The waker of the driver's latest pass.
     driver: RefCell<Option<Waker>>,
     /// Set while a pass runs and once the driver has been woken for a queued
@@ -92,8 +118,8 @@ struct OwnerReady {
 
 impl OwnerReady {
     /// Queues `entry` if this thread drives `worker`, waking the driver
-    /// unless it is due to drain the list.
-    fn push(worker: WorkerId, entry: ReadyEntry) -> bool {
+    /// unless it is due to drain the lists.
+    fn push(worker: WorkerId, kind: ReadyKind, entry: ReadyEntry) -> bool {
         let owner = OWNER_READY.try_with(|slot| {
             slot.borrow()
                 .as_ref()
@@ -103,7 +129,10 @@ impl OwnerReady {
         let Ok(Some(owner)) = owner else {
             return false;
         };
-        owner.entries.borrow_mut().push(entry);
+        match kind {
+            ReadyKind::Command => owner.commands.borrow_mut().push(entry),
+            ReadyKind::Cleanup => owner.cleanups.borrow_mut().push(entry),
+        }
         if !owner.due.replace(true)
             && let Some(driver) = owner.driver.borrow().as_ref()
         {
@@ -113,21 +142,23 @@ impl OwnerReady {
     }
 }
 
-/// The owner-local half of woken-only cleanup polling.
-pub(super) struct WokenCleanups {
-    /// The drained list, empty between passes. Each pass moves both ready
-    /// lists into it, so it keeps the capacity of the largest batch.
+/// The owner-local half of woken-only command and cleanup polling.
+pub(super) struct WokenTasks {
+    /// The drained cleanup list, empty between passes. Each pass moves both
+    /// cleanup ready lists into it, so it keeps the capacity of the largest
+    /// batch.
     pub(super) spare: RefCell<Vec<ReadyEntry>>,
     owner: Rc<OwnerReady>,
 }
 
-impl WokenCleanups {
+impl WokenTasks {
     /// Creates the owner-local half on the owner thread, which takes the
-    /// thread's owner-local ready list unless another open worker holds it.
+    /// thread's owner-local ready lists unless another open worker holds them.
     pub(super) fn new(shared: &WorkerShared) -> Self {
         let owner = Rc::new(OwnerReady {
             worker: shared.id,
-            entries: RefCell::new(Vec::new()),
+            commands: RefCell::new(Vec::new()),
+            cleanups: RefCell::new(Vec::new()),
             driver: RefCell::new(None),
             due: Cell::new(false),
         });
@@ -146,15 +177,17 @@ impl WokenCleanups {
         slot: usize,
         id: u64,
     ) -> WokenHandle {
-        let node = Arc::new(CleanupWakeNode {
-            entry: ReadyEntry { slot, id },
-            queued: AtomicBool::new(false),
-            shared: Arc::clone(shared),
-        });
-        WokenHandle {
-            waker: Waker::from(Arc::clone(&node)),
-            node,
-        }
+        WokenHandle::new(shared, ReadyKind::Cleanup, ReadyEntry { slot, id }, false)
+    }
+
+    /// The handle of a command that the driver polls in the pass that admits
+    /// it, so its flag starts set.
+    pub(super) fn command_handle(
+        &self,
+        shared: &Arc<WorkerShared>,
+        entry: ReadyEntry,
+    ) -> WokenHandle {
+        WokenHandle::new(shared, ReadyKind::Command, entry, true)
     }
 
     /// Starts a driver pass whose waker is `waker`.
@@ -175,19 +208,24 @@ impl WokenCleanups {
     /// Ends a driver pass that left the worker running. Entries still queued
     /// wake the driver once.
     pub(super) fn end_pass(&self, waker: &Waker) {
-        if self.owner.entries.borrow().is_empty() {
+        if self.owner.commands.borrow().is_empty() && self.owner.cleanups.borrow().is_empty() {
             self.owner.due.set(false);
         } else {
             waker.wake_by_ref();
         }
     }
 
-    /// Appends the owner-thread wakes to `batch`.
-    pub(super) fn take_owner_ready(&self, batch: &mut Vec<ReadyEntry>) {
-        batch.append(&mut self.owner.entries.borrow_mut());
+    /// Appends the owner-thread command wakes to `batch`.
+    pub(super) fn take_owner_commands(&self, batch: &mut Vec<ReadyEntry>) {
+        batch.append(&mut self.owner.commands.borrow_mut());
     }
 
-    /// Hands later owner-thread wakes to the locked list, which a closed
+    /// Appends the owner-thread cleanup wakes to `batch`.
+    pub(super) fn take_owner_ready(&self, batch: &mut Vec<ReadyEntry>) {
+        batch.append(&mut self.owner.cleanups.borrow_mut());
+    }
+
+    /// Hands later owner-thread wakes to the locked lists, which a closed
     /// worker discards, and drops the queued entries and the driver's waker.
     pub(super) fn close(&self) -> Option<PanicPayload> {
         let _ = OWNER_READY.try_with(|slot| {
@@ -199,20 +237,27 @@ impl WokenCleanups {
                 *slot = None;
             }
         });
-        self.owner.entries.take();
+        self.owner.commands.take();
+        self.owner.cleanups.take();
         let driver = self.owner.driver.take();
         catch_unwind(AssertUnwindSafe(|| drop(driver))).err()
     }
 
-    /// The owner-thread wakes awaiting the next drain and their list's
-    /// capacity.
+    /// The owner-thread cleanup wakes awaiting the next drain and their
+    /// list's capacity.
     #[cfg(test)]
     pub(super) fn owner_ready(&self) -> (usize, usize) {
-        let entries = self.owner.entries.borrow();
+        let entries = self.owner.cleanups.borrow();
         (entries.len(), entries.capacity())
     }
 
-    /// Whether this worker holds its thread's owner-local ready list.
+    /// The owner-thread command wakes awaiting the next drain.
+    #[cfg(test)]
+    pub(super) fn owner_commands(&self) -> usize {
+        self.owner.commands.borrow().len()
+    }
+
+    /// Whether this worker holds its thread's owner-local ready lists.
     #[cfg(test)]
     pub(super) fn holds_owner_ready(&self) -> bool {
         OWNER_READY.with_borrow(|slot| {
