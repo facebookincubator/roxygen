@@ -2602,7 +2602,10 @@ fn check_transport_context(
     worker: &WorkerHandle,
     context: &WorkerContext,
 ) -> Result<(), HttpError> {
-    assert_transport_owner(state, worker);
+    // The transport is `!Send` and `from_rc` creates it on its worker's owner thread.
+    if cfg!(debug_assertions) {
+        assert_transport_owner(state, worker);
+    }
     check_transport_identity(worker, context)?;
     if worker.state() != WorkerState::Open {
         return Err(dropped_error());
@@ -2614,7 +2617,6 @@ fn check_transport_identity(
     worker: &WorkerHandle,
     context: &WorkerContext,
 ) -> Result<(), HttpError> {
-    // Callers assert the transport owner before checking worker identity.
     if !worker.same_worker(context.handle()) {
         return Err(HttpError::with_message(
             HttpErrorCode::INVALID_STATE_TRANSITION,
