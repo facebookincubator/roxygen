@@ -1903,32 +1903,26 @@ impl HttpStreamSourceProducer {
             return FlowControlState::Error;
         };
         shared.assert_owner();
-        if !validate_transition(&shared, IngressEvent::Body, eom) {
+        let length = body.chain_length();
+        let mut state = shared.state.borrow_mut();
+        if !transit_ingress(&mut state, IngressEvent::Body, eom) {
+            drop(state);
+            reject_transition(&shared);
             return FlowControlState::Error;
         }
-
-        let length = body.chain_length();
-        validate_content_length(&shared, eom, length);
-        let (reserved, sink_mode) = {
-            let mut state = shared.state.borrow_mut();
-            let strict = state.strict_flow_control;
-            let reserved = state.receive_window.reserve(length, padding, strict);
-            (reserved, state.sink_mode)
-        };
-        if !reserved {
+        if let Some((expected, observed)) = check_content_length(&mut state, eom, length) {
+            drop(state);
+            reject_content_length(&shared, expected, observed);
+            state = shared.state.borrow_mut();
+        }
+        let strict = state.strict_flow_control;
+        if !state.receive_window.reserve(length, padding, strict) {
+            drop(state);
             reject_flow_control(&shared);
             return FlowControlState::Error;
         }
-
-        shared.ingress_completion.add_body_bytes(length);
-
-        if sink_mode {
-            if eom {
-                record_ingress_eom(&shared);
-            }
-            update_flow_control(&shared, length);
-        } else {
-            let mut state = shared.state.borrow_mut();
+        let sink_mode = state.sink_mode;
+        if !sink_mode {
             let segment_hint = state.body_segment_hint;
             if let Some(QueuedBody {
                 kind: QueuedBodyKind::Body(previous),
@@ -1937,7 +1931,7 @@ impl HttpStreamSourceProducer {
             {
                 let combined_limit = previous
                     .chain_length()
-                    .checked_add(body.chain_length())
+                    .checked_add(length)
                     .expect("flow-control admission bounds the combined body length");
                 previous
                     .set_limit(combined_limit)
@@ -1952,13 +1946,20 @@ impl HttpStreamSourceProducer {
                     eom,
                 });
             }
-            drop(state);
-            if eom {
-                record_ingress_eom(&shared);
-            }
+        }
+        drop(state);
+
+        shared.ingress_completion.add_body_bytes(length);
+        if eom {
+            record_ingress_eom(&shared);
+        }
+        if sink_mode {
+            update_flow_control(&shared, length);
+        } else {
             shared.signal_event();
         }
 
+        // The callbacks and wakers above can re-enter the source and change the window.
         if shared.state.borrow().receive_window.size() > 0 {
             FlowControlState::Open
         } else {
@@ -3405,20 +3406,21 @@ const fn is_c_whitespace(byte: u8) -> bool {
 }
 
 fn validate_transition(shared: &Rc<StreamShared>, event: IngressEvent, eom: bool) -> bool {
-    let valid = {
-        let mut state = shared.state.borrow_mut();
-        let first = HttpTransactionIngressStateMachine::transit(&mut state.ingress_state, event);
-        first
-            && (!eom
-                || HttpTransactionIngressStateMachine::transit(
-                    &mut state.ingress_state,
-                    IngressEvent::Eom,
-                ))
-    };
+    let valid = transit_ingress(&mut shared.state.borrow_mut(), event, eom);
     if !valid {
         reject_transition(shared);
     }
     valid
+}
+
+fn transit_ingress(state: &mut StreamState, event: IngressEvent, eom: bool) -> bool {
+    let first = HttpTransactionIngressStateMachine::transit(&mut state.ingress_state, event);
+    first
+        && (!eom
+            || HttpTransactionIngressStateMachine::transit(
+                &mut state.ingress_state,
+                IngressEvent::Eom,
+            ))
 }
 
 #[cold]
@@ -3444,35 +3446,42 @@ fn reject_transition(shared: &Rc<StreamShared>) {
 }
 
 fn validate_content_length(shared: &Rc<StreamShared>, eom: bool, added_body_length: usize) {
-    let mismatch = {
-        let mut state = shared.state.borrow_mut();
-        if !state.should_validate_content_length {
-            return;
-        }
-        let added = u64::try_from(added_body_length).unwrap_or(u64::MAX);
-        let observed = if added > state.remaining_content_length {
-            Some(
-                state
-                    .expected_content_length
-                    .saturating_add(added - state.remaining_content_length),
-            )
-        } else {
-            state.remaining_content_length -= added;
-            if eom && state.remaining_content_length > 0 {
-                Some(state.expected_content_length - state.remaining_content_length)
-            } else {
-                None
-            }
-        };
-        if observed.is_some() {
-            state.remaining_content_length = 0;
-            state.should_validate_content_length = false;
-        }
-        observed.map(|observed| (state.expected_content_length, observed))
-    };
+    let mismatch = check_content_length(&mut shared.state.borrow_mut(), eom, added_body_length);
     if let Some((expected, observed)) = mismatch {
         reject_content_length(shared, expected, observed);
     }
+}
+
+/// Counts `added_body_length` against the declared Content-Length. A mismatch
+/// ends the check and returns the expected and observed lengths.
+fn check_content_length(
+    state: &mut StreamState,
+    eom: bool,
+    added_body_length: usize,
+) -> Option<(u64, u64)> {
+    if !state.should_validate_content_length {
+        return None;
+    }
+    let added = u64::try_from(added_body_length).unwrap_or(u64::MAX);
+    let observed = if added > state.remaining_content_length {
+        Some(
+            state
+                .expected_content_length
+                .saturating_add(added - state.remaining_content_length),
+        )
+    } else {
+        state.remaining_content_length -= added;
+        if eom && state.remaining_content_length > 0 {
+            Some(state.expected_content_length - state.remaining_content_length)
+        } else {
+            None
+        }
+    };
+    if observed.is_some() {
+        state.remaining_content_length = 0;
+        state.should_validate_content_length = false;
+    }
+    observed.map(|observed| (state.expected_content_length, observed))
 }
 
 #[cold]

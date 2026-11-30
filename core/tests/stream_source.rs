@@ -981,6 +981,54 @@ mod stream_source {
         assert_content_length_mismatch(b"10", b"body");
     }
 
+    /// Reads the source from each credit callback and logs the credit and the read's error.
+    struct CreditReader {
+        source: std::rc::Weak<HttpStreamSource>,
+        reads: Rc<RefCell<Vec<(usize, HttpErrorCode)>>>,
+    }
+
+    impl HttpStreamSourceCallback for CreditReader {
+        fn bytes_processed(&mut self, _id: StreamId, amount: usize, _to_acknowledge: usize) {
+            let source = self.source.upgrade().unwrap();
+            let code = error_code(read_body(&source, u32::MAX));
+            self.reads.borrow_mut().push((amount, code));
+        }
+
+        fn window_open(&mut self, _id: StreamId) {}
+
+        fn source_complete(&mut self, _id: StreamId, _error: Option<HttpError>) {}
+    }
+
+    #[test]
+    fn content_length_error_callbacks_can_read_the_source() {
+        let (source, producer, _) = session_source(4);
+        let source = Rc::new(source);
+        let reads = Rc::new(RefCell::new(Vec::new()));
+        source.set_callback(Some(Box::new(CreditReader {
+            source: Rc::downgrade(&source),
+            reads: Rc::clone(&reads),
+        })));
+        assert!(producer.headers(request(Some(b"3")), false));
+        read_header(&source).unwrap();
+        assert_eq!(producer.body(body(b"ab"), 0, false), FlowControlState::Open);
+
+        // The second body exceeds the declared length. The error discards the
+        // queued body, whose credit callback reads the source, and only then is
+        // the second body admitted, since 2 + 3 bytes would overrun the strict
+        // 4-byte window.
+        assert_eq!(
+            producer.body(body(b"cde"), 0, false),
+            FlowControlState::Open
+        );
+        assert_eq!(
+            *reads.borrow(),
+            [
+                (2, HttpErrorCode::CONTENT_LENGTH_MISMATCH),
+                (3, HttpErrorCode::CONTENT_LENGTH_MISMATCH),
+            ]
+        );
+    }
+
     #[test]
     fn malformed_content_length_disables_secondary_check() {
         let (source, producer, _) = session_source(65_535);
