@@ -9,6 +9,8 @@ mod woken_cleanup {
     use std::cell::Cell;
     use std::cell::RefCell;
     use std::future::Future;
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
     use std::pin::Pin;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -23,6 +25,7 @@ mod woken_cleanup {
     use std::task::Wake;
     use std::task::Waker;
     use std::time::Duration;
+    use std::time::Instant;
 
     use futures::channel::oneshot;
     use tokio::runtime::Builder;
@@ -304,6 +307,14 @@ mod woken_cleanup {
             std::thread::spawn(move || waker.wake())
                 .join()
                 .expect("waking thread joins");
+        }
+    }
+
+    /// Wakes the kept cleanup waker on this thread, before the pass takes its
+    /// commands.
+    fn wake_on_this_thread(_: &WorkerHandle) {
+        if let Some(waker) = INTAKE_WAKE.take() {
+            waker.wake();
         }
     }
 
@@ -679,9 +690,11 @@ mod woken_cleanup {
                 }
             })
             .expect("command admitted");
+        let wakes = worker.wakes();
         let delta = worker.counted_turn();
         assert_eq!(polls.load(Ordering::SeqCst), 1);
         assert_eq!((delta.command_polls, delta.cleanup_polls), (1, 1));
+        assert_eq!(worker.wakes(), wakes, "the activating pass polled it");
         worker.shut_down();
     }
 
@@ -705,13 +718,51 @@ mod woken_cleanup {
         let wakes = worker.wakes();
         assert!(worker.turn().is_pending());
         assert_eq!((activating.polls(), activated.polls()), (1, 0));
-        assert!(worker.wakes() > wakes, "the activation woke the driver");
+        assert_eq!(
+            worker.wakes(),
+            wakes + 1,
+            "the activation woke the driver once"
+        );
         assert!(worker.turn().is_pending());
         assert_eq!((activating.polls(), activated.polls()), (1, 1));
         assert!(worker.turn().is_pending());
         assert_eq!(activated.polls(), 1);
         activating.finish();
         activated.finish();
+        assert!(worker.turn().is_pending());
+        worker.shut_down();
+    }
+
+    #[test]
+    fn owner_thread_activations_between_passes_wake_the_driver_once_each() {
+        let mut worker = Worker::start();
+        let [explicit, dropped] = [Probe::alone(), Probe::alone()];
+        let [explicit_registration, dropped_registration] =
+            [&explicit, &dropped].map(|probe| probe.reserve(&worker.context));
+
+        let (locks, wakes) = (worker.handle.queue_locks(), worker.wakes());
+        let _task = explicit_registration
+            .activate()
+            .expect("cleanup activates while open");
+        assert_eq!(
+            worker.handle.queue_locks(),
+            locks,
+            "activation does not take the lock"
+        );
+        assert_eq!(worker.wakes(), wakes + 1);
+        assert_eq!(worker.counted_turn().cleanup_polls, 1);
+
+        let (locks, wakes) = (worker.handle.queue_locks(), worker.wakes());
+        drop(dropped_registration);
+        assert_eq!(
+            worker.handle.queue_locks(),
+            locks,
+            "a dropped registration does not take the lock"
+        );
+        assert_eq!(worker.wakes(), wakes + 1);
+        assert_eq!(worker.counted_turn().cleanup_polls, 1);
+        explicit.finish();
+        dropped.finish();
         assert!(worker.turn().is_pending());
         worker.shut_down();
     }
@@ -867,6 +918,7 @@ mod woken_cleanup {
         }
         assert_eq!(worker.wakes(), wakes, "wakes after Closed are no-ops");
         assert_eq!(worker.context.queued_cleanup_wakes(), Some((0, 0)));
+        assert!(!worker.context.holds_owner_ready());
     }
 
     /// A cleanup that ignores cancellation and finishes when `receiver` does.
@@ -1106,5 +1158,425 @@ mod woken_cleanup {
         idle.finish();
         assert!(worker.turn().is_pending());
         worker.shut_down();
+    }
+
+    fn remote_wake(probe: &Probe) {
+        let waker = probe
+            .waker
+            .borrow()
+            .clone()
+            .expect("the cleanup was polled");
+        std::thread::spawn(move || waker.wake())
+            .join()
+            .expect("waking thread joins");
+    }
+
+    #[test]
+    fn owner_thread_wakes_during_a_pass_take_no_queue_lock() {
+        let mut worker = Worker::start();
+        assert!(worker.context.holds_owner_ready());
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let probes = [0, 1, 2].map(|id| Probe::new(id, &log));
+        let _tasks = probes
+            .each_ref()
+            .map(|probe| probe.activate(&worker.context));
+        assert!(worker.turn().is_pending());
+        let locks = worker.handle.queue_locks();
+        assert_eq!(worker.counted_turn().cleanup_polls, 0);
+        let pass_locks = worker.handle.queue_locks() - locks;
+
+        // Probe 0's poll wakes probe 1 after the drain, and the pass wakes
+        // probe 2 before it.
+        let armed = Rc::new(Cell::new(true));
+        probes[0].set_hook({
+            let woken = probes[1].clone();
+            let armed = Rc::clone(&armed);
+            move |_| {
+                if armed.replace(false) {
+                    woken.wake();
+                }
+            }
+        });
+        INTAKE_WAKE.set(probes[2].waker.borrow().clone());
+        probes[0].wake();
+        log.borrow_mut().clear();
+        let (locks, wakes) = (worker.handle.queue_locks(), worker.wakes());
+        let previous = crate::worker::set_driver_intake_hook(Some(wake_on_this_thread));
+        let delta = worker.counted_turn();
+        crate::worker::set_driver_intake_hook(previous);
+        assert_eq!(
+            worker.handle.queue_locks() - locks,
+            pass_locks,
+            "the wakes do not add a lock to the pass"
+        );
+        assert_eq!(*log.borrow(), [0, 2], "a wake before the drain");
+        assert_eq!((delta.ready_entries, delta.cleanup_polls), (2, 2));
+        assert_eq!(
+            worker.wakes(),
+            wakes + 1,
+            "the pass wakes the driver once for the wake after its drain"
+        );
+
+        log.borrow_mut().clear();
+        let locks = worker.handle.queue_locks();
+        let delta = worker.counted_turn();
+        assert_eq!(worker.handle.queue_locks() - locks, pass_locks);
+        assert_eq!(*log.borrow(), [1], "a wake after the drain");
+        assert_eq!(delta.cleanup_polls, 1);
+        assert_eq!(
+            worker.wakes(),
+            wakes + 1,
+            "a pass that leaves the lists empty does not wake the driver"
+        );
+        for probe in &probes {
+            probe.finish();
+        }
+        assert!(worker.turn().is_pending());
+        worker.shut_down();
+    }
+
+    #[test]
+    fn a_command_that_wakes_a_cleanup_does_not_wake_the_driver_again() {
+        let mut worker = Worker::start();
+        let probe = Probe::alone();
+        let _task = probe.activate(&worker.context);
+        assert!(worker.turn().is_pending());
+        let waker = probe
+            .waker
+            .borrow()
+            .clone()
+            .expect("the cleanup was polled");
+        worker
+            .handle
+            .submit(move |_| waker.wake())
+            .expect("command admitted");
+        let wakes = worker.wakes();
+        let delta = worker.counted_turn();
+        assert_eq!((delta.command_polls, delta.cleanup_polls), (1, 1));
+        assert_eq!(worker.wakes(), wakes, "the pass that queued it polled it");
+        probe.finish();
+        assert!(worker.turn().is_pending());
+        worker.shut_down();
+    }
+
+    #[test]
+    fn owner_thread_wakes_between_passes_wake_the_driver_once() {
+        let mut worker = Worker::start();
+        let first = Probe::alone();
+        let second = Probe::alone();
+        let _tasks = (
+            first.activate(&worker.context),
+            second.activate(&worker.context),
+        );
+        assert!(worker.turn().is_pending());
+
+        let (locks, wakes) = (worker.handle.queue_locks(), worker.wakes());
+        first.wake();
+        second.wake();
+        first.wake();
+        assert_eq!(
+            worker.handle.queue_locks(),
+            locks,
+            "the wakes do not take the lock"
+        );
+        assert_eq!(worker.wakes(), wakes + 1, "the later wakes coalesce");
+        let delta = worker.counted_turn();
+        assert_eq!((delta.ready_entries, delta.cleanup_polls), (2, 2));
+        assert_eq!(worker.wakes(), wakes + 1, "the pass left the lists empty");
+        second.wake();
+        assert_eq!(worker.wakes(), wakes + 2, "each pass rearms the wake");
+
+        let locks = worker.handle.queue_locks();
+        remote_wake(&first);
+        assert_eq!(
+            worker.handle.queue_locks(),
+            locks + 1,
+            "a wake from another thread takes the lock"
+        );
+        assert_eq!(worker.wakes(), wakes + 3, "and wakes the driver itself");
+        let delta = worker.counted_turn();
+        assert_eq!((delta.ready_entries, delta.cleanup_polls), (2, 2));
+        first.finish();
+        second.finish();
+        assert!(worker.turn().is_pending());
+        worker.shut_down();
+    }
+
+    #[test]
+    fn a_cleanup_woken_on_both_lists_is_polled_once_per_pass() {
+        let mut worker = Worker::start();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let [owner, foreign, both] = [0, 1, 2].map(|id| Probe::new(id, &log));
+        let _tasks = [&owner, &foreign, &both].map(|probe| probe.activate(&worker.context));
+        assert!(worker.turn().is_pending());
+
+        owner.wake();
+        both.wake();
+        remote_wake(&both);
+        remote_wake(&foreign);
+        remote_wake(&both);
+        both.wake();
+        let (queued, _) = worker
+            .context
+            .queued_cleanup_wakes()
+            .expect("woken polling");
+        assert_eq!(queued, 3, "one entry per cleanup");
+        log.borrow_mut().clear();
+        let delta = worker.counted_turn();
+        assert_eq!(
+            *log.borrow(),
+            [1, 0, 2],
+            "the locked list's entries, then the owner-local list's"
+        );
+        assert_eq!(
+            (
+                delta.ready_entries,
+                delta.stale_ready_entries,
+                delta.cleanup_polls
+            ),
+            (3, 0, 3)
+        );
+
+        remote_wake(&both);
+        both.wake();
+        log.borrow_mut().clear();
+        let delta = worker.counted_turn();
+        assert_eq!(*log.borrow(), [2]);
+        assert_eq!((delta.ready_entries, delta.cleanup_polls), (1, 1));
+        for probe in [&owner, &foreign, &both] {
+            probe.finish();
+        }
+        assert!(worker.turn().is_pending());
+        worker.shut_down();
+    }
+
+    #[test]
+    fn a_second_worker_on_the_thread_wakes_through_the_lock() {
+        let first = Worker::start();
+        let mut second = Worker::start();
+        assert!(first.context.holds_owner_ready());
+        assert!(!second.context.holds_owner_ready());
+        let probe = Probe::alone();
+        let _task = probe.activate(&second.context);
+        assert!(second.turn().is_pending());
+
+        let (locks, wakes, first_wakes) =
+            (second.handle.queue_locks(), second.wakes(), first.wakes());
+        probe.wake();
+        assert_eq!(second.handle.queue_locks(), locks + 1);
+        assert_eq!(second.wakes(), wakes + 1);
+        assert_eq!(first.wakes(), first_wakes);
+        assert_eq!(second.counted_turn().cleanup_polls, 1);
+
+        let closed = first.context.clone();
+        first.shut_down();
+        assert!(!closed.holds_owner_ready());
+        assert_eq!(closed.queued_cleanup_wakes(), Some((0, 0)));
+        let third = Worker::start();
+        assert!(
+            third.context.holds_owner_ready(),
+            "the closed worker let go"
+        );
+        assert!(!second.context.holds_owner_ready());
+        probe.finish();
+        assert!(second.turn().is_pending());
+        second.shut_down();
+        third.shut_down();
+    }
+
+    #[test]
+    fn a_pass_that_unwinds_still_wakes_the_driver_for_an_owner_thread_wake() {
+        let mut worker = Worker::start();
+        let probe = Probe::alone();
+        let _task = probe.activate(&worker.context);
+        assert!(worker.turn().is_pending());
+        let waker = probe
+            .waker
+            .borrow()
+            .clone()
+            .expect("the cleanup was polled");
+        worker
+            .handle
+            .spawn_local(move |_| async move { waker.wake() })
+            .expect("command admitted");
+        worker
+            .handle
+            .spawn_local(|_| async { panic!("command panic after an owner-thread wake") })
+            .expect("command admitted");
+        let wakes = worker.wakes();
+        assert!(catch_unwind(AssertUnwindSafe(|| worker.turn())).is_err());
+        assert_eq!(
+            worker.wakes(),
+            wakes + 1,
+            "the unwinding pass woke the driver"
+        );
+        let delta = worker.counted_turn();
+        assert_eq!((delta.ready_entries, delta.cleanup_polls), (1, 1));
+        assert_eq!(probe.polls(), 2);
+        probe.finish();
+        assert!(worker.turn().is_pending());
+        worker.shut_down();
+    }
+
+    fn next_random(random: &mut u64) -> u64 {
+        *random ^= *random << 13;
+        *random ^= *random >> 7;
+        *random ^= *random << 17;
+        *random
+    }
+
+    /// A cleanup that publishes each value of `sent` that it reads and
+    /// finishes once it reads `last` or its worker cancels. At about half of
+    /// its other polls it wakes itself on the owner thread.
+    struct RacingCleanup {
+        sent: Arc<AtomicU64>,
+        seen: Arc<AtomicU64>,
+        last: u64,
+        waker: Arc<Mutex<Option<Waker>>>,
+        random: u64,
+        handle: WorkerHandle,
+        _not_send: Rc<()>,
+    }
+
+    impl Future for RacingCleanup {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+            self.waker
+                .lock()
+                .expect("waker slot")
+                .get_or_insert_with(|| context.waker().clone());
+            let value = self.sent.load(Ordering::Acquire);
+            self.seen.store(value, Ordering::Release);
+            if value >= self.last || self.handle.is_cancelled() {
+                return Poll::Ready(());
+            }
+            if next_random(&mut self.random).is_multiple_of(2) {
+                context.waker().wake_by_ref();
+            }
+            Poll::Pending
+        }
+    }
+
+    /// A cleanup that, at each poll, wakes `target` on the owner thread, and
+    /// finishes once `seen` reaches `last` or its worker cancels.
+    struct RelayCleanup {
+        target: Arc<Mutex<Option<Waker>>>,
+        seen: Arc<AtomicU64>,
+        last: u64,
+        waker: Arc<Mutex<Option<Waker>>>,
+        handle: WorkerHandle,
+        _not_send: Rc<()>,
+    }
+
+    impl Future for RelayCleanup {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+            self.waker
+                .lock()
+                .expect("waker slot")
+                .get_or_insert_with(|| context.waker().clone());
+            if self.seen.load(Ordering::Acquire) >= self.last || self.handle.is_cancelled() {
+                return Poll::Ready(());
+            }
+            let target = self.target.lock().expect("waker slot").clone();
+            if let Some(target) = target {
+                target.wake();
+            }
+            Poll::Pending
+        }
+    }
+
+    /// Each round stores the next value and wakes the racing cleanup from
+    /// another thread, then waits until the cleanup has read that value. The
+    /// cleanup's own wakes and the relay's wakes on the owner thread race
+    /// that wake and the cleanup's polls, so a lost wake stalls a round.
+    #[test]
+    fn cross_thread_wakes_racing_owner_wakes_and_polls_are_never_lost() {
+        const ROUNDS: u64 = 10_000;
+        let worker = ManagedWorker::new(4).expect("worker starts");
+        let sent = Arc::new(AtomicU64::new(0));
+        let seen = Arc::new(AtomicU64::new(0));
+        let target = Arc::new(Mutex::new(None::<Waker>));
+        let relay = Arc::new(Mutex::new(None::<Waker>));
+        worker
+            .handle()
+            .submit({
+                let (sent, seen) = (Arc::clone(&sent), Arc::clone(&seen));
+                let (target, relay) = (Arc::clone(&target), Arc::clone(&relay));
+                move |context| {
+                    let racing = RacingCleanup {
+                        sent,
+                        seen: Arc::clone(&seen),
+                        last: ROUNDS,
+                        waker: Arc::clone(&target),
+                        random: 0x2545_f491_4f6c_dd1d,
+                        handle: context.handle().clone(),
+                        _not_send: Rc::new(()),
+                    };
+                    let relaying = RelayCleanup {
+                        target,
+                        seen,
+                        last: ROUNDS,
+                        waker: relay,
+                        handle: context.handle().clone(),
+                        _not_send: Rc::new(()),
+                    };
+                    for cleanup in [
+                        context.register_cleanup_task(racing),
+                        context.register_cleanup_task(relaying),
+                    ] {
+                        cleanup
+                            .expect("cleanup reserved")
+                            .activate()
+                            .expect("cleanup activated")
+                            .detach();
+                    }
+                }
+            })
+            .expect("command admitted");
+        let racing = std::thread::spawn(move || {
+            let kept = |slot: &Mutex<Option<Waker>>| slot.lock().expect("waker slot").clone();
+            let started = Instant::now();
+            while kept(&target).is_none() || kept(&relay).is_none() {
+                assert!(started.elapsed() < TIMEOUT, "the cleanups were not polled");
+                std::thread::yield_now();
+            }
+            let mut random = 0x9e37_79b9_7f4a_7c15_u64;
+            for round in 1..=ROUNDS + 1 {
+                let started = Instant::now();
+                while seen.load(Ordering::Acquire) < round - 1 {
+                    if started.elapsed() > TIMEOUT {
+                        return Err(round - 1);
+                    }
+                    std::thread::yield_now();
+                }
+                if round > ROUNDS {
+                    break;
+                }
+                let random = next_random(&mut random);
+                if random.is_multiple_of(4) {
+                    kept(&relay).expect("relay waker").wake();
+                }
+                sent.store(round, Ordering::Release);
+                kept(&target).expect("racing waker").wake();
+                (0..random % 32).for_each(|_| std::hint::spin_loop());
+            }
+            Ok(())
+        });
+        assert_eq!(
+            racing.join().expect("racing thread joins"),
+            Ok(()),
+            "the wake of that round was lost"
+        );
+        let handle = worker.handle();
+        worker.shutdown().expect("worker shuts down");
+        let stats = handle.poll_stats();
+        assert!(
+            stats.max_ready_batch <= 2,
+            "each cleanup appears at most once per pass: {stats:?}"
+        );
+        assert_eq!(stats.cleanups_registered, 0);
     }
 }

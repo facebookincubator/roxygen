@@ -479,10 +479,9 @@ impl WorkerShared {
         }
     }
 
-    /// Swaps the woken cleanups into the empty `batch`.
+    /// Moves the queued cleanups to `batch`.
     fn take_ready_cleanups(&self, batch: &mut Vec<ReadyEntry>) {
-        debug_assert!(batch.is_empty());
-        std::mem::swap(&mut self.queue().ready, batch);
+        batch.append(&mut self.queue().ready);
     }
 
     pub(crate) fn take_commands_for_shutdown(&self) -> Vec<WorkerCommand> {
@@ -985,7 +984,7 @@ impl WorkerContext {
     }
 
     fn create(handle: WorkerHandle, host: Host, independently_scheduled: bool) -> Self {
-        let woken = (!independently_scheduled).then(WokenCleanups::new);
+        let woken = (!independently_scheduled).then(|| WokenCleanups::new(&handle.shared));
         Self {
             local: Rc::new(OwnerState {
                 shared: Arc::clone(&handle.shared),
@@ -1292,13 +1291,44 @@ impl WorkerContext {
             .expect("the fixture installs its waker only once");
     }
 
-    /// The woken cleanups awaiting the next drain and the ready list's
+    /// The woken cleanups awaiting the next drain and the ready lists'
     /// capacity, for a non-hosted driver.
     #[cfg(test)]
     pub(crate) fn queued_cleanup_wakes(&self) -> Option<(usize, usize)> {
-        self.local.woken.as_ref()?;
+        let (owner, owner_capacity) = self.local.woken.as_ref()?.owner_ready();
         let queue = self.handle.shared.queue();
-        Some((queue.ready.len(), queue.ready.capacity()))
+        Some((
+            queue.ready.len() + owner,
+            queue.ready.capacity() + owner_capacity,
+        ))
+    }
+
+    /// Whether this non-hosted worker takes owner-thread wakes without the
+    /// queue lock.
+    #[cfg(test)]
+    pub(crate) fn holds_owner_ready(&self) -> bool {
+        self.local
+            .woken
+            .as_ref()
+            .is_some_and(WokenCleanups::holds_owner_ready)
+    }
+
+    pub(crate) fn begin_cleanup_pass(&self, waker: &Waker) {
+        if let Some(woken) = &self.local.woken {
+            woken.begin_pass(waker);
+        }
+    }
+
+    pub(crate) fn end_cleanup_pass(&self, waker: &Waker) {
+        if let Some(woken) = &self.local.woken {
+            woken.end_pass(waker);
+        }
+    }
+
+    /// Stops owner-thread wakes from waking the driver, before the worker
+    /// closes.
+    pub(crate) fn close_owner_ready(&self) -> Option<PanicPayload> {
+        self.local.woken.as_ref()?.close()
     }
 
     pub(crate) fn poll_cleanup_tasks(
@@ -1318,10 +1348,11 @@ impl WorkerContext {
         )
     }
 
-    /// Polls the cleanups woken since the last pass, each once, in wake
-    /// order, or, once shutdown starts, every unfinished cleanup in
-    /// registration order. A registry borrow is never held across a poll. The
-    /// driver registered its waker before its commands ran.
+    /// Polls the cleanups woken since the last pass, each once, the locked
+    /// list's and then the owner-local list's, each in wake order, or, once
+    /// shutdown starts, every unfinished cleanup in registration order. A
+    /// registry borrow is never held across a poll. The driver registered its
+    /// waker before its commands ran.
     fn poll_woken_cleanup_tasks(
         &self,
         woken: &WokenCleanups,
@@ -1329,6 +1360,7 @@ impl WorkerContext {
     ) -> CleanupPass {
         let mut batch = woken.spare.take();
         self.local.shared.take_ready_cleanups(&mut batch);
+        woken.take_owner_ready(&mut batch);
         let mut pass = CleanupPass::default();
         if finish_reserved {
             batch.clear();
@@ -1591,19 +1623,22 @@ struct TrackedCleanupState {
     poll_waker_override: OnceCell<Waker>,
 }
 
-/// Queues an activated cleanup for the next woken pass and wakes the driver.
-fn schedule_woken_cleanup(local: &OwnerState, state: &TrackedCleanupState, slot: usize) {
+/// Wakes an activated cleanup under woken polling, which queues it for the
+/// next woken pass and ensures that the driver runs that pass. Returns `false`
+/// when the worker does not poll woken cleanups or is aborting them.
+fn schedule_woken_cleanup(local: &OwnerState, state: &TrackedCleanupState, slot: usize) -> bool {
     let Some(woken) = &local.woken else {
-        return;
+        return false;
     };
     if local.hosted_aborting.get() {
-        return;
+        return false;
     }
     state
         .woken
         .get_or_init(|| woken.handle_for(&local.shared, slot, state.id))
         .waker
         .wake_by_ref();
+    true
 }
 
 fn schedule_hosted_cleanup(
@@ -1987,11 +2022,13 @@ impl WorkerCleanupTaskRegistration {
         if !state.activated.replace(true) {
             self.handle.shared.poll_counters().cleanup_activated();
         }
-        if let Some(local) = self.local.upgrade() {
+        let woken = self.local.upgrade().is_some_and(|local| {
             schedule_hosted_cleanup(&local, &state, self.slot, &self.handle);
-            schedule_woken_cleanup(&local, &state, self.slot);
+            schedule_woken_cleanup(&local, &state, self.slot)
+        });
+        if !woken {
+            self.handle.shared.wake_driver();
         }
-        self.handle.shared.wake_driver();
         Ok(WorkerCleanupTask {
             state,
             owner_thread: self.owner_thread,
@@ -2085,11 +2122,13 @@ impl Drop for WorkerCleanupTaskRegistration {
                 if !state.activated.replace(true) {
                     self.handle.shared.poll_counters().cleanup_activated();
                 }
-                if let Some(local) = self.local.upgrade() {
+                let woken = self.local.upgrade().is_some_and(|local| {
                     schedule_hosted_cleanup(&local, &state, self.slot, &self.handle);
-                    schedule_woken_cleanup(&local, &state, self.slot);
+                    schedule_woken_cleanup(&local, &state, self.slot)
+                });
+                if !woken {
+                    self.handle.shared.wake_driver();
                 }
-                self.handle.shared.wake_driver();
             }
             other => {
                 *phase = other;

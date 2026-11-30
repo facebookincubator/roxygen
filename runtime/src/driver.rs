@@ -54,9 +54,9 @@ pub struct WorkerDriver {
 impl WorkerDriver {
     /// Creates a driver that polls commands and activated cleanups itself.
     ///
-    /// Each pass polls only the cleanups that were woken, each at most once and
-    /// in wake order. Shutdown polls every unfinished cleanup in registration
-    /// order.
+    /// Each pass polls only the cleanups that were woken, each at most once,
+    /// and those woken from any one thread in wake order. Shutdown polls every
+    /// unfinished cleanup in registration order.
     pub fn new(command_capacity: usize) -> Result<(WorkerHandle, Self), WorkerCreateError> {
         Self::create(command_capacity, None)
     }
@@ -165,6 +165,8 @@ impl WorkerDriver {
             let result = catch_unwind(AssertUnwindSafe(|| cancellation.complete(outcome)));
             self.record_shutdown_panic(result.err());
         }
+        let owner_panic = self.context.close_owner_ready();
+        self.record_shutdown_panic(owner_panic);
         let close_panic = self.handle.shared.mark_closed();
         self.complete = true;
         self.record_shutdown_panic(close_panic);
@@ -286,10 +288,24 @@ impl Future for WorkerDriver {
             return Poll::Ready(());
         }
         self.handle.shared.poll_counters().record_driver_poll();
+        self.context.begin_cleanup_pass(context.waker());
         let mut pass = PassStats::default();
-        let polled = self.poll_pass(context, &mut pass);
+        let polled = match catch_unwind(AssertUnwindSafe(|| self.poll_pass(context, &mut pass))) {
+            Ok(polled) => polled,
+            Err(payload) => {
+                // An owner-thread wake that the pass queued still wakes the driver.
+                let ended = catch_unwind(AssertUnwindSafe(|| {
+                    self.context.end_cleanup_pass(context.waker());
+                }));
+                if let Err(panic) = ended {
+                    discard_panic(panic);
+                }
+                resume_unwind(payload);
+            }
+        };
         if polled.is_pending() {
             self.publish_pass(&pass);
+            self.context.end_cleanup_pass(context.waker());
         }
         polled
     }

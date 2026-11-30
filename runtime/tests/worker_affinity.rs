@@ -3634,6 +3634,11 @@ mod worker {
         static SECOND: u8 = 0;
 
         for kind in CALL_DRIVERS {
+            // The owner driver keeps a second copy for wakes on its thread.
+            let copies = match kind {
+                CallDriver::Owner => 2,
+                CallDriver::Hosted => 1,
+            };
             let mut worker = CallWorker::start(kind);
             let first = clone_counting_waker(&FIRST);
             let second = clone_counting_waker(&SECOND);
@@ -3643,28 +3648,28 @@ mod worker {
             assert!(poll(&first).is_pending());
             assert_eq!(
                 DRIVER_WAKER_CLONES.get(),
-                1,
-                "{kind:?}: the first pass stores one clone"
+                copies,
+                "{kind:?}: the first pass stores one clone per copy"
             );
             for _ in 0..3 {
                 assert!(poll(&first).is_pending());
             }
             assert_eq!(
                 DRIVER_WAKER_CLONES.get(),
-                1,
+                copies,
                 "{kind:?}: a stored waker that will_wake the new one is kept"
             );
             assert!(poll(&second).is_pending());
             assert_eq!(
                 DRIVER_WAKER_CLONES.get(),
-                2,
+                2 * copies,
                 "{kind:?}: a different waker replaces it"
             );
-            // begin_shutdown takes the stored waker to wake it, so the
-            // closing pass registers a fresh clone.
+            // begin_shutdown takes the queue's copy to wake it, so the
+            // closing pass registers a fresh clone there.
             assert!(worker.handle.begin_shutdown());
             assert!(poll(&second).is_ready(), "{kind:?}");
-            assert_eq!(DRIVER_WAKER_CLONES.get(), 3, "{kind:?}");
+            assert_eq!(DRIVER_WAKER_CLONES.get(), 2 * copies + 1, "{kind:?}");
         }
     }
 
