@@ -51,6 +51,7 @@ use roxygen_session::uniplex::UniplexSession;
 use roxygen_session::uniplex::UniplexTransport;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::byte_stream::ByteStreamTransport;
+use roxygen_transport::byte_stream::PeerIdentity;
 #[cfg(test)]
 use roxygen_transport::byte_stream::TransportRetirement;
 use roxygen_transport::tcp::TcpTransport;
@@ -583,7 +584,7 @@ impl AcceptedTransport {
             security,
             transport
                 .peer_identity(context)?
-                .map(|identity| Arc::from(identity.as_bytes())),
+                .map(PeerIdentity::into_shared),
         )
         .with_upstream_origin(origin);
         Ok(match self {

@@ -199,6 +199,7 @@ fn client_attachment() {
     for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
         let server = start_server(protocol);
         let address = server.address().expect("peer address");
+        let identity = PeerIdentity::new(b"connector-identity");
         run_on_worker(move |context| async move {
             let stream = tokio::net::TcpStream::connect(address)
                 .await
@@ -207,12 +208,7 @@ fn client_attachment() {
             let peer = endpoint(address);
             let transport = adopt_local(
                 &context,
-                EstablishedIo::new(
-                    stream,
-                    local.clone(),
-                    peer.clone(),
-                    Some(PeerIdentity::new(b"connector-identity")),
-                ),
+                EstablishedIo::new(stream, local.clone(), peer.clone(), Some(identity.clone())),
                 ByteStreamLimits::new(4096, 4096, 8).expect("bounded transport"),
             )
             .expect("I/O adopted");
@@ -234,6 +230,11 @@ fn client_attachment() {
             assert_eq!(
                 metadata.peer_identity(),
                 Some(b"connector-identity".as_slice())
+            );
+            assert_eq!(
+                metadata.peer_identity().map(<[u8]>::as_ptr),
+                Some(identity.as_bytes().as_ptr()),
+                "the connection context shares the transport's identity bytes"
             );
             assert_eq!(
                 metadata

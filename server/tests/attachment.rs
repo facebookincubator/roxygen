@@ -197,6 +197,8 @@ fn server_attachment() {
         let worker = runtime.worker(0).expect("worker exists");
         let evidence = Arc::new(Evidence::default());
         let server_evidence = Arc::clone(&evidence);
+        let identity = PeerIdentity::new(b"transport-identity");
+        let transport_identity = identity.clone();
         let accepted = worker
             .call_local(move |context| async move {
                 let listener =
@@ -208,7 +210,7 @@ fn server_attachment() {
                         io,
                         TransportEndpoint::Socket(socket_address(address)),
                         TransportEndpoint::Socket(socket_address(remote)),
-                        Some(PeerIdentity::new(b"transport-identity")),
+                        Some(transport_identity),
                     ),
                     limits(),
                 )
@@ -327,6 +329,11 @@ fn server_attachment() {
         assert_eq!(
             connection.peer_identity(),
             Some(b"transport-identity".as_slice())
+        );
+        assert_eq!(
+            connection.peer_identity().map(<[u8]>::as_ptr),
+            Some(identity.as_bytes().as_ptr()),
+            "the connection context shares the transport's identity bytes"
         );
         assert_eq!(connection.security(), TransportSecurity::Plaintext);
         assert_eq!(

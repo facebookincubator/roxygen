@@ -16,6 +16,7 @@ use std::panic::resume_unwind;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::rc::Weak;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
@@ -130,20 +131,26 @@ pub(crate) fn finish_transport_panic(panic: Option<TransportPanic>, unwinding: b
     }
 }
 
+/// A clone shares the encoded bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerIdentity {
-    encoded: Box<[u8]>,
+    encoded: Arc<[u8]>,
 }
 
 impl PeerIdentity {
     pub fn new(encoded: impl AsRef<[u8]>) -> Self {
         Self {
-            encoded: encoded.as_ref().to_vec().into_boxed_slice(),
+            encoded: Arc::from(encoded.as_ref()),
         }
     }
 
     pub fn as_bytes(&self) -> &[u8] {
         &self.encoded
+    }
+
+    /// Returns the encoded bytes without copying them.
+    pub fn into_shared(self) -> Arc<[u8]> {
+        self.encoded
     }
 }
 

@@ -83,6 +83,7 @@ use roxygen_session::uniplex::UniplexTransport;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::byte_stream::ByteStreamTransport;
 use roxygen_transport::byte_stream::OwnedByteStream;
+use roxygen_transport::byte_stream::PeerIdentity;
 use roxygen_transport::byte_stream::TransportRetirement;
 use roxygen_transport::tcp::TcpConnectOptions;
 use roxygen_transport::tcp::TcpTransport;
@@ -2218,7 +2219,7 @@ pub(crate) fn connection_context(
             security,
             transport
                 .peer_identity(context)?
-                .map(|identity| Arc::from(identity.as_bytes())),
+                .map(PeerIdentity::into_shared),
         )
         .with_upstream_origin(origin),
     ))

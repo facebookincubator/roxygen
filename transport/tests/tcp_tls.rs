@@ -14333,6 +14333,14 @@ mod tcp_tls {
                         )
                         .await?;
                         let identity = transport.peer_identity(&context).unwrap();
+                        assert_eq!(
+                            transport
+                                .peer_identity(&context)
+                                .unwrap()
+                                .map(|again| again.as_bytes().as_ptr()),
+                            identity.as_ref().map(|first| first.as_bytes().as_ptr()),
+                            "the transport keeps one copy of the client certificate",
+                        );
                         let resumed = transport.connection_info().session_resumed();
                         let protocol = transport
                             .connection_info()
@@ -14484,6 +14492,25 @@ mod tcp_tls {
             "the server exposes the client's leaf"
         );
         assert_eq!(outcome.client_received, b"pong");
+    }
+
+    #[test]
+    fn peer_identity_clones_share_their_bytes() {
+        let identity = PeerIdentity::new(b"der");
+        let clone = identity.clone();
+        assert_eq!(clone.as_bytes().as_ptr(), identity.as_bytes().as_ptr());
+        let shared = clone.into_shared();
+        assert_eq!(shared.as_ptr(), identity.as_bytes().as_ptr());
+        assert_eq!(&shared[..], b"der");
+        assert_eq!(
+            identity,
+            PeerIdentity::new(b"der"),
+            "equality compares bytes"
+        );
+        assert_eq!(
+            format!("{identity:?}"),
+            "PeerIdentity { encoded: [100, 101, 114] }"
+        );
     }
 
     #[test]
