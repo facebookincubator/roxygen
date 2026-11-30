@@ -49,6 +49,8 @@ use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerState;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
+#[cfg(target_os = "linux")]
+use tokio::io::Interest;
 use tokio::net::TcpSocket;
 use tokio::net::TcpStream;
 use tokio::task::coop;
@@ -328,6 +330,8 @@ impl OwnedRead {
         let spare = &mut self.tail.spare_capacity_mut()[..capacity];
         let start = spare.as_ptr().cast::<u8>();
         let mut buffer = tokio::io::ReadBuf::uninit(spare);
+        #[cfg(test)]
+        record_read_poll();
         if let Err(error) = ready!(Pin::new(stream).poll_read(context, &mut buffer)) {
             return Poll::Ready(Err(error));
         }
@@ -378,6 +382,8 @@ impl OwnedRead {
 std::thread_local! {
     static TCP_FIRST_RESERVATIONS: Cell<usize> = const { Cell::new(0) };
     static TCP_FIRST_RESERVATION_START: Cell<Option<usize>> = const { Cell::new(None) };
+    static READ_POLLS: Cell<usize> = const { Cell::new(0) };
+    static TCP_QUEUE_CHECKS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -398,6 +404,23 @@ pub(crate) fn last_tcp_first_reservation_for_test() -> Option<usize> {
     TCP_FIRST_RESERVATION_START.with(Cell::get)
 }
 
+#[cfg(test)]
+fn record_read_poll() {
+    READ_POLLS.with(|polls| polls.set(polls.get() + 1));
+}
+
+/// Polls of a stream into a read's buffer or a read room made on this thread.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn read_polls_for_test() -> usize {
+    READ_POLLS.with(Cell::get)
+}
+
+/// TCP receive-queue checks made on this thread.
+#[cfg(test)]
+pub(crate) fn tcp_queue_checks_for_test() -> usize {
+    TCP_QUEUE_CHECKS.with(Cell::get)
+}
+
 /// Largest first offer that a default read polls into a stack buffer.
 const STAGING_LIMIT: usize = 16 * 1024;
 
@@ -412,15 +435,25 @@ fn poll_gather<S, First>(
     mut first: First,
 ) -> Poll<io::Result<bool>>
 where
-    S: AsyncRead + Unpin + ?Sized,
+    S: TokioByteStream + ?Sized,
     First: FnMut(&mut OwnedRead, &mut S, &mut Context<'_>, usize) -> Poll<io::Result<usize>>,
 {
+    let mut sized = false;
     loop {
         let gathered = read.len();
         let capacity = if gathered == 0 {
             allocation_size.min(maximum)
         } else {
-            gathered.min(maximum - gathered)
+            match stream.try_queued_read_bytes() {
+                None => gathered.min(maximum - gathered),
+                Some(0) => return Poll::Ready(Ok(false)),
+                Some(queued) => {
+                    sized = true;
+                    // A poll that ends at the end of the queue is short, which
+                    // clears Tokio's read readiness.
+                    queued.saturating_add(1).min(maximum - gathered)
+                }
+            }
         };
         let polled = if gathered == 0 {
             first(read, stream, context, capacity)
@@ -437,7 +470,9 @@ where
             Poll::Pending if gathered == 0 => return Poll::Pending,
             Poll::Pending => return Poll::Ready(Ok(false)),
             Poll::Ready(Ok(0)) => return Poll::Ready(Ok(true)),
-            Poll::Ready(Ok(length)) if length < capacity || gathered + length == maximum => {
+            Poll::Ready(Ok(length))
+                if sized || length < capacity || gathered + length == maximum =>
+            {
                 return Poll::Ready(Ok(false));
             }
             Poll::Ready(Ok(_)) => {}
@@ -568,6 +603,8 @@ impl ReadRoom {
         let spare = &mut self.buffer.spare_capacity_mut()[..offered];
         let start = spare.as_ptr().cast::<u8>();
         let mut buffer = tokio::io::ReadBuf::uninit(spare);
+        #[cfg(test)]
+        record_read_poll();
         ready!(Pin::new(stream).poll_read(context, &mut buffer))?;
         let filled = buffer.filled();
         if filled.as_ptr() != start || filled.len() > offered {
@@ -728,10 +765,14 @@ pub(crate) trait TokioByteStream: AsyncRead + AsyncWrite + Unpin + 'static {
     /// what it was offered, offers the gathered length again, capped at the
     /// rest of `maximum`, so that the gathered length doubles with each filled
     /// poll. Once data is available a read therefore polls at most
-    /// `1 + ceil(log2(ceil(maximum / allocation_size)))` times. It returns at a
-    /// short poll, EOF, an error or `maximum`, and never waits once it holds
-    /// bytes. Only the first poll spends Tokio's cooperative budget or
-    /// registers `context`'s waker.
+    /// `1 + ceil(log2(ceil(maximum / allocation_size)))` times. A stream that
+    /// reports its receive queue (`try_queued_read_bytes`) instead follows a
+    /// filled first poll with one last poll of one byte more than the queued
+    /// bytes, capped at the rest of `maximum`, and leaves later bytes for the
+    /// next read. A read returns at a short poll, an empty queue, that last
+    /// poll, EOF, an error or `maximum`, and never waits once it holds bytes.
+    /// Only the first poll spends Tokio's cooperative budget or registers
+    /// `context`'s waker.
     ///
     /// A first offer of at most `STAGING_LIMIT` bytes is polled into a stack
     /// buffer, and the bytes it returns are copied into a buffer of exactly
@@ -765,6 +806,14 @@ pub(crate) trait TokioByteStream: AsyncRead + AsyncWrite + Unpin + 'static {
         _room: &mut ReadRoom,
     ) -> Poll<io::Result<bool>> {
         self.poll_read_owned(context, maximum, allocation_size, read)
+    }
+
+    /// The bytes in the stream's receive queue, or `None` when the stream does
+    /// not report them. A check that finds the queue empty clears the read
+    /// readiness that it observed, as a read that would block does. The
+    /// default returns `None`.
+    fn try_queued_read_bytes(&self) -> Option<usize> {
+        None
     }
 
     fn cancel_read(&mut self) {}
@@ -900,14 +949,18 @@ impl TokioByteStream for TcpStream {
         poll_gather_into_room(self, context, maximum, allocation_size, read, room)
     }
 
+    fn try_queued_read_bytes(&self) -> Option<usize> {
+        tcp_queued_read_bytes(self)
+    }
+
     fn cancel_read(&mut self) {
         release_read_waker(self);
     }
 
     /// Tokio clears a socket's read readiness at a read shorter than its
-    /// buffer, or one that would block. Its readiness poll then registers
-    /// `context`'s waker. The budget is ignored so that the poll reports the
-    /// reactor's readiness.
+    /// buffer, or one that would block, and the read clears it at an empty
+    /// receive queue. Its readiness poll then registers `context`'s waker. The
+    /// budget is ignored so that the poll reports the reactor's readiness.
     fn poll_read_drained(&self, context: &mut Context<'_>) -> bool {
         poll_tcp_drained(self, context)
     }
@@ -923,6 +976,39 @@ fn poll_tcp_drained(stream: &TcpStream, context: &mut Context<'_>) -> bool {
     })))
     .poll(context)
     .is_pending()
+}
+
+/// Reads the receive queue's length with `SIOCINQ` inside Tokio's `try_io`, so
+/// that an empty queue clears only readiness that Tokio reported before the
+/// check, and a later arrival still wakes the socket.
+#[cfg(target_os = "linux")]
+fn tcp_queued_read_bytes(stream: &TcpStream) -> Option<usize> {
+    #[cfg(test)]
+    TCP_QUEUE_CHECKS.with(|checks| checks.set(checks.get() + 1));
+    let checked = stream.try_io(Interest::READABLE, || {
+        let mut queued: libc::c_int = 0;
+        // SAFETY: `FIONREAD`, which is `SIOCINQ` on a TCP socket, writes one
+        // `c_int` at the pointer, `queued`, which is initialized and outlives
+        // the call.
+        if unsafe { libc::ioctl(stream.as_raw_fd(), libc::FIONREAD, &mut queued) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        match usize::try_from(queued) {
+            Ok(0) => Err(io::ErrorKind::WouldBlock.into()),
+            Ok(queued) => Ok(queued),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    });
+    match checked {
+        Ok(queued) => Some(queued),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Some(0),
+        Err(_) => None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tcp_queued_read_bytes(_stream: &TcpStream) -> Option<usize> {
+    None
 }
 
 /// Tokio keeps the waker of a pending read until the socket becomes readable
@@ -1056,6 +1142,10 @@ impl TokioByteStream for AcceptedTcpStream {
     ) -> Poll<io::Result<bool>> {
         self.stream
             .poll_read_reusing(context, maximum, allocation_size, read, room)
+    }
+
+    fn try_queued_read_bytes(&self) -> Option<usize> {
+        tcp_queued_read_bytes(&self.stream)
     }
 
     fn cancel_read(&mut self) {
@@ -1263,6 +1353,10 @@ impl<S: TokioByteStream> TokioByteStream for ObservedStream<S> {
     ) -> Poll<io::Result<bool>> {
         self.stream_mut()
             .poll_read_reusing(context, maximum, allocation_size, read, room)
+    }
+
+    fn try_queued_read_bytes(&self) -> Option<usize> {
+        self.stream().try_queued_read_bytes()
     }
 
     fn cancel_read(&mut self) {

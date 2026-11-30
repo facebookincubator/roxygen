@@ -145,9 +145,12 @@ mod tcp_tls {
     use crate::tcp::connect_socket_with_options;
     use crate::tcp::last_tcp_first_reservation_for_test;
     use crate::tcp::owned_from_stream;
+    #[cfg(target_os = "linux")]
+    use crate::tcp::read_polls_for_test;
     use crate::tcp::setup_future;
     use crate::tcp::socket_address;
     use crate::tcp::tcp_first_reservations_for_test;
+    use crate::tcp::tcp_queue_checks_for_test;
     use crate::tcp_zero_copy::SendOutcome;
     use crate::tcp_zero_copy::TcpZeroCopy;
     use crate::tls::CiphertextBackgroundForTest;
@@ -4939,9 +4942,26 @@ mod tcp_tls {
     fn tcp_read_after_readiness_keeps_its_lengths_and_capacities() {
         const ALLOCATION_SIZE: usize = 1_000;
         const MAXIMUM: usize = 8_000;
-        // (burst, returned segment lengths, returned backing capacity): offers
-        // of 1_000, 1_000, 2_000 and 4_000 bytes, ending at a short poll, a
-        // pending continuation whose empty buffer is freed, or MAXIMUM.
+        // (burst, returned segment lengths, returned backing capacity). On
+        // Linux a filled first offer of 1_000 bytes is followed by one offer
+        // of one byte more than the queued bytes, capped at MAXIMUM, or by
+        // none when the queue is empty.
+        #[cfg(target_os = "linux")]
+        let cases: [(usize, &[usize], usize); 9] = [
+            (1, &[1], 1_000),
+            (999, &[999], 1_000),
+            (1_000, &[1_000], 1_000),
+            (1_001, &[1_000, 1], 1_002),
+            (2_000, &[1_000, 1_000], 2_001),
+            (2_001, &[1_000, 1_001], 2_002),
+            (4_000, &[1_000, 3_000], 4_001),
+            (4_001, &[1_000, 3_001], 4_002),
+            (8_000, &[1_000, 7_000], 8_000),
+        ];
+        // Elsewhere, offers of 1_000, 1_000, 2_000 and 4_000 bytes, ending at
+        // a short poll, a pending continuation whose empty buffer is freed, or
+        // MAXIMUM.
+        #[cfg(not(target_os = "linux"))]
         let cases: [(usize, &[usize], usize); 9] = [
             (1, &[1], 1_000),
             (999, &[999], 1_000),
@@ -4996,6 +5016,288 @@ mod tcp_tls {
             assert!(eof, "{kind:?}: the peer's FIN ends the next read");
             assert!(read.is_empty(), "{kind:?}");
         });
+    }
+
+    /// On Linux a 64 KiB burst takes the 4_000-byte first offer, one queue check and one offer of
+    /// one byte more than the queued bytes, capped at the maximum, so two polls of the socket. At
+    /// a 64 KiB maximum the second buffer is exactly as long as its bytes, and with room to spare
+    /// it holds one byte more.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_64_kib_burst_takes_two_recvs() {
+        on_tcp_read_types(|case, kind| async move {
+            let TcpReadCase {
+                mut stream,
+                mut peer,
+                observer,
+            } = case;
+            for (seed, (maximum, capacity)) in (0u8..).zip([(65_536, 65_536), (262_144, 65_537)]) {
+                let burst = pattern(65_536, seed);
+                peer.write_all(&burst).await.unwrap();
+                wait_until_queued(&observer, burst.len()).await;
+                let polls = read_polls_for_test();
+                let queue_checks = tcp_queue_checks_for_test();
+                let (read, eof) = stream.read(maximum, 4_000).await;
+                assert!(!eof, "{kind:?} {maximum}");
+                assert_eq!(
+                    (
+                        read_polls_for_test() - polls,
+                        tcp_queue_checks_for_test() - queue_checks,
+                    ),
+                    (2, 1),
+                    "{kind:?} {maximum}: polls and queue checks",
+                );
+                assert_eq!(
+                    read.held_capacity_for_test(),
+                    capacity,
+                    "{kind:?} {maximum}"
+                );
+                let data = read.into_data().unwrap();
+                assert_eq!(
+                    data.segments()
+                        .map(|segment| segment.len())
+                        .collect::<Vec<_>>(),
+                    [4_000, 61_536],
+                    "{kind:?} {maximum}",
+                );
+                let received: Vec<u8> = data
+                    .segments()
+                    .flat_map(|segment| segment.iter().copied())
+                    .collect();
+                assert!(received == burst, "{kind:?} {maximum}");
+            }
+        });
+    }
+
+    /// On Linux a read of a queue longer than the maximum offers only the rest of the maximum
+    /// after its first offer: an 11_000-byte burst read with a 1_000-byte allocation size and an
+    /// 8_000-byte maximum comes back as 1_000 and 7_000 bytes, and the next read returns the other
+    /// 3_000.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_queue_sized_offer_stops_at_the_maximum() {
+        on_tcp_read_types(|case, kind| async move {
+            let TcpReadCase {
+                mut stream,
+                mut peer,
+                observer,
+            } = case;
+            let burst = pattern(11_000, 6);
+            peer.write_all(&burst).await.unwrap();
+            wait_until_queued(&observer, burst.len()).await;
+            let mut received = Vec::new();
+            for (lengths, capacity) in [(&[1_000, 7_000][..], 8_000), (&[1_000, 2_000], 3_001)] {
+                let queue_checks = tcp_queue_checks_for_test();
+                let (read, eof) = stream.read(8_000, 1_000).await;
+                assert!(!eof, "{kind:?}");
+                assert_eq!(tcp_queue_checks_for_test() - queue_checks, 1, "{kind:?}");
+                assert_eq!(read.held_capacity_for_test(), capacity, "{kind:?}");
+                let data = read.into_data().unwrap();
+                assert_eq!(
+                    data.segments()
+                        .map(|segment| segment.len())
+                        .collect::<Vec<_>>(),
+                    lengths,
+                    "{kind:?}",
+                );
+                received.extend(data.segments().flat_map(|segment| segment.iter().copied()));
+            }
+            assert!(received == burst, "{kind:?}");
+        });
+    }
+
+    /// Waits until the peer's FIN or RST reaches `socket`, a clone of a reading socket.
+    #[cfg(target_os = "linux")]
+    fn wait_until_peer_closed(socket: &std::net::TcpStream) {
+        use std::os::fd::AsRawFd;
+
+        let mut socket = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: `poll` reads and writes one `pollfd` at the pointer, `socket`, which is
+        // initialized and outlives the call.
+        let ready = unsafe { libc::poll(&mut socket, 1, 5000) };
+        assert_eq!(ready, 1, "the peer's close reaches the socket");
+    }
+
+    /// On Linux a FIN directly behind a burst ends the next read, both when the burst exactly
+    /// fills the first offer and the read ends at the empty queue, and when the read ends at a
+    /// short second poll.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fin_behind_a_burst_ends_the_next_read() {
+        for length in [4_000, 10_000] {
+            on_tcp_read_types(move |case, kind| async move {
+                let TcpReadCase {
+                    mut stream,
+                    mut peer,
+                    observer,
+                } = case;
+                let burst = pattern(length, 4);
+                peer.write_all(&burst).await.unwrap();
+                peer.shutdown().await.unwrap();
+                wait_until_queued(&observer, length).await;
+                wait_until_peer_closed(&observer);
+                let (read, eof) = stream.read(65_536, 4_000).await;
+                assert!(!eof, "{kind:?} {length}");
+                assert!(owned_bytes(read) == burst, "{kind:?} {length}");
+                let (read, eof) = stream.read(65_536, 4_000).await;
+                assert!(eof, "{kind:?} {length}: the FIN ends the next read");
+                assert!(read.is_empty(), "{kind:?} {length}");
+            });
+        }
+    }
+
+    /// An adopted stream does not report its receive queue, even over a TCP socket, so its
+    /// continuations keep doubling: a 5_000-byte burst read with a 1_000-byte allocation size
+    /// comes back as 1_000, 1_000, 2_000 and 1_000 bytes.
+    #[test]
+    fn adopted_streams_keep_doubling() {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                peer.set_nodelay(true).unwrap();
+                let (accepted, _) = listener.accept().await.unwrap();
+                let accepted = accepted.into_std().unwrap();
+                let observer = accepted.try_clone().unwrap();
+                let mut stream = AdoptedStream::new(TcpStream::from_std(accepted).unwrap());
+                let burst = pattern(5_000, 3);
+                peer.write_all(&burst).await.unwrap();
+                wait_until_queued(&observer, burst.len()).await;
+                let queue_checks = tcp_queue_checks_for_test();
+                let mut read = OwnedRead::new(8_000);
+                let eof = time::timeout(
+                    Duration::from_secs(5),
+                    poll_fn(|context| stream.poll_read_owned(context, 8_000, 1_000, &mut read)),
+                )
+                .await
+                .expect("an adopted read of queued bytes completes")
+                .unwrap();
+                assert!(!eof);
+                assert_eq!(tcp_queue_checks_for_test(), queue_checks);
+                let data = read.into_data().unwrap();
+                assert_eq!(
+                    data.segments()
+                        .map(|segment| segment.len())
+                        .collect::<Vec<_>>(),
+                    [1_000, 1_000, 2_000, 1_000],
+                );
+                let received: Vec<u8> = data
+                    .segments()
+                    .flat_map(|segment| segment.iter().copied())
+                    .collect();
+                assert!(received == burst);
+            });
+    }
+
+    /// A stream that reports its receive queue. Each poll first queues the next of `arrivals`, as
+    /// bytes that arrive during that poll.
+    struct QueueReportingStream {
+        queued: Vec<u8>,
+        arrivals: VecDeque<Vec<u8>>,
+        offers: Vec<usize>,
+    }
+
+    impl AsyncRead for QueueReportingStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let stream = &mut *self;
+            stream.offers.push(buffer.remaining());
+            if let Some(arrival) = stream.arrivals.pop_front() {
+                stream.queued.extend(arrival);
+            }
+            if stream.queued.is_empty() {
+                return Poll::Pending;
+            }
+            let length = buffer.remaining().min(stream.queued.len());
+            buffer.put_slice(&stream.queued[..length]);
+            stream.queued.drain(..length);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for QueueReportingStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl TokioByteStream for QueueReportingStream {
+        fn prepare_reset(&self) {}
+
+        fn try_queued_read_bytes(&self) -> Option<usize> {
+            Some(self.queued.len())
+        }
+    }
+
+    /// A read of a stream that reports its receive queue makes at most one continuation, offered
+    /// one byte more than the queued bytes. When bytes that arrive during that continuation fill
+    /// it, the read still ends there and leaves the rest for the next read, so a peer that keeps
+    /// sending small segments cannot hold one read in a loop of tiny polls.
+    #[test]
+    fn bytes_that_arrive_during_a_sized_continuation_are_left_for_the_next_read() {
+        let first = pattern(5_000, 1);
+        let arrival = pattern(100, 2);
+        let mut stream = QueueReportingStream {
+            queued: first.clone(),
+            arrivals: VecDeque::from([Vec::new(), arrival.clone()]),
+            offers: Vec::new(),
+        };
+        let mut read = OwnedRead::new(65_536);
+        let polled = stream.poll_read_owned(
+            &mut Context::from_waker(Waker::noop()),
+            65_536,
+            1_000,
+            &mut read,
+        );
+        assert!(matches!(polled, Poll::Ready(Ok(false))), "{polled:?}");
+        assert_eq!(
+            stream.offers,
+            [1_000, 4_001],
+            "the first offer, then one byte more than the queued bytes",
+        );
+        assert_eq!(read.held_capacity_for_test(), 5_001);
+        assert!(owned_bytes(read) == [&first[..], &arrival[..1]].concat());
+        assert!(
+            stream.queued == arrival[1..],
+            "the rest of the bytes that arrived during the continuation stay queued",
+        );
+
+        let mut read = OwnedRead::new(65_536);
+        let polled = stream.poll_read_owned(
+            &mut Context::from_waker(Waker::noop()),
+            65_536,
+            1_000,
+            &mut read,
+        );
+        assert!(matches!(polled, Poll::Ready(Ok(false))), "{polled:?}");
+        assert!(
+            owned_bytes(read) == arrival[1..],
+            "the next read returns them"
+        );
     }
 
     #[test]
@@ -10230,7 +10532,9 @@ mod tcp_tls {
 
         /// A TCP reader read that continues past its first buffer returns the buffers it gathered,
         /// unsplit, in the queue the backend built: a 64-byte burst read with a 7-byte allocation
-        /// size comes back as 7, 7, 14, 28 and 8 bytes, backed by the 64 bytes offered.
+        /// size comes back as 7 and 57 bytes on Linux, which sizes the continuation from the
+        /// receive queue, and as 7, 7, 14, 28 and 8 bytes elsewhere, backed by the 64 bytes
+        /// offered.
         #[test]
         fn a_tcp_reader_read_past_its_first_buffer_returns_its_gathered_buffers() {
             with_observed_tcp(
@@ -10247,13 +10551,19 @@ mod tcp_tls {
                     reader.start_read(64, 7).unwrap();
                     let read = poll_fn(|context| reader.poll_read(context)).await.unwrap();
                     assert_eq!(read.data().limit(), 64);
+                    let expected: &[usize] = if cfg!(target_os = "linux") {
+                        &[7, 57]
+                    } else {
+                        &[7, 7, 14, 28, 8]
+                    };
                     assert_eq!(
                         read.data()
                             .segments()
                             .map(|segment| segment.len())
                             .collect::<Vec<_>>(),
-                        [7, 7, 14, 28, 8],
-                        "the first offer, then offers that double what was gathered, up to 64",
+                        expected,
+                        "the first offer, then the queued bytes or offers that double what was \
+                         gathered, up to 64",
                     );
                     assert_eq!(read.data().backing_capacity_upper_bound(), Some(64));
                     assert!(read_bytes(read) == burst);
@@ -10264,9 +10574,10 @@ mod tcp_tls {
         }
 
         /// Through `read`, an ordinary TCP read of a 31_041-byte burst with a 4_000-byte allocation
-        /// size gathers 4_000, 4_000, 8_000 and 15_041 bytes, its last offer of 16_000 bytes ending
-        /// short, and returns those buffers, unsplit, in the queue the backend built, backed by the
-        /// 32_000 bytes offered.
+        /// size returns the buffers it gathered, unsplit, in the queue the backend built. On Linux
+        /// it gathers 4_000 bytes and then the 27_041 queued bytes, its offer of 27_042 bytes
+        /// ending short. Elsewhere it gathers 4_000, 4_000, 8_000 and 15_041 bytes, its last offer
+        /// of 16_000 bytes ending short. Either way the buffers are backed by the bytes offered.
         #[test]
         fn a_tcp_read_past_its_first_buffer_returns_the_buffers_it_gathered() {
             with_observed_tcp(
@@ -10287,14 +10598,19 @@ mod tcp_tls {
                         .await
                         .unwrap();
                     assert_eq!(read.data().limit(), 65_536);
+                    let (expected, backing): (&[usize], usize) = if cfg!(target_os = "linux") {
+                        (&[4_000, 27_041], 31_042)
+                    } else {
+                        (&[4_000, 4_000, 8_000, 15_041], 32_000)
+                    };
                     assert_eq!(
                         read.data()
                             .segments()
                             .map(|segment| segment.len())
                             .collect::<Vec<_>>(),
-                        [4_000, 4_000, 8_000, 15_041],
+                        expected,
                     );
-                    assert_eq!(read.data().backing_capacity_upper_bound(), Some(32_000));
+                    assert_eq!(read.data().backing_capacity_upper_bound(), Some(backing));
                     assert!(read_bytes(read) == burst);
                     assert_eq!(read_queue_rebuilds_for_test(), rebuilds);
                     transport.close(&context).unwrap();
@@ -11444,6 +11760,102 @@ mod tcp_tls {
                     transport.close(&context).unwrap();
                 },
             );
+        }
+
+        /// On Linux a reader read that ends at the end of the receive queue reports the stream
+        /// drained without a poll that finds no data: a burst that exactly fills the first offer
+        /// takes one poll and finds the queue empty, and a longer burst takes a second poll that
+        /// ends short. Each read checks the queue once. The next bytes still wake the waker of the
+        /// drained read's poll.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_read_that_ends_at_the_queue_end_leaves_the_reader_drained() {
+            with_observed_tcp(
+                ByteStreamLimits::new(65_536, 1024, 8).unwrap(),
+                |context, transport, mut peer, observer| async move {
+                    let mut reader = transport
+                        .reader(&context, Duration::ZERO, CancellationToken::never())
+                        .unwrap()
+                        .unwrap();
+                    let signal = Arc::new(WakeSignal::default());
+                    for (seed, (length, polls)) in (0u8..).zip([(4_000, 1), (10_000, 2)]) {
+                        let burst = pattern(length, seed);
+                        peer.write_all(&burst).await.unwrap();
+                        wait_until_queued(&observer, length).await;
+                        let before = (read_polls_for_test(), tcp_queue_checks_for_test());
+                        let read = read_through(&mut reader, &signal, 65_536, 4_000)
+                            .await
+                            .unwrap();
+                        assert!(read_bytes(read) == burst, "{length}");
+                        assert!(reader.is_drained(), "{length}");
+                        assert_eq!(
+                            (
+                                read_polls_for_test() - before.0,
+                                tcp_queue_checks_for_test() - before.1,
+                            ),
+                            (polls, 1),
+                            "{length}: polls and queue checks, without a poll that finds no data",
+                        );
+                    }
+
+                    signal.take();
+                    peer.write_all(b"two ").await.unwrap();
+                    time::timeout(Duration::from_secs(5), signal.wait())
+                        .await
+                        .expect("the next bytes wake the waker of the drained read's poll");
+                    let read = read_through(&mut reader, &signal, 65_536, 4_000)
+                        .await
+                        .unwrap();
+                    assert_eq!(read_bytes(read), b"two ");
+                    transport.close(&context).unwrap();
+                },
+            );
+        }
+
+        /// On Linux a FIN directly behind a burst ends the reader's next read, both when the burst
+        /// exactly fills the first offer, which leaves the queue empty, and when a second poll
+        /// ends short. The read returns the burst without EOF. If it reported the stream drained,
+        /// the waker of its poll fires for the FIN, and the next read returns EOF.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_fin_behind_a_reader_read_s_burst_ends_the_next_read() {
+            for length in [4_000, 10_000] {
+                with_observed_tcp(
+                    ByteStreamLimits::new(65_536, 1024, 8).unwrap(),
+                    move |context, transport, mut peer, observer| async move {
+                        let mut reader = transport
+                            .reader(&context, Duration::ZERO, CancellationToken::never())
+                            .unwrap()
+                            .unwrap();
+                        let burst = pattern(length, 8);
+                        peer.write_all(&burst).await.unwrap();
+                        peer.shutdown().await.unwrap();
+                        wait_until_queued(&observer, length).await;
+                        wait_until_peer_closed(&observer);
+                        assert!(reader.peer_closed(), "{length}");
+                        let signal = Arc::new(WakeSignal::default());
+                        let read = read_through(&mut reader, &signal, 65_536, 4_000)
+                            .await
+                            .unwrap();
+                        assert!(!read.is_eof(), "{length}");
+                        assert!(read_bytes(read) == burst, "{length}");
+                        if reader.is_drained() {
+                            time::timeout(Duration::from_secs(5), signal.wait())
+                                .await
+                                .expect("the FIN wakes the waker of the drained read's poll");
+                        }
+                        let read = time::timeout(
+                            Duration::from_secs(5),
+                            read_through(&mut reader, &signal, 65_536, 4_000),
+                        )
+                        .await
+                        .expect("the next read reaches the FIN")
+                        .unwrap();
+                        assert!(read.is_eof(), "{length}: the FIN ends the next read");
+                        transport.close(&context).unwrap();
+                    },
+                );
+            }
         }
 
         /// Reads 4 bytes through `poll_start_read` with `signal`'s waker, a read that drains the
