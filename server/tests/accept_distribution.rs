@@ -21,6 +21,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -261,7 +262,12 @@ fn assert_refused(address: SocketAddr) {
 
 /// Sends an HTTP/1.1 GET on a new connection and returns the response.
 fn get(address: SocketAddr) -> Vec<u8> {
-    let mut stream = connect(address);
+    get_on(&mut connect(address))
+}
+
+/// Sends an HTTP/1.1 GET with `Connection: close` on `stream` and returns the
+/// response.
+fn get_on(stream: &mut TcpStream) -> Vec<u8> {
     stream
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .unwrap();
@@ -303,6 +309,78 @@ fn accepted(server: &HttpServer) -> Vec<u64> {
         .iter()
         .map(|stats| stats.accepted)
         .collect()
+}
+
+/// Counts the sessions that each worker started.
+struct SessionStarts(Vec<AtomicU64>);
+
+impl SessionStarts {
+    fn new(workers: usize) -> Arc<Self> {
+        Arc::new(Self((0..workers).map(|_| AtomicU64::new(0)).collect()))
+    }
+}
+
+impl ConnectionLifecycleObserver for SessionStarts {
+    fn on_socket_accepted(&self, id: ConnectionId) {
+        self.0[usize::try_from(id.worker).unwrap()].fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Connects to `server` in `Worker0` mode and waits until the workers'
+/// `accepted` counts are `expected` and every worker but `stalled` has started
+/// a session for each socket it took.
+fn connect_handed_to(
+    server: &HttpServer,
+    starts: &SessionStarts,
+    stalled: usize,
+    expected: &[u64],
+) -> TcpStream {
+    let client = connect(server.address().expect("one listener address"));
+    assert!(
+        wait_until(|| {
+            let stats = server.control().accept_stats();
+            stats
+                .iter()
+                .map(|stats| stats.accepted)
+                .eq(expected.iter().copied())
+                && stats
+                    .iter()
+                    .zip(&starts.0)
+                    .enumerate()
+                    .all(|(worker, (stats, started))| {
+                        worker == stalled || started.load(Ordering::Acquire) == stats.accepted
+                    })
+        }),
+        "{expected:?}, sessions started {:?}: {:?}",
+        starts.0,
+        server.control().accept_stats()
+    );
+    client
+}
+
+/// Asserts that each worker's `accepted` count settles at the sum of the
+/// sessions it started and its `handoff_dropped`, `closed_at_force_stop` and
+/// `pending_handoff` counts.
+fn assert_accept_counts_balance(server: &HttpServer, starts: &SessionStarts) {
+    assert!(
+        wait_until(|| {
+            server
+                .control()
+                .accept_stats()
+                .iter()
+                .zip(&starts.0)
+                .all(|(stats, started)| {
+                    stats.accepted
+                        == started.load(Ordering::Acquire)
+                            + stats.handoff_dropped
+                            + stats.closed_at_force_stop
+                            + stats.pending_handoff
+                })
+        }),
+        "sessions started {:?}: {:?}",
+        starts.0,
+        server.control().accept_stats()
+    );
 }
 
 /// Asserts that the server closed `stream`: a read sees EOF or a reset.
@@ -797,17 +875,74 @@ fn per_worker_accepted_sessions_see_drain_and_force() {
 }
 
 #[test]
-fn worker0_full_handoff_is_counted_and_closed() {
-    let mut config = config(AcceptDistribution::Worker0, 2);
+fn worker0_full_handoff_tries_the_next_worker() {
+    let starts = SessionStarts::new(3);
+    let mut config = config(AcceptDistribution::Worker0, 3);
     config.command_capacity = 1;
+    config.lifecycle_observer = Some(Arc::clone(&starts) as Arc<dyn ConnectionLifecycleObserver>);
     let (server, workers) = start_with_handles(config, ok_factory(), None);
-    let address = server.address().expect("one listener address");
     let stalled = stall(&workers[1]);
 
-    // Round robin: worker 0, worker 1 (queued, since worker 1 cannot dequeue), worker 0, then
-    // worker 1 again with its one-socket queue full.
+    // Round robin: workers 0, 1 (queued, since worker 1 cannot dequeue), 2 and 0. Worker 1's full
+    // queue refuses the fifth socket, which goes to worker 2. That try takes worker 2's turn, so
+    // the sixth socket goes to worker 0.
+    let mut clients: Vec<_> = [
+        [1, 0, 0],
+        [1, 1, 0],
+        [1, 1, 1],
+        [2, 1, 1],
+        [2, 1, 2],
+        [3, 1, 2],
+    ]
+    .iter()
+    .map(|expected| connect_handed_to(&server, &starts, 1, expected))
+    .collect();
+    let stats = server.control().accept_stats();
+    assert!(
+        stats.iter().all(|stats| stats.handoff_dropped == 0),
+        "{stats:?}"
+    );
+    assert_eq!(
+        stats[1].pending_handoff, 1,
+        "one socket sits in worker 1's queue: {stats:?}"
+    );
+    assert_accept_counts_balance(&server, &starts);
+    let response = get_on(&mut clients[4]);
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "worker 2 serves the socket that worker 1 refused: {response:?}"
+    );
+
+    drop(stalled);
+    let response = get_on(&mut clients[1]);
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "the queued socket becomes a session once worker 1 runs: {response:?}"
+    );
+    let stats = server.control().accept_stats();
+    assert_eq!(stats[1].pending_handoff, 0, "{stats:?}");
+    assert_accept_counts_balance(&server, &starts);
+    assert!(server.force_stop().unwrap());
+}
+
+#[test]
+fn worker0_handoff_drops_only_when_every_queue_is_full() {
+    let hold = DequeueHoldForTest::new();
+    let starts = SessionStarts::new(2);
+    let mut config = config(AcceptDistribution::Worker0, 2);
+    config.command_capacity = 1;
+    config.dequeue_hold_for_test = Some(Arc::clone(&hold));
+    config.lifecycle_observer = Some(Arc::clone(&starts) as Arc<dyn ConnectionLifecycleObserver>);
+    let (server, workers) = start_with_handles(config, ok_factory(), None);
+    let address = server.address().expect("one listener address");
+    block_on(hold.wait_held(0));
+    let stalled = stall(&workers[1]);
+
+    // Neither worker dequeues, so the first two sockets fill both one-socket queues. Both queues
+    // refuse the third, which is closed and counted in the `handoff_dropped` of worker 1, the last
+    // worker it was offered to.
     let mut clients = Vec::new();
-    for expected in [[1, 0], [1, 1], [2, 1], [2, 2]] {
+    for expected in [[1, 0], [1, 1], [1, 2]] {
         clients.push(connect(address));
         assert!(
             wait_until(|| accepted(&server) == expected),
@@ -815,33 +950,37 @@ fn worker0_full_handoff_is_counted_and_closed() {
             server.control().accept_stats()
         );
     }
+    // The dropped socket closes after its counts are updated.
+    assert_closed(&mut clients[2]);
     let stats = server.control().accept_stats();
-    assert_eq!(stats[1].handoff_dropped, 1, "{stats:?}");
-    assert_eq!(
-        stats[1].pending_handoff, 1,
-        "one socket sits in the queue: {stats:?}"
-    );
     assert_eq!(stats[0].handoff_dropped, 0, "{stats:?}");
+    assert_eq!(stats[1].handoff_dropped, 1, "{stats:?}");
+    assert_eq!(stats[0].pending_handoff, 1, "{stats:?}");
+    assert_eq!(stats[1].pending_handoff, 1, "{stats:?}");
+    assert_accept_counts_balance(&server, &starts);
+
+    // Worker 0 dequeues again. The fourth socket is worker 0's in turn, and worker 1's full queue
+    // refuses the fifth, which goes to worker 0.
+    hold.release();
     assert!(
         wait_until(|| server.control().accept_stats()[0].pending_handoff == 0),
-        "worker 0 sessionizes its sockets: {:?}",
+        "{:?}",
         server.control().accept_stats()
     );
-
-    // Regression check: dropping the socket closes it.
-    let dropped = clients.last_mut().unwrap();
-    dropped
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
-    assert_closed(dropped);
+    clients.push(connect_handed_to(&server, &starts, 1, &[2, 2]));
+    clients.push(connect_handed_to(&server, &starts, 1, &[3, 2]));
+    let stats = server.control().accept_stats();
+    assert_eq!(stats[0].handoff_dropped, 0, "{stats:?}");
+    assert_eq!(stats[1].handoff_dropped, 1, "{stats:?}");
+    assert_accept_counts_balance(&server, &starts);
+    let response = get_on(&mut clients[4]);
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "worker 0 serves the socket that worker 1 refused: {response:?}"
+    );
 
     drop(stalled);
-    let queued = &mut clients[1];
-    queued
-        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut response = Vec::new();
-    queued.read_to_end(&mut response).unwrap();
+    let response = get_on(&mut clients[1]);
     assert!(
         response.starts_with(b"HTTP/1.1 200 OK\r\n"),
         "the queued socket becomes a session once worker 1 runs: {response:?}"
@@ -849,28 +988,37 @@ fn worker0_full_handoff_is_counted_and_closed() {
     let stats = server.control().accept_stats();
     assert_eq!(stats[1].pending_handoff, 0, "{stats:?}");
     assert_eq!(stats[1].handoff_dropped, 1, "{stats:?}");
+    assert_accept_counts_balance(&server, &starts);
     assert!(server.force_stop().unwrap());
 }
 
 #[test]
 fn accepted_socket_capacity_is_independent_of_command_capacity() {
     // Worker0: worker 1 cannot dequeue, and its queue holds three sockets although the worker
-    // command queue holds one.
+    // command queue holds one. Its full queue refuses the eighth socket, which goes to worker 0.
+    let starts = SessionStarts::new(2);
     let mut config0 = config(AcceptDistribution::Worker0, 2);
     config0.command_capacity = 1;
     config0.accepted_socket_capacity = NonZeroUsize::new(3);
+    config0.lifecycle_observer = Some(Arc::clone(&starts) as Arc<dyn ConnectionLifecycleObserver>);
     let (server, workers) = start_with_handles(config0, ok_factory(), None);
-    let address = server.address().expect("one listener address");
     let stalled = stall(&workers[1]);
-    let clients: Vec<_> = (0..8).map(|_| connect(address)).collect();
-    assert!(
-        wait_until(|| accepted(&server) == [4, 4]),
-        "{:?}",
-        server.control().accept_stats()
-    );
+    let clients: Vec<_> = [
+        [1, 0],
+        [1, 1],
+        [2, 1],
+        [2, 2],
+        [3, 2],
+        [3, 3],
+        [4, 3],
+        [5, 3],
+    ]
+    .iter()
+    .map(|expected| connect_handed_to(&server, &starts, 1, expected))
+    .collect();
     let stats = server.control().accept_stats();
     assert_eq!(stats[1].pending_handoff, 3, "{stats:?}");
-    assert_eq!(stats[1].handoff_dropped, 1, "{stats:?}");
+    assert_eq!(stats[1].handoff_dropped, 0, "{stats:?}");
     drop(stalled);
     assert!(server.force_stop().unwrap());
     drop(clients);

@@ -602,8 +602,8 @@ impl TlsCredentialProvider for StaticTlsCredentials {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AcceptDistribution {
     /// Worker 0 accepts every connection and hands the sockets to the workers in turn. A socket
-    /// whose worker's accepted-socket queue is full is closed and counted in
-    /// [`AcceptStats::handoff_dropped`].
+    /// whose worker's accepted-socket queue is full goes to the next worker with room, and one
+    /// that every queue refuses is closed and counted in [`AcceptStats::handoff_dropped`].
     #[default]
     Worker0,
     /// Each worker binds its own `SO_REUSEPORT` listener for every address and serves the
@@ -874,9 +874,9 @@ struct WorkerConfig {
 pub struct AcceptStats {
     /// Sockets accepted for this worker.
     pub accepted: u64,
-    /// Sockets that worker 0 handed to this worker and that were closed without a session: this
-    /// worker's queue was full or closed, or the worker stopped dequeuing for a drain. Only
-    /// [`AcceptDistribution::Worker0`] mode drops sockets.
+    /// Sockets that worker 0 handed to this worker and that were closed without a session: every
+    /// worker's queue was full or closed, with this worker's tried last, or this worker stopped
+    /// dequeuing for a drain. Only [`AcceptDistribution::Worker0`] mode drops sockets.
     pub handoff_dropped: u64,
     /// Gauge: sockets accepted but not yet turned into sessions (held by a listener task awaiting
     /// queue capacity, queued in the accepted-socket queue, or held by a session task that
@@ -990,6 +990,18 @@ impl PendingSocket {
             .take()
             .expect("a pending socket leaves the count once");
         (stream, self.peer)
+    }
+
+    /// Moves the socket's `accepted` and `pending_handoff` counts to another worker after its
+    /// worker's queue refused it.
+    fn retarget(&mut self, counters: &Arc<AcceptCounters>) {
+        self.counters.accepted.fetch_sub(1, Ordering::Relaxed);
+        self.counters
+            .pending_handoff
+            .fetch_sub(1, Ordering::Relaxed);
+        counters.accepted.fetch_add(1, Ordering::Relaxed);
+        counters.pending_handoff.fetch_add(1, Ordering::Relaxed);
+        self.counters = Arc::clone(counters);
     }
 
     /// Hands the socket, its peer's address and whether it already has `TCP_NODELAY` to the
@@ -2354,8 +2366,10 @@ impl InheritedNodelay {
     }
 }
 
-/// Accepts on worker 0's `listener` and hands each socket to the next worker in turn. A socket
-/// whose worker's queue is full or closed is dropped, which closes it.
+/// Accepts on worker 0's `listener` and hands each socket to the next worker in turn. When that
+/// worker's queue is full or closed, it tries each following worker's queue, advancing the turn
+/// once per try as folly's `AsyncServerSocket::dispatchSocket` does, and drops the socket, which
+/// closes it, once every queue has refused it.
 async fn round_robin_accept_loop(
     listener: AsyncFd<TcpListener>,
     handoff: RoundRobinHandoff,
@@ -2375,44 +2389,50 @@ async fn round_robin_accept_loop(
         match accepted {
             Ok((stream, peer)) => {
                 let worker_accepted = &handoff.senders;
-                let index = handoff.next.fetch_add(1, Ordering::Relaxed) % worker_accepted.len();
+                let mut index =
+                    handoff.next.fetch_add(1, Ordering::Relaxed) % worker_accepted.len();
                 let has_nodelay = nodelay.has_nodelay(&stream);
-                let socket =
+                let mut socket =
                     PendingSocket::accepted(stream, peer, has_nodelay, &handoff.counters[index]);
                 #[cfg(test)]
-                if let Some(probe) = &admission_probe {
-                    let local = socket.stream().local_addr().ok();
-                    let attempt = match worker_accepted[index].try_send(socket) {
-                        Ok(()) => AdmissionAttempt::Enqueued,
-                        Err(mpsc::error::TrySendError::Full(socket)) => {
-                            socket.drop_handoff();
-                            AdmissionAttempt::Full
-                        }
-                        Err(mpsc::error::TrySendError::Closed(socket)) => {
-                            socket.drop_handoff();
-                            AdmissionAttempt::Closed
-                        }
+                let local = socket.stream().local_addr().ok();
+                let mut untried = worker_accepted.len();
+                loop {
+                    let sent = worker_accepted[index].try_send(socket);
+                    #[cfg(test)]
+                    if let Some(probe) = &admission_probe {
+                        probe.publish(AdmissionEvent::Socket {
+                            key: AdmissionListenerKey {
+                                worker_index,
+                                task_id: tokio::task::id(),
+                            },
+                            socket: AdmissionSocket {
+                                worker_index: index,
+                                local,
+                                peer,
+                                capacity: worker_accepted[index].capacity(),
+                                max_capacity: worker_accepted[index].max_capacity(),
+                            },
+                            attempt: match &sent {
+                                Ok(()) => AdmissionAttempt::Enqueued,
+                                Err(mpsc::error::TrySendError::Full(_)) => AdmissionAttempt::Full,
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    AdmissionAttempt::Closed
+                                }
+                            },
+                        });
+                    }
+                    socket = match sent {
+                        Ok(()) => break,
+                        Err(error) => error.into_inner(),
                     };
-                    probe.publish(AdmissionEvent::Socket {
-                        key: AdmissionListenerKey {
-                            worker_index,
-                            task_id: tokio::task::id(),
-                        },
-                        socket: AdmissionSocket {
-                            worker_index: index,
-                            local,
-                            peer,
-                            capacity: worker_accepted[index].capacity(),
-                            max_capacity: worker_accepted[index].max_capacity(),
-                        },
-                        attempt,
-                    });
-                } else if let Err(error) = worker_accepted[index].try_send(socket) {
-                    error.into_inner().drop_handoff();
-                }
-                #[cfg(not(test))]
-                if let Err(error) = worker_accepted[index].try_send(socket) {
-                    error.into_inner().drop_handoff();
+                    untried -= 1;
+                    if untried == 0 {
+                        socket.drop_handoff();
+                        break;
+                    }
+                    index = handoff.next.fetch_add(1, Ordering::Relaxed) % worker_accepted.len();
+                    socket.retarget(&handoff.counters[index]);
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
