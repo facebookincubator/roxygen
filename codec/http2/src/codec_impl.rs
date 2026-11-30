@@ -1866,7 +1866,7 @@ impl Http2Codec {
         message: &HttpMessage,
         extra: Option<&HttpHeaders>,
     ) -> (Option<usize>, Option<usize>) {
-        let fields = self.prepare_message_headers(message, extra).unwrap();
+        let fields = self.prepare_message_headers(message, extra);
         let mut bound = Some(EMPTY_BLOCK_BOUND);
         fields.for_each(|header| {
             bound = add_input_bound(bound, &header);
@@ -1977,34 +1977,36 @@ impl Http2Codec {
         });
     }
 
+    fn check_message_headers(message: &HttpMessage) -> Result<(), HttpError> {
+        if message.is_request() || message.is_response() {
+            Ok(())
+        } else {
+            Err(local_error("cannot encode an empty HTTP message"))
+        }
+    }
+
+    /// `message` must have passed `check_message_headers`, so a message that is not a request is a
+    /// response.
     fn prepare_message_headers<'a>(
         &self,
         message: &'a HttpMessage,
         extra: Option<&'a HttpHeaders>,
-    ) -> Result<PreparedMessageHeaders<'a>, HttpError> {
-        let pseudo = if message.is_request() {
+    ) -> PreparedMessageHeaders<'a> {
+        let pseudo = if let Some(path) = message.request_url() {
             let method = message.request_method().unwrap_or_default();
             let connect = method == HttpMethod::Connect.as_str();
             let protocol = message.upgrade_protocol();
             let authority = message.headers().get_single_or_empty(HttpHeaderCode::Host);
-            let scheme_and_path = if !connect || protocol.is_some() {
-                let path = message
-                    .request_url()
-                    .ok_or_else(|| local_error("request has no URL state"))?;
-                Some((message.scheme(), if path.is_empty() { b"/" } else { path }))
-            } else {
-                None
-            };
+            let scheme_and_path = (!connect || protocol.is_some())
+                .then(|| (message.scheme(), if path.is_empty() { b"/" } else { path }));
             MessagePseudoHeaders::Request {
                 method: method.as_bytes(),
                 scheme_and_path,
                 authority,
                 protocol,
             }
-        } else if message.is_response() {
-            let mut status = message
-                .response_status()
-                .ok_or_else(|| local_error("response has no status state"))?;
+        } else {
+            let mut status = message.response_status().unwrap_or_default();
             let mut bytes = [0; 5];
             let mut start = bytes.len() as u8;
             loop {
@@ -2016,21 +2018,19 @@ impl Http2Codec {
                 }
             }
             MessagePseudoHeaders::Response { bytes, start }
-        } else {
-            return Err(local_error("cannot encode an empty HTTP message"));
         };
         let date = (message.is_response()
             && self.add_date_to_response
             && !message.headers().exists(HttpHeaderCode::Date)
             && extra.is_none_or(|headers| !headers.exists(HttpHeaderCode::Date)))
         .then(HttpMessage::date_header);
-        Ok(PreparedMessageHeaders {
+        PreparedMessageHeaders {
             pseudo,
             headers: message.headers(),
             extra,
             date,
             verbatim_values: self.field_options.verbatim_values,
-        })
+        }
     }
 
     fn generate_headers(
@@ -2053,7 +2053,8 @@ impl Http2Codec {
             .ok_or_else(|| buffer_capacity_error(capacity, FRAME_HEADER_SIZE + first_prefix))?;
         let headroom = FRAME_HEADER_SIZE + first_prefix;
         let mut block = {
-            let fields = self.prepare_message_headers(message, extra)?;
+            Self::check_message_headers(message)?;
+            let fields = self.prepare_message_headers(message, extra);
             if let Some(associated) = associated_stream {
                 frame::validate_push_promise_streams(associated, stream)
                     .map_err(local_frame_error)?;
@@ -2064,7 +2065,6 @@ impl Http2Codec {
                 .encode_inputs_block(&fields, payload_budget, headroom)
                 .map_err(buffer_error)?
         };
-        let header_size = self.hpack.encoded_size();
         let encoded_length = block.as_bytes().len();
         let first_capacity = max_frame.saturating_sub(first_prefix);
         let first_length = encoded_length.min(first_capacity);
@@ -2139,7 +2139,7 @@ impl Http2Codec {
         }
         Ok(GeneratedFrame {
             bytes_written,
-            header_size: Some(header_size),
+            header_size: Some(self.hpack.encoded_size()),
             payload_offset: None,
         })
     }

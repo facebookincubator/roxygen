@@ -27,6 +27,7 @@ use roxygen_codec::OwnedEgressFrame;
 use roxygen_codec::ProxygenError;
 use roxygen_core::buf_queue::BufQueue;
 use roxygen_core::buf_queue::COMPACT_WRITE_LIMIT;
+use roxygen_core::error::HttpErrorCode;
 use roxygen_core::headers::HttpCommonHeaderTable;
 use roxygen_core::headers::HttpCommonHeaders;
 use roxygen_core::headers::HttpHeaderCode;
@@ -7361,6 +7362,39 @@ fn data_egress_preserves_segment_backing() {
         assert_eq!(segments[6].as_ptr(), pointers[2]);
         assert_eq!(segments[3].as_ref(), &[0, 0]);
         assert_eq!(segments[7].as_ref(), &[0, 0]);
+    }
+}
+
+#[test]
+fn message_that_is_neither_request_nor_response_is_rejected() {
+    let message = HttpMessage::new();
+    for push in [false, true] {
+        let mut codec = Http2Codec::new(TransportDirection::Downstream);
+        let before = codec.compression_info().egress;
+        let event = if push {
+            EgressFrame::PushPromise {
+                stream: StreamId::new(2),
+                associated_stream: StreamId::new(1),
+                message: &message,
+                end_stream: false,
+            }
+        } else {
+            EgressFrame::Headers {
+                stream: StreamId::new(1),
+                message: &message,
+                end_stream: true,
+                extra_headers: None,
+            }
+        };
+        let mut output = BufQueue::new(4096);
+        output.push_static(b"kept").unwrap();
+        let mut trace = Trace::default();
+        let error = codec.generate(&mut output, event, &mut trace).unwrap_err();
+        assert_eq!(error.code(), HttpErrorCode::PROTOCOL_ERROR, "push {push}");
+        assert_eq!(error.message(), b"cannot encode an empty HTTP message");
+        assert_eq!(bytes(&output), b"kept");
+        assert_eq!(codec.compression_info().egress, before);
+        assert!(trace.events.is_empty());
     }
 }
 
