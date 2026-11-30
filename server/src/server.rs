@@ -20,6 +20,8 @@ use std::net::TcpStream;
 use std::num::NonZeroUsize;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::FromRawFd;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -58,6 +60,8 @@ use socket2::SockAddr;
 use socket2::Socket;
 use socket2::Type;
 use thiserror::Error;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -942,15 +946,17 @@ impl AcceptCounters {
 /// in `closed_at_force_stop`.
 struct PendingSocket {
     stream: Option<TcpStream>,
+    peer: SocketAddr,
     counters: Arc<AcceptCounters>,
 }
 
 impl PendingSocket {
-    fn accepted(stream: TcpStream, counters: &Arc<AcceptCounters>) -> Self {
+    fn accepted(stream: TcpStream, peer: SocketAddr, counters: &Arc<AcceptCounters>) -> Self {
         counters.accepted.fetch_add(1, Ordering::Relaxed);
         counters.pending_handoff.fetch_add(1, Ordering::Relaxed);
         Self {
             stream: Some(stream),
+            peer,
             counters: Arc::clone(counters),
         }
     }
@@ -962,17 +968,19 @@ impl PendingSocket {
             .expect("a pending socket holds its stream until it leaves the count")
     }
 
-    fn leave(&mut self) -> TcpStream {
+    fn leave(&mut self) -> (TcpStream, SocketAddr) {
         self.counters
             .pending_handoff
             .fetch_sub(1, Ordering::Relaxed);
-        self.stream
+        let stream = self
+            .stream
             .take()
-            .expect("a pending socket leaves the count once")
+            .expect("a pending socket leaves the count once");
+        (stream, self.peer)
     }
 
-    /// Hands the socket to the session task that has just started for it.
-    fn into_session(mut self) -> TcpStream {
+    /// Hands the socket and its peer's address to the session task that has just started for it.
+    fn into_session(mut self) -> (TcpStream, SocketAddr) {
         self.leave()
     }
 
@@ -1696,7 +1704,10 @@ async fn worker_loop(
     let (stop_accepting, accept_stop) = watch::channel(false);
     let mut listener_tasks = JoinSet::new();
     for listener in listeners {
-        let listener = match tokio::net::TcpListener::from_std(listener) {
+        // SAFETY: `listener` owns its descriptor, and the `AsyncFd` owns `listener` and never
+        // replaces it, so the descriptor stays open and the same until the `AsyncFd` drops.
+        let registered = unsafe { AsyncFd::register_with_interest(listener, Interest::READABLE) };
+        let listener = match registered {
             Ok(listener) => listener,
             Err(error) => {
                 let _ = started.send(Err(error.to_string()));
@@ -1903,7 +1914,7 @@ async fn worker_loop(
                     #[cfg(test)]
                     let gate = probe.as_ref().and_then(|probe| probe.take_gate(worker_index, id));
                     let session = async move {
-                        let socket = socket.into_session();
+                        let (socket, peer) = socket.into_session();
                         let connection_id = ConnectionId {
                             worker: worker_id,
                             serial: id,
@@ -1929,6 +1940,7 @@ async fn worker_loop(
                         let result = match Box::pin(accept_session(
                             context,
                             socket,
+                            peer,
                             app,
                             connection_id,
                             Rc::clone(&acceptor),
@@ -2227,45 +2239,89 @@ struct AcceptStop {
 }
 
 impl AcceptStop {
-    fn draining(&self) -> bool {
-        self.draining.load(Ordering::Acquire)
+    /// Returns the drain flag and a future that resolves once a stop is requested, or once the
+    /// worker loop that requests it is gone.
+    fn split(self) -> (Arc<AtomicBool>, impl Future<Output = ()>) {
+        let Self {
+            draining,
+            mut requested,
+        } = self;
+        (draining, async move {
+            let _ = requested.wait_for(|stop| *stop).await;
+        })
     }
+}
 
-    /// Resolves once a stop is requested, or once the worker loop that requests it is gone.
-    async fn requested(&mut self) {
-        let _ = self.requested.wait_for(|stop| *stop).await;
+/// Accepts one connection on `listener` as a nonblocking, close-on-exec socket, with the address
+/// of its peer. Each accept charges the task's coop budget, as Tokio's own accept does, so a full
+/// backlog makes the accept loop yield to the worker's other tasks.
+async fn accept(listener: &AsyncFd<TcpListener>) -> io::Result<(TcpStream, SocketAddr)> {
+    loop {
+        let mut ready = listener.readable().await?;
+        let budget = std::future::poll_fn(tokio::task::coop::poll_proceed).await;
+        if let Ok(accepted) = ready.try_io(|listener| accept_nonblocking(listener.get_ref())) {
+            budget.made_progress();
+            return accepted;
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn accept_nonblocking(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+    // SAFETY: `listener` holds its descriptor open for this call. `try_init` passes `accept4` a
+    // zeroed address buffer and its length, which `accept4` fills and updates. A descriptor that
+    // `accept4` returns is new, so the `TcpStream` is its only owner.
+    let (stream, peer) = unsafe {
+        SockAddr::try_init(|address, length| {
+            match libc::accept4(
+                listener.as_raw_fd(),
+                address.cast(),
+                length,
+                libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            ) {
+                -1 => Err(io::Error::last_os_error()),
+                descriptor => Ok(TcpStream::from_raw_fd(descriptor)),
+            }
+        })
+    }?;
+    let peer = peer.as_socket().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the accepted peer address is not an IP address",
+        )
+    })?;
+    Ok((stream, peer))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn accept_nonblocking(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+    let (stream, peer) = listener.accept()?;
+    stream.set_nonblocking(true)?;
+    Ok((stream, peer))
 }
 
 /// Accepts on worker 0's `listener` and hands each socket to the next worker in turn. A socket
 /// whose worker's queue is full or closed is dropped, which closes it.
 async fn round_robin_accept_loop(
-    listener: tokio::net::TcpListener,
+    listener: AsyncFd<TcpListener>,
     handoff: RoundRobinHandoff,
-    mut stop: AcceptStop,
+    stop: AcceptStop,
     #[cfg(test)] admission_probe: Option<Arc<AdmissionProbe>>,
     #[cfg(test)] worker_index: usize,
 ) {
-    while !stop.draining() {
+    let (draining, requested) = stop.split();
+    tokio::pin!(requested);
+    while !draining.load(Ordering::Acquire) {
         let accepted = tokio::select! {
             biased;
-            () = stop.requested() => break,
-            accepted = listener.accept() => accepted,
+            () = &mut requested => break,
+            accepted = accept(&listener) => accepted,
         };
         match accepted {
             Ok((stream, peer)) => {
-                #[cfg(not(test))]
-                let _ = peer;
-                let Ok(stream) = stream.into_std() else {
-                    #[cfg(test)]
-                    if let Some(probe) = &admission_probe {
-                        probe.confirm(false);
-                    }
-                    continue;
-                };
                 let worker_accepted = &handoff.senders;
                 let index = handoff.next.fetch_add(1, Ordering::Relaxed) % worker_accepted.len();
-                let socket = PendingSocket::accepted(stream, &handoff.counters[index]);
+                let socket = PendingSocket::accepted(stream, peer, &handoff.counters[index]);
                 #[cfg(test)]
                 if let Some(probe) = &admission_probe {
                     let local = socket.stream().local_addr().ok();
@@ -2308,7 +2364,7 @@ async fn round_robin_accept_loop(
             Err(error) => match accept_retry_delay(&error) {
                 Some(delay) => tokio::select! {
                     biased;
-                    () = stop.requested() => break,
+                    () = &mut requested => break,
                     () = tokio::time::sleep(delay) => {}
                 },
                 None => tokio::task::yield_now().await,
@@ -2321,28 +2377,27 @@ async fn round_robin_accept_loop(
 /// session loop. A full queue pauses the accepts, which leaves new connections in the kernel
 /// backlog.
 async fn per_worker_accept_loop(
-    listener: tokio::net::TcpListener,
+    listener: AsyncFd<TcpListener>,
     queue: mpsc::Sender<PendingSocket>,
     counters: Arc<AcceptCounters>,
-    mut stop: AcceptStop,
+    stop: AcceptStop,
 ) {
-    while !stop.draining() {
+    let (draining, requested) = stop.split();
+    tokio::pin!(requested);
+    while !draining.load(Ordering::Acquire) {
         let accepted = tokio::select! {
             biased;
-            () = stop.requested() => break,
-            accepted = listener.accept() => accepted,
+            () = &mut requested => break,
+            accepted = accept(&listener) => accepted,
         };
         match accepted {
-            Ok((stream, _)) => {
-                let Ok(stream) = stream.into_std() else {
-                    continue;
-                };
-                let send = queue.send(PendingSocket::accepted(stream, &counters));
+            Ok((stream, peer)) => {
+                let send = queue.send(PendingSocket::accepted(stream, peer, &counters));
                 tokio::pin!(send);
                 let sent = tokio::select! {
                     biased;
                     sent = &mut send => sent,
-                    () = stop.requested() => {
+                    () = &mut requested => {
                         // Closes the listener at once. The session loop keeps dequeuing until
                         // this task exits, so the send still completes.
                         drop(listener);
@@ -2360,7 +2415,7 @@ async fn per_worker_accept_loop(
             Err(error) => match accept_retry_delay(&error) {
                 Some(delay) => tokio::select! {
                     biased;
-                    () = stop.requested() => break,
+                    () = &mut requested => break,
                     () = tokio::time::sleep(delay) => {}
                 },
                 None => tokio::task::yield_now().await,

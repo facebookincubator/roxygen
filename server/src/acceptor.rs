@@ -790,6 +790,7 @@ pub(crate) enum WorkerApp {
 pub(crate) async fn accept_session(
     context: WorkerContext,
     socket: std::net::TcpStream,
+    peer: std::net::SocketAddr,
     app: WorkerApp,
     id: ConnectionId,
     config: Rc<AcceptorConfig>,
@@ -851,8 +852,12 @@ pub(crate) async fn accept_session(
         };
         (AcceptedTransport::Tls(tls), protocol, true)
     } else {
-        let transport =
-            TcpTransport::from_accepted(&context, socket, config.session.byte_stream_limits)?;
+        let transport = TcpTransport::from_accepted_parts(
+            &context,
+            socket,
+            peer,
+            config.session.byte_stream_limits,
+        )?;
         (
             AcceptedTransport::ByteStream(transport),
             config.plaintext_protocol,

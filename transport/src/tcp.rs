@@ -204,6 +204,20 @@ impl TcpTransport {
         let (stream, local_address, peer_address) = prepare_accepted_stream(stream)?;
         owned_from_stream(context, stream, local_address, peer_address, None, limits)
     }
+
+    /// Adopts a newly accepted TCP stream on its permanent worker, with the `peer` address that
+    /// the accept returned. The stream must already be in nonblocking mode, as `accept4` with
+    /// `SOCK_NONBLOCK` returns it.
+    pub fn from_accepted_parts(
+        context: &WorkerContext,
+        stream: std::net::TcpStream,
+        peer: SocketAddr,
+        limits: ByteStreamLimits,
+    ) -> Result<OwnedByteStream, HttpError> {
+        validate_context(context)?;
+        let (stream, local_address, peer_address) = prepare_accepted_parts(stream, peer)?;
+        owned_from_stream(context, stream, local_address, peer_address, None, limits)
+    }
 }
 
 /// Bytes gathered by one Tokio-backed read, in stream order.
@@ -2565,16 +2579,26 @@ pub(crate) fn prepare_accepted_stream(
     stream: std::net::TcpStream,
 ) -> Result<(AcceptedTcpStream, SocketAddress, SocketAddress), HttpError> {
     stream.set_nonblocking(true).map_err(connect_io_error)?;
+    let peer = stream.peer_addr().map_err(connect_io_error)?;
+    prepare_accepted_parts(stream, peer)
+}
+
+/// Registers a nonblocking accepted `stream` from `peer`. The local address is read from the
+/// socket, because a wildcard listener accepts on many local addresses.
+fn prepare_accepted_parts(
+    stream: std::net::TcpStream,
+    peer: SocketAddr,
+) -> Result<(AcceptedTcpStream, SocketAddress, SocketAddress), HttpError> {
     let local_address = stream
         .local_addr()
         .map(socket_address)
         .map_err(connect_io_error)?;
-    let peer_address = stream
-        .peer_addr()
-        .map(socket_address)
-        .map_err(connect_io_error)?;
     let stream = TcpStream::from_std(stream).map_err(connect_io_error)?;
-    Ok((AcceptedTcpStream::new(stream), local_address, peer_address))
+    Ok((
+        AcceptedTcpStream::new(stream),
+        local_address,
+        socket_address(peer),
+    ))
 }
 
 pub(crate) async fn connect_socket_with_options(

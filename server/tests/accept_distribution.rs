@@ -16,6 +16,7 @@ use std::net::SocketAddr;
 use std::net::TcpListener;
 use std::net::TcpStream;
 use std::num::NonZeroUsize;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -34,6 +35,7 @@ use roxygen_core::handler::HttpHandler;
 use roxygen_core::handler::HttpHandlerRef;
 use roxygen_core::handler::LocalHandlerFuture;
 use roxygen_core::http::CodecProtocol;
+use roxygen_core::message::SocketAddress;
 use roxygen_core::source::HttpSource;
 use roxygen_core::source_holder::HttpSourceHolder;
 use roxygen_runtime::worker::WorkerContext;
@@ -46,14 +48,24 @@ use rustls::RootCertStore;
 use rustls::StreamOwned;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::ServerName;
+use socket2::Domain;
+use socket2::Protocol;
+use socket2::SockAddr;
+use socket2::SockRef;
+use socket2::Socket;
+use socket2::Type;
 use tokio::sync::watch;
 
 use crate::AcceptDistribution;
 use crate::AcceptStats;
 use crate::StopAccepting;
+use crate::acceptor::ConnectionId;
+use crate::acceptor::ConnectionLifecycleObserver;
+use crate::acceptor::ConnectionOutcome;
 use crate::server::DequeueHoldForTest;
 use crate::server::HandlerFactory;
 use crate::server::HttpServer;
+use crate::server::HttpServerControl;
 use crate::server::HttpServerError;
 use crate::server::HttpServerState;
 use crate::server::ServerConfig;
@@ -127,6 +139,37 @@ fn gated_factory(gate: &Arc<Gate>) -> HandlerFactory {
 /// A handler factory whose handlers answer at once.
 fn ok_factory() -> HandlerFactory {
     gated_factory(&Gate::new(true))
+}
+
+/// The local and peer addresses of a request's connection.
+type ConnectionAddresses = (Option<SocketAddress>, Option<SocketAddress>);
+
+/// Records each request's connection addresses and answers `200 OK`.
+struct AddressHandler {
+    seen: Arc<Mutex<Vec<ConnectionAddresses>>>,
+}
+
+impl HttpHandler for AddressHandler {
+    fn handle_request(
+        &self,
+        context: HandlerSessionContext,
+        mut request: HttpSourceHolder,
+    ) -> LocalHandlerFuture {
+        let connection = context.connection_context();
+        self.seen.lock().unwrap().push((
+            connection.and_then(|connection| connection.local_endpoint().socket_address().cloned()),
+            connection.and_then(|connection| connection.peer_endpoint().socket_address().cloned()),
+        ));
+        Box::pin(async move {
+            let headers = request.read_header_event().await?;
+            if !headers.eom() {
+                while !request.read_body_event(u32::MAX).await?.eom() {}
+            }
+            let response =
+                HttpFixedSource::make_fixed_response(200, None).expect("status is valid");
+            Ok(HttpSourceHolder::new(Box::new(response)))
+        })
+    }
 }
 
 /// A server of `workers` workers in `mode`, with no signal handler. Per-worker
@@ -1101,4 +1144,212 @@ fn worker0_drain_counts_queued_sockets_as_handoff_dropped() {
         "the stop was not forced: {stats:?}"
     );
     assert_eq!(stats[1].pending_handoff, 0, "{stats:?}");
+}
+
+/// Records whether each accepted socket is nonblocking and close-on-exec when the acceptor first
+/// sees it, before the transport adopts it.
+fn record_accepted_flags(config: &mut ServerConfig) -> Arc<Mutex<Vec<(bool, bool)>>> {
+    let flags = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&flags);
+    config.session.accepted_socket_profile = Some(Arc::new(move |socket: &TcpStream| {
+        let descriptor = socket.as_raw_fd();
+        // SAFETY: `socket` holds `descriptor` open for both calls.
+        let (status, descriptor_flags) = unsafe {
+            (
+                libc::fcntl(descriptor, libc::F_GETFL),
+                libc::fcntl(descriptor, libc::F_GETFD),
+            )
+        };
+        assert!(
+            status >= 0 && descriptor_flags >= 0,
+            "fcntl reads the flags"
+        );
+        recorded.lock().unwrap().push((
+            status & libc::O_NONBLOCK != 0,
+            descriptor_flags & libc::FD_CLOEXEC != 0,
+        ));
+        Ok(())
+    }));
+    flags
+}
+
+#[test]
+fn accepted_sockets_are_nonblocking_and_close_on_exec() {
+    for mode in [
+        AcceptDistribution::Worker0,
+        AcceptDistribution::PerWorkerReusePort,
+    ] {
+        let mut config = config(mode, 2);
+        let flags = record_accepted_flags(&mut config);
+        let server = HttpServer::start(config, ok_factory(), None).unwrap();
+        let address = server.address().expect("one listener address");
+        for _ in 0..4 {
+            let response = get(address);
+            assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"), "{response:?}");
+        }
+        assert!(server.force_stop().unwrap());
+        assert_eq!(*flags.lock().unwrap(), [(true, true); 4], "{mode:?}");
+    }
+}
+
+/// A listener on the IPv4-mapped loopback address of a dual-stack IPv6 socket, which accepts
+/// IPv4 clients with IPv4-mapped IPv6 addresses.
+fn ipv4_mapped_listener() -> TcpListener {
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    socket.set_only_v6(false).unwrap();
+    let address: SocketAddr = "[::ffff:127.0.0.1]:0".parse().unwrap();
+    socket.bind(&SockAddr::from(address)).unwrap();
+    socket.listen(16).unwrap();
+    socket.into()
+}
+
+/// Serves one request on each of four connections to `target(address)`, where `address` is the
+/// server's listener address, and asserts that each connection's local and peer addresses are
+/// the client's peer and local addresses.
+fn assert_accepted_addresses(
+    config: ServerConfig,
+    target: impl Fn(SocketAddr) -> SocketAddr,
+    label: &str,
+) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let handler_seen = Arc::clone(&seen);
+    let factory: HandlerFactory = Arc::new(move |_| {
+        Rc::new(AddressHandler {
+            seen: Arc::clone(&handler_seen),
+        }) as HttpHandlerRef
+    });
+    let server = HttpServer::start(config, factory, None).unwrap();
+    let target = target(server.address().expect("one listener address"));
+    let mut expected = Vec::new();
+    for _ in 0..4 {
+        let mut stream = connect(target);
+        let local = stream.local_addr().unwrap();
+        let peer = stream.peer_addr().unwrap();
+        expected.push((
+            Some(SocketAddress::new(peer.ip().to_string(), peer.port())),
+            Some(SocketAddress::new(local.ip().to_string(), local.port())),
+        ));
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "{label}: {response:?}"
+        );
+    }
+    assert!(server.force_stop().unwrap());
+    assert_eq!(*seen.lock().unwrap(), expected, "{label}");
+}
+
+#[test]
+fn connections_report_the_addresses_they_were_accepted_with() {
+    for mode in [
+        AcceptDistribution::Worker0,
+        AcceptDistribution::PerWorkerReusePort,
+    ] {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let mut config = config(mode, 2);
+            config.socket.bind_addresses = vec![bind.parse().unwrap()];
+            assert_accepted_addresses(config, |address| address, &format!("{mode:?} {bind}"));
+        }
+    }
+    let mut config = config(AcceptDistribution::Worker0, 2);
+    config.socket.prebound_listeners = vec![ipv4_mapped_listener()];
+    // The IPv4 client's addresses appear as IPv4 addresses, not IPv4-mapped IPv6 ones.
+    assert_accepted_addresses(
+        config,
+        |address| SocketAddr::new("127.0.0.1".parse().unwrap(), address.port()),
+        "IPv4-mapped",
+    );
+}
+
+/// The kind of each closed connection's outcome, in close order.
+#[derive(Default)]
+struct OutcomeLog(Mutex<Vec<&'static str>>);
+
+impl OutcomeLog {
+    fn outcomes(&self) -> Vec<&'static str> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl ConnectionLifecycleObserver for OutcomeLog {
+    fn on_socket_closed(&self, _id: ConnectionId, outcome: &ConnectionOutcome<'_>) {
+        self.0.lock().unwrap().push(match outcome {
+            ConnectionOutcome::TlsFailed(_) => "TlsFailed",
+            ConnectionOutcome::Rejected(_) => "Rejected",
+            ConnectionOutcome::Closed { .. } => "Closed",
+            ConnectionOutcome::Aborted => "Aborted",
+        });
+    }
+}
+
+/// A connection that the client resets after the server accepted it, but before its session task
+/// set up the transport, still runs its session: the transport takes the peer address that the
+/// accept returned and does not read it from the reset socket.
+#[test]
+fn a_connection_reset_before_its_setup_still_runs_its_session() {
+    let hold = DequeueHoldForTest::new();
+    let log = Arc::new(OutcomeLog::default());
+    let mut config = config(AcceptDistribution::PerWorkerReusePort, 1);
+    config.dequeue_hold_for_test = Some(Arc::clone(&hold));
+    config.lifecycle_observer = Some(Arc::clone(&log) as Arc<dyn ConnectionLifecycleObserver>);
+    let server = HttpServer::start(config, ok_factory(), None).unwrap();
+    block_on(hold.wait_held(0));
+    let client = connect(server.address().expect("one listener address"));
+    assert!(wait_until(|| accepted(&server) == [1]));
+    SockRef::from(&client)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(client);
+    // Gives the reset time to reach the accepted socket.
+    thread::sleep(Duration::from_millis(50));
+    hold.release();
+    assert!(wait_until(|| !log.outcomes().is_empty()));
+    assert_eq!(log.outcomes(), ["Closed"]);
+    assert!(server.force_stop().unwrap());
+}
+
+/// A backlog of connections builds up while worker 0's thread is blocked. The first session that
+/// worker 0 sets up afterwards sees fewer than half of them accepted, because the accept loop
+/// yields to the worker's other tasks partway through the backlog.
+#[test]
+fn worker0_yields_to_its_sessions_partway_through_a_backlog() {
+    const CLIENTS: u64 = 300;
+    let control = Arc::new(Mutex::new(None::<HttpServerControl>));
+    let first_seen = Arc::new(Mutex::new(None));
+    let mut config = config(AcceptDistribution::Worker0, 1);
+    let (hook_control, hook_seen) = (Arc::clone(&control), Arc::clone(&first_seen));
+    config.session.accepted_socket_profile = Some(Arc::new(move |_: &TcpStream| {
+        if let Some(control) = hook_control.lock().unwrap().as_ref() {
+            hook_seen
+                .lock()
+                .unwrap()
+                .get_or_insert(control.accept_stats()[0].accepted);
+        }
+        Ok(())
+    }));
+    let (server, workers) = start_with_handles(config, ok_factory(), None);
+    *control.lock().unwrap() = Some(server.control());
+    let address = server.address().expect("one listener address");
+
+    let stalled = stall(&workers[0]);
+    let clients: Vec<_> = (0..CLIENTS).map(|_| connect(address)).collect();
+    drop(stalled);
+    assert!(
+        wait_until(|| accepted(&server) == [CLIENTS]),
+        "{:?}",
+        server.control().accept_stats()
+    );
+    let first_seen = first_seen.lock().unwrap().expect("a session started");
+    assert!(
+        first_seen < CLIENTS / 2,
+        "{first_seen} of {CLIENTS} sockets were accepted before the first session started"
+    );
+
+    control.lock().unwrap().take();
+    assert!(server.force_stop().unwrap());
+    drop(clients);
 }

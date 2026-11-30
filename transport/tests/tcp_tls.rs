@@ -4937,6 +4937,50 @@ mod tcp_tls {
         });
     }
 
+    /// Adopting an accepted stream with its peer's address reports that address as given, and
+    /// reads the local address from the socket.
+    #[test]
+    fn tcp_from_accepted_parts_reports_the_given_peer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        accepted.set_nonblocking(true).unwrap();
+        let local = accepted.local_addr().unwrap();
+        let given_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 4_242);
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(LocalSet::new().run_until(async move {
+                let (worker, driver) = WorkerDriver::new(8).unwrap();
+                let call = worker
+                    .call_local(move |context| async move {
+                        let transport = TcpTransport::from_accepted_parts(
+                            &context,
+                            accepted,
+                            given_peer,
+                            limits(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            transport.peer_address(&context).unwrap(),
+                            SocketAddress::new("192.0.2.7", 4_242),
+                        );
+                        assert_eq!(transport.local_address(&context).unwrap(), address(local));
+                        transport.close(&context).unwrap();
+                    })
+                    .unwrap();
+                let driver_task = tokio::task::spawn_local(driver);
+                time::timeout(Duration::from_secs(5), call)
+                    .await
+                    .expect("adoption completes")
+                    .unwrap();
+                worker.begin_shutdown();
+                driver_task.await.unwrap();
+            }));
+        drop(client);
+    }
+
     /// Checks the socket behavior that deferred read errors rely on: Linux
     /// returns the bytes queued before a reset, then reports the reset once,
     /// then EOF.
