@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::rc::Rc;
+use std::time::Instant;
 
 use bytes::Bytes;
 use roxygen_codec::CodecCallbackAction;
@@ -7715,6 +7716,63 @@ fn third_identical_block_still_hits() {
         (1, 1),
         "(wire copies, template copies): both are made once, at the 2nd identical block"
     );
+}
+
+/// Feeds the consumer-shaped request blocks for `(stream, id)` pairs to `codec` in one
+/// `on_ingress` call and returns the decoded messages.
+fn consumer_ingress_batch(codec: &mut Http2Codec, requests: &[(u32, u64)]) -> Vec<HttpMessage> {
+    let mut wire = BufQueue::new(4096);
+    for &(stream, id) in requests {
+        frame::write_headers(
+            &mut wire,
+            queue(&consumer_request_block(id)),
+            stream,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+    }
+    let mut capture = MessageCapture::default();
+    memo_ingress(codec, &wire, &mut capture);
+    assert_eq!(capture.messages.len(), requests.len());
+    capture.messages
+}
+
+fn clock_after(instant: Instant) -> Instant {
+    loop {
+        let now = Instant::now();
+        if now > instant {
+            return now;
+        }
+        std::hint::spin_loop();
+    }
+}
+
+#[test]
+fn heads_completed_in_one_ingress_call_share_its_start_time() {
+    // Streams 1 and 3 arm the memo for block 7. The first call replays it on streams 5 and 7 and
+    // decodes block 8 on 9 and 11, which arms the memo for block 8. The second call replays block
+    // 8 on 13 and decodes block 9 on 15. The clock passes the previous start time before each
+    // call, so a reused time fails the lower bound.
+    let (mut receiver, _) = consumer_receivers();
+    consumer_ingress(&mut receiver, 1, 7);
+    let armed = consumer_ingress(&mut receiver, 3, 7).start_time();
+    let earliest = clock_after(armed);
+    let before = receiver.header_loop_counts().1;
+    let first = consumer_ingress_batch(&mut receiver, &[(5, 7), (7, 7), (9, 8), (11, 8)]);
+    assert_eq!(receiver.header_loop_counts().1 - before, 2);
+    let shared = first[0].start_time();
+    assert!(shared >= earliest);
+    for message in &first {
+        assert_eq!(message.start_time(), shared);
+    }
+    let earliest = clock_after(shared);
+    let before = receiver.header_loop_counts().1;
+    let second = consumer_ingress_batch(&mut receiver, &[(13, 8), (15, 9)]);
+    assert_eq!(receiver.header_loop_counts().1 - before, 1);
+    assert!(second[0].start_time() >= earliest);
+    assert_eq!(second[1].start_time(), second[0].start_time());
 }
 
 #[test]

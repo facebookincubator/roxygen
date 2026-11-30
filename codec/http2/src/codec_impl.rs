@@ -326,6 +326,8 @@ pub struct Http2Codec {
     decoder_memo: Option<DecoderMemo>,
     /// The header count of the last head decoded without the memo.
     last_head_header_count: usize,
+    /// The start time that the header blocks completed in one `on_ingress` call share.
+    ingress_clock: Option<Instant>,
     #[cfg(test)]
     decoder_template_copies: usize,
     #[cfg(test)]
@@ -372,6 +374,7 @@ impl Http2Codec {
             user_agent: Box::default(),
             decoder_memo: None,
             last_head_header_count: 0,
+            ingress_clock: None,
             #[cfg(test)]
             decoder_template_copies: 0,
             #[cfg(test)]
@@ -1397,6 +1400,7 @@ impl Http2Codec {
             } => (request, trailers, end_stream),
             HeaderBlockKind::PushPromise { .. } => (true, false, true),
         };
+        let started = *self.ingress_clock.get_or_insert_with(Instant::now);
         let memo_before = if !trailers
             && matches!(block.kind, HeaderBlockKind::Headers { .. })
             && bytes.len() <= MEMO_MAX_COMPRESSED
@@ -1405,17 +1409,19 @@ impl Http2Codec {
         } else {
             None
         };
-        let cached = memo_before.and_then(|state| self.reuse_decoded_header(bytes, request, state));
+        let cached =
+            memo_before.and_then(|state| self.reuse_decoded_header(bytes, request, state, started));
         let mut decoded_head_count = None;
         let mut message = if let Some(message) = cached {
             message
         } else {
-            let mut decode = HeaderDecodeInfo::new(
+            let mut decode = HeaderDecodeInfo::new_started_at(
                 request,
                 request && trailers,
                 self.validate_headers,
                 self.strict_validation,
                 false,
+                started,
             );
             decode.set_options(self.field_options);
             decode.set_missing_end_stream(!end_stream);
@@ -1709,6 +1715,7 @@ impl Http2Codec {
         bytes: &[u8],
         request: bool,
         state: DecodeMemoState,
+        started: Instant,
     ) -> Option<Box<HttpMessage>> {
         let memo = self.decoder_memo.as_ref()?;
         let ready = memo.ready.as_ref()?;
@@ -1721,7 +1728,6 @@ impl Http2Codec {
         {
             return None;
         }
-        let started = Instant::now();
         let mut message = ready.message.clone();
         message.set_start_time(started);
         assert!(
@@ -2532,6 +2538,7 @@ impl HttpCodec for Http2Codec {
         if self.fatal_error.is_some() {
             return result;
         }
+        self.ingress_clock = None;
         let observes_frame_headers = callback.observes_frame_headers();
         let input_length = input.chain_length();
         let mut remaining = SegmentCursor::from_queue(input);

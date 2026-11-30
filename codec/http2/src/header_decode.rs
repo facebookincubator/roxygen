@@ -7,6 +7,8 @@
 
 //! HPACK-to-HTTP message validation.
 
+use std::time::Instant;
+
 use roxygen_codec::ProxygenError;
 use roxygen_core::headers::HttpHeaderCode;
 use roxygen_core::http::HttpHeaderSize;
@@ -286,9 +288,28 @@ impl HeaderDecodeInfo {
         strict: bool,
         allow_empty_path: bool,
     ) -> Self {
+        Self::new_started_at(
+            is_request,
+            request_trailers,
+            validate,
+            strict,
+            allow_empty_path,
+            Instant::now(),
+        )
+    }
+
+    /// As `new`, with a message that started at `start_time`.
+    pub(crate) fn new_started_at(
+        is_request: bool,
+        request_trailers: bool,
+        validate: bool,
+        strict: bool,
+        allow_empty_path: bool,
+        start_time: Instant,
+    ) -> Self {
         let options = FieldDecodeOptions::default();
         Self {
-            message: Box::new(HttpMessage::new()),
+            message: Box::new(HttpMessage::with_start_time(start_time)),
             parsing_error: None,
             header_error_value: Box::default(),
             proxygen_error: None,
