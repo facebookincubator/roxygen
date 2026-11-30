@@ -578,13 +578,7 @@ impl HeaderDecodeInfo {
             return;
         }
         if self.is_request && !self.request_trailers {
-            let cookie = self
-                .message
-                .headers()
-                .combine(HttpHeaderCode::Cookie, b"; ");
-            if !cookie.is_empty() {
-                self.set_combined_cookie(cookie);
-            }
+            self.combine_cookie_crumbs();
             if !self.verifier.validate(&mut self.message) {
                 self.parsing_error = self.verifier.error().map(str::to_owned);
                 return;
@@ -605,16 +599,26 @@ impl HeaderDecodeInfo {
         self.message.set_ingress_header_size(decoded_size);
     }
 
-    /// Replaces the `cookie` crumbs with their combined value, which is kept verbatim with
-    /// `FieldDecodeOptions::verbatim_values`.
+    /// Replaces the `cookie` crumbs with their combined value at the end, unless that value is
+    /// empty. It is kept verbatim with `FieldDecodeOptions::verbatim_values`. A lone crumb
+    /// already holds that value, so it moves to the end as it is.
     #[inline(never)]
-    fn set_combined_cookie(&mut self, cookie: Box<[u8]>) {
+    fn combine_cookie_crumbs(&mut self) {
         let headers = self.message.headers_mut();
+        if let Some(value) = headers.get_single(HttpHeaderCode::Cookie).value {
+            if !value.is_empty() {
+                headers.move_to_end(HttpHeaderCode::Cookie);
+            }
+            return;
+        }
+        let cookie = headers.combine(HttpHeaderCode::Cookie, b"; ");
+        if cookie.is_empty() {
+            return;
+        }
         if self.options.verbatim_values {
-            headers.remove(HttpHeaderCode::Cookie);
-            headers.add_verbatim(HttpHeaderCode::Cookie, cookie);
+            headers.set_boxed_verbatim(HttpHeaderCode::Cookie, cookie);
         } else {
-            headers.set(HttpHeaderCode::Cookie, cookie);
+            headers.set_boxed(HttpHeaderCode::Cookie, cookie);
         }
     }
 

@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use crate::alloc_count::count_allocations;
+use crate::alloc_count::std_allocations_observable;
 use crate::headers::HttpCommonHeaderTable;
 use crate::headers::HttpCommonHeaders;
 use crate::headers::HttpHeaderCode;
@@ -1658,4 +1660,138 @@ fn shares_entries_with_is_true_only_for_one_shared_block() {
     assert!(separate.has_shared_entries());
     assert!(!separate.shares_entries_with(&shared));
     assert!(!shared.shares_entries_with(&separate));
+}
+
+#[test]
+fn combine_allocates_its_exact_length() {
+    let observable = std_allocations_observable();
+    let mut headers = HttpHeaders::new();
+    for value in ["", "a=1", "", "session=0123456789abcdef0123456789", ""] {
+        headers.add(HttpHeaderCode::Cookie, value);
+        headers.add("x-between", "v");
+    }
+    let (combined, allocations) =
+        count_allocations(|| headers.combine(HttpHeaderCode::Cookie, b"; "));
+    // A separator follows the first non-empty value, so leading empty values add none.
+    assert_eq!(&*combined, b"a=1; ; session=0123456789abcdef0123456789; ");
+
+    let mut empty = HttpHeaders::new();
+    empty.add(HttpHeaderCode::Cookie, "");
+    empty.add(HttpHeaderCode::Cookie, "");
+    let (empty_combined, empty_allocations) =
+        count_allocations(|| empty.combine(HttpHeaderCode::Cookie, b"; "));
+    assert!(empty_combined.is_empty());
+
+    if observable {
+        assert_eq!(
+            allocations, 1,
+            "one exact allocation, never grown or shrunk"
+        );
+        assert_eq!(empty_allocations, 0);
+    } else {
+        eprintln!("allocation counts need a statically linked std");
+    }
+}
+
+#[test]
+fn set_boxed_keeps_the_value_allocation() {
+    for value in [
+        b"".as_slice(),
+        b"a=1",
+        &[b'c'; 29],
+        &[b'c'; 30],
+        b"session=0123456789abcdef0123456789",
+        b" session=0123456789abcdef0123456789 ",
+        b"\tshort\t",
+    ] {
+        let mut start = HttpHeaders::new();
+        start.add_verbatim(HttpHeaderCode::Cookie, "a=1");
+        start.add("x-between", "v");
+        start.add_verbatim(HttpHeaderCode::Cookie, " b=2 ");
+        start.add("x-after", "w");
+        let context = value.escape_ascii().to_string();
+
+        let mut expected = start.clone();
+        expected.set(HttpHeaderCode::Cookie, value);
+        let mut boxed = start.clone();
+        let stored = Box::<[u8]>::from(value);
+        let address = stored.as_ptr();
+        boxed.set_boxed(HttpHeaderCode::Cookie, stored);
+        assert_eq!(boxed, expected, "{context}");
+        let needs_no_trim = value.trim_ascii().len() == value.len();
+        assert_eq!(
+            boxed.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr() == address,
+            value.len() > 29 && needs_no_trim,
+            "{context}"
+        );
+
+        let mut expected = start.clone();
+        expected.remove(HttpHeaderCode::Cookie);
+        expected.add_verbatim(HttpHeaderCode::Cookie, value);
+        let mut boxed = start;
+        let stored = Box::<[u8]>::from(value);
+        let address = stored.as_ptr();
+        boxed.set_boxed_verbatim(HttpHeaderCode::Cookie, stored);
+        assert_eq!(boxed, expected, "verbatim {context}");
+        assert_eq!(
+            boxed.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr() == address,
+            value.len() > 29,
+            "verbatim {context}"
+        );
+        assert_eq!(
+            boxed
+                .iter()
+                .last()
+                .map(|(code, _, value)| (code, value.to_vec())),
+            Some((HttpHeaderCode::Cookie, value.to_vec())),
+            "verbatim {context}"
+        );
+    }
+}
+
+#[test]
+fn move_to_end_keeps_the_value_allocation() {
+    let long = b"session=0123456789abcdef0123456789";
+    for value in [long.as_slice(), b"a=1"] {
+        let mut headers = HttpHeaders::new();
+        headers.add("x-before", "v");
+        headers.add(HttpHeaderCode::Cookie, value);
+        headers.add(HttpHeaderCode::Host, "h");
+        headers.add("x-after", "w");
+        let mut expected = headers.clone();
+        expected.set(HttpHeaderCode::Cookie, value);
+        let address = headers.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr();
+
+        assert!(headers.move_to_end(HttpHeaderCode::Cookie));
+        assert_eq!(headers, expected);
+        if value.len() > 29 {
+            assert_eq!(
+                headers.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr(),
+                address
+            );
+        }
+        assert!(headers.move_to_end(HttpHeaderCode::Cookie));
+        assert_eq!(headers, expected, "an entry already last stays last");
+    }
+
+    let mut headers = HttpHeaders::new();
+    headers.add(HttpHeaderCode::Cookie, long);
+    headers.add("x-between", "v");
+    headers.add(HttpHeaderCode::Cookie, "b=2");
+    let unchanged = headers.clone();
+    assert!(!headers.move_to_end(HttpHeaderCode::Cookie));
+    assert!(!headers.move_to_end(HttpHeaderCode::Host));
+    assert_eq!(headers, unchanged);
+
+    let mut last = HttpHeaders::new();
+    last.add("x-before", "v");
+    last.add(HttpHeaderCode::Cookie, long);
+    last.share_entries();
+    let sibling = last.clone();
+    assert!(last.move_to_end(HttpHeaderCode::Cookie));
+    assert_eq!(
+        last.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr(),
+        sibling.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr(),
+        "shared entries whose match is already last stay shared"
+    );
 }

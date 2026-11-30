@@ -705,6 +705,15 @@ impl HeaderEntry {
         }
     }
 
+    /// A common entry that keeps `value`'s allocation unless the value fits inline.
+    fn from_boxed(code: HttpHeaderCode, value: Box<[u8]>) -> Self {
+        if value.len() <= Self::INLINE {
+            Self::new(ResolvedHeaderName::Code(code), &value)
+        } else {
+            Self::CommonHeap { code, value }
+        }
+    }
+
     #[inline]
     fn code(&self) -> HttpHeaderCode {
         match self {
@@ -968,6 +977,49 @@ impl HttpHeaders {
         self.add(name, value);
     }
 
+    /// Like `set` with a code, but stores `value` without copying it when the value is too
+    /// long to keep inline and has no surrounding whitespace to trim.
+    #[doc(hidden)]
+    pub fn set_boxed(&mut self, code: HttpHeaderCode, value: Box<[u8]>) {
+        let trimmed = trim_ascii_whitespace(&value);
+        if trimmed.len() == value.len() {
+            self.set_boxed_verbatim(code, value);
+        } else {
+            self.set(code, trimmed);
+        }
+    }
+
+    /// Like `set_boxed`, but keeps the value exactly as given, like `add_verbatim`.
+    #[doc(hidden)]
+    pub fn set_boxed_verbatim(&mut self, code: HttpHeaderCode, value: Box<[u8]>) {
+        self.remove(code);
+        let entry = HeaderEntry::from_boxed(code, value);
+        self.remember_code(code);
+        self.entries_for_push().push(entry);
+    }
+
+    /// Moves the header with `code` to the end, keeping its value storage, when it is the
+    /// only header with `code`. Returns false, leaving the headers unchanged, otherwise.
+    #[doc(hidden)]
+    pub fn move_to_end(&mut self, code: HttpHeaderCode) -> bool {
+        if !self.may_contain(ResolvedHeaderName::Code(code)) {
+            return false;
+        }
+        let mut matching = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.code() == code)
+            .map(|(index, _)| index);
+        let (Some(index), None) = (matching.next(), matching.next()) else {
+            return false;
+        };
+        if index + 1 < self.entries.len() {
+            self.entries.make_mut()[index..].rotate_left(1);
+        }
+        true
+    }
+
     /// Removes hyphen/underscore variants before adding the supplied spelling.
     pub fn set_one_version(
         &mut self,
@@ -997,12 +1049,17 @@ impl HttpHeaders {
         if !self.may_contain(name) {
             return Box::default();
         }
-        let mut combined = Vec::new();
-        for entry in self
-            .entries
-            .iter()
-            .filter(|entry| Self::entry_matches(entry, name))
-        {
+        let matching = || {
+            self.entries
+                .iter()
+                .filter(move |entry| Self::entry_matches(entry, name))
+        };
+        let len = matching().fold(0, |len, entry| match len {
+            0 => entry.value().len(),
+            len => len + separator.len() + entry.value().len(),
+        });
+        let mut combined = Vec::with_capacity(len);
+        for entry in matching() {
             if !combined.is_empty() {
                 combined.extend_from_slice(separator);
             }

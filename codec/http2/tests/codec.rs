@@ -5,8 +5,12 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::alloc::GlobalAlloc;
+use std::alloc::Layout;
+use std::alloc::System;
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::hint::black_box;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::rc::Rc;
@@ -2026,6 +2030,237 @@ fn verbatim_field_values_combine_cookie_crumbs_without_trimming_when_enabled() {
         for message in &capture.messages {
             assert_eq!(message.headers().number_of_values(b"cookie"), 1);
             assert_eq!(message.headers().get_single_or_empty(b"cookie"), combined);
+        }
+    }
+}
+
+/// Counts heap allocations made on a thread while its counter is enabled. It serves every test
+/// in this crate and only counts inside [`count_allocations`].
+struct CountingAllocator;
+
+std::thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn record_allocation() {
+    if COUNTING.with(Cell::get) {
+        ALLOCATIONS.with(|count| count.set(count.get() + 1));
+    }
+}
+
+// SAFETY: every method passes its arguments unchanged to the same `System` method, so `System`
+// upholds the `GlobalAlloc` contract. Counting touches only const-initialized thread-local
+// cells, which neither allocate nor register destructors.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_allocation();
+        // SAFETY: this call's caller upheld `alloc`'s layout precondition.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_allocation();
+        // SAFETY: this call's caller upheld `alloc_zeroed`'s layout precondition.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_allocation();
+        // SAFETY: `pointer` came from this allocator, which is `System`, with `layout`, and this
+        // call's caller upheld `realloc`'s size precondition.
+        unsafe { System.realloc(pointer, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: `pointer` came from this allocator, which is `System`, with `layout`.
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// Runs `run` and returns its value and the allocations it made on this thread, reallocations
+/// included.
+fn count_allocations<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    ALLOCATIONS.with(|count| count.set(0));
+    COUNTING.with(|counting| counting.set(true));
+    let value = run();
+    COUNTING.with(|counting| counting.set(false));
+    (value, ALLOCATIONS.with(Cell::get))
+}
+
+/// Whether this build's std allocates through [`ALLOCATOR`]. When std is linked as a shared
+/// library, its own allocations, `Vec` growth among them, bypass it.
+fn std_allocations_observable() -> bool {
+    count_allocations(|| drop(black_box(Vec::<u8>::with_capacity(4_096)))).1 == 1
+}
+
+/// Decodes a `GET https /` request whose regular fields are `fields`, through the callbacks
+/// that HPACK drives, and returns it with the allocations that completing its fields made.
+/// `before_complete` sees the message before its fields are complete.
+fn decode_request_fields(
+    fields: &[(&[u8], &[u8])],
+    (validate, verbatim_values): (bool, bool),
+    before_complete: impl FnOnce(&HttpMessage),
+) -> (HttpMessage, usize) {
+    use super::header_decode::HeaderDecodeInfo;
+    use super::hpack::StreamingCallback;
+
+    let mut info = HeaderDecodeInfo::new(true, false, validate, false, false).with_options(
+        FieldDecodeOptions {
+            verbatim_values,
+            ..FieldDecodeOptions::default()
+        },
+    );
+    let pseudo: [(&[u8], &[u8]); 3] = [
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":path", b"/"),
+    ];
+    for (name, value) in pseudo.iter().chain(fields) {
+        StreamingCallback::on_header(&mut info, &HeaderName::new(name), value);
+    }
+    before_complete(&info.message);
+    let ((), allocations) = count_allocations(|| {
+        StreamingCallback::on_headers_complete(&mut info, HttpHeaderSize::default(), false);
+    });
+    let message = info.into_message().expect("the request decodes");
+    (message, allocations)
+}
+
+/// `validate` and `verbatim_values` for the cookie decode tests.
+const COOKIE_MODES: [(bool, bool); 4] =
+    [(true, false), (false, false), (true, true), (false, true)];
+
+#[test]
+fn single_cookie_crumb_keeps_its_value_buffer() {
+    let observable = std_allocations_observable();
+    let crumb = b"session=0123456789abcdef0123456789";
+    let fields: [(&[u8], &[u8]); 3] = [
+        (b"cookie", crumb),
+        (b"user-agent", b"ua"),
+        (b"x-after", b"v"),
+    ];
+    for mode in COOKIE_MODES {
+        let mut address = None;
+        let (message, allocations) = decode_request_fields(&fields, mode, |message| {
+            address = Some(message.headers().get_single_or_empty(b"cookie").as_ptr());
+        });
+        let headers: Vec<_> = message
+            .headers()
+            .iter()
+            .map(|(_, name, value)| (name.to_vec(), value.to_vec()))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                (b"User-Agent".to_vec(), b"ua".to_vec()),
+                (b"x-after".to_vec(), b"v".to_vec()),
+                (b"Cookie".to_vec(), crumb.to_vec()),
+            ],
+            "{mode:?}"
+        );
+        if observable {
+            assert_eq!(allocations, 0, "{mode:?}: the crumb moves without a copy");
+        }
+        // Where allocations are not counted, this catches a copy only when the allocator does
+        // not reuse the freed crumb block for it.
+        assert_eq!(
+            Some(message.headers().get_single_or_empty(b"cookie").as_ptr()),
+            address,
+            "{mode:?}: the crumb moves to the end without a copy"
+        );
+    }
+    if !observable {
+        eprintln!("allocation counts need a statically linked std");
+    }
+}
+
+#[test]
+fn cookie_crumbs_combine_into_one_exact_buffer() {
+    let observable = std_allocations_observable();
+    let fields: [(&[u8], &[u8]); 3] = [
+        (b"cookie", b"a=1"),
+        (b"x-a", b"v"),
+        (b"cookie", b"session=0123456789abcdef0123456789"),
+    ];
+    for mode in COOKIE_MODES {
+        let (message, allocations) = decode_request_fields(&fields, mode, |_| {});
+        assert_eq!(
+            message.headers().get_single_or_empty(b"cookie"),
+            b"a=1; session=0123456789abcdef0123456789",
+            "{mode:?}"
+        );
+        if observable {
+            assert_eq!(
+                allocations, 1,
+                "{mode:?}: the 39-byte combined value is too long to keep inline, and is stored \
+                 without a copy"
+            );
+        }
+    }
+    if !observable {
+        eprintln!("allocation counts need a statically linked std");
+    }
+}
+
+#[test]
+fn cookie_crumbs_combine_like_combine_then_set() {
+    let long: &[u8] = b"session=0123456789abcdef0123456789";
+    let sections: [&[(&[u8], &[u8])]; 12] = [
+        &[(b"x-a", b"v")],
+        &[(b"cookie", b"a=1"), (b"x-a", b"v")],
+        &[(b"cookie", long), (b"x-a", b"v"), (b"user-agent", b"ua")],
+        &[(b"cookie", b" a=1 "), (b"x-a", b"v")],
+        &[(b"cookie", b""), (b"x-a", b"v")],
+        &[(b"cookie", b" "), (b"x-a", b"v")],
+        &[
+            (b"cookie", b"a=1"),
+            (b"x-a", b"v"),
+            (b"cookie", long),
+            (b"x-b", b"w"),
+        ],
+        &[
+            (b"cookie", b""),
+            (b"cookie", b"a=1"),
+            (b"x-a", b"v"),
+            (b"cookie", b"b=2"),
+        ],
+        &[(b"cookie", b"a=1"), (b"cookie", b""), (b"x-a", b"v")],
+        &[(b"cookie", b""), (b"x-a", b"v"), (b"cookie", b"")],
+        // Combined values of 29 and 30 bytes, either side of the inline limit.
+        &[
+            (b"cookie", b"a=12345678901"),
+            (b"cookie", b"b=123456789012"),
+        ],
+        &[
+            (b"cookie", b"a=12345678901"),
+            (b"cookie", b"b=1234567890123"),
+        ],
+    ];
+    for fields in sections {
+        for mode @ (_, verbatim) in COOKIE_MODES {
+            let mut expected = HttpHeaders::new();
+            for (name, value) in fields {
+                if verbatim {
+                    expected.add_verbatim(*name, value);
+                } else {
+                    expected.add(*name, value);
+                }
+            }
+            let cookie = expected.combine(HttpHeaderCode::Cookie, b"; ");
+            if !cookie.is_empty() {
+                if verbatim {
+                    expected.remove(HttpHeaderCode::Cookie);
+                    expected.add_verbatim(HttpHeaderCode::Cookie, cookie);
+                } else {
+                    expected.set(HttpHeaderCode::Cookie, cookie);
+                }
+            }
+            let (message, _) = decode_request_fields(fields, mode, |_| {});
+            assert_eq!(message.headers(), &expected, "{fields:?} {mode:?}");
         }
     }
 }
