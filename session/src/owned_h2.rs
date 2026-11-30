@@ -1647,6 +1647,7 @@ thread_local! {
     static TURNS: Cell<usize> = const { Cell::new(0) };
     static OWNER_POLLS: Cell<usize> = const { Cell::new(0) };
     static SERIALIZE_PROBES: Cell<usize> = const { Cell::new(0) };
+    static REQUEST_SOURCES: Cell<usize> = const { Cell::new(0) };
     static CONN_BLOCKED_PEAK: Cell<usize> = const { Cell::new(0) };
     static RUN_FAULT: Cell<bool> = const { Cell::new(false) };
     static COMMIT_FAULT: Cell<bool> = const { Cell::new(false) };
@@ -1715,6 +1716,12 @@ pub(crate) fn owner_polls() -> usize {
 #[cfg(test)]
 pub(crate) fn serialize_probes() -> usize {
     SERIALIZE_PROBES.with(Cell::get)
+}
+
+/// How many request sources the downstream owned H2 drivers on this thread have built.
+#[cfg(test)]
+pub(crate) fn request_sources() -> usize {
+    REQUEST_SOURCES.with(Cell::get)
 }
 
 /// The most entries that an owned H2 driver on this thread has held in its list of bodies blocked
@@ -4098,6 +4105,34 @@ where
     }
 }
 
+/// Builds the request source of downstream stream `id`, with its producer and drain.
+fn request_source(
+    id: StreamId,
+    signals: &Rc<IngressSignals>,
+    receive_window: u32,
+    host: &Host,
+    config: &UniplexConfig,
+) -> (
+    HttpIngressBody,
+    HttpStreamSourceProducer,
+    HttpStreamSourceDrain,
+) {
+    #[cfg(test)]
+    REQUEST_SOURCES.with(|sources| sources.set(sources.get() + 1));
+    let source = HttpIngressBody::new_shared(id, signals.clone(), receive_window, host.clone())
+        .expect("the session validated its stream receive window");
+    if config.verbatim_http2_header_values {
+        source.read_empty_content_length_as_zero();
+    }
+    let producer = source.producer();
+    // As in `UniplexSession`, a request body is timed from the stream's creation.
+    if !config.stream_read_timeout.is_zero() {
+        producer.set_read_timeout(config.stream_read_timeout);
+    }
+    let drain = source.drain_on_drop();
+    (source, producer, drain)
+}
+
 struct CodecInput<'a, A, const UPSTREAM: bool>
 where
     A: OwnedApplication,
@@ -4222,33 +4257,30 @@ where
             read_timed_out: Cell::new(false),
             wake_on_completion: Cell::new(false),
         });
-        let source = HttpIngressBody::new_shared(
-            id,
-            signals.clone(),
-            self.receive_window,
-            self.context.host().clone(),
-        )
-        .map_err(|_| {
-            failure(
-                HttpErrorCode::INVALID_STATE_TRANSITION,
-                b"invalid stream receive window",
-            )
-        })?;
-        if self.state.config.verbatim_http2_header_values {
-            source.read_empty_content_length_as_zero();
-        }
-        let producer = source.producer();
-        // As in `UniplexSession`, a request body is timed from the stream's creation.
-        let stream_read_timeout = self.state.config.stream_read_timeout;
-        if !stream_read_timeout.is_zero() {
-            producer.set_read_timeout(stream_read_timeout);
-        }
-        let drain = source.drain_on_drop();
+        // Unless the application takes the ingress receipt, `HeadersComplete` builds the source,
+        // and only for a request that can carry a body.
+        let mut built = None;
         let application = self.application.new_exchange_with(id, || {
-            source
+            let source = request_source(
+                id,
+                &signals,
+                self.receive_window,
+                self.context.host(),
+                &self.state.config,
+            );
+            let receipt = source
+                .0
                 .ingress_completion()
-                .expect("a stream source has an ingress receipt")
+                .expect("a stream source has an ingress receipt");
+            built = Some(source);
+            receipt
         });
+        let (source, producer, drain) = match built {
+            Some((source, producer, drain)) => {
+                (Some(IngressSource::Request(source)), producer, Some(drain))
+            }
+            None => (None, HttpStreamSourceProducer::detached(), None),
+        };
         let send_window =
             Window::new(self.state.peer_initial_window).expect("peer initial window was validated");
         // Allocating before the value is built lets it be written in place instead of copied.
@@ -4260,9 +4292,9 @@ where
                 ),
                 wake,
                 signals,
-                source: Some(IngressSource::Request(source)),
+                source,
                 producer,
-                drain: Some(drain),
+                drain,
                 head: None,
                 started: false,
                 wire_ingress_complete: false,
@@ -4455,6 +4487,27 @@ where
                         .scheduler
                         .update(stream, &mut owner.scheduling, priority);
                 }
+                if owner.source.is_none() {
+                    // END_STREAM without Content-Length: the source would only validate the
+                    // head, which cannot fail, and queue an empty EOM.
+                    if !message.is_chunked()
+                        && !message.headers().exists(HttpHeaderCode::ContentLength)
+                    {
+                        owner.head = Some(message);
+                        self.state.control.enqueue(&owner.wake);
+                        return actions.into();
+                    }
+                    let (source, producer, drain) = request_source(
+                        stream,
+                        &owner.signals,
+                        self.receive_window,
+                        self.context.host(),
+                        &self.state.config,
+                    );
+                    owner.source = Some(IngressSource::Request(source));
+                    owner.producer = producer;
+                    owner.drain = Some(drain);
+                }
                 let source = owner
                     .source
                     .as_ref()
@@ -4585,10 +4638,12 @@ where
                         owner.wire_ingress_complete = true;
                         let accepted = if UPSTREAM || owner.request_body_events {
                             owner.producer.eom()
-                        } else {
+                        } else if owner.producer.is_live() {
                             let context = self.context;
                             let now = *self.parse_time.get_or_insert_with(|| context.host().now());
                             owner.producer.eom_at(now)
+                        } else {
+                            false
                         };
                         // A rejected EOM (e.g. before any head) leaves the response source
                         // terminal, and the caller reads that error from the source.
@@ -5415,17 +5470,28 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         if !stream.started
             && let Some(head) = stream.head.take()
         {
-            let source = stream
-                .source
-                .take()
-                .expect("unstarted request retains its body source");
-            let IngressSource::Request(mut source) = source else {
-                unreachable!("downstream requests retain a fresh ingress body");
+            let (source, eom) = match stream.source.take() {
+                Some(IngressSource::Request(mut source)) => {
+                    let eom = stream.wire_ingress_complete && !stream.request_body_events;
+                    if eom {
+                        source = source.retire_empty_body(&mut context)?;
+                    }
+                    (source, eom)
+                }
+                Some(IngressSource::Response(_)) => {
+                    unreachable!("downstream requests retain a fresh ingress body")
+                }
+                None => {
+                    // The parse that rejects DATA or trailers on a stream without a source also
+                    // resets it, so only a complete header-only request gets here.
+                    debug_assert!(stream.wire_ingress_complete && !stream.request_body_events);
+                    stream.signals.source_complete.set(true);
+                    stream.signals.finish_protocol();
+                    stream.consumed = true;
+                    self.connection.state.consumed_streams += 1;
+                    (HttpIngressBody::header_only(), true)
+                }
             };
-            let eom = stream.wire_ingress_complete && !stream.request_body_events;
-            if eom {
-                source = source.retire_empty_body(&mut context)?;
-            }
             if self.cancelled() {
                 return Ok(());
             }
@@ -5778,6 +5844,13 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         contain(context, self.failure, site, Some(id), || {
             drop(stream.source.take())
         });
+        // A stream built without a source completes its request ingress as dropping one would.
+        if !UPSTREAM && !stream.producer.is_live() && !stream.signals.source_complete.get() {
+            let signals = &*stream.signals;
+            contain(context, self.failure, site, Some(id), || {
+                HttpStreamSourceSharedCallback::source_complete(signals, id, None)
+            });
+        }
         contain(
             context,
             self.failure,

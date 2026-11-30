@@ -1840,6 +1840,14 @@ pub struct HttpStreamSourceProducer {
 }
 
 impl HttpStreamSourceProducer {
+    /// Returns a producer without a source. Each operation behaves as it does once the source
+    /// state has retired.
+    pub fn detached() -> Self {
+        Self {
+            shared: Weak::new(),
+        }
+    }
+
     pub fn is_live(&self) -> bool {
         self.shared.strong_count() != 0
     }

@@ -650,6 +650,30 @@ fn a_header_only_ingress_body_holds_no_source() {
     );
 }
 
+/// A detached producer rejects every event, as one whose source state has retired does. Neither it
+/// nor the header-only body that the owned H2 driver hands off with it allocates.
+#[test]
+fn a_detached_producer_rejects_every_event() {
+    let ((_, producer), allocations) = count_allocations(|| {
+        (
+            HttpIngressBody::header_only(),
+            HttpStreamSourceProducer::detached(),
+        )
+    });
+    if std_allocations_observable() {
+        assert_eq!(allocations, 0);
+    }
+    assert!(!producer.is_live());
+    assert_eq!(
+        producer.body(body(b"ab"), 0, false),
+        FlowControlState::Error
+    );
+    assert!(!producer.trailers(HttpHeaders::new()));
+    assert!(!producer.eom());
+    assert!(!producer.abort(HttpErrorCode::CANCEL, b""));
+    assert!(!producer.stop_reading(Some(HttpErrorCode::CANCEL)));
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("owned source failure")]
 struct SourceCause;

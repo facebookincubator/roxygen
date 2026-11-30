@@ -51,6 +51,7 @@ use crate::owned_h2::OwnedH2UpstreamSubmission;
 use crate::owned_h2::TURN_BUDGET;
 use crate::owned_h2::fault_next_run_poll;
 use crate::owned_h2::owner_polls;
+use crate::owned_h2::request_sources;
 use crate::owned_h2::serialize_probes;
 use crate::owned_h2::stream_seed_order;
 use crate::owned_h2::take_conn_blocked_peak;
@@ -97,6 +98,8 @@ enum CancelAt {
     HeaderEncoded,
     ResumePoll,
     ResumeDrop,
+    /// While the application creates the exchange with this ordinal.
+    NewExchange(usize),
 }
 
 struct ReentrantCancel {
@@ -213,6 +216,8 @@ struct Application {
     transport_write_events: bool,
     probes: Rc<RefCell<Vec<Rc<Probe>>>>,
     stream_order: Option<Rc<StreamOrderProbe>>,
+    /// Creates each exchange without its ingress receipt, as the server's handler adapter does.
+    skip_receipt: bool,
 }
 
 impl Application {
@@ -244,6 +249,7 @@ impl Application {
                 transport_write_events: false,
                 probes: Rc::clone(&probes),
                 stream_order: None,
+                skip_receipt: false,
             },
             probes,
         )
@@ -288,10 +294,27 @@ impl OwnedH2Application for Application {
     type Exchange = Exchange;
 
     fn new_exchange(&self, stream: StreamId, ingress: IngressCompletion) -> Exchange {
+        self.exchange(stream, Some(ingress))
+    }
+
+    fn new_exchange_with(
+        &self,
+        stream: StreamId,
+        ingress: impl FnOnce() -> IngressCompletion,
+    ) -> Exchange {
+        self.exchange(stream, (!self.skip_receipt).then(ingress))
+    }
+}
+
+impl Application {
+    fn exchange(&self, stream: StreamId, ingress: Option<IngressCompletion>) -> Exchange {
         let probe = Rc::new(Probe::default());
-        *probe.ingress.borrow_mut() = Some(ingress);
+        *probe.ingress.borrow_mut() = ingress;
         let ordinal = self.probes.borrow().len();
         self.probes.borrow_mut().push(Rc::clone(&probe));
+        if let Some(cancel) = &self.reentrant_cancel {
+            cancel.fire(CancelAt::NewExchange(ordinal));
+        }
         let reply = self.replies[ordinal];
         let gated = |gate: &Arc<tokio::sync::Notify>| {
             let gate = Arc::clone(gate);
@@ -19095,6 +19118,7 @@ fn unbounded_rates() -> Http2RateLimitConfig {
 }
 
 /// What one exchange's probe recorded.
+#[derive(Debug, PartialEq)]
 struct ExchangeOutcome {
     requested: usize,
     request_bytes: usize,
@@ -20344,6 +20368,307 @@ fn header_only_requests_in_one_read_share_a_completion_clock_read() {
                 })
                 .collect();
             assert_eq!(completed, [completed[0]; REQUESTS]);
+        })
+    });
+}
+
+/// One connection that `receipt_run` serves: `input` and then EOF, on a session configured as
+/// `options` and then `configure`, with an empty 200 for each of `requests` exchanges. With
+/// `cancel_at`, the connection is cancelled while the exchange with that ordinal is created.
+#[derive(Clone, Copy)]
+struct ReceiptCase {
+    name: &'static str,
+    input: fn() -> Vec<u8>,
+    requests: usize,
+    configure: fn(&mut OwnedH2Options),
+    cancel_at: Option<usize>,
+}
+
+/// What a `ReceiptCase` produced: the bytes written, the lifecycle events, the run's outcome and
+/// each exchange's outcome and request EOM.
+#[derive(Debug, PartialEq)]
+struct ReceiptRun {
+    wire: Vec<u8>,
+    events: Vec<LifecycleEvent>,
+    outcome: Result<(), HttpErrorCode>,
+    exchanges: Vec<ExchangeOutcome>,
+    request_eoms: Vec<bool>,
+}
+
+/// Runs `case` with exchanges that take their ingress receipts or, with `skip_receipt`, do not.
+/// Returns what it produced, how many request sources it built and how many owner polls it ran.
+fn receipt_run(case: ReceiptCase, skip_receipt: bool) -> (ReceiptRun, usize, usize) {
+    run_on_worker(move |context| {
+        Box::pin(async move {
+            let (transport, state) = FixtureTransport::new([FixtureRead::DataEof((case.input)())]);
+            let cancel = Rc::new(ReentrantCancel {
+                at: CancelAt::NewExchange(case.cancel_at.unwrap_or(usize::MAX)),
+                handle: RefCell::new(None),
+                transport: Rc::clone(&state),
+                writes_at_cancel: Cell::new(None),
+            });
+            let (mut application, probes) = Application::new(vec![Reply::Body(0); case.requests]);
+            application.skip_receipt = skip_receipt;
+            application.reentrant_cancel = Some(Rc::clone(&cancel));
+            let mut config = options(context, transport);
+            (case.configure)(&mut config);
+            let (mut session, handle) = OwnedH2Session::new(application, config).unwrap();
+            *cancel.handle.borrow_mut() = Some(handle);
+            let events = Rc::new(RefCell::new(Vec::new()));
+            session
+                .add_lifecycle_observer(Rc::new(LifecycleProbe {
+                    events: Rc::clone(&events),
+                }))
+                .unwrap();
+            let (sources, polls) = (request_sources(), owner_polls());
+            let outcome = tokio::time::timeout(Duration::from_secs(5), session.run())
+                .await
+                .expect("the connection finishes");
+            let (sources, polls) = (request_sources() - sources, owner_polls() - polls);
+            let run = ReceiptRun {
+                wire: state.borrow().writes.concat(),
+                events: events.take(),
+                outcome: outcome.map(drop).map_err(|error| error.code()),
+                exchanges: exchange_outcomes(&probes),
+                request_eoms: probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.request_eom.get())
+                    .collect(),
+            };
+            (run, sources, polls)
+        })
+    })
+}
+
+fn no_configuration(_config: &mut OwnedH2Options) {}
+
+/// A request head with `method` and `content-length`, which ends its stream.
+fn eof_head_with_content_length(method: &str, content_length: &str) -> Vec<u8> {
+    let block = HpackEncoder::new(false).encode(&[
+        HpackHeader::new(":method", method),
+        HpackHeader::new(":scheme", "http"),
+        HpackHeader::new(":path", "/generate"),
+        HpackHeader::new(":authority", "example.com"),
+        HpackHeader::new("content-length", content_length),
+    ]);
+    eof_script(&[eof_frame(
+        FrameType::HEADERS,
+        END_STREAM | END_HEADERS,
+        1,
+        &block,
+    )])
+}
+
+/// An exchange that does not take its ingress receipt gets no request source for a request that
+/// its head ends without `content-length`, and the connection behaves as it does for one that
+/// takes the receipt: the same bytes written, lifecycle events and exchange outcomes. That holds
+/// when DATA or trailers follow END_STREAM, when a peer RST_STREAM, a peer GOAWAY with an error,
+/// an EOF abort or a connection cancel ends the stream before its owner's first poll, and for a
+/// head that declares a forbidden body or breaches the header rate limit. A request that can
+/// carry a body, including one with `content-length: 0`, still gets a source. The handoff of a
+/// request without a source completes its ingress, so its owner is not polled again for the
+/// source's completion.
+#[test]
+fn header_only_request_without_a_receipt_builds_no_source() {
+    fn eof_abort(config: &mut OwnedH2Options) {
+        config.http2.abort_streams_on_eof = true;
+    }
+    fn one_header_frame(config: &mut OwnedH2Options) {
+        config.http2.rate_limits.header_frames =
+            RateLimitConfig::new(1, Duration::from_secs(60), 0);
+    }
+    let get = || peer_request_bytes(HttpMethod::Get, &[], None, PeerControl::None);
+    let case = |name, input, requests| ReceiptCase {
+        name,
+        input,
+        requests,
+        configure: no_configuration,
+        cancel_at: None,
+    };
+    // Each case, the request sources that it builds without receipts, and the owner polls that
+    // it saves.
+    let cases = [
+        (case("GET", get, 1), 0, 1),
+        (case("two GETs", peer_two_requests_bytes, 2), 0, 2),
+        (
+            case(
+                "POST",
+                || peer_request_bytes(HttpMethod::Post, b"hello", None, PeerControl::None),
+                1,
+            ),
+            1,
+            0,
+        ),
+        (
+            case(
+                "content-length: 0",
+                || eof_head_with_content_length("GET", "0"),
+                1,
+            ),
+            1,
+            0,
+        ),
+        (
+            case(
+                "DATA after END_STREAM",
+                || {
+                    eof_script(&[
+                        eof_request(1, true, true),
+                        eof_frame(FrameType::DATA, 0, 1, b"late"),
+                    ])
+                },
+                1,
+            ),
+            0,
+            0,
+        ),
+        (
+            case(
+                "DATA after END_STREAM on two streams",
+                || {
+                    eof_script(&[
+                        eof_request(1, true, true),
+                        eof_request(3, true, true),
+                        eof_frame(FrameType::DATA, 0, 1, b"late"),
+                        eof_frame(FrameType::DATA, 0, 3, b"late"),
+                    ])
+                },
+                2,
+            ),
+            0,
+            0,
+        ),
+        (
+            case(
+                "trailers after END_STREAM",
+                || eof_script(&[eof_request(1, true, true), repeated_request()]),
+                1,
+            ),
+            0,
+            0,
+        ),
+        (
+            case(
+                "peer RST_STREAM",
+                || {
+                    peer_request_bytes(
+                        HttpMethod::Get,
+                        &[],
+                        None,
+                        PeerControl::Reset(H2ErrorCode::CANCEL),
+                    )
+                },
+                1,
+            ),
+            0,
+            0,
+        ),
+        (
+            case(
+                "peer GOAWAY with an error",
+                || {
+                    peer_request_bytes(
+                        HttpMethod::Get,
+                        &[],
+                        None,
+                        PeerControl::Goaway(H2ErrorCode::PROTOCOL_ERROR),
+                    )
+                },
+                1,
+            ),
+            0,
+            0,
+        ),
+        (
+            ReceiptCase {
+                configure: eof_abort,
+                ..case("EOF abort", get, 1)
+            },
+            0,
+            0,
+        ),
+        (
+            ReceiptCase {
+                cancel_at: Some(1),
+                ..case("connection cancel", peer_two_requests_bytes, 2)
+            },
+            0,
+            0,
+        ),
+        (
+            case(
+                "TRACE with a body",
+                || eof_head_with_content_length("TRACE", "5"),
+                1,
+            ),
+            0,
+            0,
+        ),
+        (
+            ReceiptCase {
+                configure: one_header_frame,
+                ..case("header rate limit", peer_two_requests_bytes, 2)
+            },
+            0,
+            1,
+        ),
+    ];
+    for (case, receiptless_sources, saved_polls) in cases {
+        let (receipt, sources, receipt_polls) = receipt_run(case, false);
+        assert_eq!(
+            sources,
+            receipt.exchanges.len(),
+            "{}: one source per exchange",
+            case.name
+        );
+        let (receiptless, sources, polls) = receipt_run(case, true);
+        assert_eq!(
+            sources, receiptless_sources,
+            "{}: sources without receipts",
+            case.name
+        );
+        assert_eq!(receiptless, receipt, "{}", case.name);
+        assert_eq!(
+            receipt_polls - polls,
+            saved_polls,
+            "{}: owner polls saved",
+            case.name
+        );
+    }
+}
+
+/// Header-only requests whose exchanges do not take their ingress receipts read no clock for
+/// their ingress completions, since they have none.
+#[test]
+fn header_only_requests_without_receipts_read_no_completion_clock() {
+    const REQUESTS: usize = 3;
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let (_, input) = ready_owner_requests(REQUESTS);
+            let (fixture, state) = FixtureTransport::new([FixtureRead::Data(input)]);
+            let (mut application, probes) = Application::new(vec![Reply::Body(0); REQUESTS]);
+            application.skip_receipt = true;
+            let config = options(context, Rc::new(UntimedReads(fixture)));
+            let (session, handle) = OwnedH2Session::new(application, config).unwrap();
+            let reads_before = host.now_reads();
+            let (run, round_trip) = futures::join!(session.run(), async {
+                complete_credit_wait(|| {
+                    written_frames(&state, REQUESTS).header_statuses.len() == REQUESTS
+                })
+                .await;
+                settle_turns(32).await;
+                let round_trip = host.now_reads() - reads_before;
+                assert!(handle.initiate_drain().unwrap());
+                round_trip
+            });
+            run.expect("the drained connection closes cleanly");
+            assert_eq!(round_trip, 0, "the round trip reads no clock");
+            for probe in probes.borrow().iter() {
+                assert!(probe.request_eom.get());
+                assert!(probe.ingress.borrow().is_none());
+                assert_eq!(probe.completed.get(), 1);
+            }
         })
     });
 }
