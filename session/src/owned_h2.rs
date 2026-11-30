@@ -5837,8 +5837,8 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
     ) {
         if let Some(pending) = &mut stream.pending {
             let registrations = match pending {
-                PendingEgress::Headers(headers) => headers.byte_event_registrations_mut(),
-                PendingEgress::Body(body) => body.byte_event_registrations_mut(),
+                PendingEgress::Headers(headers) => headers.byte_event_registrations_slice_mut(),
+                PendingEgress::Body(body) => body.byte_event_registrations_slice_mut(),
             };
             for registration in registrations {
                 contain(

@@ -1635,7 +1635,7 @@ impl Submission {
         let mut panic = None;
         capture(&mut panic, || self.status.fail(error.clone()));
         if let Some(headers) = self.headers.as_mut() {
-            for registration in headers.byte_event_registrations_mut() {
+            for registration in headers.byte_event_registrations_slice_mut() {
                 capture(&mut panic, || registration.cancel(&error, None));
             }
         }

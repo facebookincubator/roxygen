@@ -10098,7 +10098,7 @@ fn drop_items_individually<T>(items: impl IntoIterator<Item = T>) {
     }
 }
 
-fn cancel_registrations(registrations: &mut Vec<HttpByteEventRegistration>, error: &HttpError) {
+fn cancel_registrations(registrations: &mut [HttpByteEventRegistration], error: &HttpError) {
     let mut first_panic = None;
     for registration in registrations {
         if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
@@ -10121,10 +10121,10 @@ fn cancel_egress_work_items(items: VecDeque<EgressWork>, error: &HttpError) {
             if let EgressWork::Event { event, .. } = &mut item {
                 match event {
                     EgressEvent::Headers(headers) => {
-                        cancel_registrations(headers.byte_event_registrations_mut(), error);
+                        cancel_registrations(headers.byte_event_registrations_slice_mut(), error);
                     }
                     EgressEvent::Body(body) => {
-                        cancel_registrations(body.byte_event_registrations_mut(), error);
+                        cancel_registrations(body.byte_event_registrations_slice_mut(), error);
                     }
                 }
             }

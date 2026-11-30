@@ -1494,6 +1494,56 @@ mod body_event_queue {
     }
 
     #[test]
+    fn registration_free_bodies_stay_without_registration_storage() {
+        // The first body is stamped and dequeued alone; the next two coalesce.
+        let observations = Rc::new(SourceObservations::default());
+        let callback = Rc::new(QueueObservations::default());
+        let source = ScriptedSource::new(Rc::clone(&observations))
+            .with_body(Ok(body(b"abc", false)))
+            .with_body(Ok(body(b"de", false)))
+            .with_body(Ok(body(b"f", true)));
+        let mut queue = queue(source, &callback, 100, Duration::ZERO);
+        queue.skip_content_length_validation();
+
+        ready(queue.read_body_event(100, CancellationToken::never())).unwrap();
+        let stamped = queue.dequeue_body_event(100).unwrap();
+        assert_eq!(stamped.as_body().unwrap().chain_length(), 3);
+        assert!(
+            !stamped.has_byte_event_registration_storage_for_test(),
+            "stream-id stamping must not allocate registration storage"
+        );
+
+        ready(queue.read_body_event(100, CancellationToken::never())).unwrap();
+        ready(queue.read_body_event(100, CancellationToken::never())).unwrap();
+        let combined = queue.dequeue_body_event(100).unwrap();
+        assert!(queue.empty());
+        assert_eq!(combined.as_body().unwrap().segment_count(), 2);
+        assert!(combined.eom());
+        assert!(
+            !combined.has_byte_event_registration_storage_for_test(),
+            "coalescing must not allocate registration storage"
+        );
+
+        let source = ScriptedSource::new(observations).with_body(Ok(body(b"moved", true)));
+        let mut transfer = HttpBodyTransfer::new(
+            HttpSourceHolder::new(Box::new(source)),
+            StreamId::new(1),
+            100,
+        );
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(transferred)) =
+            transfer.poll_read_body_event(&mut context, 100, &CancellationToken::never())
+        else {
+            panic!("a ready source event transfers on the first poll");
+        };
+        assert!(transferred.eom());
+        assert!(
+            !transferred.has_byte_event_registration_storage_for_test(),
+            "transfer stamping must not allocate registration storage"
+        );
+    }
+
+    #[test]
     fn coalesced_backing_is_released_before_reentrant_mismatch_returns() {
         struct Payload {
             bytes: Vec<u8>,

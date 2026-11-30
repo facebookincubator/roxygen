@@ -19,6 +19,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+use crate::alloc_count::count_allocations;
+use crate::alloc_count::std_allocations_observable;
 use crate::buf_queue::BufQueue;
 use crate::byte_event::HttpByteEvent;
 use crate::byte_event::HttpByteEventCallback;
@@ -912,6 +914,82 @@ mod events {
         );
 
         drop(kept);
+        assert_eq!(callback.0.get(), 3);
+    }
+
+    #[test]
+    fn events_without_registrations_allocate_no_registration_storage() {
+        let observable = std_allocations_observable();
+        let mut body_event = body(b"a", false);
+        let mut header_event = HttpHeaderEvent::new(response(200), false).unwrap();
+        let ((), accessed) = count_allocations(|| {
+            assert!(body_event.byte_event_registrations().is_empty());
+            assert!(body_event.byte_event_registrations_slice_mut().is_empty());
+            assert!(body_event.take_byte_event_registrations().is_empty());
+            assert!(header_event.byte_event_registrations().is_empty());
+            assert!(header_event.byte_event_registrations_slice_mut().is_empty());
+            assert!(header_event.take_byte_event_registrations().is_empty());
+        });
+        assert!(!body_event.has_byte_event_registration_storage_for_test());
+        let (kind, consumed) = count_allocations(|| body_event.into_kind());
+        assert!(matches!(kind, HttpBodyEventKind::Body(_)));
+
+        let mut first_use = body(b"b", false);
+        let (_, boxed) = count_allocations(|| first_use.byte_event_registrations_mut().capacity());
+        assert!(first_use.has_byte_event_registration_storage_for_test());
+        if observable {
+            assert_eq!(accessed, 0);
+            assert_eq!(consumed, 0);
+            assert_eq!(
+                boxed, 1,
+                "the mutable accessor allocates only the storage box"
+            );
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
+    }
+
+    #[test]
+    fn registrations_survive_event_moves() {
+        let callback = Rc::new(CancellationCounter::default());
+        let registration = || {
+            HttpByteEventRegistration::new(
+                None,
+                crate::byte_event::ByteEventType::TransportWrite.bit(),
+                &callback,
+            )
+        };
+        let mut body_event = body(b"a", false);
+        body_event
+            .byte_event_registrations_mut()
+            .push(registration());
+        let mut header_event = HttpHeaderEvent::new(response(200), false).unwrap();
+        header_event
+            .byte_event_registrations_mut()
+            .push(registration());
+        header_event
+            .byte_event_registrations_mut()
+            .push(registration());
+
+        let mut queued = VecDeque::from([body_event, body(b"b", true)]);
+        let mut body_event = queued.pop_front().unwrap();
+        let mut header_event = *Box::new(header_event);
+        body_event.byte_event_registrations_slice_mut()[0]
+            .set_stream_id_if_missing(StreamId::new(3));
+        assert_eq!(
+            body_event.byte_event_registrations()[0].stream_id(),
+            Some(StreamId::new(3))
+        );
+        assert_eq!(header_event.byte_event_registrations().len(), 2);
+        assert_eq!(callback.0.get(), 0, "moved registrations stay pending");
+
+        let taken = header_event.take_byte_event_registrations();
+        assert_eq!(taken.len(), 2);
+        drop(header_event);
+        drop(queued);
+        assert_eq!(callback.0.get(), 0, "taken registrations stay pending");
+        drop(taken);
+        drop(body_event);
         assert_eq!(callback.0.get(), 3);
     }
 }

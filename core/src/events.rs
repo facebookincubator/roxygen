@@ -33,9 +33,15 @@ pub enum HeaderEventError {
 pub struct HttpHeaderEvent {
     headers: Box<HttpMessage>,
     eom: bool,
-    byte_event_registrations: Vec<HttpByteEventRegistration>,
+    #[expect(
+        clippy::box_collection,
+        reason = "a null pointer for an event without registrations"
+    )]
+    byte_event_registrations: Option<Box<Vec<HttpByteEventRegistration>>>,
     egress_headers_callback: Option<HeaderEncodedSizeCallback>,
 }
+
+const _: () = assert!(size_of::<HttpHeaderEvent>() <= 40);
 
 impl HttpHeaderEvent {
     pub fn new(headers: HttpMessage, eom: bool) -> Result<Self, HeaderEventError> {
@@ -53,7 +59,7 @@ impl HttpHeaderEvent {
         Ok(Self {
             headers,
             eom,
-            byte_event_registrations: Vec::new(),
+            byte_event_registrations: None,
             egress_headers_callback: None,
         })
     }
@@ -93,15 +99,26 @@ impl HttpHeaderEvent {
     }
 
     pub fn byte_event_registrations(&self) -> &[HttpByteEventRegistration] {
-        &self.byte_event_registrations
+        self.byte_event_registrations
+            .as_deref()
+            .map_or(&[], Vec::as_slice)
     }
 
+    pub fn byte_event_registrations_slice_mut(&mut self) -> &mut [HttpByteEventRegistration] {
+        self.byte_event_registrations
+            .as_deref_mut()
+            .map_or(&mut [], Vec::as_mut_slice)
+    }
+
+    /// Allocates the registration storage if the event has none.
     pub fn byte_event_registrations_mut(&mut self) -> &mut Vec<HttpByteEventRegistration> {
-        &mut self.byte_event_registrations
+        self.byte_event_registrations.get_or_insert_default()
     }
 
     pub fn take_byte_event_registrations(&mut self) -> Vec<HttpByteEventRegistration> {
-        std::mem::take(&mut self.byte_event_registrations)
+        self.byte_event_registrations
+            .take()
+            .map_or_else(Vec::new, |registrations| *registrations)
     }
 
     pub fn set_egress_headers_callback(&mut self, callback: impl FnOnce(HttpHeaderSize) + 'static) {
@@ -196,8 +213,14 @@ pub enum HttpBodyEventKind {
 pub struct HttpBodyEvent {
     kind: HttpBodyEventKind,
     eom: bool,
-    byte_event_registrations: Vec<HttpByteEventRegistration>,
+    #[expect(
+        clippy::box_collection,
+        reason = "a null pointer for an event without registrations"
+    )]
+    byte_event_registrations: Option<Box<Vec<HttpByteEventRegistration>>>,
 }
+
+const _: () = assert!(size_of::<HttpBodyEvent>() <= size_of::<HttpBodyEventKind>() + 16);
 
 impl HttpBodyEvent {
     pub fn body(body: BufQueue, eom: bool) -> Self {
@@ -244,7 +267,7 @@ impl HttpBodyEvent {
         Self {
             kind,
             eom,
-            byte_event_registrations: Vec::new(),
+            byte_event_registrations: None,
         }
     }
 
@@ -280,11 +303,8 @@ impl HttpBodyEvent {
             byte_event_registrations,
             ..
         } = self;
-        if byte_event_registrations.capacity() == 0 {
-            // A vector without capacity has no allocation and no registrations to drop.
-            std::mem::forget(byte_event_registrations);
-        } else {
-            drop_byte_event_registrations(byte_event_registrations);
+        if let Some(registrations) = byte_event_registrations {
+            drop_byte_event_registrations(*registrations);
         }
         kind
     }
@@ -304,15 +324,31 @@ impl HttpBodyEvent {
     }
 
     pub fn byte_event_registrations(&self) -> &[HttpByteEventRegistration] {
-        &self.byte_event_registrations
+        self.byte_event_registrations
+            .as_deref()
+            .map_or(&[], Vec::as_slice)
     }
 
+    pub fn byte_event_registrations_slice_mut(&mut self) -> &mut [HttpByteEventRegistration] {
+        self.byte_event_registrations
+            .as_deref_mut()
+            .map_or(&mut [], Vec::as_mut_slice)
+    }
+
+    /// Allocates the registration storage if the event has none.
     pub fn byte_event_registrations_mut(&mut self) -> &mut Vec<HttpByteEventRegistration> {
-        &mut self.byte_event_registrations
+        self.byte_event_registrations.get_or_insert_default()
     }
 
     pub fn take_byte_event_registrations(&mut self) -> Vec<HttpByteEventRegistration> {
-        std::mem::take(&mut self.byte_event_registrations)
+        self.byte_event_registrations
+            .take()
+            .map_or_else(Vec::new, |registrations| *registrations)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_byte_event_registration_storage_for_test(&self) -> bool {
+        self.byte_event_registrations.is_some()
     }
 }
 

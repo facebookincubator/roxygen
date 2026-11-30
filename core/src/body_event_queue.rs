@@ -261,7 +261,9 @@ impl BodyEventBuffer {
                 }
                 let registrations = body_event.take_byte_event_registrations();
                 let mut combined_event = HttpBodyEvent::body(combined, eom);
-                *combined_event.byte_event_registrations_mut() = registrations;
+                if !registrations.is_empty() {
+                    *combined_event.byte_event_registrations_mut() = registrations;
+                }
                 self.events.push_back(combined_event);
             } else {
                 self.events
@@ -1183,7 +1185,7 @@ impl HttpBodyEventQueue {
         let cancellation_started_while_panicking = std::thread::panicking();
         let mut first_panic = None;
         events.for_each_mut(|event| {
-            for registration in event.byte_event_registrations_mut() {
+            for registration in event.byte_event_registrations_slice_mut() {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     registration.cancel(error, None);
                 }));
@@ -1378,7 +1380,7 @@ fn process_body_event(
 }
 
 fn set_event_stream_id(event: &mut HttpBodyEvent, stream_id: StreamId) {
-    for registration in event.byte_event_registrations_mut() {
+    for registration in event.byte_event_registrations_slice_mut() {
         registration.set_stream_id_if_missing(stream_id);
     }
 }
