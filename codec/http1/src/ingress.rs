@@ -592,19 +592,19 @@ impl Http1xCodec {
                 if message
                     .headers()
                     .get_single_or_empty(HttpHeaderCode::SecWebSocketAccept)
-                    != self.websocket_accept_key
+                    != self.websocket_accept_bytes()
                 {
                     return Err(header_error(b"invalid websocket accept key"));
                 }
             } else {
-                if !self.websocket_accept_key.is_empty() {
+                if self.websocket_accept_key.is_some() {
                     return Err(header_error(b"duplicate websocket upgrade"));
                 }
-                self.websocket_accept_key = websocket_accept(
+                self.websocket_accept_key = Some(websocket_accept(
                     message
                         .headers()
                         .get_single_or_empty(HttpHeaderCode::SecWebSocketKey),
-                );
+                ));
             }
         }
         if self.direction.is_upstream() {

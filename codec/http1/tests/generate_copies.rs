@@ -291,16 +291,16 @@ impl Trace {
 
     fn state(&mut self) {
         let codec = &self.codec;
-        let accept = if codec.websocket_accept_key.is_empty() {
+        let accept = if codec.websocket_accept_key.is_none() {
             String::new()
         } else if self
             .generated_key
             .as_deref()
-            .is_some_and(|key| websocket_accept(key) == codec.websocket_accept_key)
+            .is_some_and(|key| Some(websocket_accept(key)) == codec.websocket_accept_key)
         {
             ACCEPT_PLACEHOLDER.to_owned()
         } else {
-            codec.websocket_accept_key.escape_ascii().to_string()
+            codec.websocket_accept_bytes().escape_ascii().to_string()
         };
         let flag = u8::from;
         self.lines.push(format!(
@@ -1200,7 +1200,7 @@ fn websocket_traces() -> Vec<String> {
         let accept = if derived {
             websocket_accept(&key)
         } else {
-            b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".to_vec()
+            *b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         };
         let mut switching = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
             Connection: Upgrade\r\nSec-WebSocket-Accept: "

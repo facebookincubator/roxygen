@@ -1814,6 +1814,34 @@ fn paused_downstream_connect_accepts_raw_and_rejection_demotes_to_http() {
     }
 }
 
+/// A paused CONNECT is accepted by a 2xx response and refused by any other status or by a
+/// message that is not a response.
+#[test]
+fn paused_downstream_connect_resolves_by_the_response_status() {
+    let head = b"CONNECT example:443 HTTP/1.1\r\nHost: example\r\n\r\n";
+    let cases = [
+        ("200", response(200, (1, 1)), true),
+        ("204", response(204, (1, 1)), true),
+        ("299", response(299, (1, 1)), true),
+        ("300", response(300, (1, 1)), false),
+        ("404", response(404, (1, 1)), false),
+        ("request", request(HttpMethod::Get, b"/", (1, 1)), false),
+        ("no kind", HttpMessage::new(), false),
+    ];
+    for (name, message, accepted) in cases {
+        let mut codec = Http1xCodec::new(TransportDirection::Downstream);
+        let mut callback = PauseOnHeaders::default();
+        let mut callback_egress = BufQueue::new(QUEUE_LIMIT);
+        let parsed = codec.on_ingress(&ingress_queue(head), &mut callback, &mut callback_egress);
+        assert_eq!(parsed.consumed, head.len(), "{name}");
+        assert_eq!(
+            codec.resolve_downstream_upgrade(&message),
+            Some(accepted),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn paused_downstream_websocket_rejection_demotes_to_http() {
     let head = b"GET / HTTP/1.1\r\nHost: example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
@@ -6637,7 +6665,7 @@ fn ordinary_upgrade_option_does_not_affect_upstream() {
         let key_end = key_start + find_bytes(&request_wire[key_start..], b"\r\n").unwrap();
         let key = &request_wire[key_start..key_end];
         let accept = if accept_matches {
-            String::from_utf8(super::websocket_accept(key)).unwrap()
+            String::from_utf8(super::websocket_accept(key).to_vec()).unwrap()
         } else {
             "d3Jvbmc=".to_owned()
         };
@@ -9414,6 +9442,99 @@ fn a_generated_head_allocates_only_its_buffer() {
     for add_date in [false, true] {
         let (head, allocations) = generate_counted_ok_head(add_date, None);
         assert_eq!(allocations, 1, "{head}");
+    }
+}
+
+/// After a websocket upgrade in either direction, the connection is not reusable and a body
+/// frame on the tunnel allocates nothing. The 101 for the RFC 6455 sample key carries the
+/// sample's accept value.
+#[test]
+fn websocket_tunnel_body_frames_allocate_nothing() {
+    const FRAMES: usize = 100;
+    const FRAME: &[u8] = b"websocket frame";
+    let head = b"GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\n\
+        Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+        Sec-WebSocket-Version: 13\r\n\r\n";
+    let mut downstream = Http1xCodec::new(TransportDirection::Downstream);
+    downstream.set_add_date_header_to_response(false);
+    assert_eq!(
+        parse(&mut downstream, &mut Recorder::default(), head),
+        head.len()
+    );
+    let mut accepted = response(101, (1, 1));
+    accepted.set_egress_websocket_upgrade();
+    let switching = generate(
+        &mut downstream,
+        EgressFrame::Headers {
+            stream: StreamId::new(1),
+            message: &accepted,
+            end_stream: false,
+            extra_headers: None,
+        },
+    );
+    assert_eq!(
+        switching,
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+        Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nConnection: Upgrade\r\n\r\n"
+    );
+
+    let mut upstream = Http1xCodec::new(TransportDirection::Upstream);
+    let stream = upstream.create_stream();
+    let mut upgrade = request(HttpMethod::Get, b"/chat", (1, 1));
+    upgrade.set_egress_websocket_upgrade();
+    let request_wire = generate(
+        &mut upstream,
+        EgressFrame::Headers {
+            stream,
+            message: &upgrade,
+            end_stream: false,
+            extra_headers: None,
+        },
+    );
+    let key_start = find_bytes(&request_wire, b"Sec-WebSocket-Key: ").unwrap() + 19;
+    let key_end = key_start + find_bytes(&request_wire[key_start..], b"\r\n").unwrap();
+    let mut response_wire = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+        Connection: Upgrade\r\nSec-WebSocket-Accept: "
+        .to_vec();
+    response_wire.extend_from_slice(&super::websocket_accept(&request_wire[key_start..key_end]));
+    response_wire.extend_from_slice(b"\r\n\r\n");
+    let mut recorder = Recorder::default();
+    assert_eq!(
+        parse(&mut upstream, &mut recorder, &response_wire),
+        response_wire.len()
+    );
+    assert!(recorder.errors.is_empty());
+
+    for (name, codec, stream) in [
+        ("downstream", &mut downstream, StreamId::new(1)),
+        ("upstream", &mut upstream, stream),
+    ] {
+        assert!(!codec.is_reusable(), "{name}");
+        let bodies: Vec<_> = (0..FRAMES).map(|_| ingress_queue(FRAME)).collect();
+        let mut callback = Recorder::default();
+        let (written, allocations) = count_allocations(|| {
+            bodies
+                .into_iter()
+                .map(|body| {
+                    let frame = EgressFrame::Body {
+                        stream,
+                        body,
+                        padding: None,
+                        end_stream: false,
+                    };
+                    codec
+                        .generate(&mut BufQueue::new(QUEUE_LIMIT), frame, &mut callback)
+                        .expect("a body frame on the tunnel")
+                        .bytes_written
+                })
+                .sum::<usize>()
+        });
+        assert_eq!(written, FRAMES * FRAME.len(), "{name}");
+        if std_allocations_observable() {
+            assert_eq!(allocations, 0, "{name}");
+        } else {
+            eprintln!("{name}: allocation counts need a static std, as in optimized builds");
+        }
     }
 }
 

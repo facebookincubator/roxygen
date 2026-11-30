@@ -111,6 +111,8 @@ const MAX_HEADER_BYTES: usize = 80 * 1024;
 /// The largest capacity that an ingress scratch buffer keeps once its message completes.
 const RETAINED_SCRATCH_CAPACITY: usize = 1024;
 const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+/// The length of a `Sec-WebSocket-Accept` value, the base64 of a 20-byte SHA-1 digest.
+const WEBSOCKET_ACCEPT_LEN: usize = 28;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum KeepaliveRequested {
     #[default]
@@ -320,7 +322,7 @@ pub struct Http1xCodec {
     ingress_upgrade_complete: bool,
     egress_upgrade: bool,
     upgrade_header: Vec<u8>,
-    websocket_accept_key: Vec<u8>,
+    websocket_accept_key: Option<[u8; WEBSOCKET_ACCEPT_LEN]>,
     user_agent: Vec<u8>,
     expect_http_09_response: bool,
     #[cfg(test)]
@@ -347,7 +349,7 @@ struct EgressRollback {
     ingress_upgrade: bool,
     egress_upgrade: bool,
     upgrade_header: Vec<u8>,
-    websocket_accept_key: Vec<u8>,
+    websocket_accept_key: Option<[u8; WEBSOCKET_ACCEPT_LEN]>,
     expect_http_09_response: bool,
 }
 
@@ -416,7 +418,7 @@ impl Http1xCodec {
             ingress_upgrade_complete: false,
             egress_upgrade: false,
             upgrade_header: Vec::new(),
-            websocket_accept_key: Vec::new(),
+            websocket_accept_key: None,
             user_agent: Vec::new(),
             expect_http_09_response: false,
             #[cfg(test)]
@@ -488,10 +490,9 @@ impl Http1xCodec {
         let accepted = if self.is_at_or_before_an_ordinary_request(self.ingress_stream) {
             false
         } else if self.connect_request {
-            let mut response = response.clone();
             response
-                .status_code()
-                .is_ok_and(|status| (200..300).contains(&status))
+                .response_status()
+                .is_some_and(|status| (200..300).contains(&status))
         } else {
             response.is_egress_websocket_upgrade()
         };
@@ -821,6 +822,15 @@ impl Http1xCodec {
                         && !self.release_egress_after_request)))
     }
 
+    /// The `Sec-WebSocket-Accept` value of this connection's websocket upgrade, or empty before
+    /// one.
+    fn websocket_accept_bytes(&self) -> &[u8] {
+        match &self.websocket_accept_key {
+            Some(key) => key,
+            None => &[],
+        }
+    }
+
     fn egress_rollback(&self) -> EgressRollback {
         EgressRollback {
             egress_stream: self.egress_stream,
@@ -840,7 +850,7 @@ impl Http1xCodec {
             ingress_upgrade: self.ingress_upgrade,
             egress_upgrade: self.egress_upgrade,
             upgrade_header: self.upgrade_header.clone(),
-            websocket_accept_key: self.websocket_accept_key.clone(),
+            websocket_accept_key: self.websocket_accept_key,
             expect_http_09_response: self.expect_http_09_response,
         }
     }
@@ -1115,7 +1125,7 @@ impl Http1xCodec {
             if upstream {
                 self.upgrade_header = b"websocket".to_vec();
                 let key = websocket_key(stream);
-                self.websocket_accept_key = websocket_accept(&key);
+                self.websocket_accept_key = Some(websocket_accept(&key));
                 generated_key = Some(key);
             }
             if !has_upgrade_connection_token {
@@ -1147,7 +1157,7 @@ impl Http1xCodec {
             Some(key) => (b"Sec-WebSocket-Key: ".as_slice(), key.as_slice()),
             None => (
                 b"Sec-WebSocket-Accept: ".as_slice(),
-                self.websocket_accept_key.as_slice(),
+                self.websocket_accept_bytes(),
             ),
         });
 
@@ -1608,7 +1618,7 @@ impl HttpCodec for Http1xCodec {
             && !self.egress_upgrade
             && !self.ingress_upgrade
             && !self.parser_error
-            && self.websocket_accept_key.is_empty()
+            && self.websocket_accept_key.is_none()
     }
 
     fn is_waiting_to_drain(&self) -> bool {
@@ -1869,13 +1879,15 @@ fn websocket_key(_stream: StreamId) -> Vec<u8> {
         .into_bytes()
 }
 
-fn websocket_accept(key: &[u8]) -> Vec<u8> {
+fn websocket_accept(key: &[u8]) -> [u8; WEBSOCKET_ACCEPT_LEN] {
     let mut hasher = Sha1::new();
     hasher.update(key);
     hasher.update(WEBSOCKET_GUID);
-    base64::engine::general_purpose::STANDARD
-        .encode(hasher.finalize())
-        .into_bytes()
+    let mut accept = [0; WEBSOCKET_ACCEPT_LEN];
+    let written =
+        base64::engine::general_purpose::STANDARD.encode_slice(hasher.finalize(), &mut accept);
+    assert_eq!(written, Ok(WEBSOCKET_ACCEPT_LEN));
+    accept
 }
 
 fn invalid_state(message: &'static [u8]) -> HttpError {
