@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use roxygen_huffman::CODE_LENGTHS;
@@ -78,21 +80,15 @@ impl HuffTree {
     }
 
     pub fn encode(&self, literal: &[u8]) -> Vec<u8> {
-        let mut output = Vec::with_capacity(self.get_encode_size(literal));
-        append_encoded(literal, &mut output);
-        output
+        encode(literal)
     }
 
     pub fn decode(&self, encoded: &[u8]) -> Result<Vec<u8>, HpackError> {
-        let mut output = vec![0; max_decoded_len(encoded.len())];
-        let length = decode_to_slice(encoded, &mut output)?;
-        output.truncate(length);
-        Ok(output)
+        decode(encoded)
     }
 
     pub fn get_code(&self, byte: u8) -> (u32, u8) {
-        let index = usize::from(byte);
-        (CODES[index], CODE_LENGTHS[index])
+        code(byte)
     }
 
     pub fn codes_table(&self) -> &'static [u32] {
@@ -108,17 +104,29 @@ impl HuffTree {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TREE_LOOKUPS: Cell<usize> = const { Cell::new(0) };
+}
+
 pub fn huff_tree() -> &'static HuffTree {
     static TREE: OnceLock<HuffTree> = OnceLock::new();
+    #[cfg(test)]
+    TREE_LOOKUPS.set(TREE_LOOKUPS.get() + 1);
     TREE.get_or_init(HuffTree::new)
 }
 
 pub fn encode(literal: &[u8]) -> Vec<u8> {
-    huff_tree().encode(literal)
+    let mut output = Vec::with_capacity(encoded_size(literal));
+    append_encoded(literal, &mut output);
+    output
 }
 
 pub fn decode(encoded: &[u8]) -> Result<Vec<u8>, HpackError> {
-    huff_tree().decode(encoded)
+    let mut output = vec![0; max_decoded_len(encoded.len())];
+    let length = decode_to_slice(encoded, &mut output)?;
+    output.truncate(length);
+    Ok(output)
 }
 
 /// Decodes `encoded` into the front of `out`, which must hold
@@ -128,7 +136,8 @@ pub(super) fn decode_to_slice(encoded: &[u8], out: &mut [u8]) -> Result<usize, H
 }
 
 pub fn code(byte: u8) -> (u32, u8) {
-    huff_tree().get_code(byte)
+    let index = usize::from(byte);
+    (CODES[index], CODE_LENGTHS[index])
 }
 
 #[cfg(test)]
@@ -397,6 +406,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn free_functions_do_not_build_the_tree() {
+        TREE_LOOKUPS.take();
+        let encoded = encode(b"x-forwarded-for");
+        assert_eq!(decode(&encoded), Ok(b"x-forwarded-for".to_vec()));
+        assert_eq!(code(b'e'), (0x05, 5));
+        assert_eq!(TREE_LOOKUPS.take(), 0);
     }
 
     #[test]

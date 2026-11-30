@@ -32,6 +32,7 @@ use super::INDEX_REF;
 use super::LITERAL;
 use super::LITERAL_INC_INDEX;
 use super::TABLE_SIZE_UPDATE;
+use super::buffer::HuffmanHeap;
 use super::buffer::LITERAL_SCRATCH;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -807,6 +808,7 @@ impl HpackDecoder {
         };
         let mask = super::NBIT_MASKS[usize::from(prefix)];
         let mut buffered = false;
+        let mut heap = HuffmanHeap::default();
         let name = if byte & mask != 0 {
             let index = u32::try_from(input.decode_integer(prefix)?)
                 .map_err(|_| HpackError::InvalidIndex)?;
@@ -816,7 +818,7 @@ impl HpackDecoder {
                 .ok_or(HpackError::InvalidIndex)?
         } else {
             input.read_byte()?;
-            let literal = input.decode_literal_with_scratch(&mut self.scratch)?;
+            let literal = input.decode_literal_with_scratch(&mut self.scratch, &mut heap)?;
             #[cfg(test)]
             if matches!(literal, Cow::Owned(_)) {
                 HeaderName::record_name_buffer();
@@ -831,7 +833,7 @@ impl HpackDecoder {
                 HeaderName::new(literal)
             }
         };
-        let literal = input.decode_literal_with_scratch(&mut self.scratch)?;
+        let literal = input.decode_literal_with_scratch(&mut self.scratch, &mut heap)?;
         if !indexing {
             let size = HpackHeader::real_bytes_for(name.len(), literal.len());
             callback.on_header(&name, &literal);

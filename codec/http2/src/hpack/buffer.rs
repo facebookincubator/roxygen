@@ -6,7 +6,6 @@
  */
 
 use std::borrow::Cow;
-#[cfg(test)]
 use std::cell::Cell;
 use std::vec::IntoIter;
 
@@ -21,12 +20,53 @@ use super::huffman;
 /// The decoder scratch size: it holds any Huffman literal of at most 160 encoded bytes.
 pub(super) const LITERAL_SCRATCH: usize = huffman::max_decoded_len(160);
 
+/// The most capacity that a thread keeps in its Huffman heap buffer between literals.
+const HUFFMAN_HEAP_RETAINED: usize = 16 * 1024;
+
+thread_local! {
+    static HUFFMAN_HEAP: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
 #[cfg(test)]
 thread_local! {
     static OWNED_LITERAL_COPIES: Cell<usize> = const { Cell::new(0) };
     static BLOCK_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
     static HUFFMAN_HEAP_DECODES: Cell<usize> = const { Cell::new(0) };
+    static HUFFMAN_HEAP_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
     static SLOW_PATH_ENTRIES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Holds this thread's buffer for Huffman literals that do not fit the decoder's scratch, from
+/// first use until drop. Drop returns it to the thread unless it holds more than
+/// `HUFFMAN_HEAP_RETAINED` bytes. A decode that runs while another holds the buffer, from a header
+/// callback, starts with an empty one.
+#[derive(Default)]
+pub(super) struct HuffmanHeap(Option<Vec<u8>>);
+
+impl HuffmanHeap {
+    /// Returns the first `len` bytes of the buffer. A shorter buffer is replaced by a zeroed one of
+    /// exactly `len` bytes, so the buffer is zeroed only when it grows.
+    fn front(&mut self, len: usize) -> &mut [u8] {
+        let heap = self
+            .0
+            .get_or_insert_with(|| HUFFMAN_HEAP.try_with(Cell::take).unwrap_or_default());
+        if heap.len() < len {
+            #[cfg(test)]
+            HUFFMAN_HEAP_ALLOCATIONS.set(HUFFMAN_HEAP_ALLOCATIONS.get() + 1);
+            *heap = vec![0; len];
+        }
+        &mut heap[..len]
+    }
+}
+
+impl Drop for HuffmanHeap {
+    fn drop(&mut self) {
+        if let Some(heap) = self.0.take()
+            && heap.capacity() <= HUFFMAN_HEAP_RETAINED
+        {
+            let _ = HUFFMAN_HEAP.try_with(|cell| cell.set(heap));
+        }
+    }
 }
 
 /// Counts one header block buffer allocation (an initial allocation, or growth during an encode).
@@ -446,10 +486,12 @@ impl<'a> HpackDecodeBuffer<'a> {
     }
 
     /// Decodes a literal without copying where it can: a raw literal inside one input segment
-    /// borrows the input, and a Huffman literal whose decoded bound fits `scratch` decodes into it.
+    /// borrows the input, and a Huffman literal decodes into `scratch` when its decoded bound fits
+    /// and into `heap` otherwise.
     pub(super) fn decode_literal_with_scratch<'s>(
         &mut self,
         scratch: &'s mut [u8],
+        heap: &'s mut HuffmanHeap,
     ) -> Result<Cow<'s, [u8]>, HpackError>
     where
         'a: 's,
@@ -462,13 +504,16 @@ impl<'a> HpackDecodeBuffer<'a> {
             }
             return Ok(encoded);
         }
-        if huffman::max_decoded_len(encoded.len()) > scratch.len() {
+        let bound = huffman::max_decoded_len(encoded.len());
+        let out = if bound > scratch.len() {
             #[cfg(test)]
             HUFFMAN_HEAP_DECODES.set(HUFFMAN_HEAP_DECODES.get() + 1);
-            return huffman::decode(&encoded).map(Cow::Owned);
-        }
-        let length = huffman::decode_to_slice(&encoded, scratch)?;
-        Ok(Cow::Borrowed(&scratch[..length]))
+            heap.front(bound)
+        } else {
+            scratch
+        };
+        let length = huffman::decode_to_slice(&encoded, out)?;
+        Ok(Cow::Borrowed(&out[..length]))
     }
 
     /// Returns how many raw literals, names or values, this thread has copied into an owned buffer
@@ -483,6 +528,12 @@ impl<'a> HpackDecodeBuffer<'a> {
     #[cfg(test)]
     pub(crate) fn take_huffman_heap_decodes() -> usize {
         HUFFMAN_HEAP_DECODES.take()
+    }
+
+    /// Returns how many Huffman heap buffers this thread has allocated since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_huffman_heap_allocations() -> usize {
+        HUFFMAN_HEAP_ALLOCATIONS.take()
     }
 
     /// Returns how many times this thread has entered the segment-advancing slow path since the
@@ -552,16 +603,27 @@ impl<'a> HpackDecodeBuffer<'a> {
 mod tests {
     use std::borrow::Cow;
 
+    use roxygen_huffman::CODE_LENGTHS;
+
     use super::HpackDecodeBuffer;
+    use super::HpackEncodeBuffer;
+    use super::HpackError;
+    use super::HuffmanHeap;
     use super::LITERAL_SCRATCH;
+    use super::huffman;
+
+    const MAX_LITERAL: usize = crate::hpack::DEFAULT_MAX_UNCOMPRESSED as usize;
 
     #[test]
     fn raw_literal_in_one_segment_borrows_the_input() {
         let input = [0x05, b'h', b'e', b'l', b'l', b'o'];
         let mut buffer = HpackDecodeBuffer::new(&input, 4096);
         let mut scratch = [0; LITERAL_SCRATCH];
+        let mut heap = HuffmanHeap::default();
 
-        let literal = buffer.decode_literal_with_scratch(&mut scratch).unwrap();
+        let literal = buffer
+            .decode_literal_with_scratch(&mut scratch, &mut heap)
+            .unwrap();
 
         let Cow::Borrowed(value) = literal else {
             panic!("a raw literal inside one segment was copied: {literal:?}");
@@ -569,5 +631,141 @@ mod tests {
         assert_eq!(value, b"hello");
         assert_eq!(value.as_ptr(), input[1..].as_ptr());
         assert!(buffer.is_empty());
+    }
+
+    /// A literal whose Huffman coding takes exactly `encoded_len` bytes. Each symbol has a code of
+    /// at most 8 bits, so each one adds at most one encoded byte.
+    fn huffman_literal(encoded_len: usize) -> Vec<u8> {
+        const SYMBOLS: &[u8] = b"sid=0123456789abcdefABCDEF-_.";
+        let mut literal = Vec::new();
+        let mut bits = 0_usize;
+        while bits.div_ceil(8) < encoded_len {
+            let symbol = SYMBOLS[literal.len() * 7 % SYMBOLS.len()];
+            bits += usize::from(CODE_LENGTHS[usize::from(symbol)]);
+            literal.push(symbol);
+        }
+        assert_eq!(huffman::encoded_size(&literal), encoded_len);
+        literal
+    }
+
+    /// The length-prefixed Huffman literal field for `literal`.
+    fn huffman_block(literal: &[u8]) -> Vec<u8> {
+        let mut block = HpackEncodeBuffer::new(true);
+        block.encode_literal(literal);
+        block.into_bytes()
+    }
+
+    #[test]
+    fn huffman_literals_around_the_scratch_size_decode_exactly() {
+        for encoded_len in [159, 160, 161, 4096, MAX_LITERAL] {
+            let literal = huffman_literal(encoded_len);
+            let block = huffman_block(&literal);
+            let encoded = &block[block.len() - encoded_len..];
+            let mut expected = vec![0; huffman::max_decoded_len(encoded_len)];
+            let expected_len = roxygen_huffman::decode_to_slice(encoded, &mut expected).unwrap();
+            assert_eq!(&expected[..expected_len], &literal[..]);
+
+            let mut buffer = HpackDecodeBuffer::new(&block, encoded_len);
+            let mut scratch = [0; LITERAL_SCRATCH];
+            let mut heap = HuffmanHeap::default();
+            HpackDecodeBuffer::take_huffman_heap_decodes();
+            let decoded = buffer
+                .decode_literal_with_scratch(&mut scratch, &mut heap)
+                .unwrap();
+            assert_eq!(
+                &decoded[..],
+                &expected[..expected_len],
+                "{encoded_len} bytes"
+            );
+            assert_eq!(
+                HpackDecodeBuffer::take_huffman_heap_decodes(),
+                usize::from(encoded_len > 160),
+                "only literals over 160 encoded bytes leave the scratch: {encoded_len}"
+            );
+            assert!(buffer.is_empty());
+
+            let mut too_small = HpackDecodeBuffer::new(&block, encoded_len - 1);
+            assert_eq!(
+                too_small.decode_literal_with_scratch(&mut [0; LITERAL_SCRATCH], &mut heap),
+                Err(HpackError::LiteralTooLarge)
+            );
+        }
+    }
+
+    /// Decodes `literal`'s Huffman field through a heap guard of its own, as each decoded field
+    /// does.
+    fn decode_alone(literal: &[u8]) {
+        let block = huffman_block(literal);
+        let mut buffer = HpackDecodeBuffer::new(&block, MAX_LITERAL);
+        let mut scratch = [0; LITERAL_SCRATCH];
+        let mut heap = HuffmanHeap::default();
+        let decoded = buffer
+            .decode_literal_with_scratch(&mut scratch, &mut heap)
+            .unwrap();
+        assert_eq!(&decoded[..], literal);
+    }
+
+    #[test]
+    fn long_huffman_literals_reuse_one_heap_buffer() {
+        let literal = huffman_literal(4096);
+        HpackDecodeBuffer::take_huffman_heap_allocations();
+        for _ in 0..3 {
+            decode_alone(&literal);
+        }
+        assert_eq!(
+            HpackDecodeBuffer::take_huffman_heap_allocations(),
+            1,
+            "the thread's buffer is allocated once and reused"
+        );
+        decode_alone(&huffman_literal(161));
+        assert_eq!(HpackDecodeBuffer::take_huffman_heap_allocations(), 0);
+
+        decode_alone(&huffman_literal(MAX_LITERAL));
+        assert_eq!(HpackDecodeBuffer::take_huffman_heap_allocations(), 1);
+        decode_alone(&literal);
+        assert_eq!(
+            HpackDecodeBuffer::take_huffman_heap_allocations(),
+            1,
+            "a buffer grown past 16 KiB is freed after its literal"
+        );
+    }
+
+    #[test]
+    fn nested_huffman_decode_uses_its_own_heap_buffer() {
+        let outer_literal = huffman_literal(4096);
+        let inner_literal = huffman_literal(1000);
+        let outer_block = huffman_block(&outer_literal);
+        let inner_block = huffman_block(&inner_literal);
+        HpackDecodeBuffer::take_huffman_heap_allocations();
+
+        let mut outer_buffer = HpackDecodeBuffer::new(&outer_block, MAX_LITERAL);
+        let mut outer_scratch = [0; LITERAL_SCRATCH];
+        let mut outer_heap = HuffmanHeap::default();
+        let outer = outer_buffer
+            .decode_literal_with_scratch(&mut outer_scratch, &mut outer_heap)
+            .unwrap();
+        {
+            let mut inner_buffer = HpackDecodeBuffer::new(&inner_block, MAX_LITERAL);
+            let mut inner_scratch = [0; LITERAL_SCRATCH];
+            let mut inner_heap = HuffmanHeap::default();
+            let inner = inner_buffer
+                .decode_literal_with_scratch(&mut inner_scratch, &mut inner_heap)
+                .unwrap();
+            assert_eq!(&inner[..], &inner_literal[..]);
+        }
+        assert_eq!(&outer[..], &outer_literal[..]);
+        assert_eq!(
+            HpackDecodeBuffer::take_huffman_heap_allocations(),
+            2,
+            "the nested decode allocates its own buffer"
+        );
+        drop(outer_heap);
+
+        decode_alone(&outer_literal);
+        assert_eq!(
+            HpackDecodeBuffer::take_huffman_heap_allocations(),
+            0,
+            "the outer buffer is the one that the thread keeps"
+        );
     }
 }

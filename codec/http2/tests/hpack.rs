@@ -2935,6 +2935,101 @@ mod hpack_context {
         }
     }
 
+    /// A block with `value` twice under a literal `x-pad-resp` name: without indexing, then with
+    /// incremental indexing.
+    fn long_value_block(value: &[u8]) -> Vec<u8> {
+        let mut encoded = HpackEncodeBuffer::new(true);
+        for instruction in [LITERAL, LITERAL_INC_INDEX] {
+            encoded.encode_integer(0, instruction);
+            encoded.encode_literal(b"x-pad-resp");
+            encoded.encode_literal(value);
+        }
+        encoded.into_bytes()
+    }
+
+    #[test]
+    fn long_huffman_values_reuse_one_heap_buffer() {
+        // Every symbol of the value has a five-bit code: 4,000 bytes encode to 2,500.
+        let value: Vec<u8> = b"012aceiost".iter().copied().cycle().take(4000).collect();
+        let block = long_value_block(&value);
+        let expected = HpackHeader::new(b"x-pad-resp", &value);
+        let mut decoder = HpackDecoder::new();
+        HpackDecodeBuffer::take_huffman_heap_decodes();
+        HpackDecodeBuffer::take_huffman_heap_allocations();
+        for _ in 0..3 {
+            let mut trace = DecodeTrace::default();
+            decoder
+                .decode_streaming(&block, &mut trace)
+                .expect("the long values decode");
+            assert_eq!(decoded_headers(&trace), [&expected, &expected]);
+        }
+        assert_eq!(HpackDecodeBuffer::take_huffman_heap_decodes(), 6);
+        assert_eq!(
+            HpackDecodeBuffer::take_huffman_heap_allocations(),
+            1,
+            "every long value decodes into the thread's one heap buffer"
+        );
+        let table = decoder.context().table();
+        assert_eq!(table.size(), 1);
+        assert_eq!(table.get_header(1), Some(&expected));
+    }
+
+    /// Decodes `block` with its own decoder from inside each header callback, and checks that the
+    /// value being delivered is unchanged afterwards.
+    struct NestedDecode {
+        decoder: HpackDecoder,
+        block: Vec<u8>,
+        outer: Vec<Vec<u8>>,
+        inner: Vec<HpackHeader>,
+    }
+
+    impl StreamingCallback for NestedDecode {
+        fn on_header(&mut self, _name: &HeaderName, value: &[u8]) {
+            let before = value.to_vec();
+            let decoded = self
+                .decoder
+                .decode(&self.block)
+                .expect("the nested block decodes");
+            assert_eq!(
+                value, before,
+                "the nested decode leaves the outer value alone"
+            );
+            self.outer.push(before);
+            self.inner.extend(decoded.headers);
+        }
+
+        fn on_headers_complete(&mut self, _decoded_size: HttpHeaderSize, _acknowledge: bool) {}
+
+        fn on_decode_error(&mut self, error: HpackError) {
+            panic!("unexpected decode error {error:?}");
+        }
+    }
+
+    #[test]
+    fn header_callback_can_decode_long_huffman_values() {
+        let outer: Vec<u8> = b"012aceiost".iter().copied().cycle().take(4000).collect();
+        let inner: Vec<u8> = b"sid=0123456789abcdef"
+            .iter()
+            .copied()
+            .cycle()
+            .take(900)
+            .collect();
+        let mut callback = NestedDecode {
+            decoder: HpackDecoder::new(),
+            block: long_value_block(&inner),
+            outer: Vec::new(),
+            inner: Vec::new(),
+        };
+        HpackDecodeBuffer::take_huffman_heap_decodes();
+        HpackDecoder::new()
+            .decode_streaming(&long_value_block(&outer), &mut callback)
+            .expect("the outer block decodes");
+        assert_eq!(callback.outer, [outer.clone(), outer]);
+        let inner = HpackHeader::new(b"x-pad-resp", &inner);
+        assert_eq!(callback.inner, vec![inner; 4]);
+        assert_eq!(HpackDecodeBuffer::take_huffman_heap_decodes(), 6);
+    }
+
     #[test]
     fn indexed_huffman_value_lands_in_the_table() {
         let routing_key = consumer_request(0)[11].clone();
