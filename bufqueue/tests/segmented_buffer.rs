@@ -168,35 +168,41 @@ fn compact_tail_growth_leaves_room_for_later_appends() {
 }
 
 #[test]
-fn compact_tail_growth_counts_the_backing_of_earlier_segments() {
+fn compact_tails_stop_at_the_limit() {
     let mut output = BufQueue::new(64 * 1024);
     output.push_vec(vec![b'x'; 1500]).unwrap();
     output.push_vec(b"tail".to_vec()).unwrap();
     let body = queue_with_segments(16, &[b"0123456789abcdef"]);
-    let mut bounds = Vec::new();
+    let mut tails = Vec::new();
     while output.try_append_compact_to_tail(b"", &body).unwrap() {
-        bounds.push(output.backing_capacity_upper_bound().unwrap());
+        let tail = output.backing_capacity_upper_bound().unwrap() - 1500;
+        if tails.last() != Some(&tail) {
+            tails.push(tail);
+        }
     }
-    // Past 128 bytes the tail grows to 512 bytes, then to the 548 bytes that the limit leaves
-    // beside the first segment. The append after that grows it to an exact size past the limit,
-    // which ends reuse.
-    assert_eq!(bounds.len(), 35);
+    // The tail grows beside the 1500-byte segment as it would alone, until 16 more bytes would
+    // take it past the limit.
+    assert_eq!(output.chain_length(), 1500 + COMPACT_WRITE_LIMIT - 12);
     assert_eq!(
-        (bounds[6], bounds[7], bounds[31]),
-        (1500 + 116, 1500 + 512, COMPACT_WRITE_LIMIT)
+        tails,
+        [20, 36, 52, 68, 84, 100, 116, 512, 1024, COMPACT_WRITE_LIMIT]
     );
-    assert!(
-        bounds[..34]
-            .iter()
-            .all(|bound| *bound <= COMPACT_WRITE_LIMIT)
-    );
-    assert_eq!(bounds[34], 1500 + 4 + 35 * 16);
-    assert_eq!(output.chain_length(), 1500 + 4 + 35 * 16);
     assert_eq!(output.segment_count(), 2);
+
+    output.append_compact(b"", &body).unwrap();
+    assert_eq!(
+        output.backing_capacity_upper_bound(),
+        Some(1500 + COMPACT_WRITE_LIMIT + 16),
+        "a new segment of at most 128 bytes is exactly sized"
+    );
+    assert_eq!(
+        output.segments().map(Bytes::len).collect::<Vec<_>>(),
+        [1500, COMPACT_WRITE_LIMIT - 12, 16]
+    );
 }
 
 #[test]
-fn compact_tail_rejects_aliases_hidden_capacity_and_excess_output() {
+fn compact_tail_rejects_aliases_and_excess_output() {
     let body = queue_with_segments(4, &[b"body"]);
     let mut shared = BufQueue::from_vec(b"prefix".to_vec(), 16).unwrap();
     let alias = shared.clone_shared();
@@ -204,28 +210,198 @@ fn compact_tail_rejects_aliases_hidden_capacity_and_excess_output() {
     assert_eq!(contents(&shared), b"prefix");
     assert_eq!(contents(&alias), b"prefix");
 
+    let mut limited = BufQueue::from_vec(b"prefix".to_vec(), 10).unwrap();
+    let error = BufQueueError::LimitExceeded {
+        limit: 10,
+        current: 6,
+        incoming: 5,
+    };
+    assert_eq!(limited.try_append_compact_to_tail(b"h", &body), Err(error));
+    assert_eq!(limited.append_compact(b"h", &body), Err(error));
+    assert_eq!(contents(&limited), b"prefix");
+    assert_eq!(contents(&body), b"body");
+}
+
+#[test]
+fn compaction_ignores_unknown_backing_before_the_tail() {
+    let body = queue_with_segments(4, &[b"body"]);
+    let payload = Bytes::from(vec![b'p'; 4096]);
+    let mut output = BufQueue::from_bytes(payload.clone(), 64 * 1024).unwrap();
+    output.push_copy(b"headers").unwrap();
+    assert!(output.try_append_compact_to_tail(b"h", &body).unwrap());
+    assert_eq!(&contents(&output)[4096..], b"headershbody");
+    assert_eq!(output.segment_count(), 2);
+    assert_eq!(
+        output.backing_capacity_upper_bound(),
+        None,
+        "an unknown bound stays unknown"
+    );
+
+    // A unique tail of unknown backing takes the copy too.
+    let mut opaque = BufQueue::from_bytes(Bytes::from(b"prefix".to_vec()), 16).unwrap();
+    assert!(opaque.try_append_compact_to_tail(b"h", &body).unwrap());
+    assert_eq!(contents(&opaque), b"prefixhbody");
+    assert_eq!(opaque.segment_count(), 1);
+    assert_eq!(opaque.backing_capacity_upper_bound(), None);
+
+    // Behind a segment that cannot take a copy, one new segment takes a run of copies.
+    let mut output = BufQueue::from_bytes(payload, 64 * 1024).unwrap();
+    (0..100).for_each(|_| output.append_compact(b"h", &body).unwrap());
+    assert_eq!(output.segment_count(), 2);
+    assert_eq!(&contents(&output)[4096..], b"hbody".repeat(100));
+}
+
+#[test]
+fn a_large_unique_tail_is_not_written_into() {
+    let body = queue_with_segments(4, &[b"body"]);
+    let mut allocation = Vec::with_capacity(COMPACT_WRITE_LIMIT + 1);
+    allocation.extend_from_slice(b"payload");
+    let pointer = allocation.as_ptr();
+    let mut output = BufQueue::from_vec(allocation, 64 * 1024).unwrap();
+    assert!(!output.try_append_compact_to_tail(b"h", &body).unwrap());
+    assert_eq!(contents(&output), b"payload");
+    assert_eq!(output.front().unwrap().as_ptr(), pointer);
+
+    output.append_compact(b"h", &body).unwrap();
+    assert_eq!(contents(&output), b"payloadhbody");
+    assert_eq!(output.segment_count(), 2);
+    assert_eq!(output.front().unwrap().as_ptr(), pointer);
+    assert_eq!(
+        output.backing_capacity_upper_bound(),
+        Some(COMPACT_WRITE_LIMIT + 1 + 5)
+    );
+
+    // A trimmed tail is measured from its first visible byte, so the end of a large allocation is
+    // replaced with an exactly sized copy, and the bound drops the large allocation.
     let mut large =
         BufQueue::from_vec(vec![b'x'; COMPACT_WRITE_LIMIT * 2], COMPACT_WRITE_LIMIT * 2).unwrap();
     large.trim_start(COMPACT_WRITE_LIMIT * 2 - 1).unwrap();
-    let pointer = large.front().unwrap().as_ptr();
-    assert!(!large.try_append_compact_to_tail(b"h", &body).unwrap());
-    assert_eq!(large.front().unwrap().as_ptr(), pointer);
-    assert_eq!(contents(&large), b"x");
+    assert!(large.try_append_compact_to_tail(b"h", &body).unwrap());
+    assert_eq!(contents(&large), b"xhbody");
+    assert_eq!(large.backing_capacity_upper_bound(), Some(6));
+}
 
-    let mut opaque = BufQueue::from_bytes(Bytes::from(b"prefix".to_vec()), 16).unwrap();
-    assert!(!opaque.try_append_compact_to_tail(b"h", &body).unwrap());
-    assert_eq!(contents(&opaque), b"prefix");
-    let mut limited = BufQueue::from_vec(b"prefix".to_vec(), 10).unwrap();
-    assert_eq!(
-        limited.try_append_compact_to_tail(b"h", &body),
-        Err(BufQueueError::LimitExceeded {
-            limit: 10,
-            current: 6,
-            incoming: 5,
+#[test]
+fn a_full_tail_past_128_bytes_is_not_copied() {
+    let body = queue_with_segments(4, &[b"body"]);
+    let full = |length| BufQueue::from_bytes(Bytes::from(vec![b'p'; length]), 4096).unwrap();
+    let mut output = full(129);
+    let pointer = output.front().unwrap().as_ptr();
+    assert!(!output.try_append_compact_to_tail(b"h", &body).unwrap());
+    output.append_compact(b"h", &body).unwrap();
+    assert_eq!(output.segment_count(), 2);
+    assert_eq!(output.front().unwrap().as_ptr(), pointer);
+    assert_eq!(&contents(&output)[129..], b"hbody");
+
+    let mut small = full(128);
+    assert!(small.try_append_compact_to_tail(b"h", &body).unwrap());
+    assert_eq!(small.segment_count(), 1);
+
+    // A tail with spare room takes copies in place until it is full.
+    let room = |capacity| {
+        let mut allocation = Vec::with_capacity(capacity);
+        allocation.extend_from_slice(&[b'p'; 1000]);
+        BufQueue::from_vec(allocation, 4096).unwrap()
+    };
+    let mut output = room(1010);
+    let pointer = output.front().unwrap().as_ptr();
+    assert!(output.try_append_compact_to_tail(b"h", &body).unwrap());
+    assert!(output.try_append_compact_to_tail(b"h", &body).unwrap());
+    assert!(!output.try_append_compact_to_tail(b"h", &body).unwrap());
+    assert_eq!(output.front().unwrap().as_ptr(), pointer);
+    assert_eq!(output.chain_length(), 1010);
+
+    // A tail with less room than the copy is replaced with a larger copy, as a compact segment is.
+    let mut output = room(1003);
+    assert!(output.try_append_compact_to_tail(b"h", &body).unwrap());
+    assert_eq!(output.backing_capacity_upper_bound(), Some(2006));
+    assert_eq!(output.segment_count(), 1);
+}
+
+#[test]
+fn a_new_compact_tail_keeps_room() {
+    let mut output = BufQueue::new(64 * 1024);
+    output.push_static(b"static").unwrap();
+    let block = queue_with_segments(200, &[&[b'b'; 200]]);
+    output.append_compact(b"", &block).unwrap();
+    assert_eq!(output.segment_count(), 2);
+    assert_eq!(output.backing_capacity_upper_bound(), Some(512));
+    let pointer = output.segments().last().unwrap().as_ptr();
+
+    let frame = queue_with_segments(100, &[&[b'f'; 100]]);
+    for _ in 0..3 {
+        output.append_compact(b"", &frame).unwrap();
+        assert_eq!(output.segments().last().unwrap().as_ptr(), pointer);
+    }
+    assert_eq!(output.backing_capacity_upper_bound(), Some(512));
+    output.append_compact(b"", &frame).unwrap();
+    assert_eq!(output.segment_count(), 2);
+    assert_eq!(output.backing_capacity_upper_bound(), Some(1024));
+    assert_eq!(output.chain_length(), 6 + 200 + 4 * 100);
+
+    // A copy of at most 128 bytes starts an exactly sized segment, which `Bytes` holds in one
+    // allocation, and the segment gets room once it grows past 128 bytes.
+    let mut output = BufQueue::new(64 * 1024);
+    let small = queue_with_segments(50, &[&[b's'; 50]]);
+    let bounds: Vec<_> = (0..3)
+        .map(|_| {
+            output.append_compact(b"", &small).unwrap();
+            output.backing_capacity_upper_bound().unwrap()
         })
+        .collect();
+    assert_eq!(bounds, [50, 100, 512]);
+    assert_eq!(output.segment_count(), 1);
+
+    let mut large = BufQueue::new(64 * 1024);
+    large
+        .append_compact(b"", &queue_with_segments(1500, &[&[b'l'; 1500]]))
+        .unwrap();
+    assert_eq!(
+        large.backing_capacity_upper_bound(),
+        Some(COMPACT_WRITE_LIMIT)
     );
-    assert_eq!(contents(&limited), b"prefix");
-    assert_eq!(contents(&body), b"body");
+    large
+        .append_compact(b"", &queue_with_segments(4000, &[&[b'l'; 4000]]))
+        .unwrap();
+    assert_eq!(
+        large.backing_capacity_upper_bound(),
+        Some(COMPACT_WRITE_LIMIT + 4000),
+        "a copy past the limit is exactly sized"
+    );
+    assert_eq!(large.segment_count(), 2);
+}
+
+#[test]
+fn backing_bound_counts_each_compact_allocation() {
+    let frame = queue_with_segments(200, &[&[b'f'; 200]]);
+    let mut output = BufQueue::new(64 * 1024);
+    output.push_static(b"static").unwrap();
+    output.append_compact(b"", &frame).unwrap();
+    output.append_compact(b"", &frame).unwrap();
+    assert_eq!(output.backing_capacity_upper_bound(), Some(512));
+    output.append_compact(b"", &frame).unwrap();
+    assert_eq!(
+        output.backing_capacity_upper_bound(),
+        Some(1024),
+        "a grown tail replaces its old allocation"
+    );
+    output.push_static(b"static").unwrap();
+    output.append_compact(b"", &frame).unwrap();
+    assert_eq!(output.backing_capacity_upper_bound(), Some(1024 + 512));
+    output.push_bytes(Bytes::from_static(b"opaque")).unwrap();
+    output.append_compact(b"", &frame).unwrap();
+    assert_eq!(output.backing_capacity_upper_bound(), None);
+
+    // The trunk of a lineage keeps it, and a split loses it once it gains an allocation.
+    let mut trunk = BufQueue::from_vec(vec![b'a'; 4096], 1 << 20).unwrap();
+    let mut split = trunk.split_at_most(1024);
+    let lineage = trunk.backing_lineage().unwrap();
+    (0..3).for_each(|_| trunk.append_compact(b"", &frame).unwrap());
+    assert_eq!(trunk.backing_capacity_upper_bound(), Some(4096 + 1024));
+    assert_eq!(trunk.backing_lineage(), Some(lineage));
+    split.append_compact(b"", &frame).unwrap();
+    assert_eq!(split.backing_capacity_upper_bound(), Some(4096 + 512));
+    assert_eq!(split.backing_lineage(), None);
 }
 
 #[test]

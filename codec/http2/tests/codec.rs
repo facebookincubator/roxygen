@@ -9322,7 +9322,7 @@ fn single_frame_headers_allocate_once() {
     assert_eq!(
         Http2Codec::take_header_frame_allocations(),
         (0, 1),
-        "an empty output has no tail, so the first block takes the exactly sized fallback box"
+        "an empty output has no tail, so the first block starts an exactly sized segment"
     );
     // The second block is a plain encode that arms the memo; the third and fourth hit it.
     let segments: Vec<_> = [3, 5, 7]
@@ -9340,7 +9340,7 @@ fn single_frame_headers_allocate_once() {
             segments,
         ),
         (0, (0, 0), vec![1, 1, 1]),
-        "(block buffer allocations, (temporary queue pushes, fallback boxes), output segments) for three HEADERS"
+        "(block buffer allocations, (temporary queue pushes, new segments), output segments) for three HEADERS"
     );
 }
 
@@ -9456,7 +9456,7 @@ fn single_frame_headers_above_the_compact_limit_reuse_block_storage() {
             Http2Codec::take_header_frame_allocations(),
         ),
         (0, (0, 6)),
-        "(block buffer allocations, (temporary queue pushes, fallback boxes)) for six single-frame HEADERS above \
+        "(block buffer allocations, (temporary queue pushes, new segments)) for six single-frame HEADERS above \
          the compact tail limit"
     );
 
@@ -9562,6 +9562,289 @@ fn headers_then_small_data_share_one_tail() {
         ),
         "(after HEADERS (segments, backing), segments, backing, length) behind a tail with room"
     );
+}
+
+/// Writes a response HEADERS block and its body as one DATA frame with END_STREAM.
+fn write_response(
+    codec: &mut Http2Codec,
+    output: &mut BufQueue,
+    trace: &mut Trace,
+    stream: u64,
+    message: &HttpMessage,
+    body: BufQueue,
+) {
+    let stream = StreamId::new(stream);
+    codec
+        .generate(
+            output,
+            EgressFrame::Headers {
+                stream,
+                message,
+                end_stream: false,
+                extra_headers: None,
+            },
+            trace,
+        )
+        .unwrap();
+    codec
+        .generate(
+            output,
+            EgressFrame::Body {
+                stream,
+                body,
+                padding: None,
+                end_stream: true,
+            },
+            trace,
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_batch_past_2_kib_keeps_packing_frames() {
+    let mut message = response(200);
+    message
+        .headers_mut()
+        .set(HttpHeaderCode::ContentLength, b"32");
+    let body = [b'b'; 32];
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    codec.set_compact_data(true);
+    codec.set_add_date_header_to_response(false);
+    let mut output = BufQueue::new(1 << 20);
+    let mut trace = Trace::default();
+    Http2Codec::take_header_frame_allocations();
+    for index in 0..100 {
+        write_response(
+            &mut codec,
+            &mut output,
+            &mut trace,
+            1 + 2 * index,
+            &message,
+            queue(&body),
+        );
+    }
+    let new_segments = Http2Codec::take_header_frame_allocations();
+
+    // Each response written alone into an empty output, without compact DATA.
+    let mut reference = Http2Codec::new(TransportDirection::Downstream);
+    reference.set_add_date_header_to_response(false);
+    let mut expected_trace = Trace::default();
+    let expected: Vec<u8> = (0..100)
+        .flat_map(|index| {
+            let mut alone = BufQueue::new(1 << 20);
+            write_response(
+                &mut reference,
+                &mut alone,
+                &mut expected_trace,
+                1 + 2 * index,
+                &message,
+                queue(&body),
+            );
+            bytes(&alone)
+        })
+        .collect();
+    assert_eq!(bytes(&output), expected);
+    assert_eq!(trace.events, expected_trace.events);
+
+    // A segment closes only when the next frame would take it past the limit.
+    let length = output.chain_length();
+    assert!(length > 2 * COMPACT_WRITE_LIMIT, "{length}");
+    let largest = frame_shapes(&expected)
+        .iter()
+        .map(|&(_, _, payload)| FRAME_HEADER_SIZE + payload)
+        .max()
+        .unwrap();
+    let lengths: Vec<usize> = output.segments().map(Bytes::len).collect();
+    assert!(
+        lengths[..lengths.len() - 1].iter().all(|&segment| {
+            segment > COMPACT_WRITE_LIMIT - largest && segment <= COMPACT_WRITE_LIMIT
+        }),
+        "{lengths:?} with frames of at most {largest} bytes"
+    );
+    assert_eq!(new_segments.0, 0, "temporary queue pushes");
+    assert!(
+        new_segments.1 <= lengths.len(),
+        "HEADERS blocks started {} of {} segments",
+        new_segments.1,
+        lengths.len()
+    );
+}
+
+#[test]
+fn a_data_header_that_misses_the_tail_room_does_not_grow_the_tail() {
+    let message = bench_response();
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    codec.set_compact_data(true);
+    codec.set_add_date_header_to_response(false);
+    let mut output = BufQueue::new(1 << 20);
+    let mut trace = Trace::default();
+    let unique = || BufQueue::from_bytes(Bytes::from(vec![b'u'; 4096]), 4096).unwrap();
+    write_response(&mut codec, &mut output, &mut trace, 1, &message, unique());
+    assert_eq!(output.backing_capacity_upper_bound(), None);
+
+    // The HEADERS block starts an exactly sized segment. The DATA header after it takes its own
+    // segment, and the payload goes in by reference.
+    let before = output.segment_count();
+    let length = output.chain_length();
+    let stream = StreamId::new(3);
+    codec
+        .generate(
+            &mut output,
+            EgressFrame::Headers {
+                stream,
+                message: &message,
+                end_stream: false,
+                extra_headers: None,
+            },
+            &mut trace,
+        )
+        .unwrap();
+    let block = output.chain_length() - length;
+    let headers = output.segments().nth(before).unwrap().as_ptr();
+    let payload = unique();
+    let pointer = payload.front().unwrap().as_ptr();
+    codec
+        .generate(
+            &mut output,
+            EgressFrame::Body {
+                stream,
+                body: payload,
+                padding: None,
+                end_stream: true,
+            },
+            &mut trace,
+        )
+        .unwrap();
+    let added: Vec<(usize, *const u8)> = output
+        .segments()
+        .skip(before)
+        .map(|segment| (segment.len(), segment.as_ptr()))
+        .collect();
+    assert_eq!(added.len(), 3, "{added:?}");
+    assert_eq!(added[0], (block, headers), "the HEADERS segment");
+    assert_eq!(added[1].0, FRAME_HEADER_SIZE);
+    assert_eq!(added[2], (4096, pointer), "the payload");
+}
+
+#[test]
+fn headers_after_a_full_unique_payload_leave_it_in_place() {
+    let message = bench_response();
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    codec.set_add_date_header_to_response(false);
+    let mut output = BufQueue::new(1 << 20);
+    let mut trace = Trace::default();
+    Http2Codec::take_header_frame_allocations();
+    let pointers: Vec<*const u8> = (0..100)
+        .map(|index| {
+            let payload = BufQueue::from_bytes(Bytes::from(vec![b'u'; 1000]), 1000).unwrap();
+            let pointer = payload.front().unwrap().as_ptr();
+            write_response(
+                &mut codec,
+                &mut output,
+                &mut trace,
+                1 + 2 * index,
+                &message,
+                payload,
+            );
+            pointer
+        })
+        .collect();
+
+    // Without compact DATA, each payload goes in by reference. Each HEADERS block and DATA header
+    // takes a segment, and the payload before them stays in place.
+    assert_eq!(output.segment_count(), 300);
+    assert_eq!(Http2Codec::take_header_frame_allocations(), (0, 100));
+    assert!(
+        output
+            .segments()
+            .skip(2)
+            .step_by(3)
+            .map(|segment| segment.as_ptr())
+            .eq(pointers),
+        "every payload keeps its allocation"
+    );
+}
+
+#[test]
+fn data_headers_fill_the_room_of_large_unique_payloads() {
+    let max_frame = MAX_FRAME_PAYLOAD_LENGTH_MIN as usize;
+    let data = FrameType::DATA.as_u8();
+    // Unique vectors with 64 bytes of spare capacity, each past the compact segment limit.
+    let unique = |lengths: &[usize]| {
+        let mut body = BufQueue::new(1 << 20);
+        let pointers: Vec<*const u8> = lengths
+            .iter()
+            .map(|&length| {
+                let mut vector = Vec::with_capacity(length + 64);
+                vector.resize(length, b'u');
+                let pointer = vector.as_ptr();
+                body.push_vec(vector).unwrap();
+                pointer
+            })
+            .collect();
+        (body, pointers)
+    };
+    let shapes = |output: &BufQueue| -> Vec<(usize, *const u8)> {
+        output
+            .segments()
+            .skip(1)
+            .map(|segment| (segment.len(), segment.as_ptr()))
+            .collect()
+    };
+    for compact_data in [false, true] {
+        let mut codec = Http2Codec::new(TransportDirection::Downstream);
+        codec.set_compact_data(compact_data);
+        let mut write = |output: &mut BufQueue, body: BufQueue, end_stream: bool| {
+            codec
+                .generate(
+                    output,
+                    EgressFrame::Body {
+                        stream: StreamId::new(1),
+                        body,
+                        padding: None,
+                        end_stream,
+                    },
+                    &mut Trace::default(),
+                )
+                .unwrap();
+        };
+
+        // The DATA header of a chunk goes into the room of the chunk before it.
+        let mut output = BufQueue::new(1 << 20);
+        let (first, mut pointers) = unique(&[3000]);
+        write(&mut output, first, false);
+        let (second, second_pointers) = unique(&[3000]);
+        pointers.extend(second_pointers);
+        write(&mut output, second, true);
+        assert_eq!(
+            frame_shapes(&bytes(&output)),
+            [(data, 0, 3000), (data, Flags::END_STREAM, 3000)]
+        );
+        assert_eq!(output.segment_count(), 3, "compact DATA {compact_data}");
+        assert_eq!(
+            shapes(&output),
+            [(3000 + FRAME_HEADER_SIZE, pointers[0]), (3000, pointers[1])],
+            "compact DATA {compact_data}"
+        );
+
+        // So does the header of each frame after the first in a body of several frames.
+        let mut output = BufQueue::new(1 << 20);
+        let (body, pointers) = unique(&[max_frame, max_frame]);
+        write(&mut output, body, true);
+        assert_eq!(
+            frame_shapes(&bytes(&output)),
+            [(data, 0, max_frame), (data, Flags::END_STREAM, max_frame)]
+        );
+        assert_eq!(output.segment_count(), 3, "compact DATA {compact_data}");
+        assert_eq!(
+            shapes(&output),
+            [
+                (max_frame + FRAME_HEADER_SIZE, pointers[0]),
+                (max_frame, pointers[1])
+            ],
+            "compact DATA {compact_data}"
+        );
+    }
 }
 
 /// A deterministic 64-bit mix for consumer-shaped fixture values.

@@ -1236,11 +1236,13 @@ fn write_data_header(
         let header = frame_header_prefix(data_length, FrameType::DATA, flags, stream)?;
         let total = FRAME_HEADER_SIZE + data_length;
         ensure_output_capacity(output, total)?;
+        // The payload follows by reference and ends the tail, so a header
+        // that does not fit the tail's room takes its own segment: growing
+        // the tail would allocate just the same and also copy it.
         if !output.try_append_copy_to_tail(&header)? {
             match headers {
                 // Recorded with a 9-byte backing, as a separate vector would
-                // be, so that compact-tail and backing decisions downstream
-                // are the same either way.
+                // be, so that the backing bound is the same either way.
                 Some(arena) => {
                     output.push_bytes_with_backing(arena.header(&header), FRAME_HEADER_SIZE)?
                 }
@@ -1282,13 +1284,7 @@ pub(crate) fn write_compact_data_with(
     let header = frame_header_prefix(data.chain_length(), FrameType::DATA, flags, stream)?;
     let total = FRAME_HEADER_SIZE + data.chain_length();
     ensure_output_capacity(output, total)?;
-    if !output.try_append_compact_to_tail(&header, &data)? {
-        let mut bytes = Vec::with_capacity(total);
-        bytes.extend_from_slice(&header);
-        data.segments()
-            .for_each(|segment| bytes.extend_from_slice(segment));
-        output.push_vec(bytes)?;
-    }
+    output.append_compact(&header, &data)?;
     Ok(total)
 }
 

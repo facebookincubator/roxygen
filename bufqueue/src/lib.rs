@@ -32,13 +32,63 @@ use thiserror::Error;
 /// Maximum visible length and requested allocation for compact wire segments.
 pub const COMPACT_WRITE_LIMIT: usize = 2048;
 
-/// The largest compact tail that grows to an exactly sized copy, which `Bytes`
-/// holds in one allocation where a copy with room takes two.
+/// The largest compact segment that is exactly sized, which `Bytes` holds in
+/// one allocation where a segment with room takes two.
 const COMPACT_EXACT_GROWTH: usize = 128;
 
-/// The smallest allocation that replaces a compact tail that grows past
+/// The smallest allocation of a compact segment larger than
 /// `COMPACT_EXACT_GROWTH`.
 const COMPACT_GROWTH_MINIMUM: usize = 512;
+
+/// The allocation for a compact segment of `needed` bytes that replaces an
+/// allocation of `allocation` bytes. A new segment passes `needed` for both.
+fn compact_capacity(allocation: usize, needed: usize) -> usize {
+    if needed <= COMPACT_EXACT_GROWTH {
+        return needed;
+    }
+    allocation
+        .saturating_mul(2)
+        .clamp(COMPACT_GROWTH_MINIMUM, COMPACT_WRITE_LIMIT)
+        .max(needed)
+}
+
+/// Whether the unique segment `tail` takes a compact copy of `incoming` bytes.
+/// A full segment past 128 bytes is usually a payload, and the next payload
+/// goes in after it by reference, so a larger copy would duplicate its bytes
+/// for room that stays unused.
+fn takes_compact_copy(tail: &BytesMut, incoming: usize) -> bool {
+    let room = tail.capacity() - tail.len();
+    tail.capacity() <= COMPACT_WRITE_LIMIT
+        && (room >= incoming || room > 0 || tail.len() <= COMPACT_EXACT_GROWTH)
+}
+
+/// A segment of `capacity` bytes that holds `head`, `prefix` and the segments
+/// of `body`, `needed` bytes in all.
+fn compact_segment(
+    capacity: usize,
+    needed: usize,
+    head: &[u8],
+    prefix: &[u8],
+    body: &BufQueue,
+) -> Bytes {
+    if capacity == needed {
+        let mut exact = Vec::with_capacity(needed);
+        exact.extend_from_slice(head);
+        exact.extend_from_slice(prefix);
+        body.segments()
+            .for_each(|segment| exact.extend_from_slice(segment));
+        return Bytes::from(exact);
+    }
+    let mut writable = BytesMut::with_capacity(capacity);
+    writable.extend_from_slice(head);
+    writable.extend_from_slice(prefix);
+    body.segments()
+        .for_each(|segment| writable.extend_from_slice(segment));
+    // Sharing the buffer once lets `freeze` and later `try_into_mut` calls
+    // reuse it without allocating.
+    drop(writable.split_off(capacity));
+    writable.freeze()
+}
 
 /// The error a [`BufQueue`] operation returns. A failed operation leaves its
 /// queues unchanged.
@@ -854,22 +904,54 @@ impl BufQueue {
         }
     }
 
-    /// Copies a prefix and body into a unique small tail, using spare capacity
-    /// or replacing the tail with a larger copy.
+    /// Copies a prefix and body into the last segment when that segment is
+    /// unique and its capacity, from its first visible byte, is at most
+    /// [`COMPACT_WRITE_LIMIT`], whatever backs the segments before it.
     ///
-    /// A tail that grows to at most 128 bytes is replaced with an exactly sized
-    /// copy. A larger replacement allocates twice the old allocation and at
-    /// least 512 bytes, less where that would take the queue's backing bound
-    /// past [`COMPACT_WRITE_LIMIT`], so that a run of small appends copies each
-    /// byte a bounded number of times. Reuse requires a known backing bound
-    /// within [`COMPACT_WRITE_LIMIT`]. Returns `false` without changing visible
-    /// bytes when reuse is unavailable. The body is borrowed and remains
-    /// intact, including when output capacity is exceeded.
+    /// The copy fills the segment's spare capacity or replaces the segment
+    /// with a larger copy. Only a segment that has spare capacity or at most
+    /// 128 visible bytes is replaced, so that a payload that fills its
+    /// allocation is not copied. A segment that grows to at most 128 bytes is
+    /// replaced with an exactly sized copy. A larger replacement allocates
+    /// twice the old allocation and at least 512 bytes, at most
+    /// [`COMPACT_WRITE_LIMIT`], so that a run of small appends copies each byte
+    /// a bounded number of times. Returns `false` without changing visible
+    /// bytes when the last segment cannot take the copy within
+    /// [`COMPACT_WRITE_LIMIT`], although checking a unique segment may replace
+    /// its ownership metadata. The body is borrowed and remains intact,
+    /// including when output capacity is exceeded.
     pub fn try_append_compact_to_tail(
         &mut self,
         prefix: &[u8],
         body: &Self,
     ) -> Result<bool, BufQueueError> {
+        let (incoming, new_length) = self.checked_compact_length(prefix, body)?;
+        Ok(self.compact_into_tail(prefix, body, incoming, new_length))
+    }
+
+    /// Copies a prefix and body into the last segment as
+    /// [`try_append_compact_to_tail`](Self::try_append_compact_to_tail) does,
+    /// or else into a new segment. A new segment of at most 128 bytes is
+    /// exactly sized. A larger one allocates twice the copy and at least 512
+    /// bytes, at most [`COMPACT_WRITE_LIMIT`] unless the copy alone is larger,
+    /// so that later appends fill it in place. The body is borrowed and remains
+    /// intact, including when output capacity is exceeded.
+    pub fn append_compact(&mut self, prefix: &[u8], body: &Self) -> Result<(), BufQueueError> {
+        let (incoming, new_length) = self.checked_compact_length(prefix, body)?;
+        if incoming == 0 || self.compact_into_tail(prefix, body, incoming, new_length) {
+            return Ok(());
+        }
+        let capacity = compact_capacity(incoming, incoming);
+        let segment = compact_segment(capacity, incoming, &[], prefix, body);
+        self.push_checked(segment, new_length, Backing::known(capacity));
+        Ok(())
+    }
+
+    fn checked_compact_length(
+        &self,
+        prefix: &[u8],
+        body: &Self,
+    ) -> Result<(usize, usize), BufQueueError> {
         let incoming =
             prefix
                 .len()
@@ -878,73 +960,70 @@ impl BufQueue {
                     current: prefix.len(),
                     incoming: body.length,
                 })?;
-        let new_length = self.checked_new_length(incoming)?;
-        let Some(bound) = self
-            .backing
-            .bound()
-            .filter(|bound| *bound <= COMPACT_WRITE_LIMIT)
-        else {
-            return Ok(false);
-        };
+        Ok((incoming, self.checked_new_length(incoming)?))
+    }
+
+    /// The copy of [`try_append_compact_to_tail`](Self::try_append_compact_to_tail),
+    /// after the caller has checked that `new_length` fits the limit.
+    fn compact_into_tail(
+        &mut self,
+        prefix: &[u8],
+        body: &Self,
+        incoming: usize,
+        new_length: usize,
+    ) -> bool {
         let tail = match &mut self.segments {
             Segments::Inline(segment, _) => segment,
             Segments::Many(segments, _) => {
                 let Some(segment) = segments.back_mut() else {
-                    return Ok(false);
+                    return false;
                 };
                 segment
             }
         };
         if tail.is_empty() || incoming > COMPACT_WRITE_LIMIT.saturating_sub(tail.len()) {
-            return Ok(false);
+            return false;
         }
         let mut writable = match std::mem::take(tail).try_into_mut() {
-            Ok(writable) => writable,
+            Ok(writable) if takes_compact_copy(&writable, incoming) => writable,
+            Ok(writable) => {
+                *tail = writable.freeze();
+                return false;
+            }
             Err(original) => {
                 *tail = original;
-                return Ok(false);
+                return false;
             }
         };
         if writable.capacity() - writable.len() < incoming {
             // The vector's capacity is the whole allocation, including any
             // offset that trimming left before the view.
             let bytes = Vec::<u8>::from(writable);
-            let others = bound.checked_sub(bytes.capacity());
             let needed = bytes.len() + incoming;
-            let room = others.map_or(needed, |others| COMPACT_WRITE_LIMIT.saturating_sub(others));
-            let capacity = if needed <= COMPACT_EXACT_GROWTH {
-                needed
-            } else {
-                bytes
-                    .capacity()
-                    .saturating_mul(2)
-                    .max(COMPACT_GROWTH_MINIMUM)
-                    .min(room)
-                    .max(needed)
-            };
-            writable = BytesMut::with_capacity(capacity);
-            writable.extend_from_slice(&bytes);
-            if capacity > needed {
-                // Sharing the buffer once lets `freeze` and later
-                // `try_into_mut` calls reuse it without allocating.
-                drop(writable.split_off(capacity));
-            }
+            let capacity = compact_capacity(bytes.capacity(), needed);
+            *tail = compact_segment(capacity, needed, &bytes, prefix, body);
             // The replaced tail was unique, so the bound of a trunk still
             // covers its lineage without it.
-            self.backing = others.map_or(Backing::UNKNOWN, |others| {
-                Backing {
+            self.backing = match self
+                .backing
+                .bound()
+                .and_then(|bound| bound.checked_sub(bytes.capacity()))
+            {
+                Some(others) => Backing {
                     capacity: others,
                     ..self.backing
                 }
-                .append(Backing::known(capacity))
-            });
+                .append(Backing::known(capacity)),
+                None => Backing::UNKNOWN,
+            };
+        } else {
+            writable.extend_from_slice(prefix);
+            body.segments()
+                .for_each(|segment| writable.extend_from_slice(segment));
+            *tail = writable.freeze();
         }
-        writable.extend_from_slice(prefix);
-        body.segments()
-            .for_each(|segment| writable.extend_from_slice(segment));
-        *tail = writable.freeze();
         self.length = new_length;
-        Ok(true)
+        true
     }
 
     /// Moves every segment from `other` on success and leaves both queues
@@ -2952,6 +3031,28 @@ mod tests {
         assert!(spilled.iter().all(|queue| many_capacity(queue) == Some(4)));
         if std_allocations_observable() {
             assert_eq!(allocations, 12, "8 of 20 spills reuse a kept container");
+        } else {
+            eprintln!("allocation count needs a statically linked std; counted {allocations}");
+        }
+    }
+
+    #[test]
+    fn compact_appends_behind_a_payload_allocate_per_segment() {
+        let mut output = BufQueue::with_segment_capacity(1 << 20, 4);
+        output.push_bytes(Bytes::from(vec![b'p'; 4096])).unwrap();
+        let frame = BufQueue::from_bytes(Bytes::from_static(&STATIC_BYTES[..40]), 40).unwrap();
+        let ((), allocations) = count_allocations(|| {
+            (0..100).for_each(|_| output.append_compact(b"", &frame).unwrap());
+        });
+        assert_eq!(output.segment_count(), 3);
+        assert_eq!(output.chain_length(), 4096 + 100 * 40);
+        if std_allocations_observable() {
+            // Each of the two compact segments takes exact copies of 40, 80 and 120 bytes, then
+            // 512, 1024 and 2048 bytes with room, each of those with its shared header.
+            assert_eq!(
+                allocations, 18,
+                "100 copies behind a payload of unknown backing"
+            );
         } else {
             eprintln!("allocation count needs a statically linked std; counted {allocations}");
         }

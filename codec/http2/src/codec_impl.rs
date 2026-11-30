@@ -1851,8 +1851,8 @@ impl Http2Codec {
         UPGRADED_STREAM_PROBES.replace(0)
     }
 
-    /// Returns and resets `(temporary queue pushes, fallback boxes)` made while framing HEADERS and
-    /// PUSH_PROMISE blocks on this thread.
+    /// Returns and resets `(temporary queue pushes, new compact segments)` made while framing HEADERS
+    /// and PUSH_PROMISE blocks on this thread.
     #[cfg(test)]
     pub(crate) fn take_header_frame_allocations() -> (usize, usize) {
         HEADER_FRAME_ALLOCATIONS.replace((0, 0))
@@ -2098,16 +2098,17 @@ impl Http2Codec {
         let written = headroom + first_length;
         let mut bytes_written = written;
         let generated = if first_done {
-            if !output
-                .try_append_compact_to_tail(block.as_bytes(), &BufQueue::new(0))
-                .map_err(buffer_error)?
-            {
-                #[cfg(test)]
+            #[cfg(test)]
+            let segments = output.segment_count();
+            output
+                .append_compact(block.as_bytes(), &BufQueue::new(0))
+                .map_err(buffer_error)?;
+            #[cfg(test)]
+            if output.segment_count() > segments {
                 HEADER_FRAME_ALLOCATIONS.with(|counts| {
-                    let (pushes, boxes) = counts.get();
-                    counts.set((pushes, boxes + 1));
+                    let (pushes, started) = counts.get();
+                    counts.set((pushes, started + 1));
                 });
-                output.push_copy(block.as_bytes()).map_err(buffer_error)?;
             }
             self.hpack.recycle_block(block);
             Vec::new()
