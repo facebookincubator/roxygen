@@ -1126,22 +1126,23 @@ where
                 }
             }
 
-            let mut accepted = 0;
-            for buffer in buffers.iter().filter(|buffer| !buffer.is_empty()) {
-                let amount = buffer.len().min(available - accepted);
-                if amount == 0 {
-                    break;
-                }
-                state
-                    .pending
-                    .push_copy(&buffer[..amount])
-                    .expect("ciphertext is truncated to the staging limit");
-                accepted += amount;
-            }
+            let accepted = buffers.iter().fold(0, |length, buffer| {
+                length + buffer.len().min(available - length)
+            });
             if accepted == 0 {
                 state.clear_foreground_waker();
                 return Poll::Ready(Ok(0));
             }
+            // An exactly filled Vec becomes `Bytes` without a second allocation.
+            let mut batch = Vec::with_capacity(accepted);
+            for buffer in buffers {
+                let amount = buffer.len().min(accepted - batch.len());
+                batch.extend_from_slice(&buffer[..amount]);
+            }
+            state
+                .pending
+                .push_vec(batch)
+                .expect("ciphertext is truncated to the staging limit");
             state.stage_deadline();
             #[cfg(test)]
             self.staged_batches.set(self.staged_batches.get() + 1);

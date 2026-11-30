@@ -2724,7 +2724,7 @@ mod tcp_tls {
             Poll::Ready(Ok(written)) if written == first.len() + second.len(),
         ));
         let staged = stream.pending_segments_for_test();
-        assert_eq!(staged.len(), 2);
+        assert_eq!(staged.len(), 1);
         assert_eq!(stream.pending_length_for_test(), 40 * 1024);
         assert_eq!(stream.staged_batches_for_test(), 1);
         assert_ne!(staged[0].0 as *const u8, first.as_ptr());
@@ -2739,6 +2739,104 @@ mod tcp_tls {
         assert_eq!(state.zero_copy_flags, [true]);
         assert_eq!(&state.written[..first.len()], first.as_slice());
         assert_eq!(&state.written[first.len()..], second.as_slice());
+    }
+
+    #[test]
+    fn staged_ciphertext_batch_is_one_segment() {
+        let control = CiphertextProbeControl::default();
+        control.0.borrow_mut().borrowed_sends = VecDeque::from([CiphertextSend::Pending]);
+        let records = [
+            pattern(16 * 1024 + 22, 1),
+            Vec::new(),
+            pattern(16 * 1024 + 22, 2),
+            pattern(517, 3),
+        ];
+        let buffers = records.each_ref().map(|record| io::IoSlice::new(record));
+        let expected = records.concat();
+        let mut stream =
+            OwnedCiphertextStream::new(control.stream([CiphertextSend::Write(expected.len())]));
+        let mut context = Context::from_waker(Waker::noop());
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write_vectored(&mut context, &buffers),
+            Poll::Ready(Ok(written)) if written == expected.len(),
+        ));
+        assert_eq!(
+            control.0.borrow().borrowed_pointers.len(),
+            1,
+            "the batch is staged after the direct write would block",
+        );
+        let staged = stream.pending_segments_for_test();
+        assert_eq!(staged.len(), 1, "the records share one staged allocation");
+        assert_eq!(staged[0].1, expected);
+        assert_eq!(stream.staged_batches_for_test(), 1);
+        assert!(Pin::new(&mut stream).poll_flush(&mut context).is_pending());
+        assert!(stream.poll_background_for_test(&mut context).is_pending());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut context),
+            Poll::Ready(Ok(())),
+        ));
+        assert_eq!(control.0.borrow().written, expected);
+    }
+
+    #[test]
+    fn staging_truncates_a_batch_at_the_limit() {
+        let control = CiphertextProbeControl::default();
+        let mut stream =
+            OwnedCiphertextStream::new(control.stream([CiphertextSend::Write(128 * 1024)]));
+        let head = vec![b'a'; 100 * 1024];
+        let first = vec![b'b'; 16 * 1024];
+        let second = vec![b'c'; 16 * 1024];
+        let third = vec![b'd'; 1];
+        let mut context = Context::from_waker(Waker::noop());
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut context, &head),
+            Poll::Ready(Ok(written)) if written == head.len(),
+        ));
+        let buffers = [
+            io::IoSlice::new(&first),
+            io::IoSlice::new(&second),
+            io::IoSlice::new(&third),
+        ];
+        // The 128 KiB limit leaves 28 KiB: all of `first` and 12 KiB of `second`.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write_vectored(&mut context, &buffers),
+            Poll::Ready(Ok(written)) if written == 28 * 1024,
+        ));
+        let staged = stream.pending_segments_for_test();
+        assert_eq!(staged.len(), 2);
+        assert_eq!(
+            staged[1].1,
+            [first.as_slice(), &second[..12 * 1024]].concat()
+        );
+        assert_eq!(stream.pending_length_for_test(), 128 * 1024);
+        assert_eq!(stream.staged_batches_for_test(), 2);
+        let rest = [
+            io::IoSlice::new(&second[12 * 1024..]),
+            io::IoSlice::new(&third),
+        ];
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write_vectored(&mut context, &rest)
+                .is_pending(),
+            "a full staging queue does not take more ciphertext",
+        );
+        assert_eq!(stream.staged_batches_for_test(), 2);
+
+        assert!(stream.poll_background_for_test(&mut context).is_pending());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write_vectored(&mut context, &rest),
+            Poll::Ready(Ok(written)) if written == 4 * 1024 + 1,
+        ));
+        assert_eq!(stream.pending_segments_for_test().len(), 1);
+        assert_eq!(stream.staged_batches_for_test(), 3);
+        control.allow_send(4 * 1024 + 1);
+        assert!(stream.poll_background_for_test(&mut context).is_pending());
+        assert_eq!(
+            control.0.borrow().written,
+            [head, first, second, third].concat(),
+        );
     }
 
     #[test]
