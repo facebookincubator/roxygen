@@ -7,6 +7,7 @@
 
 //! Rustls adapter for the worker-local byte-stream contract.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::fmt;
@@ -39,11 +40,14 @@ use roxygen_runtime::worker::WorkerCleanupRegistration;
 use roxygen_runtime::worker::WorkerCleanupTaskRegistration;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerState;
+use rustls::CipherSuite;
 use rustls::ClientConfig;
+use rustls::CommonState;
 use rustls::DigitallySignedStruct;
 use rustls::DistinguishedName;
 use rustls::HandshakeKind;
 use rustls::NamedGroup;
+use rustls::ProtocolVersion;
 use rustls::RootCertStore;
 use rustls::ServerConfig;
 use rustls::SignatureScheme;
@@ -2718,9 +2722,9 @@ fn bit_string_bytes(contents: &[u8]) -> Option<&[u8]> {
 pub struct TlsConnectionInfo {
     requested_server_name: Option<Box<str>>,
     application_protocol: Option<Box<[u8]>>,
-    cipher_suite: Option<Box<str>>,
-    key_exchange_group: Option<Box<str>>,
-    protocol_version: Option<Box<str>>,
+    cipher_suite: Option<Cow<'static, str>>,
+    key_exchange_group: Option<Cow<'static, str>>,
+    protocol_version: Option<Cow<'static, str>>,
     protocol_version_number: Option<u16>,
     session_resumed: bool,
 }
@@ -2845,7 +2849,7 @@ impl TlsTransport {
             if setup_context.handle().state() != WorkerState::Open {
                 return Err(dropped_error());
             }
-            let connection_info = connection_info(&tls);
+            let connection_info = connection_info(tls.get_ref().1, None);
             let peer_certificate = tls
                 .get_ref()
                 .1
@@ -2934,26 +2938,7 @@ impl TlsTransport {
                 return Err(dropped_error());
             }
             let connection = tls.get_ref().1;
-            let connection_info = TlsConnectionInfo {
-                requested_server_name: connection.server_name().map(Box::from),
-                application_protocol: connection
-                    .alpn_protocol()
-                    .map(|protocol| protocol.to_vec().into_boxed_slice()),
-                cipher_suite: connection
-                    .negotiated_cipher_suite()
-                    .map(|suite| format!("{:?}", suite.suite()).into_boxed_str()),
-                key_exchange_group: connection
-                    .negotiated_key_exchange_group()
-                    .map(|group| format!("{:?}", group.name()).into_boxed_str()),
-                protocol_version: connection
-                    .protocol_version()
-                    .map(|version| format!("{version:?}").into_boxed_str()),
-                protocol_version_number: connection.protocol_version().map(u16::from),
-                session_resumed: matches!(
-                    connection.handshake_kind(),
-                    Some(HandshakeKind::Resumed)
-                ),
-            };
+            let connection_info = connection_info(connection, connection.server_name());
             let peer_identity = connection
                 .peer_certificates()
                 .and_then(|certificates| certificates.first())
@@ -3337,25 +3322,91 @@ fn select_default_ca_path(
 }
 
 fn connection_info(
-    tls: &ClientTlsStream<OwnedCiphertextStream<AcceptedTcpStream>>,
+    connection: &CommonState,
+    requested_server_name: Option<&str>,
 ) -> TlsConnectionInfo {
-    let connection = tls.get_ref().1;
     TlsConnectionInfo {
-        requested_server_name: None,
+        requested_server_name: requested_server_name.map(Box::from),
         application_protocol: connection
             .alpn_protocol()
             .map(|protocol| protocol.to_vec().into_boxed_slice()),
         cipher_suite: connection
             .negotiated_cipher_suite()
-            .map(|suite| format!("{:?}", suite.suite()).into_boxed_str()),
+            .map(|suite| debug_name(suite.suite(), CIPHER_SUITE_NAMES)),
         key_exchange_group: connection
             .negotiated_key_exchange_group()
-            .map(|group| format!("{:?}", group.name()).into_boxed_str()),
+            .map(|group| debug_name(group.name(), KX_GROUP_NAMES)),
         protocol_version: connection
             .protocol_version()
-            .map(|version| format!("{version:?}").into_boxed_str()),
+            .map(|version| debug_name(version, PROTOCOL_VERSION_NAMES)),
         protocol_version_number: connection.protocol_version().map(u16::from),
         session_resumed: matches!(connection.handshake_kind(), Some(HandshakeKind::Resumed)),
+    }
+}
+
+// The `Debug` names of every suite, group and version that the built-in ring
+// and aws-lc-rs providers can negotiate.
+const CIPHER_SUITE_NAMES: &[(CipherSuite, &str)] = &[
+    (
+        CipherSuite::TLS13_AES_256_GCM_SHA384,
+        "TLS13_AES_256_GCM_SHA384",
+    ),
+    (
+        CipherSuite::TLS13_AES_128_GCM_SHA256,
+        "TLS13_AES_128_GCM_SHA256",
+    ),
+    (
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+        "TLS13_CHACHA20_POLY1305_SHA256",
+    ),
+    (
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+    ),
+    (
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+    ),
+    (
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+    ),
+    (
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+    ),
+    (
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+    ),
+    (
+        CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+    ),
+];
+const KX_GROUP_NAMES: &[(NamedGroup, &str)] = &[
+    (NamedGroup::X25519MLKEM768, "X25519MLKEM768"),
+    (NamedGroup::X25519, "X25519"),
+    (NamedGroup::secp256r1, "secp256r1"),
+    (NamedGroup::secp384r1, "secp384r1"),
+    (NamedGroup::secp256r1MLKEM768, "secp256r1MLKEM768"),
+    (NamedGroup::MLKEM768, "MLKEM768"),
+    (NamedGroup::MLKEM1024, "MLKEM1024"),
+];
+const PROTOCOL_VERSION_NAMES: &[(ProtocolVersion, &str)] = &[
+    (ProtocolVersion::TLSv1_3, "TLSv1_3"),
+    (ProtocolVersion::TLSv1_2, "TLSv1_2"),
+];
+
+/// Returns the `Debug` form of `value`, borrowed from `names` when it is
+/// listed there.
+fn debug_name<T: PartialEq + fmt::Debug>(
+    value: T,
+    names: &[(T, &'static str)],
+) -> Cow<'static, str> {
+    match names.iter().find(|(known, _)| *known == value) {
+        Some(&(_, name)) => Cow::Borrowed(name),
+        None => Cow::Owned(format!("{value:?}")),
     }
 }
 
@@ -3464,7 +3515,9 @@ fn dropped_error() -> HttpError {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::ffi::OsString;
+    use std::fmt;
     use std::io::Read;
     use std::path::PathBuf;
     use std::process::Command;
@@ -3475,15 +3528,27 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    use rustls::ALL_VERSIONS;
     use rustls::CipherSuite;
     use rustls::NamedGroup;
+    use rustls::ProtocolVersion;
+    use rustls::SupportedCipherSuite;
     use rustls::crypto::CryptoProvider;
+    use rustls::crypto::SupportedKxGroup;
+    #[cfg(feature = "aws-lc-rs")]
+    use rustls::crypto::aws_lc_rs;
+    #[cfg(feature = "ring")]
+    use rustls::crypto::ring;
 
+    use super::CIPHER_SUITE_NAMES;
+    use super::KX_GROUP_NAMES;
+    use super::PROTOCOL_VERSION_NAMES;
     use super::TlsClientOptions;
     use super::TlsServerOptions;
     use super::TlsServerSettings;
     use super::build_client_config;
     use super::builtin_crypto_provider;
+    use super::debug_name;
     use super::fallback_crypto_provider;
     use super::select_default_ca_path;
 
@@ -3835,5 +3900,80 @@ mod tests {
             select_default_ca_path(Some(OsString::new()), Some(OsString::new()), Some(""),),
             None,
         );
+    }
+
+    fn assert_static_names<T: Copy + PartialEq + fmt::Debug>(names: &[(T, &'static str)]) {
+        for &(value, name) in names {
+            let Cow::Borrowed(borrowed) = debug_name(value, names) else {
+                panic!("{value:?} is listed, so its name is borrowed");
+            };
+            assert_eq!(borrowed, name);
+            assert_eq!(name, format!("{value:?}"));
+        }
+    }
+
+    #[test]
+    fn listed_parameters_borrow_their_debug_names() {
+        assert_static_names(CIPHER_SUITE_NAMES);
+        assert_static_names(KX_GROUP_NAMES);
+        assert_static_names(PROTOCOL_VERSION_NAMES);
+    }
+
+    fn assert_formatted_names<T: Copy + PartialEq + fmt::Debug>(
+        values: &[T],
+        names: &[(T, &'static str)],
+    ) {
+        for &value in values {
+            let Cow::Owned(name) = debug_name(value, names) else {
+                panic!("{value:?} is not listed, so its name is formatted");
+            };
+            assert_eq!(name, format!("{value:?}"));
+        }
+    }
+
+    #[test]
+    fn unlisted_parameters_format_their_debug_names() {
+        let suites = [
+            CipherSuite::TLS13_AES_128_CCM_SHA256,
+            CipherSuite::TLS_RSA_WITH_NULL_MD5,
+            CipherSuite::Unknown(0x0a0a),
+        ];
+        assert_formatted_names(&suites, CIPHER_SUITE_NAMES);
+        let groups = [NamedGroup::FFDHE2048, NamedGroup::Unknown(0x1a1a)];
+        assert_formatted_names(&groups, KX_GROUP_NAMES);
+        let versions = [ProtocolVersion::TLSv1_1, ProtocolVersion::Unknown(0x7f1c)];
+        assert_formatted_names(&versions, PROTOCOL_VERSION_NAMES);
+    }
+
+    #[test]
+    fn builtin_backends_negotiate_only_listed_parameters() {
+        let backends: &[(&[SupportedCipherSuite], &[&dyn SupportedKxGroup])] = &[
+            #[cfg(feature = "aws-lc-rs")]
+            (aws_lc_rs::ALL_CIPHER_SUITES, aws_lc_rs::ALL_KX_GROUPS),
+            #[cfg(feature = "ring")]
+            (ring::ALL_CIPHER_SUITES, ring::ALL_KX_GROUPS),
+        ];
+        let formatted: Vec<String> = backends
+            .iter()
+            .flat_map(|(suites, groups)| {
+                let suites = suites
+                    .iter()
+                    .map(|suite| debug_name(suite.suite(), CIPHER_SUITE_NAMES));
+                let groups = groups
+                    .iter()
+                    .map(|group| debug_name(group.name(), KX_GROUP_NAMES));
+                suites.chain(groups)
+            })
+            .chain(
+                ALL_VERSIONS
+                    .iter()
+                    .map(|version| debug_name(version.version, PROTOCOL_VERSION_NAMES)),
+            )
+            .filter_map(|name| match name {
+                Cow::Borrowed(_) => None,
+                Cow::Owned(name) => Some(name),
+            })
+            .collect();
+        assert!(formatted.is_empty(), "unlisted parameters: {formatted:?}");
     }
 }

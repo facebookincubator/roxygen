@@ -7206,12 +7206,20 @@ mod tcp_tls {
                                 transport.connection_info().application_protocol(),
                                 Some(b"http/1.1".as_slice()),
                             );
-                            assert!(transport.connection_info().cipher_suite().is_some());
+                            assert!(
+                                transport
+                                    .connection_info()
+                                    .cipher_suite()
+                                    .is_some_and(|suite| suite.starts_with("TLS13_")),
+                            );
                             assert_eq!(
                                 transport.connection_info().key_exchange_group(),
                                 Some("X25519"),
                             );
-                            assert!(transport.connection_info().protocol_version().is_some());
+                            assert_eq!(
+                                transport.connection_info().protocol_version(),
+                                Some("TLSv1_3"),
+                            );
                             assert_eq!(
                                 transport.connection_info().session_facts(),
                                 Some(TlsSessionFacts::new(0x0304, false)),
@@ -7447,9 +7455,19 @@ mod tcp_tls {
                             enabled,
                         );
                         assert_eq!(transport.zero_copy_owner_for_test(&context).unwrap(), owner);
+                        assert!(
+                            transport
+                                .connection_info()
+                                .cipher_suite()
+                                .is_some_and(|suite| suite.starts_with("TLS13_")),
+                        );
                         assert_eq!(
                             transport.connection_info().key_exchange_group(),
                             Some("X25519"),
+                        );
+                        assert_eq!(
+                            transport.connection_info().protocol_version(),
+                            Some("TLSv1_3"),
                         );
                         let stream = transport.into_byte_stream();
                         let request = stream
