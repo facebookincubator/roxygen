@@ -1180,3 +1180,179 @@ fn prefix_moves_share_backing_and_drop_no_owner() {
             .all(|dropped| dropped.load(Ordering::SeqCst) == 1)
     );
 }
+
+#[test]
+fn splits_and_shared_clones_share_a_lineage_that_pushes_do_not_assign() {
+    let mut queue = BufQueue::new(1 << 20);
+    queue.push_vec(vec![b'a'; 4096]).unwrap();
+    queue.push_copy(b"copy").unwrap();
+    queue.push_static(b"static").unwrap();
+    let mut appended = BufQueue::copy_from_slice(b"appended", 8).unwrap();
+    queue.append(&mut appended).unwrap();
+    assert_eq!(queue.backing_lineage(), None, "pushes and appends");
+    assert_eq!(
+        queue.clone_shared().backing_lineage(),
+        None,
+        "a shared clone"
+    );
+
+    let first = queue.split_at_most(1024);
+    let lineage = queue
+        .backing_lineage()
+        .expect("a split assigns a lineage to a queue with a known bound");
+    assert_eq!(first.backing_lineage(), Some(lineage));
+    let mut second = queue.split_at_most(1024);
+    assert_eq!(second.backing_lineage(), Some(lineage));
+    assert_eq!(second.split_at_most(8).backing_lineage(), Some(lineage));
+    assert_eq!(second.backing_lineage(), Some(lineage));
+    assert_eq!(queue.clone_shared().backing_lineage(), Some(lineage));
+
+    queue.push_vec(vec![b'b'; 64]).unwrap();
+    let mut other = BufQueue::from_vec(vec![b'c'; 64], 64).unwrap();
+    let mut other_split = other.split_at_most(8);
+    assert_ne!(other_split.backing_lineage(), Some(lineage));
+    queue.append(&mut other_split).unwrap();
+    assert_eq!(
+        queue.backing_lineage(),
+        Some(lineage),
+        "the queue that a lineage was assigned to keeps it through appends"
+    );
+    let rest = queue.split_at_most(usize::MAX);
+    assert_eq!(rest.backing_lineage(), Some(lineage));
+    assert!(queue.is_empty());
+    assert_eq!(queue.backing_lineage(), None);
+    assert_eq!(
+        BufQueue::new(1).split_at_most(1).backing_lineage(),
+        None,
+        "an empty split"
+    );
+
+    let mut opaque = BufQueue::from_bytes(Bytes::from(vec![b'd'; 64]), 64).unwrap();
+    assert_eq!(opaque.split_at_most(8).backing_lineage(), None);
+    let mut fixed = BufQueue::new(64);
+    fixed.push_static(b"static").unwrap();
+    assert_eq!(fixed.split_at_most(2).backing_lineage(), None);
+}
+
+#[test]
+fn a_split_loses_its_lineage_when_it_gains_an_allocation_outside_it() {
+    let mut trunk = BufQueue::from_vec(vec![b'a'; 4096], 1 << 20).unwrap();
+    let mut split = trunk.split_at_most(1024);
+    let lineage = split.backing_lineage().unwrap();
+    split.push_static(b"static").unwrap();
+    assert_eq!(split.backing_lineage(), Some(lineage), "static bytes");
+    let mut sibling = trunk.split_at_most(1024);
+    split.append(&mut sibling).unwrap();
+    assert_eq!(split.backing_lineage(), Some(lineage), "a sibling");
+
+    let mut copied = split.clone_shared();
+    copied.push_copy(b"x").unwrap();
+    assert_eq!(copied.backing_lineage(), None, "a pushed allocation");
+    let mut mixed = split.clone_shared();
+    let mut other = BufQueue::from_vec(vec![b'b'; 64], 64).unwrap();
+    mixed.append(&mut other.split_at_most(8)).unwrap();
+    assert_eq!(mixed.backing_lineage(), None, "another lineage");
+    let mut prefixed = BufQueue::copy_from_slice(b"head", 1 << 20).unwrap();
+    prefixed.append(&mut split.clone_shared()).unwrap();
+    assert_eq!(prefixed.backing_lineage(), None, "an allocation first");
+    let mut coalesced = split.clone_shared();
+    coalesced.coalesce_in_place().unwrap();
+    assert_eq!(coalesced.backing_lineage(), None, "a coalesced copy");
+
+    let mut moved = BufQueue::new(1 << 20);
+    moved.push_static(b"static").unwrap();
+    moved.append(&mut split).unwrap();
+    assert_eq!(moved.backing_lineage(), Some(lineage), "a move");
+    assert_eq!(split.backing_lineage(), None);
+    moved.trim_start_at_most(usize::MAX);
+    assert_eq!(moved.backing_lineage(), None, "an emptied queue");
+}
+
+#[test]
+fn a_reallocated_compact_tail_keeps_only_the_trunks_lineage() {
+    // The split takes the first vector whole, so each queue's tail is unique
+    // and too full to take another byte in place.
+    let mut trunk = BufQueue::new(1 << 20);
+    trunk.push_vec(vec![b'a'; 32]).unwrap();
+    trunk.push_vec(vec![b'b'; 8]).unwrap();
+    let mut split = trunk.split_at_most(32);
+    let lineage = trunk.backing_lineage().unwrap();
+    assert_eq!(split.backing_lineage(), Some(lineage));
+    let empty = BufQueue::new(0);
+
+    assert!(trunk.try_append_compact_to_tail(b"c", &empty).unwrap());
+    assert_eq!(contents(&trunk), b"bbbbbbbbc");
+    assert_eq!(trunk.backing_capacity_upper_bound(), Some(32 + 9));
+    assert_eq!(trunk.backing_lineage(), Some(lineage), "the trunk");
+
+    assert!(split.try_append_compact_to_tail(b"c", &empty).unwrap());
+    assert_eq!(split.backing_capacity_upper_bound(), Some(8 + 33));
+    assert_eq!(split.backing_lineage(), None, "a split");
+
+    let mut whole = BufQueue::from_vec(vec![b'd'; 8], 64).unwrap();
+    drop(whole.split_at_most(4));
+    let lineage = whole.backing_lineage().unwrap();
+    assert!(whole.try_append_compact_to_tail(b"e", &empty).unwrap());
+    assert_eq!(whole.backing_capacity_upper_bound(), Some(5));
+    assert_eq!(
+        whole.backing_lineage(),
+        Some(lineage),
+        "a trunk whose tail was its whole bound"
+    );
+}
+
+#[test]
+fn lineages_from_two_threads_differ() {
+    fn lineages() -> Vec<u64> {
+        (0..2_049)
+            .map(|_| {
+                let mut queue = BufQueue::from_vec(vec![0; 2], 2).unwrap();
+                drop(queue.split_at_most(1));
+                queue.backing_lineage().unwrap().get()
+            })
+            .collect()
+    }
+
+    let there = std::thread::spawn(lineages);
+    let mut all = lineages();
+    all.extend(there.join().unwrap());
+    let unique = all.iter().collect::<std::collections::HashSet<_>>();
+    assert_eq!(unique.len(), all.len());
+}
+
+#[test]
+fn lineages_leave_backing_bounds_unchanged() {
+    let mut vector = Vec::with_capacity(4096);
+    vector.extend_from_slice(&[b'a'; 100]);
+    let capacity = vector.capacity();
+    let mut queue = BufQueue::new(usize::MAX);
+    queue.push_vec(vector).unwrap();
+    queue.push_copy(b"abc").unwrap();
+    queue.push_static(b"static").unwrap();
+    assert_eq!(queue.backing_capacity_upper_bound(), Some(capacity + 3));
+
+    let mut split = queue.split_at_most(10);
+    assert_eq!(split.backing_capacity_upper_bound(), Some(capacity + 3));
+    assert_eq!(queue.backing_capacity_upper_bound(), Some(capacity + 3));
+    queue.push_copy(b"de").unwrap();
+    assert_eq!(queue.backing_capacity_upper_bound(), Some(capacity + 5));
+    split.append(&mut queue.split_at_most(5)).unwrap();
+    assert_eq!(split.backing_capacity_upper_bound(), Some(2 * capacity + 8));
+    let mut appended = BufQueue::copy_from_slice(b"fghij", 5).unwrap();
+    queue.append(&mut appended).unwrap();
+    assert_eq!(queue.backing_capacity_upper_bound(), Some(capacity + 10));
+    assert!(queue.backing_lineage().is_some());
+
+    let mut overflowing = BufQueue::new(usize::MAX);
+    overflowing
+        .push_bytes_with_backing(Bytes::from_static(b"x"), usize::MAX - capacity - 9)
+        .unwrap();
+    assert_eq!(
+        overflowing.backing_capacity_upper_bound(),
+        Some(usize::MAX - capacity - 9)
+    );
+    queue.append(&mut overflowing).unwrap();
+    assert_eq!(queue.backing_capacity_upper_bound(), None);
+    assert_eq!(queue.backing_lineage(), None);
+    assert_eq!(queue.split_at_most(1).backing_lineage(), None);
+}

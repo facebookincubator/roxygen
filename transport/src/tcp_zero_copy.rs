@@ -87,14 +87,8 @@ impl LoanBudget {
         }
     }
 
-    fn reserve(&'static self, data: &BufQueue) -> Option<Arc<LoanReservation>> {
-        // Charge the full backing allocation, not the visible slices. The fixed
-        // and per-segment charges also bound loan and metadata counts, including
-        // both copies retained by the unwind guard and the pending-cookie map.
-        let charge = data
-            .backing_capacity_upper_bound()?
-            .checked_add(data.segment_count().checked_mul(128)?)?
-            .checked_add(1024)?;
+    /// Charges `charge`, unless that would take the budget past its limit.
+    fn charge(&'static self, charge: usize) -> Option<Reservation> {
         let mut used = self.used.load(Ordering::Acquire);
         loop {
             let total = used
@@ -108,23 +102,56 @@ impl LoanBudget {
                 Err(actual) => used = actual,
             }
         }
-        Some(Arc::new(LoanReservation {
+        Some(Reservation {
             budget: self,
-            charge,
-        }))
+            charge: AtomicUsize::new(charge),
+        })
+    }
+}
+
+/// A charge against a budget, returned when the reservation drops.
+#[derive(Debug)]
+struct Reservation {
+    budget: &'static LoanBudget,
+    charge: AtomicUsize,
+}
+
+impl Reservation {
+    fn charge(&self) -> usize {
+        self.charge.load(Ordering::Relaxed)
+    }
+
+    /// Moves `amount` of this reservation's charge to `other`.
+    fn move_to(&mut self, other: &Self, amount: usize) {
+        *self.charge.get_mut() -= amount;
+        other.charge.fetch_add(amount, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget
+            .used
+            .fetch_sub(*self.charge.get_mut(), Ordering::AcqRel);
     }
 }
 
 #[derive(Debug)]
 struct LoanReservation {
-    budget: &'static LoanBudget,
-    charge: usize,
+    /// The per-loan and per-segment charges, plus the backing bound of a loan
+    /// without a lineage.
+    _own: Reservation,
+    /// The loan's lineage and the backing charge that it shares with the
+    /// socket's other pending loans of that lineage.
+    lineage: Option<(u64, Arc<Reservation>)>,
 }
 
-impl Drop for LoanReservation {
-    fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.charge, Ordering::AcqRel);
-    }
+/// The pending loans of one queue lineage on a socket, and their shared backing
+/// charge: the largest backing bound among the lineage's loans since it last had
+/// none pending.
+struct LineageCharge {
+    loans: usize,
+    reservation: Arc<Reservation>,
 }
 
 #[derive(Debug)]
@@ -190,6 +217,7 @@ struct ZeroCopyState {
     next_cookie: u32,
     pending: BTreeMap<u32, RetainedLoan>,
     preparing: BTreeSet<u32>,
+    lineages: BTreeMap<u64, LineageCharge>,
     budget: &'static LoanBudget,
 }
 
@@ -202,6 +230,7 @@ impl ZeroCopyState {
             next_cookie: 0,
             pending: BTreeMap::new(),
             preparing: BTreeSet::new(),
+            lineages: BTreeMap::new(),
             budget: &SHARED_LOAN_BUDGET,
         }
     }
@@ -246,7 +275,7 @@ impl ZeroCopyState {
             return None;
         }
         let cookie = self.next_cookie;
-        let reservation = self.budget.reserve(data)?;
+        let reservation = self.reserve(data)?;
         let retained = RetainedLoan {
             data: data.clone_shared(),
             reservation,
@@ -259,9 +288,65 @@ impl ZeroCopyState {
         })
     }
 
+    /// Charges a loan of `data` that is about to become pending. The backing
+    /// bound of a loan of a queue lineage is charged only by the amount by which
+    /// it exceeds the charge of the lineage's other pending loans.
+    fn reserve(&mut self, data: &BufQueue) -> Option<Arc<LoanReservation>> {
+        // Charge the full backing allocation, not the visible slices. The fixed
+        // and per-segment charges also bound loan and metadata counts, including
+        // both copies retained by the unwind guard and the pending-cookie map.
+        let backing = data.backing_capacity_upper_bound()?;
+        let metadata = data.segment_count().checked_mul(128)?.checked_add(1024)?;
+        let Some(lineage) = data.backing_lineage().map(|lineage| lineage.get()) else {
+            return Some(Arc::new(LoanReservation {
+                _own: self.budget.charge(backing.checked_add(metadata)?)?,
+                lineage: None,
+            }));
+        };
+        let charged = self
+            .lineages
+            .get(&lineage)
+            .map_or(0, |charge| charge.reservation.charge());
+        let growth = backing.saturating_sub(charged);
+        let mut own = self.budget.charge(growth.checked_add(metadata)?)?;
+        let charge = self
+            .lineages
+            .entry(lineage)
+            .or_insert_with(|| LineageCharge {
+                loans: 0,
+                reservation: Arc::new(Reservation {
+                    budget: self.budget,
+                    charge: AtomicUsize::new(0),
+                }),
+            });
+        charge.loans += 1;
+        own.move_to(&charge.reservation, growth);
+        Some(Arc::new(LoanReservation {
+            _own: own,
+            lineage: Some((lineage, Arc::clone(&charge.reservation))),
+        }))
+    }
+
+    /// Removes a pending loan, and the entry of its lineage once that has no
+    /// pending loan left.
+    fn remove_pending(&mut self, cookie: u32) -> Option<RetainedLoan> {
+        let loan = self.pending.remove(&cookie)?;
+        if let Some((lineage, _)) = &loan.reservation.lineage {
+            let charge = self
+                .lineages
+                .get_mut(lineage)
+                .expect("a pending loan's lineage keeps its charge");
+            charge.loans -= 1;
+            if charge.loans == 0 {
+                self.lineages.remove(lineage);
+            }
+        }
+        Some(loan)
+    }
+
     fn abort(&mut self, mut prepared: PreparedSend) {
         if self.preparing.remove(&prepared.cookie) {
-            self.pending.remove(&prepared.cookie);
+            self.remove_pending(prepared.cookie);
         }
         prepared.disarm();
     }
@@ -278,8 +363,7 @@ impl ZeroCopyState {
             .expect("a preparing cookie retains its backing");
         if written > loan.data.chain_length() {
             let loan = self
-                .pending
-                .remove(&prepared.cookie)
+                .remove_pending(prepared.cookie)
                 .expect("the invalid submission still owns its loan");
             quarantine_queue(loan);
             prepared.disarm();
@@ -350,7 +434,7 @@ impl ZeroCopyState {
             .collect::<Vec<_>>();
         let count = completed.len();
         completed.into_iter().for_each(|cookie| {
-            self.pending.remove(&cookie);
+            self.remove_pending(cookie);
             self.preparing.remove(&cookie);
         });
         count
@@ -367,6 +451,7 @@ impl ZeroCopyState {
     fn quarantine(&mut self) -> usize {
         let pending = std::mem::take(&mut self.pending);
         self.preparing.clear();
+        self.lineages.clear();
         let count = pending.len();
         pending.into_values().for_each(quarantine_queue);
         count
@@ -775,7 +860,7 @@ impl TcpZeroCopy {
             .state
             .prepare(data)
             .expect("test controller is enabled and its cookie is free");
-        control.state.pending.remove(&prepared.cookie);
+        control.state.remove_pending(prepared.cookie);
         control.state.preparing.remove(&prepared.cookie);
         drop(prepared);
     }
@@ -1665,10 +1750,22 @@ mod tests {
 
     fn controller(limit: usize) -> (TcpZeroCopy, &'static LoanBudget) {
         let budget = private_budget(limit);
+        (controller_with(budget), budget)
+    }
+
+    fn controller_with(budget: &'static LoanBudget) -> TcpZeroCopy {
         let mut controller = TcpZeroCopy::new();
         controller.control.borrow_mut().state.budget = budget;
         assert!(controller.enable_for_test(1));
-        (controller, budget)
+        controller
+    }
+
+    /// Charges a loan of `data` against `budget` for a socket without pending
+    /// loans.
+    fn reserve(budget: &'static LoanBudget, data: &BufQueue) -> Option<Arc<LoanReservation>> {
+        let mut state = ZeroCopyState::new();
+        state.budget = budget;
+        state.reserve(data)
     }
 
     struct WakeCount(AtomicUsize);
@@ -1770,7 +1867,7 @@ mod tests {
             drop(data);
             assert_eq!(budget.used.load(Ordering::Acquire), 1156);
             let next = BufQueue::copy_from_slice(b"next", 4).unwrap();
-            assert!(budget.reserve(&next).is_none());
+            assert!(reserve(budget, &next).is_none());
         }
     }
 
@@ -1788,8 +1885,163 @@ mod tests {
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
         let budget = private_budget(usize::MAX);
         budget.used.store(usize::MAX, Ordering::Release);
-        assert!(budget.reserve(&data).is_none());
+        assert!(reserve(budget, &data).is_none());
         assert_eq!(budget.used.load(Ordering::Acquire), usize::MAX);
+    }
+
+    /// `count` writes of `size` bytes, split from one queue as an owned session
+    /// cuts its egress, and that queue's backing capacity.
+    fn split_writes(count: usize, size: usize) -> (Vec<BufQueue>, usize) {
+        let mut queue = BufQueue::from_vec(vec![0; count * size], count * size).unwrap();
+        let capacity = queue.backing_capacity_upper_bound().unwrap();
+        let writes = (0..count).map(|_| queue.split_at_most(size)).collect();
+        (writes, capacity)
+    }
+
+    const LOAN_METADATA: usize = 128 + 1024;
+
+    #[test]
+    fn loans_split_from_one_queue_charge_its_backing_once_until_the_last_completes() {
+        let (writes, capacity) = split_writes(16, 64 * 1024);
+        assert_eq!(capacity, 1 << 20);
+        let (mut controller, budget) = controller(capacity + 16 * LOAN_METADATA);
+        for write in &writes {
+            assert!(matches!(
+                controller.submit_for_test(write, Ok(64 * 1024), None),
+                SendOutcome::Written(_)
+            ));
+        }
+        assert_eq!(controller.pending_count_for_test(), 16);
+        assert_eq!(
+            budget.used.load(Ordering::Acquire),
+            capacity + 16 * LOAN_METADATA
+        );
+        assert_eq!(controller.complete_for_test(0, 14, false), 15);
+        assert_eq!(
+            budget.used.load(Ordering::Acquire),
+            capacity + LOAN_METADATA
+        );
+        assert_eq!(controller.complete_for_test(15, 15, false), 1);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_lineage_charges_only_the_growth_of_its_largest_bound() {
+        let mut queue = BufQueue::from_vec(vec![0; 4096], 1 << 20).unwrap();
+        let mut first = queue.split_at_most(2048);
+        queue.push_vec(vec![1; 8192]).unwrap();
+        let second = queue.split_at_most(4096);
+        let (mut controller, budget) = controller(LOAN_BUDGET);
+        controller.submit_for_test(&first, Ok(1024), None);
+        first.trim_start(1024).unwrap();
+        controller.submit_for_test(&first, Ok(1024), None);
+        assert_eq!(
+            budget.used.load(Ordering::Acquire),
+            4096 + 2 * LOAN_METADATA
+        );
+        controller.submit_for_test(&second, Ok(4096), None);
+        let second_metadata = 2 * 128 + 1024;
+        assert_eq!(
+            budget.used.load(Ordering::Acquire),
+            4096 + 8192 + 2 * LOAN_METADATA + second_metadata
+        );
+        assert_eq!(controller.complete_for_test(0, 1, false), 2);
+        assert_eq!(
+            budget.used.load(Ordering::Acquire),
+            4096 + 8192 + second_metadata
+        );
+        assert_eq!(controller.complete_for_test(2, 2, false), 1);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn each_socket_charges_a_lineage_of_its_own() {
+        let (writes, capacity) = split_writes(2, 4096);
+        let budget = private_budget(2 * (capacity + LOAN_METADATA));
+        let mut first = controller_with(budget);
+        let mut second = controller_with(budget);
+        first.submit_for_test(&writes[0], Ok(4096), None);
+        second.submit_for_test(&writes[1], Ok(4096), None);
+        assert_eq!(
+            budget.used.load(Ordering::Acquire),
+            2 * (capacity + LOAN_METADATA)
+        );
+        assert_eq!(first.complete_for_test(0, 0, false), 1);
+        assert_eq!(
+            budget.used.load(Ordering::Acquire),
+            capacity + LOAN_METADATA
+        );
+        assert_eq!(second.complete_for_test(0, 0, false), 1);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn quarantined_loans_keep_their_lineage_charge() {
+        let (writes, capacity) = split_writes(2, 1024);
+        let pointer = writes[0].front().unwrap().as_ptr();
+        let (mut controller, budget) = controller(LOAN_BUDGET);
+        for write in &writes {
+            controller.submit_for_test(write, Ok(1024), None);
+        }
+        controller.force_teardown();
+        assert!(TcpZeroCopy::is_quarantined_for_test(pointer));
+        drop(controller);
+        drop(writes);
+        assert_eq!(
+            budget.used.load(Ordering::Acquire),
+            capacity + 2 * LOAN_METADATA
+        );
+    }
+
+    #[test]
+    fn a_loan_quarantined_alone_keeps_its_lineage_charge_after_its_sibling_completes() {
+        for unwind in [true, false] {
+            let (writes, capacity) = split_writes(2, 1024);
+            let pointer = writes[1].front().unwrap().as_ptr();
+            let (mut controller, budget) = controller(LOAN_BUDGET);
+            controller.submit_for_test(&writes[0], Ok(1024), None);
+            if unwind {
+                controller.abandon_prepared_send_for_test(&writes[1]);
+            } else {
+                assert!(matches!(
+                    controller.submit_for_test(&writes[1], Ok(1025), None),
+                    SendOutcome::Error(_)
+                ));
+            }
+            assert!(TcpZeroCopy::is_quarantined_for_test(pointer));
+            assert_eq!(
+                budget.used.load(Ordering::Acquire),
+                capacity + 2 * LOAN_METADATA
+            );
+            assert_eq!(controller.complete_for_test(0, 0, false), 1);
+            assert_eq!(controller.pending_count_for_test(), 0);
+            drop(controller);
+            drop(writes);
+            assert_eq!(
+                budget.used.load(Ordering::Acquire),
+                capacity + LOAN_METADATA,
+                "the quarantined loan keeps its own charge and its lineage's"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loan_of_mixed_lineages_charges_its_whole_backing() {
+        let (writes, capacity) = split_writes(2, 1024);
+        let mut mixed = BufQueue::copy_from_slice(b"head", 1 << 20).unwrap();
+        mixed.append(&mut writes[1].clone_shared()).unwrap();
+        assert_eq!(mixed.backing_lineage(), None);
+        let (mut controller, budget) = controller(LOAN_BUDGET);
+        controller.submit_for_test(&writes[0], Ok(1024), None);
+        controller.submit_for_test(&mixed, Ok(1028), None);
+        controller.submit_for_test(&mixed, Ok(1028), None);
+        let mixed_charge = 4 + capacity + 2 * 128 + 1024;
+        assert_eq!(
+            budget.used.load(Ordering::Acquire),
+            capacity + LOAN_METADATA + 2 * mixed_charge
+        );
+        assert_eq!(controller.complete_for_test(0, 2, false), 3);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
 
     #[test]

@@ -18,8 +18,11 @@ use std::collections::vec_deque::Iter;
 use std::fmt;
 use std::io::IoSlice;
 use std::mem::ManuallyDrop;
+use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::ops::DerefMut;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use bytes::Buf;
 use bytes::Bytes;
@@ -95,11 +98,105 @@ pub struct BufQueue {
     segments: Segments,
     length: usize,
     limit: usize,
-    backing_capacity: Option<usize>,
+    backing: Backing,
 }
 
 // Queues move by value on every event; a larger queue adds copying to each move.
 const _: () = assert!(size_of::<BufQueue>() <= 72);
+
+/// A queue's backing-capacity bound and lineage.
+///
+/// Splits and shared clones of a queue share its lineage. The queue that the
+/// lineage was assigned to, its trunk, keeps it through appends, so the trunk's
+/// bound covers every allocation that the lineage's queues took from it.
+/// Another queue keeps the lineage only through appends of its own lineage or
+/// of no allocation. So among any queues of one lineage, the largest bound also
+/// bounds the backing that they hold together.
+#[derive(Clone, Copy, Debug)]
+struct Backing {
+    /// The bound, or `usize::MAX` when it is unknown.
+    capacity: usize,
+    /// 0 without a lineage, else the lineage id shifted left by one, plus
+    /// [`TRUNK`] on the trunk.
+    lineage: u64,
+}
+
+const TRUNK: u64 = 1;
+
+/// Lineage ids that a thread takes from [`NEXT_LINEAGE_BLOCK`] at a time.
+const LINEAGE_BLOCK: u64 = 1024;
+
+/// The first id of the next block of lineage ids. A lineage keeps its id in 63
+/// bits, which last 292 years at a billion ids a second.
+static NEXT_LINEAGE_BLOCK: AtomicU64 = AtomicU64::new(1);
+
+std::thread_local! {
+    /// The next lineage id that this thread hands out, and the end of its block.
+    static LINEAGE_IDS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+fn next_lineage_id() -> u64 {
+    LINEAGE_IDS.with(|ids| {
+        let (mut next, mut end) = ids.get();
+        if next == end {
+            next = NEXT_LINEAGE_BLOCK.fetch_add(LINEAGE_BLOCK, Ordering::Relaxed);
+            end = next + LINEAGE_BLOCK;
+        }
+        ids.set((next + 1, end));
+        next
+    })
+}
+
+impl Backing {
+    const EMPTY: Self = Self::known(0);
+    const UNKNOWN: Self = Self::known(usize::MAX);
+
+    const fn known(capacity: usize) -> Self {
+        Self {
+            capacity,
+            lineage: 0,
+        }
+    }
+
+    fn bound(self) -> Option<usize> {
+        (self.capacity != usize::MAX).then_some(self.capacity)
+    }
+
+    /// Makes this queue the trunk of a new lineage if its bound is known and
+    /// nonzero and it has no lineage yet.
+    fn assign_lineage(&mut self) {
+        if self.lineage == 0 && self.capacity != 0 && self.capacity != usize::MAX {
+            self.lineage = (next_lineage_id() << 1) | TRUNK;
+        }
+    }
+
+    /// The backing of a split or shared clone of this queue.
+    fn shared(self) -> Self {
+        Self {
+            capacity: self.capacity,
+            lineage: self.lineage & !TRUNK,
+        }
+    }
+
+    /// The backing once a queue with backing `other` is appended. The trunk
+    /// keeps its lineage, and any other queue without an allocation takes the
+    /// appended queue's lineage.
+    fn append(self, other: Self) -> Self {
+        let capacity = self.capacity.saturating_add(other.capacity);
+        let lineage = if capacity == usize::MAX {
+            0
+        } else if self.lineage & TRUNK != 0 {
+            self.lineage
+        } else if self.capacity == 0 {
+            other.lineage
+        } else if other.capacity == 0 || self.lineage >> 1 == other.lineage >> 1 {
+            self.lineage
+        } else {
+            0
+        };
+        Self { capacity, lineage }
+    }
+}
 
 /// The smallest capacity `VecDeque` growth allocates for `Bytes` segments.
 const MIN_SEGMENT_CAPACITY: usize = 4;
@@ -536,7 +633,7 @@ impl BufQueue {
             segments: Segments::Inline(Bytes::new(), 0),
             length: 0,
             limit,
-            backing_capacity: Some(0),
+            backing: Backing::EMPTY,
         }
     }
 
@@ -551,7 +648,7 @@ impl BufQueue {
             },
             length: 0,
             limit,
-            backing_capacity: Some(0),
+            backing: Backing::EMPTY,
         }
     }
 
@@ -577,7 +674,7 @@ impl BufQueue {
             segments: Segments::Inline(bytes, 0),
             length,
             limit,
-            backing_capacity: None,
+            backing: Backing::UNKNOWN,
         })
     }
 
@@ -593,7 +690,20 @@ impl BufQueue {
     /// Arbitrary `Bytes` may hide a larger allocation and yield `None`. Shared
     /// splits and trims retain the original bound until the queue is empty.
     pub fn backing_capacity_upper_bound(&self) -> Option<usize> {
-        self.backing_capacity
+        self.backing.bound()
+    }
+
+    /// The lineage that this queue shares with queues split or cloned from the
+    /// same queue, or `None` without one. Among any queues of one lineage, the
+    /// largest [`backing_capacity_upper_bound`](Self::backing_capacity_upper_bound)
+    /// also bounds the backing that they hold together, so a caller that retains
+    /// several of them can charge that bound once.
+    ///
+    /// [`split_at_most`](Self::split_at_most) assigns a lineage to a queue whose
+    /// bound is known and nonzero. Pushes and appends keep it only where that
+    /// bound still holds, and an emptied queue has none.
+    pub fn backing_lineage(&self) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.backing.lineage >> 1)
     }
 
     /// Copies `bytes` into a new immutable backing allocation.
@@ -660,7 +770,7 @@ impl BufQueue {
     /// Appends `bytes` while preserving its shared backing storage.
     pub fn push_bytes(&mut self, bytes: Bytes) -> Result<(), BufQueueError> {
         let new_length = self.checked_new_length(bytes.len())?;
-        self.push_checked(bytes, new_length, None);
+        self.push_checked(bytes, new_length, Backing::UNKNOWN);
         Ok(())
     }
 
@@ -672,14 +782,14 @@ impl BufQueue {
         capacity: usize,
     ) -> Result<(), BufQueueError> {
         let new_length = self.checked_new_length(bytes.len())?;
-        self.push_checked(bytes, new_length, Some(capacity));
+        self.push_checked(bytes, new_length, Backing::known(capacity));
         Ok(())
     }
 
     /// Appends static bytes, which retain no heap allocation.
     pub fn push_static(&mut self, bytes: &'static [u8]) -> Result<(), BufQueueError> {
         let new_length = self.checked_new_length(bytes.len())?;
-        self.push_checked(Bytes::from_static(bytes), new_length, Some(0));
+        self.push_checked(Bytes::from_static(bytes), new_length, Backing::EMPTY);
         Ok(())
     }
 
@@ -687,7 +797,7 @@ impl BufQueue {
     pub fn push_vec(&mut self, bytes: Vec<u8>) -> Result<(), BufQueueError> {
         let new_length = self.checked_new_length(bytes.len())?;
         let capacity = bytes.capacity();
-        self.push_checked(Bytes::from(bytes), new_length, Some(capacity));
+        self.push_checked(Bytes::from(bytes), new_length, Backing::known(capacity));
         Ok(())
     }
 
@@ -697,7 +807,7 @@ impl BufQueue {
         self.push_checked(
             Bytes::from(bytes.to_vec().into_boxed_slice()),
             new_length,
-            Some(bytes.len()),
+            Backing::known(bytes.len()),
         );
         Ok(())
     }
@@ -770,7 +880,8 @@ impl BufQueue {
                 })?;
         let new_length = self.checked_new_length(incoming)?;
         let Some(bound) = self
-            .backing_capacity
+            .backing
+            .bound()
             .filter(|bound| *bound <= COMPACT_WRITE_LIMIT)
         else {
             return Ok(false);
@@ -818,7 +929,15 @@ impl BufQueue {
                 // `try_into_mut` calls reuse it without allocating.
                 drop(writable.split_off(capacity));
             }
-            self.backing_capacity = others.and_then(|others| others.checked_add(capacity));
+            // The replaced tail was unique, so the bound of a trunk still
+            // covers its lineage without it.
+            self.backing = others.map_or(Backing::UNKNOWN, |others| {
+                Backing {
+                    capacity: others,
+                    ..self.backing
+                }
+                .append(Backing::known(capacity))
+            });
         }
         writable.extend_from_slice(prefix);
         body.segments()
@@ -832,10 +951,7 @@ impl BufQueue {
     /// unchanged when this queue lacks capacity.
     pub fn append(&mut self, other: &mut Self) -> Result<(), BufQueueError> {
         let new_length = self.checked_new_length(other.length)?;
-        self.backing_capacity = self
-            .backing_capacity
-            .zip(other.backing_capacity)
-            .and_then(|(left, right)| left.checked_add(right));
+        self.backing = self.backing.append(other.backing);
         if !other.is_empty() {
             let unallocated = match &self.segments {
                 Segments::Inline(segment, _) => segment.is_empty(),
@@ -873,7 +989,7 @@ impl BufQueue {
         }
         self.length = new_length;
         other.length = 0;
-        other.backing_capacity = Some(0);
+        other.backing = Backing::EMPTY;
         Ok(())
     }
 
@@ -906,7 +1022,8 @@ impl BufQueue {
     ///
     /// Both queues end in the same state as after `other.split_at_most(amount)`
     /// followed by appending the result, including the conservative backing
-    /// bounds. When this queue lacks capacity, neither queue changes.
+    /// bounds, except that `other` is not assigned a backing lineage. When this
+    /// queue lacks capacity, neither queue changes.
     pub fn append_prefix_from(
         &mut self,
         other: &mut Self,
@@ -924,10 +1041,7 @@ impl BufQueue {
         other.segments.move_prefix_to(amount, &mut self.segments);
         self.length = new_length;
         other.length -= amount;
-        self.backing_capacity = self
-            .backing_capacity
-            .zip(other.backing_capacity)
-            .and_then(|(left, right)| left.checked_add(right));
+        self.backing = self.backing.append(other.backing.shared());
         Ok(amount)
     }
 
@@ -939,30 +1053,34 @@ impl BufQueue {
             segments: self.segments.take(),
             length: self.length,
             limit: self.limit,
-            backing_capacity: self.backing_capacity,
+            backing: self.backing,
         };
         self.length = 0;
-        self.backing_capacity = Some(0);
+        self.backing = Backing::EMPTY;
         taken
     }
 
     /// Returns a queue with the same bytes and limit whose segments share this
-    /// queue's storage, so the payload is not copied.
+    /// queue's storage, so the payload is not copied. The clone shares this
+    /// queue's backing lineage, if it has one.
     pub fn clone_shared(&self) -> Self {
         Self {
             segments: self.segments.clone(),
             length: self.length,
             limit: self.limit,
-            backing_capacity: self.backing_capacity,
+            backing: self.backing.shared(),
         }
     }
 
     /// Splits off the first `amount` bytes, or every byte if fewer are queued,
     /// into a queue with the same limit. A cut segment is shared, not copied.
+    /// The split shares this queue's backing lineage, which this queue is
+    /// assigned first if its backing bound is known and nonzero.
     pub fn split_at_most(&mut self, amount: usize) -> Self {
         if amount == 0 || self.is_empty() {
             return Self::new(self.limit);
         }
+        self.backing.assign_lineage();
         if amount >= self.length {
             return self.take();
         }
@@ -973,7 +1091,7 @@ impl BufQueue {
             segments,
             length: amount,
             limit: self.limit,
-            backing_capacity: self.backing_capacity,
+            backing: self.backing.shared(),
         }
     }
 
@@ -1008,7 +1126,7 @@ impl BufQueue {
             remaining -= consumed;
             self.length -= consumed;
             if self.is_empty() {
-                self.backing_capacity = Some(0);
+                self.backing = Backing::EMPTY;
             }
             if consumed < segment.len() {
                 segment.advance(consumed);
@@ -1029,14 +1147,14 @@ impl BufQueue {
             Segments::Inline(segment, _) => {
                 let segment = std::mem::take(segment);
                 self.length = 0;
-                self.backing_capacity = Some(0);
+                self.backing = Backing::EMPTY;
                 drop(segment);
             }
             Segments::Many(segments, _) => {
                 while let Some(segment) = segments.pop_front() {
                     self.length -= segment.len();
                     if self.length == 0 {
-                        self.backing_capacity = Some(0);
+                        self.backing = Backing::EMPTY;
                     }
                     drop(segment);
                 }
@@ -1095,7 +1213,7 @@ impl BufQueue {
                 segments.push_back(bytes);
             }
         }
-        self.backing_capacity = Some(self.length);
+        self.backing = Backing::known(self.length);
         Ok(())
     }
 
@@ -1139,16 +1257,13 @@ impl BufQueue {
         Ok(new_length)
     }
 
-    fn push_checked(&mut self, bytes: Bytes, new_length: usize, capacity: Option<usize>) {
+    fn push_checked(&mut self, bytes: Bytes, new_length: usize, backing: Backing) {
         if bytes.is_empty() {
             return;
         }
         self.segments.push_back(bytes);
         self.length = new_length;
-        self.backing_capacity = self
-            .backing_capacity
-            .zip(capacity)
-            .and_then(|(left, right)| left.checked_add(right));
+        self.backing = self.backing.append(backing);
     }
 }
 
@@ -1198,7 +1313,7 @@ mod tests {
 
         let split_length = amount;
         let mut result = BufQueue::new(queue.limit);
-        result.backing_capacity = queue.backing_capacity;
+        result.backing = queue.backing.shared();
         let mut remaining = amount;
         while remaining != 0 {
             let mut segment = queue
@@ -1231,10 +1346,7 @@ mod tests {
         other: &mut BufQueue,
     ) -> Result<(), super::BufQueueError> {
         let new_length = queue.checked_new_length(other.length)?;
-        queue.backing_capacity = queue
-            .backing_capacity
-            .zip(other.backing_capacity)
-            .and_then(|(left, right)| left.checked_add(right));
+        queue.backing = queue.backing.append(other.backing);
         if !other.is_empty() {
             let unallocated = match &queue.segments {
                 Segments::Inline(segment, _) => segment.is_empty(),
@@ -1262,7 +1374,7 @@ mod tests {
         }
         queue.length = new_length;
         other.length = 0;
-        other.backing_capacity = Some(0);
+        other.backing = super::Backing::EMPTY;
         Ok(())
     }
 
@@ -1615,7 +1727,7 @@ mod tests {
             remaining -= consumed;
             queue.length -= consumed;
             if queue.is_empty() {
-                queue.backing_capacity = Some(0);
+                queue.backing = super::Backing::EMPTY;
             }
             if consumed < segment.len() {
                 segment.advance(consumed);
