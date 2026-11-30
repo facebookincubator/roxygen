@@ -22,6 +22,7 @@ use roxygen_codec::CodecCallbackActions;
 use roxygen_codec::CodecEvent;
 use roxygen_codec::CodecSetting;
 use roxygen_codec::EgressFrame;
+use roxygen_codec::GeneratedFrame;
 use roxygen_codec::H2ErrorCode;
 use roxygen_codec::HttpCodec;
 use roxygen_codec::HttpCodecCallback;
@@ -55,14 +56,17 @@ use super::frame::FrameType;
 use super::frame::Setting;
 use super::frame::parse_frame;
 use super::header_decode::FieldDecodeOptions;
+use super::hpack::Header;
 use super::hpack::HeaderCodecStats;
 use super::hpack::HeaderIndexingStrategy;
 use super::hpack::HeaderName;
 use super::hpack::HpackCodec;
 use super::hpack::HpackEncodeBuffer;
 use super::hpack::HpackHeader;
+use super::hpack::NoPathIndexingStrategy;
 use super::settings::SettingsId;
 use super::util::ControlEscapeMode;
+use super::util::is_modern_header;
 use super::util::validate_header_value;
 use super::util::validate_method;
 use crate::hpack_contract::fnv1a64;
@@ -9643,7 +9647,7 @@ fn strategy_headers_reuse_block_storage() {
     let mut codec = Http2Codec::new(TransportDirection::Downstream);
     codec.set_compact_data(true);
     codec.set_add_date_header_to_response(false);
-    codec.set_header_indexing_strategy(Rc::new(super::hpack::NoPathIndexingStrategy));
+    codec.set_header_indexing_strategy(Rc::new(NoPathIndexingStrategy));
     let message = bench_response();
     let mut generate = |output: &mut BufQueue, stream: u64| {
         codec
@@ -9668,6 +9672,194 @@ fn strategy_headers_reuse_block_storage() {
         HpackEncodeBuffer::take_block_allocations(),
         0,
         "block buffer allocations for three HEADERS under a custom indexing strategy"
+    );
+}
+
+/// The trailers of a successful gRPC response.
+fn grpc_trailers() -> HttpHeaders {
+    let mut trailers = HttpHeaders::new();
+    trailers.add(b"grpc-status", b"0");
+    trailers.add(b"grpc-message", b"OK");
+    trailers
+}
+
+fn write_trailers(
+    codec: &mut Http2Codec,
+    output: &mut BufQueue,
+    stream: u64,
+    trailers: &HttpHeaders,
+    trace: &mut Trace,
+) -> GeneratedFrame {
+    codec
+        .generate(
+            output,
+            EgressFrame::Trailers {
+                stream: StreamId::new(stream),
+                trailers,
+            },
+            trace,
+        )
+        .unwrap()
+}
+
+#[test]
+fn trailers_are_one_allocation_and_one_segment() {
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    codec.set_add_date_header_to_response(false);
+    let message = bench_response();
+    let trailers = grpc_trailers();
+    let mut respond = |output: &mut BufQueue, stream: u64| {
+        memo_wire(&mut codec, StreamId::new(stream), &message, false);
+        HpackEncodeBuffer::take_block_allocations();
+        Http2Codec::take_header_frame_allocations();
+        HeaderName::take_name_buffers();
+        write_trailers(&mut codec, output, stream, &trailers, &mut Trace::default());
+        (
+            HpackEncodeBuffer::take_block_allocations(),
+            Http2Codec::take_header_frame_allocations(),
+            HeaderName::take_name_buffers(),
+            output.segment_count(),
+        )
+    };
+
+    // The first trailers add their fields to the table, and later ones refer to them.
+    respond(&mut BufQueue::new(64 * 1024), 1);
+    let into_empty: Vec<_> = [3, 5, 7]
+        .into_iter()
+        .map(|stream| respond(&mut BufQueue::new(64 * 1024), stream))
+        .collect();
+    assert_eq!(
+        into_empty,
+        vec![(0, (0, 1), 0, 1); 3],
+        "(block buffer allocations, (temporary queue pushes, new segments), name buffers, output \
+         segments) for trailers written into an empty output"
+    );
+    assert_eq!(
+        respond(&mut output_with_room(), 9),
+        (0, (0, 0), 0, 1),
+        "(block buffer allocations, (temporary queue pushes, new segments), name buffers, output \
+         segments) for trailers written behind a tail with room"
+    );
+}
+
+/// Encodes `trailers` with `reference` from borrowed fields into a queue of their own, and frames
+/// that block with the plain HEADERS and CONTINUATION writers.
+fn reference_trailer_frames(
+    reference: &mut HpackCodec,
+    stream: u32,
+    trailers: &HttpHeaders,
+) -> Vec<u8> {
+    let fields: Vec<Header<'_>> = trailers
+        .iter()
+        .filter(|&(code, name, _)| is_modern_header(code, name))
+        .map(|(code, name, value)| Header { code, name, value })
+        .collect();
+    let mut block = BufQueue::new(1 << 20);
+    reference
+        .encode_borrowed_to_buf_queue(&fields, &mut block)
+        .unwrap();
+    let max_frame = MAX_FRAME_PAYLOAD_LENGTH_MIN as usize;
+    let mut output = BufQueue::new(1 << 20);
+    let first = block.split_at_most(max_frame);
+    frame::write_headers(&mut output, first, stream, None, true, block.is_empty()).unwrap();
+    while !block.is_empty() {
+        let chunk = block.split_at_most(max_frame);
+        frame::write_continuation(&mut output, stream, block.is_empty(), chunk).unwrap();
+    }
+    bytes(&output)
+}
+
+#[test]
+fn trailer_bytes_match_the_previous_encoding() {
+    let grpc = grpc_trailers();
+    let mut spelled = HttpHeaders::new();
+    spelled.add(b"X-Trailer-Checksum", b"abc123");
+    spelled.add(b"Content-Type", b"text/plain");
+    spelled.add(b"x-trailer-checksum", b"def456");
+    spelled.add(b"GRPC-STATUS", b"0");
+    spelled.add(HttpHeaderCode::Connection, b"close");
+    spelled.add(b"x-padded", b" \tkept\t ");
+    // A 40 KiB value takes a HEADERS and two CONTINUATION frames.
+    let mut large = grpc_trailers();
+    large.add(b"grpc-status-details-bin", vec![b'x'; 40 * 1024]);
+    let blocks = [&grpc, &spelled, &grpc, &large, &spelled, &large, &grpc];
+
+    for strategy in [false, true] {
+        let mut codec = Http2Codec::new(TransportDirection::Downstream);
+        let mut reference = HpackCodec::new();
+        if strategy {
+            codec.set_header_indexing_strategy(Rc::new(NoPathIndexingStrategy));
+            reference.set_header_indexing_strategy(Rc::new(NoPathIndexingStrategy));
+        }
+        let mut continued = false;
+        for (index, trailers) in blocks.into_iter().enumerate() {
+            let stream = 1 + 2 * index as u32;
+            let mut output = BufQueue::new(1 << 20);
+            let mut trace = Trace::default();
+            let generated = write_trailers(
+                &mut codec,
+                &mut output,
+                u64::from(stream),
+                trailers,
+                &mut trace,
+            );
+            let expected = reference_trailer_frames(&mut reference, stream, trailers);
+            let shapes = frame_shapes(&expected);
+            continued |= shapes.len() > 2;
+            let reports: Vec<_> = shapes
+                .iter()
+                .map(|&(kind, _, length)| {
+                    Seen::Generated(u64::from(stream), kind, (FRAME_HEADER_SIZE + length) as u64)
+                })
+                .collect();
+            let context = format!("block {index}, custom strategy {strategy}");
+            assert_eq!(bytes(&output), expected, "{context}");
+            assert_eq!(generated.bytes_written, expected.len(), "{context}");
+            assert_eq!(
+                generated.header_size,
+                Some(reference.encoded_size()),
+                "{context}"
+            );
+            assert_eq!(trace.events, reports, "{context}");
+            assert_eq!(
+                codec.compression_info().egress,
+                reference.compression_info().egress,
+                "{context}"
+            );
+        }
+        assert!(continued, "the large block spans CONTINUATION frames");
+    }
+}
+
+#[test]
+fn trailers_leave_the_header_memo_untouched() {
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    codec.set_add_date_header_to_response(false);
+    let message = bench_response();
+    let trailers = grpc_trailers();
+
+    // The first response adds its fields to the table, the second arms the memo and the third
+    // fills it, so later responses replay it although trailers come between them.
+    let header_encodes: Vec<usize> = (1..12)
+        .step_by(2)
+        .map(|stream| {
+            let before = codec.header_loop_counts().0;
+            memo_wire(&mut codec, StreamId::new(stream), &message, false);
+            let encodes = codec.header_loop_counts().0 - before;
+            write_trailers(
+                &mut codec,
+                &mut BufQueue::new(16 * 1024),
+                stream,
+                &trailers,
+                &mut Trace::default(),
+            );
+            encodes
+        })
+        .collect();
+    assert_eq!(
+        header_encodes,
+        [1, 1, 1, 0, 0, 0],
+        "HEADERS encode passes per response"
     );
 }
 

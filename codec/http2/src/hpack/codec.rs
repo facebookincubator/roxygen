@@ -1121,6 +1121,27 @@ impl HpackCodec {
         Ok(encoded)
     }
 
+    /// Encodes `headers` like `encode_inputs_block`, without reading or replacing the encoder
+    /// memo, so that a block like trailers does not displace a memoized response block.
+    pub(crate) fn encode_unmemoized_block(
+        &mut self,
+        headers: &impl HeaderInputs,
+        maximum: usize,
+        headroom: usize,
+    ) -> Result<EncodedHeaderBlock, BufQueueError> {
+        let mut stats = InputStats::default();
+        let encoded = self.encoder.encode_inputs_block(
+            headers,
+            headers.length_bound(),
+            maximum,
+            headroom,
+            &mut stats,
+            std::mem::take(&mut self.block_storage),
+        )?;
+        self.record_encode_size(encoded.as_bytes().len(), stats.uncompressed);
+        Ok(encoded)
+    }
+
     fn encoder_memo_epoch(&self) -> Option<u64> {
         if self.stats.is_some()
             || self.encoder.indexing_strategy.is_some()

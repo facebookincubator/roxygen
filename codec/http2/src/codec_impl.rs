@@ -72,7 +72,7 @@ use crate::hpack::CompressionInfo;
 use crate::hpack::DecodeMemoState;
 use crate::hpack::DecodeMemoToken;
 use crate::hpack::EMPTY_BLOCK_BOUND;
-use crate::hpack::EncodeHeader;
+use crate::hpack::EncodedHeaderBlock;
 use crate::hpack::Header;
 use crate::hpack::HeaderCodecStats;
 use crate::hpack::HeaderIndexingStrategy;
@@ -278,6 +278,26 @@ impl HeaderInputs for PreparedMessageHeaders<'_> {
             bound = add_input_bound(bound, &header);
         });
         bound
+    }
+}
+
+/// The trailer fields that HTTP/2 carries, with their values as stored.
+struct TrailerInputs<'a>(&'a HttpHeaders);
+
+impl TrailerInputs<'_> {
+    fn is_empty(&self) -> bool {
+        !self
+            .0
+            .iter()
+            .any(|(code, name, _)| is_modern_header(code, name))
+    }
+}
+
+impl HeaderInputs for TrailerInputs<'_> {
+    fn for_each<'a>(&'a self, mut visitor: impl FnMut(Header<'a>)) {
+        for_each_modern_header(self.0, HttpHeaderCode::None, |code, name, value| {
+            visitor(Header { code, name, value });
+        });
     }
 }
 
@@ -2057,7 +2077,7 @@ impl Http2Codec {
         let payload_budget = maximum_header_payload(capacity, max_frame, first_prefix)
             .ok_or_else(|| buffer_capacity_error(capacity, FRAME_HEADER_SIZE + first_prefix))?;
         let headroom = FRAME_HEADER_SIZE + first_prefix;
-        let mut block = {
+        let block = {
             Self::check_message_headers(message)?;
             let fields = self.prepare_message_headers(message, extra);
             if let Some(associated) = associated_stream {
@@ -2070,6 +2090,74 @@ impl Http2Codec {
                 .encode_inputs_block(&fields, payload_budget, headroom)
                 .map_err(buffer_error)?
         };
+        let upgrade = associated_stream.is_none()
+            && message.is_request()
+            && message.is_egress_websocket_upgrade();
+        let bytes_written = self.write_header_block(
+            output,
+            block,
+            stream,
+            associated_stream,
+            end_stream,
+            upgrade,
+            max_frame,
+            callback,
+        )?;
+        Ok(GeneratedFrame {
+            bytes_written,
+            header_size: Some(self.hpack.encoded_size()),
+            payload_offset: None,
+        })
+    }
+
+    fn generate_trailers(
+        &mut self,
+        output: &mut BufQueue,
+        stream: u32,
+        trailers: &HttpHeaders,
+        callback: &mut dyn HttpCodecCallback,
+    ) -> Result<GeneratedFrame, HttpError> {
+        let fields = TrailerInputs(trailers);
+        if fields.is_empty() {
+            return self.generate_eom(output, stream, callback);
+        }
+        frame::validate_stream(stream, false).map_err(local_frame_error)?;
+        let max_frame = self.max_send_frame_size();
+        let capacity = output.remaining_capacity();
+        let payload_budget = maximum_header_payload(capacity, max_frame, 0)
+            .ok_or_else(|| buffer_capacity_error(capacity, FRAME_HEADER_SIZE))?;
+        let block = self
+            .hpack
+            .encode_unmemoized_block(&fields, payload_budget, FRAME_HEADER_SIZE)
+            .map_err(buffer_error)?;
+        let bytes_written = self.write_header_block(
+            output, block, stream, None, true, false, max_frame, callback,
+        )?;
+        Ok(GeneratedFrame {
+            bytes_written,
+            header_size: Some(self.hpack.encoded_size()),
+            payload_offset: None,
+        })
+    }
+
+    /// Frames `block` as HEADERS, or PUSH_PROMISE for `associated_stream`, then CONTINUATION for
+    /// what does not fit, and reports each frame. `block` must have headroom for the first frame's
+    /// prefix. With `upgrade`, `stream` becomes a pending WebSocket upgrade before the first report.
+    /// Always inlined, so that a HEADERS frame does not pay an outlined call.
+    #[inline(always)]
+    fn write_header_block(
+        &mut self,
+        output: &mut BufQueue,
+        mut block: EncodedHeaderBlock,
+        stream: u32,
+        associated_stream: Option<u32>,
+        end_stream: bool,
+        upgrade: bool,
+        max_frame: usize,
+        callback: &mut dyn HttpCodecCallback,
+    ) -> Result<usize, HttpError> {
+        let first_prefix = if associated_stream.is_some() { 4 } else { 0 };
+        let headroom = FRAME_HEADER_SIZE + first_prefix;
         let encoded_length = block.as_bytes().len();
         let first_capacity = max_frame.saturating_sub(first_prefix);
         let first_length = encoded_length.min(first_capacity);
@@ -2113,7 +2201,7 @@ impl Http2Codec {
             self.hpack.recycle_block(block);
             Vec::new()
         } else {
-            let mut encoded = BufQueue::new(capacity);
+            let mut encoded = BufQueue::new(output.remaining_capacity());
             #[cfg(test)]
             HEADER_FRAME_ALLOCATIONS.with(|counts| {
                 let (pushes, boxes) = counts.get();
@@ -2133,84 +2221,14 @@ impl Http2Codec {
             output.append(&mut staged).map_err(buffer_error)?;
             generated
         };
-        if associated_stream.is_none()
-            && message.is_request()
-            && message.is_egress_websocket_upgrade()
-        {
+        if upgrade {
             self.upgraded_streams.insert(stream);
         }
         Self::generated_frame(callback, stream, first_type, written);
         for (stream, frame_type, length) in generated {
             Self::generated_frame(callback, stream, frame_type, length);
         }
-        Ok(GeneratedFrame {
-            bytes_written,
-            header_size: Some(self.hpack.encoded_size()),
-            payload_offset: None,
-        })
-    }
-
-    fn generate_trailers(
-        &mut self,
-        output: &mut BufQueue,
-        stream: u32,
-        trailers: &HttpHeaders,
-        callback: &mut dyn HttpCodecCallback,
-    ) -> Result<GeneratedFrame, HttpError> {
-        let mut fields = Vec::new();
-        for_each_modern_header(trailers, HttpHeaderCode::None, |_, name, value| {
-            fields.push(EncodeHeader::borrowed(HeaderName::new(name), value));
-        });
-        if fields.is_empty() {
-            return self.generate_eom(output, stream, callback);
-        }
-        frame::validate_stream(stream, false).map_err(local_frame_error)?;
-        let max_frame = self.max_send_frame_size();
-        let capacity = output.remaining_capacity();
-        let payload_budget = maximum_header_payload(capacity, max_frame, 0)
-            .ok_or_else(|| buffer_capacity_error(capacity, FRAME_HEADER_SIZE))?;
-        let mut encoded = BufQueue::new(payload_budget);
-        self.hpack
-            .encode_inputs_to_buf_queue(fields, &mut encoded)
-            .map_err(buffer_error)?;
-        let header_size = self.hpack.encoded_size();
-        let encoded_length = encoded.chain_length();
-        let first_length = encoded_length.min(max_frame);
-        let first = encoded.split_at_most(first_length);
-        let mut staged = BufQueue::new(capacity);
-        let written = frame::write_headers(
-            &mut staged,
-            first,
-            stream,
-            None,
-            true,
-            first_length == encoded_length,
-        )
-        .map_err(local_frame_error)?;
-        let mut bytes_written = written;
-        let generated = if first_length < encoded_length {
-            write_continuation_frames(
-                &mut encoded,
-                &mut staged,
-                stream,
-                first_length,
-                encoded_length,
-                max_frame,
-                &mut bytes_written,
-            )?
-        } else {
-            Vec::new()
-        };
-        output.append(&mut staged).map_err(buffer_error)?;
-        Self::generated_frame(callback, stream, FrameType::HEADERS, written);
-        for (stream, frame_type, length) in generated {
-            Self::generated_frame(callback, stream, frame_type, length);
-        }
-        Ok(GeneratedFrame {
-            bytes_written,
-            header_size: Some(header_size),
-            payload_offset: None,
-        })
+        Ok(bytes_written)
     }
 
     fn generate_eom(
