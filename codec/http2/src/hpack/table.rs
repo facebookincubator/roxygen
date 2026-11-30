@@ -99,7 +99,7 @@ impl TableHash {
 
 /// One header's hashes under its table's `TableHash`: `name` over the name key and `pair` over the
 /// name key and the value. `name` is 0 for a common name, which the names index keys by code.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct HeaderHashes {
     name: u64,
     pair: u64,
@@ -147,7 +147,7 @@ impl IndexedName {
 }
 
 /// For each live name, the insertion ordinal of its newest entry. Each entry links to the next
-/// older entry under the same key (`TableEntry::older`), so the links from the newest entry visit
+/// older entry under the same key (`EntryLinks::older`), so the links from the newest entry visit
 /// a name's entries newest first without a list per name. Common names are keyed by their one-byte
 /// code, and other names by their precomputed name hash.
 #[derive(Clone, Debug, Default)]
@@ -317,14 +317,13 @@ struct LastMiss(Cell<Option<HeaderHashes>>);
 /// the previous lookup's hashes or its own, and the next lookup replaces those.
 impl RefUnwindSafe for LastMiss {}
 
+/// The index data of one entry.
 #[derive(Clone, Debug)]
-struct TableEntry {
-    header: HpackHeader,
-    /// Zero while the names index is disabled.
+struct EntryLinks {
     hashes: HeaderHashes,
     /// The insertion ordinal of the next older entry under the same names-index key, which was live
-    /// when this entry was added; `None` while the names index is disabled. Once that entry is
-    /// evicted the link is stale, and `same_name` stops at it.
+    /// when this entry was added. Once that entry is evicted the link is stale, and `same_name`
+    /// stops at it.
     older: Option<u32>,
 }
 
@@ -334,7 +333,10 @@ pub struct HeaderTable {
     bytes: u32,
     insert_count: u32,
     slot_len: usize,
-    entries: VecDeque<TableEntry>,
+    entries: VecDeque<HpackHeader>,
+    /// The links of `entries`, position for position, while the names index is enabled; empty
+    /// otherwise.
+    links: VecDeque<EntryLinks>,
     index_names: bool,
     /// Insertion ordinal of the next entry. It wraps; the live entries hold the `size()` ordinals
     /// just below it.
@@ -353,6 +355,7 @@ impl HeaderTable {
             insert_count: 0,
             slot_len: initial_table_length(capacity),
             entries: VecDeque::new(),
+            links: VecDeque::new(),
             index_names: true,
             next_ordinal: 0,
             state: TableHash::new(),
@@ -378,6 +381,7 @@ impl HeaderTable {
 
     pub fn disable_names_index(&mut self) {
         self.index_names = false;
+        self.links = VecDeque::new();
     }
 
     /// Returns how many table entries lookups on this thread have examined for a value match since
@@ -438,7 +442,8 @@ impl HeaderTable {
             self.slot_len = grown.min(self.max_table_length() as usize);
         }
         self.bytes += header_bytes;
-        let (hashes, older) = if self.index_names {
+        let maximum = self.max_table_length();
+        if self.index_names {
             let key = NameKey::of(&header.name);
             let hashes = match missed {
                 Some(hashes) => {
@@ -455,15 +460,11 @@ impl HeaderTable {
                 .names
                 .push(IndexedName::new(key, hashes.name), self.next_ordinal);
             self.exact.insert(hashes.pair, self.next_ordinal);
-            (hashes, older)
-        } else {
-            (HeaderHashes::default(), None)
-        };
-        self.entries.push_front(TableEntry {
-            header,
-            hashes,
-            older,
-        });
+            reserve_slot(&mut self.links, maximum);
+            self.links.push_front(EntryLinks { hashes, older });
+        }
+        reserve_slot(&mut self.entries, maximum);
+        self.entries.push_front(header);
         self.next_ordinal = self.next_ordinal.wrapping_add(1);
         self.insert_count = self.insert_count.saturating_add(1);
         true
@@ -475,12 +476,16 @@ impl HeaderTable {
         let oldest = self.next_ordinal.wrapping_sub(self.size());
         let evicted = self.entries.pop_back()?;
         if self.index_names {
-            let key = NameKey::of(&evicted.header.name);
+            let links = self
+                .links
+                .pop_back()
+                .expect("should hold the links of every entry while the names index is enabled");
+            let key = NameKey::of(&evicted.name);
             self.names
-                .pop_oldest(IndexedName::new(key, evicted.hashes.name), oldest);
-            self.exact.remove(evicted.hashes.pair, oldest);
+                .pop_oldest(IndexedName::new(key, links.hashes.name), oldest);
+            self.exact.remove(links.hashes.pair, oldest);
         }
-        let evicted_bytes = evicted.header.bytes();
+        let evicted_bytes = evicted.bytes();
         self.bytes -= evicted_bytes;
         Some(evicted_bytes)
     }
@@ -549,7 +554,7 @@ impl HeaderTable {
     /// added, under 2^28.
     fn same_name<'a>(&'a self, newest: u32, key: NameKey<'a>) -> impl Iterator<Item = u32> + 'a {
         iter::successors(Some(self.external_index(newest)), move |&index| {
-            let older = self.entry(index).older?;
+            let older = self.links(index).older?;
             let older_index = self.external_index(older);
             (older_index <= self.size()).then_some(older_index)
         })
@@ -590,15 +595,16 @@ impl HeaderTable {
     }
 
     fn indexed_entry(&self, index: u32) -> &HpackHeader {
-        &self.entry(index).header
+        self.get_header(index)
+            .expect("should hold a live entry for every indexed ordinal")
     }
 
-    fn entry(&self, index: u32) -> &TableEntry {
+    fn links(&self, index: u32) -> &EntryLinks {
         usize::try_from(index)
             .ok()
             .and_then(|index| index.checked_sub(1))
-            .and_then(|index| self.entries.get(index))
-            .expect("should hold a live entry for every indexed ordinal")
+            .and_then(|index| self.links.get(index))
+            .expect("should hold the links of every indexed entry")
     }
 
     /// Looks up a name the caller did not map to a common code. Only `Other` entries match, and
@@ -633,7 +639,7 @@ impl HeaderTable {
 
     pub fn get_header(&self, index: u32) -> Option<&HpackHeader> {
         let index = usize::try_from(index).ok()?.checked_sub(1)?;
-        self.entries.get(index).map(|entry| &entry.header)
+        self.entries.get(index)
     }
 
     pub fn is_valid(&self, index: u32) -> bool {
@@ -680,13 +686,14 @@ impl HeaderTable {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.links.clear();
         self.bytes = 0;
         self.names.clear();
         self.exact.clear();
     }
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = &HpackHeader> {
-        self.entries.iter().map(|entry| &entry.header)
+        self.entries.iter()
     }
 
     pub const fn to_external(head: u32, length: u32, internal_index: u32) -> u32 {
@@ -722,6 +729,17 @@ const fn initial_table_length(capacity: u32) -> usize {
         1
     } else {
         (maximum / 2) as usize
+    }
+}
+
+/// Grows a full deque by half, at least to 4 slots and at most to `maximum`, so that its capacity
+/// follows the entry count; `VecDeque` on its own doubles. Each entry takes at least 32 bytes, so a
+/// push always fits under `maximum`.
+fn reserve_slot<T>(deque: &mut VecDeque<T>, maximum: u32) {
+    let len = deque.len();
+    if len == deque.capacity() {
+        let grown = (len + len / 2).max(4).min(maximum as usize);
+        deque.reserve_exact(grown.saturating_sub(len));
     }
 }
 
@@ -1828,6 +1846,146 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn decoder_table_keeps_no_index_links() {
+        assert_eq!(
+            size_of::<HpackHeader>(),
+            48,
+            "a decoder entry is just its header"
+        );
+
+        // Each entry is 32 + 1 + 1 = 34 bytes, so 102 bytes hold three.
+        let mut table = HeaderTable::new(102);
+        table.disable_names_index();
+        for value in ["1", "2", "3", "4"] {
+            assert!(table.add(HpackHeader::new("a", value)));
+            assert_eq!(
+                table.links.capacity(),
+                0,
+                "adding a:{value} leaves the links unallocated"
+            );
+        }
+        assert_eq!(table.size(), 3, "the fourth add evicts the oldest entry");
+        assert!(table.set_capacity(34));
+        assert_eq!(table.size(), 1, "shrinking evicts two more entries");
+        table.clear();
+        assert!(table.add(HpackHeader::new("b", "5")));
+        assert_eq!(
+            table.links.capacity(),
+            0,
+            "evictions and clear leave the links unallocated"
+        );
+
+        let mut indexed = HeaderTable::new(102);
+        assert!(indexed.add(HpackHeader::new("a", "1")));
+        assert_eq!(
+            indexed.links.len(),
+            1,
+            "control: an indexed table links its entry"
+        );
+        indexed.disable_names_index();
+        assert_eq!(
+            indexed.links.capacity(),
+            0,
+            "disabling the names index frees the links"
+        );
+        assert!(indexed.add(HpackHeader::new("a", "2")));
+        assert!(indexed.set_capacity(34));
+        assert_eq!(
+            indexed.size(),
+            1,
+            "an eviction after disabling the names index pops only the entry"
+        );
+    }
+
+    #[test]
+    fn table_capacity_grows_by_half() {
+        fn growth(table: &mut HeaderTable, adds: usize) -> Vec<usize> {
+            let mut capacities: Vec<usize> = Vec::new();
+            for _ in 0..adds {
+                assert!(table.add(HpackHeader::new("", "")));
+                let capacity = table.entries.capacity();
+                if capacities.last() != Some(&capacity) {
+                    capacities.push(capacity);
+                }
+                if table.index_names {
+                    assert_eq!(table.links.capacity(), capacity, "the links grow alike");
+                }
+            }
+            capacities
+        }
+
+        // 32-byte entries, the smallest, so 4096 bytes hold 128; the 129th add evicts one.
+        for names_index in [true, false] {
+            let mut table = HeaderTable::new(4096);
+            if !names_index {
+                table.disable_names_index();
+            }
+            assert_eq!(
+                growth(&mut table, 129),
+                [4, 6, 9, 13, 19, 28, 42, 63, 94, 128],
+                "each growth adds half, capped at the 128 entries that fit (names index {names_index})"
+            );
+            assert_eq!(table.size(), 128);
+            assert_eq!(table.allocated_slots(), 128);
+        }
+
+        let mut table = HeaderTable::new(64);
+        assert_eq!(
+            growth(&mut table, 3),
+            [2],
+            "a 64-byte table holds two entries"
+        );
+        assert!(table.set_capacity(4096));
+        assert_eq!(
+            growth(&mut table, 4),
+            [4, 6],
+            "a raised capacity lifts the cap"
+        );
+    }
+
+    #[test]
+    fn encoder_links_follow_entries_across_wrap() {
+        // Each entry is 32 + 1 + 1 = 34 bytes, so 102 bytes hold three, and every add after the
+        // third evicts the oldest entry.
+        let start = u32::MAX - 4;
+        let mut table = HeaderTable::with_next_ordinal(102, start);
+        let names = ["a", "b", "a", "a", "c", "a", "b", "b", "a", "c"];
+        for (step, (name, value)) in names.into_iter().zip(b'0'..).enumerate() {
+            assert!(table.add(HpackHeader::new(name, [value])));
+            assert_eq!(table.links.len(), table.entries.len(), "step {step}");
+            for (index, (header, links)) in (1..).zip(table.entries.iter().zip(&table.links)) {
+                assert_eq!(
+                    links.hashes,
+                    table.state.header(NameKey::of(&header.name), &header.value),
+                    "the links of {header} at step {step} hold its hashes"
+                );
+                let live_older = links
+                    .older
+                    .map(|ordinal| table.external_index(ordinal))
+                    .filter(|&older| older <= table.size());
+                let next_same_name = (index + 1..=table.size()).find(|&older| {
+                    table.get_header(older).map(|older| &older.name) == Some(&header.name)
+                });
+                assert_eq!(
+                    live_older, next_same_name,
+                    "{header} at index {index}, step {step}, links to the next older live entry \
+                     of its name"
+                );
+            }
+        }
+        assert!(
+            table.next_ordinal < start,
+            "the ordinal wrapped: next_ordinal is {}",
+            table.next_ordinal
+        );
+
+        assert!(table.set_capacity(34));
+        assert_eq!(table.links.len(), 1, "shrinking pops the evicted links");
+        table.clear();
+        assert!(table.links.is_empty(), "clear drops every link");
     }
 
     #[test]

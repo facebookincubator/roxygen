@@ -451,7 +451,9 @@ impl HpackEncoder {
         };
 
         // The byte bound also limits Huffman's intermediate bit sum and
-        // Vec growth. Table storage needs a margin for VecDeque doubling.
+        // Vec growth. Table deques grow to at most `max_table_length()` slots
+        // of at most `size_of::<HpackHeader>()` bytes, and the index maps'
+        // buckets fit in twice that.
         bound <= maximum
             && bound
                 .checked_add(headroom)
