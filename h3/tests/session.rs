@@ -633,6 +633,7 @@ impl<A: OwnedApplication> Harness<A> {
             remote: "[::1]:4433".parse().unwrap(),
             local_ip: None,
             version: Version::V1,
+            initial_ttl: None,
             tls_id: TlsConnId(0),
         };
         let mut options = ConnOptions::default();
