@@ -63,6 +63,7 @@ use super::hpack::HeaderIndexingStrategy;
 use super::hpack::HeaderName;
 use super::hpack::HpackCodec;
 use super::hpack::HpackEncodeBuffer;
+use super::hpack::HpackEncoder;
 use super::hpack::HpackHeader;
 use super::hpack::NoPathIndexingStrategy;
 use super::settings::SettingsId;
@@ -3348,6 +3349,321 @@ fn oversized_header() {
         event,
         Seen::Error(0, Some(H2ErrorCode::COMPRESSION_ERROR), _, false)
     )));
+}
+
+fn set_header_list_limit(codec: &mut Http2Codec, value: u64) {
+    codec
+        .generate(
+            &mut BufQueue::new(64),
+            EgressFrame::Settings {
+                settings: &[CodecSetting {
+                    identifier: SettingsId::MaxHeaderListSize.as_u16(),
+                    value,
+                }],
+            },
+            &mut Trace::default(),
+        )
+        .unwrap();
+}
+
+fn header_block_wire(stream: u32, block: &[u8], end_stream: bool) -> BufQueue {
+    let mut wire = BufQueue::new(block.len() + 1024);
+    let mut chunks = block
+        .chunks(MAX_FRAME_PAYLOAD_LENGTH_MIN as usize)
+        .peekable();
+    let first = chunks.next().unwrap();
+    frame::write_headers(
+        &mut wire,
+        queue(first),
+        stream,
+        None,
+        end_stream,
+        chunks.peek().is_none(),
+    )
+    .unwrap();
+    while let Some(chunk) = chunks.next() {
+        frame::write_continuation(&mut wire, stream, chunks.peek().is_none(), queue(chunk))
+            .unwrap();
+    }
+    wire
+}
+
+#[test]
+fn oversized_request_headers_preserve_later_dynamic_insertions() {
+    for (huffman, lengths) in [
+        (true, &[20_000][..]),
+        (false, &[20_000][..]),
+        (true, &[8200, 8200][..]),
+    ] {
+        let mut codec = Http2Codec::new(TransportDirection::Downstream);
+        set_header_list_limit(&mut codec, 16 * 1024);
+        open(&mut codec, &mut Trace::default());
+        let mut encoder = HpackEncoder::new(huffman);
+        let mut fields = request_fields(b"/");
+        for (index, length) in lengths.iter().enumerate() {
+            fields.push(HpackHeader::new(
+                format!("x-pad-{index}"),
+                vec![b'a'; *length],
+            ));
+        }
+        let inserted = HpackHeader::new(b"x-after-limit", b"kept-in-the-table");
+        fields.push(inserted.clone());
+        let encoded = encoder.encode(&fields);
+        assert_eq!(encoded.len() > 16 * 1024, !huffman);
+        let wire = header_block_wire(1, &encoded, true);
+        let mut rejected = MessageCapture::default();
+        memo_ingress(&mut codec, &wire, &mut rejected);
+        assert_eq!(rejected.events, ["begin", "error"]);
+        assert_eq!(
+            rejected.error,
+            Some((HttpExceptionDirection::Ingress, None, Some(431), true)),
+        );
+        assert!(rejected.messages.is_empty());
+        assert!(
+            !rejected
+                .error_partial_message
+                .as_ref()
+                .unwrap()
+                .headers()
+                .exists(b"x-after-limit")
+        );
+        assert!(codec.is_reusable());
+
+        let mut encoded = encoder.encode(&request_fields(b"/"));
+        let indexed = encoder.encode(&[inserted]);
+        assert_eq!(
+            indexed.len(),
+            1,
+            "the next request must use a table reference"
+        );
+        assert_ne!(indexed[0] & 0x80, 0);
+        encoded.extend_from_slice(&indexed);
+        let mut accepted = MessageCapture::default();
+        memo_ingress(
+            &mut codec,
+            &header_block_wire(3, &encoded, true),
+            &mut accepted,
+        );
+        assert_eq!(accepted.events, ["begin", "headers", "complete"]);
+        assert_eq!(
+            accepted.messages[0]
+                .headers()
+                .get_single_or_empty(b"x-after-limit"),
+            b"kept-in-the-table",
+        );
+        assert!(codec.is_reusable());
+    }
+}
+
+#[test]
+fn header_list_limit_preserves_decoder_boundary_accounting() {
+    let limit = 16 * 1024;
+    let base = request_fields(b"/");
+    let overhead = base
+        .iter()
+        .map(|field| field.real_bytes() as usize + 2)
+        .sum::<usize>()
+        + b"x-pad".len();
+    for (length, table_update, accepted) in [
+        (limit - overhead - 1, false, true),
+        (limit - overhead, false, true),
+        (limit - overhead + 1, false, false),
+        (limit - overhead, true, false),
+    ] {
+        let mut fields = base.clone();
+        fields.push(HpackHeader::new(b"x-pad", vec![b'a'; length]));
+        let mut block = if table_update { vec![0x20] } else { Vec::new() };
+        block.extend_from_slice(&HpackEncoder::new(false).encode(&fields));
+        let mut codec = Http2Codec::new(TransportDirection::Downstream);
+        set_header_list_limit(&mut codec, limit as u64);
+        open(&mut codec, &mut Trace::default());
+        let mut capture = MessageCapture::default();
+        memo_ingress(
+            &mut codec,
+            &header_block_wire(1, &block, true),
+            &mut capture,
+        );
+        if accepted {
+            assert_eq!(capture.events, ["begin", "headers", "complete"]);
+            assert_eq!(
+                capture.messages[0].ingress_header_size().uncompressed as usize,
+                overhead + length + 2
+            );
+        } else {
+            assert_eq!(capture.events, ["begin", "error"]);
+            assert_eq!(capture.error.unwrap().2, Some(431));
+        }
+        assert!(codec.is_reusable());
+    }
+}
+
+#[test]
+fn hpack_failure_after_header_list_overflow_is_connection_fatal() {
+    let mut fields = request_fields(b"/");
+    fields.push(HpackHeader::new(b"x-pad", vec![b'a'; 20_000]));
+    let mut block = HpackEncoder::new(true).encode(&fields);
+    block.push(0x80);
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    set_header_list_limit(&mut codec, 16 * 1024);
+    open(&mut codec, &mut Trace::default());
+    let mut capture = MessageCapture::default();
+    memo_ingress(
+        &mut codec,
+        &header_block_wire(1, &block, true),
+        &mut capture,
+    );
+    assert_eq!(capture.events, ["error"]);
+    assert_eq!(
+        capture.error,
+        Some((
+            HttpExceptionDirection::IngressAndEgress,
+            Some(H2ErrorCode::COMPRESSION_ERROR),
+            None,
+            false
+        )),
+    );
+    assert!(!codec.is_reusable());
+}
+
+#[test]
+fn downstream_header_hard_limits_remain_connection_fatal() {
+    for (huffman, lengths, expected) in [
+        (true, &[129 * 1024][..], H2ErrorCode::COMPRESSION_ERROR),
+        (
+            true,
+            &[70 * 1024, 70 * 1024][..],
+            H2ErrorCode::COMPRESSION_ERROR,
+        ),
+        (false, &[129 * 1024][..], H2ErrorCode::PROTOCOL_ERROR),
+    ] {
+        let mut fields = request_fields(b"/");
+        for (index, length) in lengths.iter().enumerate() {
+            fields.push(HpackHeader::new(
+                format!("x-pad-{index}"),
+                vec![b'a'; *length],
+            ));
+        }
+        let block = HpackEncoder::new(huffman).encode(&fields);
+        let mut codec = Http2Codec::new(TransportDirection::Downstream);
+        set_header_list_limit(&mut codec, 16 * 1024);
+        open(&mut codec, &mut Trace::default());
+        let mut capture = MessageCapture::default();
+        let wire = header_block_wire(1, &block, true);
+        let result = codec.on_ingress(&wire, &mut capture, &mut BufQueue::new(1024));
+        assert_eq!(result.consumed, wire.chain_length());
+        assert_eq!(capture.events, ["error"]);
+        assert_eq!(
+            capture.error.unwrap(),
+            (
+                HttpExceptionDirection::IngressAndEgress,
+                Some(expected),
+                None,
+                false
+            )
+        );
+        assert!(!codec.is_reusable());
+    }
+}
+
+#[test]
+fn oversized_upstream_response_keeps_its_fatal_decode_limit() {
+    let mut codec = Http2Codec::new(TransportDirection::Upstream);
+    set_header_list_limit(&mut codec, 16 * 1024);
+    open(&mut codec, &mut Trace::default());
+    assert_eq!(codec.create_stream(), StreamId::new(1));
+    let fields = [
+        HpackHeader::new(b":status", b"200"),
+        HpackHeader::new(b"x-pad", vec![b'a'; 20_000]),
+    ];
+    let block = HpackEncoder::new(true).encode(&fields);
+    let mut capture = MessageCapture::default();
+    memo_ingress(
+        &mut codec,
+        &header_block_wire(1, &block, true),
+        &mut capture,
+    );
+    assert_eq!(capture.events, ["error"]);
+    assert_eq!(
+        capture.error.unwrap().1,
+        Some(H2ErrorCode::COMPRESSION_ERROR)
+    );
+    assert!(!codec.is_reusable());
+}
+
+#[test]
+fn oversized_trailers_reset_only_their_stream() {
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    set_header_list_limit(&mut codec, 16 * 1024);
+    open(&mut codec, &mut Trace::default());
+    let mut encoder = HpackEncoder::new(true);
+    let block = encoder.encode(&request_fields(b"/"));
+    memo_ingress(
+        &mut codec,
+        &header_block_wire(1, &block, false),
+        &mut MessageCapture::default(),
+    );
+    let block = encoder.encode(&[HpackHeader::new(b"x-pad", vec![b'a'; 20_000])]);
+    let mut capture = MessageCapture::default();
+    memo_ingress(
+        &mut codec,
+        &header_block_wire(1, &block, true),
+        &mut capture,
+    );
+    assert_eq!(capture.events, ["error"]);
+    let error = capture.error.unwrap();
+    assert_eq!(error.1, Some(H2ErrorCode::PROTOCOL_ERROR));
+    assert!(error.2.is_none());
+    assert!(codec.is_reusable());
+    let block = encoder.encode(&request_fields(b"/"));
+    let mut accepted = MessageCapture::default();
+    memo_ingress(
+        &mut codec,
+        &header_block_wire(3, &block, true),
+        &mut accepted,
+    );
+    assert_eq!(accepted.events, ["begin", "headers", "complete"]);
+}
+
+#[test]
+fn header_limit_changes_invalidate_memo_only_after_successful_settings() {
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    set_header_list_limit(&mut codec, 128);
+    open(&mut codec, &mut Trace::default());
+    let block = memo_request_block(&[0x04, 5, b'/', b'm', b'e', b'm', b'o']);
+    for stream in [1, 3, 5] {
+        let mut capture = MessageCapture::default();
+        memo_ingress(&mut codec, &memo_raw_headers(stream, &block), &mut capture);
+        assert_eq!(capture.events, ["begin", "headers", "complete"]);
+    }
+    let decoded = codec.header_loop_counts().1;
+    assert_eq!(decoded, 2);
+    let settings = [CodecSetting {
+        identifier: SettingsId::MaxHeaderListSize.as_u16(),
+        value: 16,
+    }];
+    assert!(
+        codec
+            .generate(
+                &mut BufQueue::new(8),
+                EgressFrame::Settings {
+                    settings: &settings
+                },
+                &mut Trace::default()
+            )
+            .is_err()
+    );
+    let mut accepted = MessageCapture::default();
+    memo_ingress(&mut codec, &memo_raw_headers(7, &block), &mut accepted);
+    assert_eq!(accepted.events, ["begin", "headers", "complete"]);
+    assert_eq!(codec.header_loop_counts().1, decoded);
+
+    set_header_list_limit(&mut codec, 16);
+    let mut rejected = MessageCapture::default();
+    memo_ingress(&mut codec, &memo_raw_headers(9, &block), &mut rejected);
+    assert_eq!(rejected.events, ["begin", "error"]);
+    assert_eq!(rejected.error.unwrap().2, Some(431));
+    assert_eq!(codec.header_loop_counts().1, decoded + 1);
+    assert!(codec.is_reusable());
 }
 
 #[test]

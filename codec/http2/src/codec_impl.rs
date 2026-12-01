@@ -329,6 +329,7 @@ pub struct Http2Codec {
     ingress_settings: HttpSettings,
     egress_settings: HttpSettings,
     hpack: HpackCodec,
+    max_header_list_size: u64,
     ingress_state: IngressState,
     header_block: Option<HeaderBlockState>,
     pending_end_stream: Option<u32>,
@@ -378,6 +379,7 @@ impl Http2Codec {
             ingress_settings: HttpSettings::new(),
             egress_settings,
             hpack,
+            max_header_list_size: DEFAULT_MAX_HEADER_LIST_SIZE,
             ingress_state,
             header_block: None,
             pending_end_stream: None,
@@ -1483,19 +1485,32 @@ impl Http2Codec {
                     0
                 },
                 reserved: 0,
+                maximum: if self.parallel.direction().is_downstream() {
+                    self.max_header_list_size
+                } else {
+                    u64::MAX
+                },
+                emitted: 0,
+                too_large: false,
             };
             if self.parallel.direction().is_downstream() {
                 presizing.reserve();
             }
             let decoded = self.hpack.decode_streaming(bytes, &mut presizing);
+            let too_large = presizing.too_large;
             #[cfg(test)]
             LAST_HEADER_PRESIZE.set(presizing.reserved);
             decoded.map_err(compression_error)?;
+            if too_large {
+                decode.parsing_error = Some("HTTP/2 header list is too large".to_owned());
+                self.decoder_memo = None;
+            }
             if decode.parsing_error.is_some() || decode.decode_error.is_some() {
                 self.finish_malformed_header_block(
                     kind,
                     push_begin_emitted,
                     trailers,
+                    if too_large { 431 } else { 400 },
                     decode,
                     callback,
                     callback_egress,
@@ -1630,6 +1645,7 @@ impl Http2Codec {
         kind: HeaderBlockKind,
         push_begin_emitted: bool,
         trailers: bool,
+        request_status: u32,
         mut info: HeaderDecodeInfo,
         callback: &mut dyn HttpCodecCallback,
         callback_egress: &mut BufQueue,
@@ -1676,7 +1692,7 @@ impl Http2Codec {
                     .as_deref()
                     .unwrap_or("malformed HTTP/2 request fields"),
             );
-            error.set_http_status_code(400);
+            error.set_http_status_code(request_status);
             error.set_proxygen_error(info.proxygen_error.unwrap_or(ProxygenError::PARSE_HEADER));
             error.set_partial_message(Some(*info.message));
             self.dispatch(
@@ -2016,11 +2032,13 @@ impl Http2Codec {
     }
 
     fn maximum_header_block_size(&self) -> usize {
-        usize::try_from(
+        let maximum = if self.parallel.direction().is_downstream() {
+            self.hpack.max_uncompressed()
+        } else {
             self.egress_settings
-                .value_or(SettingsId::MaxHeaderListSize, 0),
-        )
-        .unwrap_or(usize::MAX)
+                .value_or(SettingsId::MaxHeaderListSize, 0)
+        };
+        usize::try_from(maximum).unwrap_or(usize::MAX)
     }
 
     fn generated_frame(
@@ -2502,7 +2520,14 @@ impl Http2Codec {
         let written = frame::write_settings(output, &wire_settings).map_err(local_frame_error)?;
         self.pending_table_max_size = next_pending_table_max_size;
         if let Some(maximum) = next_max_uncompressed {
-            self.hpack.set_max_uncompressed(maximum);
+            self.max_header_list_size = maximum;
+            // Rejected requests still need bounded decoding to preserve HPACK state.
+            let hard_maximum = if self.parallel.direction().is_downstream() {
+                maximum.max(DEFAULT_MAX_HEADER_LIST_SIZE)
+            } else {
+                maximum
+            };
+            self.hpack.set_max_uncompressed(hard_maximum);
         }
         Self::generated_frame(callback, 0, FrameType::SETTINGS, written);
         Ok(simple_generated(written))
@@ -3074,6 +3099,9 @@ struct PresizingDecode<'a> {
     decode: &'a mut HeaderDecodeInfo,
     pending: usize,
     reserved: usize,
+    maximum: u64,
+    emitted: u64,
+    too_large: bool,
 }
 
 impl PresizingDecode<'_> {
@@ -3088,6 +3116,17 @@ impl PresizingDecode<'_> {
 
 impl StreamingCallback for PresizingDecode<'_> {
     fn on_header(&mut self, name: &HeaderName, value: &[u8]) {
+        if self.maximum != u64::MAX {
+            self.emitted = self
+                .emitted
+                .saturating_add(name.len() as u64)
+                .saturating_add(value.len() as u64);
+            let retain = self.emitted <= self.maximum;
+            self.emitted = self.emitted.saturating_add(2);
+            if !retain {
+                return;
+            }
+        }
         if self.pending != 0 && !name.as_bytes().starts_with(b":") {
             if self.decode.has_status() {
                 self.reserve();
@@ -3099,7 +3138,14 @@ impl StreamingCallback for PresizingDecode<'_> {
     }
 
     fn on_headers_complete(&mut self, decoded_size: HttpHeaderSize, acknowledge: bool) {
-        StreamingCallback::on_headers_complete(self.decode, decoded_size, acknowledge);
+        // HPACK includes table-size updates and excludes the last two accounting bytes
+        // from its limit check; field callbacks alone cannot reproduce that boundary.
+        self.too_large = u64::from(decoded_size.uncompressed.saturating_sub(2)) > self.maximum;
+        if self.too_large {
+            self.decode.message.set_ingress_header_size(decoded_size);
+        } else {
+            StreamingCallback::on_headers_complete(self.decode, decoded_size, acknowledge);
+        }
     }
 
     fn on_decode_error(&mut self, error: HpackError) {
