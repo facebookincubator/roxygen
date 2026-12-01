@@ -29,7 +29,7 @@ bytes = "1.12.1"
 ferroxygen_codec = { version = "0.1.0", path = ".." }
 ferroxygen_core = { version = "0.1.0", path = "../../core" }
 rand = "0.10.3"
-sha1 = "0.10.7"
+sha1 = "0.11.0"
 
 [dev-dependencies]
 static_assertions = "1.1.0"
