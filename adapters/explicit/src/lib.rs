@@ -33,7 +33,9 @@
 //! - The [`runtime`] module is the Tokio host. [`ExplicitRuntime`] runs a fixed set of worker
 //!   slots, dials TCP, runs TLS with tokio-rustls, and restarts a slot after its worker stops, up
 //!   to `max_restarts_per_minute`. [`ExplicitClient::send`] sends one request to its target, and
-//!   [`SlotHealth`] lets an embedder route around a failing slot.
+//!   [`SlotHealth`] lets an embedder route around a failing slot. [`JobRunner::run`] runs the
+//!   application's own job on a slot's worker, with the admission, restart, deadline, and panic
+//!   handling of a send.
 //!
 //! The API is experimental and may change.
 
@@ -60,6 +62,8 @@ pub use crate::runtime::CohostExecutorRequest;
 pub use crate::runtime::ExplicitClient;
 pub use crate::runtime::ExplicitRuntime;
 pub use crate::runtime::ExplicitRuntimeConfig;
+pub use crate::runtime::JobContext;
+pub use crate::runtime::JobRunner;
 pub use crate::runtime::Security;
 pub use crate::runtime::SlotHealth;
 pub use crate::runtime::SlotState;
@@ -90,3 +94,7 @@ mod cohost_tests;
 #[cfg(test)]
 #[path = "../tests/tunnel.rs"]
 mod tunnel_tests;
+
+#[cfg(test)]
+#[path = "../tests/jobs.rs"]
+mod jobs_tests;

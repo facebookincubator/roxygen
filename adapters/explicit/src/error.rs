@@ -25,7 +25,9 @@ pub enum Phase {
     Submit,
     /// TCP connect, and adoption or attachment of the established stream. A worker loss or
     /// panic between the exchange's start and its hand-off to the session is also reported in
-    /// this phase, even during the TLS handshake. A tunnel target never uses this phase.
+    /// this phase, even during the TLS handshake. A tunnel target never uses this phase. A job's
+    /// worker loss or panic after its start and before it calls `JobContext::reached_wire` is
+    /// reported here too.
     Connect,
     /// A tunnel's proxy leg: the dial to the proxy, and its adoption, attachment, and request
     /// reservation.
@@ -39,7 +41,8 @@ pub enum Phase {
     Tls,
     /// A request write after the stream was attached.
     Write,
-    /// After attachment and before the final response head.
+    /// After attachment and before the final response head. A job's worker loss or panic after
+    /// it calls `JobContext::reached_wire` is reported here too.
     Read,
     /// After the final response head.
     Body,
@@ -70,11 +73,11 @@ pub enum ErrorKind {
     Protocol,
     /// The exchange's own cancellation token was cancelled.
     Cancelled,
-    /// The slot rejected the send without dialing.
+    /// The slot rejected the send or job without starting it.
     Overloaded,
     /// The slot's worker closed, or the runtime shut down.
     WorkerLost,
-    /// The exchange panicked on its worker.
+    /// The exchange or job panicked on its worker.
     Panicked,
     /// The proxy responded to the CONNECT with a final non-2xx head, held in `connect_head`.
     TunnelRejected,
@@ -97,7 +100,8 @@ pub struct ExplicitError {
     /// A human-readable description.
     pub detail: Box<str>,
     /// False only when the request provably never reached the session, so replaying it on a
-    /// fresh connection cannot duplicate it.
+    /// fresh connection cannot duplicate it. For a job, it stays false until the job calls
+    /// `JobContext::reached_wire`, so it is only as accurate as that call.
     pub reached_wire: bool,
     /// The stages measured before the failure. For a `BodyOutcome::Truncated` cause these are
     /// the response's timings. After a caught panic only the dial stages (`queued`,

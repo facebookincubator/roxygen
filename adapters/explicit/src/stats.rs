@@ -253,13 +253,17 @@ pub struct RuntimeStats {
     pub restarts: u64,
     /// Count of admitted slot restarts that did not publish a worker.
     pub failed_restarts: u64,
-    /// Count of exchange panics caught on a worker, including those of sends already dropped.
+    /// Count of exchange and job panics that the runtime caught, including those of sends and
+    /// jobs already dropped. A job's panics include those from dropping its closure, its
+    /// returned future, or an output that its caller did not take, but not one from a job future
+    /// that its worker drops at shutdown or restart.
     pub panics: u64,
-    /// Count of sends that returned `ErrorKind::Overloaded`.
+    /// Count of sends and jobs that returned `ErrorKind::Overloaded`.
     pub overloads: u64,
-    /// Count of sends that returned `ErrorKind::WorkerLost`.
+    /// Count of sends and jobs that returned `ErrorKind::WorkerLost`.
     pub worker_losses: u64,
-    /// Count of send futures that were dropped before resolving and cancelled their exchange.
+    /// Count of send and job futures that were dropped before resolving and cancelled their
+    /// exchange or job.
     pub caller_cancellations: u64,
     /// Count of response bodies that ended as `BodyOutcome::Truncated`, including those of sends
     /// already dropped.
@@ -270,7 +274,7 @@ pub struct RuntimeStats {
     /// Count of adopted connections whose transport retirement was not confirmed. For a client
     /// with a teardown guard, the count of its streams destroyed while their thread panicked.
     pub unconfirmed_retirements: u64,
-    /// Gauge of sends admitted and not yet resolved or dropped.
+    /// Gauge of sends and jobs admitted and not yet resolved or dropped.
     pub sends_in_flight: u64,
     /// Gauge of adopted connections whose transport has not yet retired. A client with a
     /// teardown guard counts each of its streams from just before adoption until the stream is

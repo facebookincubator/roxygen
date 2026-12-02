@@ -36,6 +36,8 @@ use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -127,15 +129,16 @@ const RESTART_WINDOW: Duration = Duration::from_secs(60);
 pub struct ExplicitRuntimeConfig {
     /// Number of slots, each with one `HostedWorker` thread.
     pub workers: NonZeroUsize,
-    /// Bounds each worker's command queue. A send fails as `Overloaded` when the queue is full,
-    /// even after `max_sends_in_flight` admitted it. A capacity below `max_sends_in_flight` can
-    /// reject a burst of sends between two of the worker's runs, such as sends that wake
-    /// together when a restart publishes.
+    /// Bounds each worker's command queue. A send or job fails as `Overloaded` when the queue is
+    /// full, even after `max_sends_in_flight` admitted it. A capacity below `max_sends_in_flight`
+    /// can reject a burst of sends and jobs between two of the worker's runs, such as those that
+    /// wake together when a restart publishes.
     pub command_capacity: NonZeroUsize,
-    /// Bounds each slot's sends in flight, counted from admission until a send resolves or is
-    /// dropped. A send beyond the bound fails as `Overloaded`. Clients of every target share the
-    /// slots, and a target that stops responding holds each send until its timeout. Size this
-    /// with headroom above the sum of each target's rate times its timeout, divided by `workers`.
+    /// Bounds each slot's sends and jobs in flight, counted from admission until each resolves or
+    /// is dropped. One beyond the bound fails as `Overloaded`. Clients and job runners of every
+    /// target share the slots, and a target that stops responding holds each send or job until
+    /// its timeout. Size this with headroom above the sum of each target's rate times its
+    /// timeout, divided by `workers`.
     pub max_sends_in_flight: NonZeroUsize,
     /// Slot `i` runs on `{prefix}-{i}`, and its restarts on `{prefix}-restart-{i}`.
     pub thread_name_prefix: &'static str,
@@ -144,19 +147,19 @@ pub struct ExplicitRuntimeConfig {
     pub max_restarts_per_minute: u32,
 }
 
-/// A set of `HostedWorker` slots that run explicit-connection exchanges.
+/// A set of `HostedWorker` slots that run explicit-connection exchanges and application jobs.
 ///
 /// Only `ExplicitRuntime` clones own the workers. Dropping the last clone joins every worker
 /// and restart thread without a deadline, so drop it from a blocking context.
 ///
-/// The exception is a last drop from caller code, such as a send's waker, that the runtime runs
-/// on a thread that its teardown would wait for: a slot's worker or restart thread, or a thread
-/// with an outstanding restart step. That drop does not wait for a restart step held by its own
-/// thread. It does not join its own thread, or a restart thread that is joining its own thread's
-/// worker. A runtime thread left unjoined this way exits when its closure ends, without a join
-/// point. An embedder that needs every thread joined should drop the last clone from a thread
-/// that the runtime does not own. The drop's other waits and joins run on whichever thread runs
-/// it, including a worker's.
+/// The exception is a last drop from caller code, such as a send's waker or a job's closure,
+/// future or abandoned output, that the runtime runs on a thread that its teardown would wait
+/// for: a slot's worker or restart thread, or a thread with an outstanding restart step. That
+/// drop does not wait for a restart step held by its own thread. It does not join its own
+/// thread, or a restart thread that is joining its own thread's worker. A runtime thread left
+/// unjoined this way exits when its closure ends, without a join point. An embedder that needs
+/// every thread joined should drop the last clone from a thread that the runtime does not own.
+/// The drop's other waits and joins run on whichever thread runs it, including a worker's.
 #[derive(Clone)]
 pub struct ExplicitRuntime {
     owner: Arc<Owner>,
@@ -234,12 +237,7 @@ impl ExplicitRuntime {
     /// `Capped`.
     pub fn client(&self, target: Arc<Target>) -> ExplicitClient {
         let shared = &self.owner.shared;
-        let candidates = cohost::current_slot(shared)
-            .map(|slot| Candidates {
-                round_robin: slot,
-                second: None,
-            })
-            .unwrap_or_else(|| shared.candidates());
+        let candidates = self.pin_candidates();
         ExplicitClient {
             shared: Arc::clone(shared),
             slot: candidates.choose(shared),
@@ -249,6 +247,28 @@ impl ExplicitRuntime {
             #[cfg(test)]
             candidates: (candidates.round_robin, candidates.second),
         }
+    }
+
+    /// Creates a job runner pinned to one slot, chosen as [`Self::client`] chooses, without I/O
+    /// and without admitting a restart.
+    pub fn job_runner(&self) -> JobRunner {
+        let shared = &self.owner.shared;
+        JobRunner {
+            shared: Arc::clone(shared),
+            slot: self.pin_candidates().choose(shared),
+        }
+    }
+
+    /// The slots that a new client or job runner chooses between: only the task's worker inside
+    /// a [`CohostExecutor::scope`] task.
+    fn pin_candidates(&self) -> Candidates {
+        let shared = &self.owner.shared;
+        cohost::current_slot(shared)
+            .map(|slot| Candidates {
+                round_robin: slot,
+                second: None,
+            })
+            .unwrap_or_else(|| shared.candidates())
     }
 
     /// A snapshot of the runtime's statistics.
@@ -335,7 +355,7 @@ pub enum SlotState {
 pub struct SlotHealth {
     /// The slot's state.
     pub state: SlotState,
-    /// Sends admitted to the slot and not yet resolved or dropped.
+    /// Sends and jobs admitted to the slot and not yet resolved or dropped.
     pub sends_in_flight: usize,
     /// Commands waiting in the published worker's queue.
     pub queued_commands: usize,
@@ -343,7 +363,8 @@ pub struct SlotHealth {
     pub command_capacity: usize,
     /// `ExplicitRuntimeConfig::max_sends_in_flight`.
     pub max_sends_in_flight: usize,
-    /// `Overloaded` rejections since the slot last accepted a send or reported spare capacity.
+    /// `Overloaded` rejections since the slot last accepted a send or job, or reported spare
+    /// capacity.
     pub consecutive_overloads: u64,
 }
 
@@ -396,11 +417,7 @@ impl ExplicitClient {
         let timings = match &result {
             Ok(response) => &response.timings,
             Err(error) => {
-                match error.kind {
-                    ErrorKind::Overloaded => stats.count_overload(),
-                    ErrorKind::WorkerLost => stats.count_worker_loss(),
-                    _ => {}
-                }
+                count_failure(&stats, error);
                 &error.timings
             }
         };
@@ -442,8 +459,212 @@ impl ExplicitClient {
         {
             return Err(alpn_offered());
         }
+        let (work, submit): (Work, SubmitJob) = match self.target.security {
+            Security::Plaintext => route::<Direct<PlaintextHop>>(),
+            Security::Tls { .. } => route::<Direct<TlsHop>>(),
+            Security::Tunnel(_) => route::<TunnelRoute>(),
+        };
+        let run = SlotRun {
+            shared: &self.shared,
+            slot: self.slot,
+            work,
+            deadline: request.deadline,
+            submitted_at,
+        };
+        run.dispatch(|handle, cancel| {
+            let job = Job {
+                target: Arc::clone(&self.target),
+                request: request.clone(),
+                cancellation: cancel.source.token(),
+                progress: Arc::clone(&cancel.progress),
+                submitted_at,
+                shared: Arc::clone(&self.shared),
+                header_form: self.header_form,
+                teardown_watch: self.teardown_watch,
+            };
+            submit(handle, job)
+        })
+        .await
+    }
+}
+
+/// Runs caller jobs on one pinned slot's worker. It does not own a worker.
+pub struct JobRunner {
+    shared: Arc<Shared>,
+    slot: usize,
+}
+
+impl JobRunner {
+    /// Runs `job` on the slot's worker as [`ExplicitClient::send`] runs an exchange, held while
+    /// the slot restarts. Poll it as `send` is polled. The run fails as:
+    /// - `Submit/Overloaded` at `max_sends_in_flight` or with the worker's command queue full;
+    /// - `Submit/WorkerLost` at the slot's restart cap, after its restart failed or the runtime
+    ///   shut down, or when its worker drops the job before it starts;
+    /// - `Submit/Timeout` when `deadline` passes before the job starts;
+    /// - `Panicked` when the started job panics, which leaves the worker open, or `WorkerLost`
+    ///   when its worker drops it, each in `Phase::Connect`, or in `Phase::Read` after the job
+    ///   calls [`JobContext::reached_wire`].
+    ///
+    /// The job must not block its worker's thread, which every send and job on the slot shares.
+    /// A started job enforces `deadline`, which is in the worker host's clock domain, and honors
+    /// [`JobContext::cancellation`]: a dropped run releases its admission while its job runs on.
+    /// A job that has not started when its run is dropped or its deadline passes does not run.
+    ///
+    /// A panic from dropping the closure, a returned job's future, or an output that the caller
+    /// did not take is caught and counts in `panics`. A panic from a job future that its worker
+    /// drops at shutdown or restart is caught by the worker's teardown and does not count. As
+    /// anywhere in Rust, a drop that panics while the job unwinds aborts the process.
+    pub fn run<F, Fut, T>(
+        &self,
+        deadline: Instant,
+        job: F,
+    ) -> impl Future<Output = Result<T, ExplicitError>>
+    where
+        F: FnOnce(JobContext) -> Fut + Send + 'static,
+        Fut: Future<Output = T> + 'static,
+        T: Send + 'static,
+    {
+        // The run keeps the closure until the job starts, because a worker that rejects a
+        // submission drops its command. Containing it here also covers an unpolled run's drop.
+        let job = Arc::new(Mutex::new(Contained::new(job, &self.shared.stats)));
+        async move {
+            let submitted_at = Instant::now();
+            let run = SlotRun {
+                shared: &self.shared,
+                slot: self.slot,
+                work: Work::RunnerJob,
+                deadline,
+                submitted_at,
+            };
+            run.dispatch(|handle, cancel| {
+                let job = RunnerJob {
+                    job: Arc::clone(&job),
+                    deadline,
+                    cancellation: cancel.source.token(),
+                    progress: Arc::clone(&cancel.progress),
+                    submitted_at,
+                    shared: Arc::clone(&self.shared),
+                };
+                handle.call_local(move |context| run_runner_job(context, job))
+            })
+            .await
+            .inspect_err(|error| count_failure(&self.shared.stats, error))
+            .map(Contained::into_inner)
+        }
+    }
+}
+
+/// What a job receives on its slot's worker.
+pub struct JobContext {
+    /// The worker that runs the job, on its owner thread.
+    pub worker: WorkerContext,
+    /// The run's deadline, which the job enforces itself.
+    pub deadline: Instant,
+    /// Cancelled when the run's future is dropped before the job's future returns, and never
+    /// after it returns.
+    pub cancellation: CancellationToken,
+    /// The time from `run` to the job's start on its worker.
+    pub queued: Duration,
+    progress: Arc<ExchangeProgress>,
+}
+
+impl JobContext {
+    /// Records that the job's work may have reached its peer, so that a later worker loss or
+    /// panic is reported in `Phase::Read` with `reached_wire` set. Call it before any of the
+    /// job's work can reach its peer. Until then, a worker loss or panic reports `reached_wire`
+    /// false.
+    pub fn reached_wire(&self) {
+        self.progress.hand_off();
+    }
+}
+
+/// What a run carries out on its slot's worker.
+#[derive(Clone, Copy)]
+enum Work {
+    /// A send's exchange. A worker loss or panic after its start and before its hand-off to the
+    /// session is reported in `setup_phase`.
+    Exchange { setup_phase: Phase },
+    /// A [`JobRunner`] job. A worker loss or panic after its start and before it calls
+    /// [`JobContext::reached_wire`] is reported in `Phase::Connect`.
+    RunnerJob,
+}
+
+impl Work {
+    fn exchange<R: Route>() -> Self {
+        Self::Exchange {
+            setup_phase: R::SETUP_PHASE,
+        }
+    }
+
+    fn setup_phase(self) -> Phase {
+        match self {
+            Self::Exchange { setup_phase } => setup_phase,
+            Self::RunnerJob => Phase::Connect,
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Exchange { .. } => "exchange",
+            Self::RunnerJob => "job",
+        }
+    }
+
+    /// Whether the run records timing histograms. A job reports its own timings.
+    fn records_timings(self) -> bool {
+        matches!(self, Self::Exchange { .. })
+    }
+
+    /// The failure of work that panicked on its worker, which counts in `panics`. Work that its
+    /// caller has claimed fails as `Cancelled` instead of `Panicked`.
+    fn panicked(
+        self,
+        payload: Box<dyn Any + Send>,
+        progress: &ExchangeProgress,
+        stats: &ExplicitStats,
+    ) -> ExplicitError {
+        stats.count_panic();
+        let detail = match panic_message(payload.as_ref()) {
+            Some(message) => format!("the {} panicked on its worker: {message}", self.noun()),
+            None => format!("the {} panicked on its worker", self.noun()),
+        };
+        discard_panic(payload);
+        let reached = progress.reached_session();
+        let kind = if progress.finish() {
+            ErrorKind::Panicked
+        } else {
+            ErrorKind::Cancelled
+        };
+        let phase = if reached {
+            Phase::Read
+        } else {
+            self.setup_phase()
+        };
+        ExplicitError::new(phase, kind, detail).reached(reached)
+    }
+}
+
+/// A send's exchange or a runner's job on its pinned slot, from admission until it resolves.
+struct SlotRun<'a> {
+    shared: &'a Arc<Shared>,
+    slot: usize,
+    work: Work,
+    deadline: Instant,
+    submitted_at: Instant,
+}
+
+/// A worker's acceptance or rejection of a run's work, whose result is `T`.
+type Submission<T> = Result<WorkerCall<Result<T, ExplicitError>>, SubmitError>;
+
+impl SlotRun<'_> {
+    /// Admits the run against `max_sends_in_flight` and runs it. `submit` hands the work to the
+    /// slot's worker. It is called again only after a worker rejected it as closed.
+    async fn dispatch<T, Submit>(self, submit: Submit) -> Result<T, ExplicitError>
+    where
+        Submit: FnMut(&WorkerHandle, &CancelGuard) -> Submission<T>,
+    {
         let slot = &self.shared.slots[self.slot];
-        let Some(admission) = SendAdmission::admit(&self.shared, slot) else {
+        let Some(admission) = SendAdmission::admit(self.shared, slot) else {
             slot.consecutive_overloads.fetch_add(1, Ordering::AcqRel);
             return Err(overloaded(
                 "the slot's sends in flight are at max_sends_in_flight",
@@ -455,26 +676,28 @@ impl ExplicitClient {
             stats: Arc::clone(&self.shared.stats),
             armed: true,
         };
-        let result = self.run(request, submitted_at, &cancel).await;
+        let result = self.run(&cancel, submit).await;
         cancel.armed = false;
         drop(admission);
         result
     }
 
-    async fn run(
+    async fn run<T, Submit>(
         &self,
-        request: Request,
-        submitted_at: Instant,
         cancel: &CancelGuard,
-    ) -> Result<Response, ExplicitError> {
+        mut submit: Submit,
+    ) -> Result<T, ExplicitError>
+    where
+        Submit: FnMut(&WorkerHandle, &CancelGuard) -> Submission<T>,
+    {
         let slot = &self.shared.slots[self.slot];
-        let deadline = tokio::time::Instant::from_std(request.deadline);
+        let deadline = tokio::time::Instant::from_std(self.deadline);
         let mut seen = 0;
         let (call, owner) = loop {
-            let (handle, generation) = match slot.observe(&self.shared, None, Some(&mut seen)) {
+            let (handle, generation) = match slot.observe(self.shared, None, Some(&mut seen)) {
                 Observation::Open(handle, generation) => (handle, generation),
                 Observation::Restarting(failures) | Observation::Admitted(failures) => {
-                    self.wait_for_publication(&mut seen, deadline, failures, submitted_at)
+                    self.wait_for_publication(&mut seen, deadline, failures)
                         .await?;
                     continue;
                 }
@@ -485,28 +708,14 @@ impl ExplicitClient {
                 }
                 Observation::Closed => return Err(worker_lost("the runtime has shut down")),
             };
-            let job = Job {
-                target: Arc::clone(&self.target),
-                request: request.clone(),
-                cancellation: cancel.source.token(),
-                progress: Arc::clone(&cancel.progress),
-                submitted_at,
-                shared: Arc::clone(&self.shared),
-                header_form: self.header_form,
-                teardown_watch: self.teardown_watch,
-            };
-            let submitted = match &self.target.security {
-                Security::Plaintext => submit_job::<Direct<PlaintextHop>>(&handle, job),
-                Security::Tls { .. } => submit_job::<Direct<TlsHop>>(&handle, job),
-                Security::Tunnel(_) => submit_job::<TunnelRoute>(&handle, job),
-            };
-            match submitted {
+            self.shared.hooks.before_submit(&handle);
+            match submit(&handle, cancel) {
                 Ok(call) => {
                     slot.consecutive_overloads.store(0, Ordering::Release);
                     break (call, handle.owner_thread());
                 }
                 Err(SubmitError::Closed) => {
-                    slot.observe(&self.shared, Some(generation), None);
+                    slot.observe(self.shared, Some(generation), None);
                 }
                 Err(SubmitError::Overloaded) => {
                     slot.consecutive_overloads.fetch_add(1, Ordering::AcqRel);
@@ -523,9 +732,9 @@ impl ExplicitClient {
         let _close = CloseCallWaker(&call_waker);
         let result = poll_fn(|context| {
             // A passed deadline wins over a ready worker loss at every poll. The clock is read
-            // first, because the send may resume after its deadline before a sleep fires. A send
+            // first, because the run may resume after its deadline before a sleep fires. A run
             // polled on its worker's thread cannot use that thread's timer, which cannot fire
-            // while the send is polled. It relies instead on the job's pre-dial expiry check and
+            // while the run is polled. It relies instead on the job's pre-start expiry check and
             // on the wake from a command that a closing worker drops. Its sleep arms at its first
             // poll off that thread.
             if !expired {
@@ -541,7 +750,7 @@ impl ExplicitClient {
                         .as_pin_mut()
                         .is_some_and(|sleep| sleep.poll(context).is_ready());
                 }
-                // Once the worker has started the exchange, its own deadline delivers the result.
+                // Once the worker has started the work, its own deadline delivers the result.
                 if expired && cancel.progress.claim_unstarted() {
                     return Poll::Ready(None);
                 }
@@ -553,7 +762,7 @@ impl ExplicitClient {
         })
         .await;
         match result {
-            None => Err(self.expired_before_start(submitted_at)),
+            None => Err(self.expired_before_start()),
             Some(Ok(result)) => result,
             Some(Err(WorkerCallError::Cancelled)) => {
                 let reached = cancel.progress.reached_session();
@@ -561,15 +770,13 @@ impl ExplicitClient {
                     Phase::Read
                 } else if !cancel.progress.started() {
                     Phase::Submit
-                } else if let Security::Tunnel(_) = self.target.security {
-                    TunnelRoute::SETUP_PHASE
                 } else {
-                    Phase::Connect
+                    self.work.setup_phase()
                 };
                 Err(ExplicitError::new(
                     phase,
                     ErrorKind::WorkerLost,
-                    "the worker dropped the exchange",
+                    format!("the worker dropped the {}", self.work.noun()),
                 )
                 .reached(reached))
             }
@@ -585,7 +792,6 @@ impl ExplicitClient {
         seen: &mut u64,
         deadline: tokio::time::Instant,
         failures: u64,
-        submitted_at: Instant,
     ) -> Result<(), ExplicitError> {
         let slot = &self.shared.slots[self.slot];
         self.shared.hooks.before_publication_wait().await;
@@ -602,7 +808,7 @@ impl ExplicitClient {
             })
             .await;
             if !signalled {
-                return Err(self.expired_before_start(submitted_at));
+                return Err(self.expired_before_start());
             }
             match slot.waited(failures, seen) {
                 Waited::Restarting => {}
@@ -613,13 +819,23 @@ impl ExplicitClient {
         }
     }
 
-    /// The error for a send whose deadline passed before its exchange started. Its queue delay
-    /// is the time since `send`.
-    fn expired_before_start(&self, submitted_at: Instant) -> ExplicitError {
+    /// The error for a run whose deadline passed before its work started. Its queue delay is the
+    /// time since `send` or `run`.
+    fn expired_before_start(&self) -> ExplicitError {
         let mut error = ExplicitError::expired(Phase::Submit);
-        error.timings.queued = submitted_at.elapsed();
-        self.shared.stats.record_queued(error.timings.queued);
+        error.timings.queued = self.submitted_at.elapsed();
+        if self.work.records_timings() {
+            self.shared.stats.record_queued(error.timings.queued);
+        }
         error
+    }
+}
+
+fn count_failure(stats: &ExplicitStats, error: &ExplicitError) {
+    match error.kind {
+        ErrorKind::Overloaded => stats.count_overload(),
+        ErrorKind::WorkerLost => stats.count_worker_loss(),
+        _ => {}
     }
 }
 
@@ -648,7 +864,7 @@ fn record_timings(stats: &ExplicitStats, timings: &Timings) {
         .for_each(|sample| stats.record_first_byte(sample));
 }
 
-/// Counts a send in flight on its slot from admission until it resolves or is dropped.
+/// Counts a send or job in flight on its slot from admission until it resolves or is dropped.
 struct SendAdmission<'a> {
     slot: &'a Slot,
     stats: &'a ExplicitStats,
@@ -687,7 +903,7 @@ impl Drop for SendAdmission<'_> {
     }
 }
 
-/// Cancels an unresolved send's exchange when its future is dropped.
+/// Cancels an unresolved send's exchange, or a run's job, when its future is dropped.
 struct CancelGuard {
     progress: Arc<ExchangeProgress>,
     source: CancellationSource,
@@ -817,11 +1033,15 @@ struct Job {
     teardown_watch: TeardownWatch,
 }
 
+/// Hands an exchange's job to a worker as one route's job future.
+type SubmitJob = fn(&WorkerHandle, Job) -> Submission<Response>;
+
+fn route<R: Route>() -> (Work, SubmitJob) {
+    (Work::exchange::<R>(), submit_job::<R>)
+}
+
 /// Hands `job` to `handle` as `R`'s job future.
-fn submit_job<R: Route>(
-    handle: &WorkerHandle,
-    job: Job,
-) -> Result<WorkerCall<Result<Response, ExplicitError>>, SubmitError> {
+fn submit_job<R: Route>(handle: &WorkerHandle, job: Job) -> Submission<Response> {
     #[cfg(test)]
     let hooks = Arc::clone(&job.shared.hooks);
     let factory = move |context| run_job::<R>(context, job);
@@ -850,6 +1070,7 @@ struct Dial<'a> {
     stages: &'a RefCell<Timings>,
     header_form: HeaderForm,
     teardown_watch: TeardownWatch,
+    work: Work,
 }
 
 /// How a job reaches its target. Each route is its own job future, so that a direct send's
@@ -905,6 +1126,7 @@ fn run_job<R: Route>(
     } = job;
     let deadline = request.deadline;
     let mut request = Some(request);
+    let work = Work::exchange::<R>();
     async move {
         let stages = RefCell::default();
         let dial = Dial {
@@ -919,6 +1141,7 @@ fn run_job<R: Route>(
             stages: &stages,
             header_form,
             teardown_watch,
+            work,
         };
         let caught = AssertUnwindSafe(R::dial_and_exchange(dial))
             .catch_unwind()
@@ -929,43 +1152,217 @@ fn run_job<R: Route>(
         let dropped = catch_unwind(AssertUnwindSafe(move || {
             drop((cancellation, request, target, context));
         }));
-        let caught = match (caught, dropped) {
-            (caught, Ok(())) => caught,
-            (Ok(_), Err(payload)) => Err(payload),
-            (Err(payload), Err(second)) => {
-                discard_panic(second);
-                Err(payload)
-            }
-        };
-        let result = match caught {
-            Ok(result) => result,
-            Err(payload) => {
-                shared.stats.count_panic();
-                let detail = match panic_message(payload.as_ref()) {
-                    Some(message) => format!("the exchange panicked on its worker: {message}"),
-                    None => "the exchange panicked on its worker".to_owned(),
-                };
-                discard_panic(payload);
-                let reached = progress.reached_session();
-                let kind = if progress.finish() {
-                    ErrorKind::Panicked
-                } else {
-                    ErrorKind::Cancelled
-                };
-                Err(ExplicitError {
-                    timings: Box::new(stages.take()),
-                    ..ExplicitError::new(
-                        if reached { Phase::Read } else { R::SETUP_PHASE },
-                        kind,
-                        detail,
-                    )
-                    .reached(reached)
-                })
-            }
-        };
+        let result = first_unwind(caught, dropped).unwrap_or_else(|payload| {
+            Err(ExplicitError {
+                timings: Box::new(stages.take()),
+                ..work.panicked(payload, &progress, &shared.stats)
+            })
+        });
         shared.hooks.job_finished(&result);
         result
     }
+}
+
+/// What crosses to the worker for one [`JobRunner`] job. The run and each of its submissions
+/// share `job`, the caller's closure, until the job starts and takes it.
+struct RunnerJob<F> {
+    job: Arc<Mutex<Contained<F>>>,
+    deadline: Instant,
+    cancellation: CancellationToken,
+    progress: Arc<ExchangeProgress>,
+    submitted_at: Instant,
+    shared: Arc<Shared>,
+}
+
+/// The job future of a [`JobRunner`] job. As in `run_job`, the job and the drop of its inputs
+/// each run inside an unwind boundary. The job's future is dropped before its output is
+/// returned.
+fn run_runner_job<F, Fut, T>(
+    context: WorkerContext,
+    job: RunnerJob<F>,
+) -> impl Future<Output = Result<Contained<T>, ExplicitError>>
+where
+    F: FnOnce(JobContext) -> Fut,
+    Fut: Future<Output = T>,
+{
+    let RunnerJob {
+        job: held,
+        deadline,
+        cancellation,
+        progress,
+        submitted_at,
+        shared,
+    } = job;
+    async move {
+        let stages = RefCell::default();
+        let running = async {
+            let (_, _, timings) = start_work(WorkStart {
+                context: &context,
+                deadline,
+                cancellation: &cancellation,
+                progress: &progress,
+                submitted_at,
+                stats: &shared.stats,
+                stages: &stages,
+                work: Work::RunnerJob,
+            })?;
+            let job = held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .expect("should start the job once");
+            let mut future = pin!(Some(job(JobContext {
+                worker: context.clone(),
+                deadline,
+                cancellation: cancellation.clone(),
+                queued: timings.queued,
+                progress: Arc::clone(&progress),
+            })));
+            let output = poll_fn(|task| {
+                let future = future.as_mut().as_pin_mut();
+                future.expect("polled until ready").poll(task)
+            })
+            .await;
+            // A run dropped from here on leaves the token alone. A panic from the future's drop
+            // still fails the run as `Panicked`.
+            progress.finish();
+            let output = Contained::new(output, &shared.stats);
+            // If the future's drop panics, the output drops during that unwind.
+            future.set(None);
+            Ok(output)
+        };
+        let caught = AssertUnwindSafe(running).catch_unwind().await;
+        let dropped = catch_unwind(AssertUnwindSafe(move || {
+            drop((cancellation, held, context));
+        }));
+        let result = first_unwind(caught, dropped).unwrap_or_else(|payload| {
+            Err(ExplicitError {
+                timings: Box::new(stages.take()),
+                ..Work::RunnerJob.panicked(payload, &progress, &shared.stats)
+            })
+        });
+        shared.hooks.job_finished(&result);
+        result
+    }
+}
+
+/// A job's closure or output, whose drop runs in its own unwind boundary. A panic from that drop
+/// counts in `panics` and does not unwind into a worker or the run's caller.
+struct Contained<V> {
+    value: Option<V>,
+    stats: Arc<ExplicitStats>,
+}
+
+impl<V> Contained<V> {
+    fn new(value: V, stats: &Arc<ExplicitStats>) -> Self {
+        Self {
+            value: Some(value),
+            stats: Arc::clone(stats),
+        }
+    }
+
+    fn take(&mut self) -> Option<V> {
+        self.value.take()
+    }
+
+    fn into_inner(mut self) -> V {
+        self.take().expect("an output is taken once")
+    }
+}
+
+impl<V> Drop for Contained<V> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take()
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(value)))
+        {
+            self.stats.count_panic();
+            discard_panic(payload);
+        }
+    }
+}
+
+/// The outcome of work caught at one unwind boundary, followed by the drop of its inputs at
+/// another. A panic in the drop replaces the work's result, and a second panic is disposed of.
+fn first_unwind<T>(
+    caught: Result<T, Box<dyn Any + Send>>,
+    dropped: Result<(), Box<dyn Any + Send>>,
+) -> Result<T, Box<dyn Any + Send>> {
+    match (caught, dropped) {
+        (caught, Ok(())) => caught,
+        (Ok(_), Err(payload)) => Err(payload),
+        (Err(payload), Err(second)) => {
+            discard_panic(second);
+            Err(payload)
+        }
+    }
+}
+
+/// What `start_work` borrows from the job future of the work that it starts. `stages` receives
+/// the stages measured so far, which a caught panic reports.
+struct WorkStart<'a> {
+    context: &'a WorkerContext,
+    deadline: Instant,
+    cancellation: &'a CancellationToken,
+    progress: &'a ExchangeProgress,
+    submitted_at: Instant,
+    stats: &'a ExplicitStats,
+    stages: &'a RefCell<Timings>,
+    work: Work,
+}
+
+/// Moves queued work to started on its worker and measures its queue delay. Work that its caller
+/// claimed first fails as `Cancelled`, as does work whose token was cancelled while it was
+/// queued. Work whose deadline passed in the queue fails as `Submit/Timeout`.
+fn start_work(start: WorkStart<'_>) -> Result<(Host, Instant, Timings), ExplicitError> {
+    let WorkStart {
+        context,
+        deadline,
+        cancellation,
+        progress,
+        submitted_at,
+        stats,
+        stages,
+        work,
+    } = start;
+    if !progress.try_start() {
+        return Err(ExplicitError::new(
+            Phase::Submit,
+            ErrorKind::Cancelled,
+            format!("the {} was claimed before it started", work.noun()),
+        ));
+    }
+    let host = context.host().clone();
+    let started = host.now();
+    let timings = Timings {
+        queued: started.saturating_duration_since(submitted_at),
+        ..Timings::default()
+    };
+    if work.records_timings() {
+        stats.record_queued(timings.queued);
+    }
+    stages.replace(timings.clone());
+    let error = if cancellation.is_cancellation_requested() {
+        ExplicitError::new(
+            Phase::Submit,
+            ErrorKind::Cancelled,
+            format!("the {} was cancelled before it started", work.noun()),
+        )
+    } else if host.now() >= deadline {
+        ExplicitError::expired(Phase::Submit)
+    } else {
+        return Ok((host, started, timings));
+    };
+    let kind = if progress.finish() {
+        error.kind
+    } else {
+        ErrorKind::Cancelled
+    };
+    Err(ExplicitError {
+        kind,
+        timings: Box::new(timings),
+        ..error
+    }
+    .observed(observe(context, cancellation, &host, deadline)))
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> Option<&str> {
@@ -1175,23 +1572,19 @@ fn dial_and_exchange<H: Hop>(
         stages,
         header_form,
         teardown_watch,
+        work,
     } = dial;
     async move {
-        if !progress.try_start() {
-            return Err(ExplicitError::new(
-                Phase::Submit,
-                ErrorKind::Cancelled,
-                "the exchange was claimed before it started",
-            ));
-        }
-        let host = context.host().clone();
-        let started = host.now();
-        let mut timings = Timings {
-            queued: started.saturating_duration_since(submitted_at),
-            ..Timings::default()
-        };
-        shared.stats.record_queued(timings.queued);
-        stages.replace(timings.clone());
+        let (host, started, mut timings) = start_work(WorkStart {
+            context,
+            deadline,
+            cancellation,
+            progress,
+            submitted_at,
+            stats: &shared.stats,
+            stages,
+            work,
+        })?;
         let observed = || Observed {
             own_cancelled: cancellation.is_cancellation_requested(),
             worker_open: context.handle().state() == WorkerState::Open,
@@ -1211,17 +1604,6 @@ fn dial_and_exchange<H: Hop>(
                 ..error.observed(observed())
             })
         };
-        if cancellation.is_cancellation_requested() {
-            let error = ExplicitError::new(
-                Phase::Submit,
-                ErrorKind::Cancelled,
-                "cancelled before dialing",
-            );
-            return fail(error, &timings);
-        }
-        if host.now() >= deadline {
-            return fail(ExplicitError::expired(Phase::Submit), &timings);
-        }
 
         shared.hooks.before_connect();
         let mut sleep = host.sleep_until(deadline);
@@ -1349,26 +1731,22 @@ fn tunnel_dial_and_exchange(
         stages,
         header_form,
         teardown_watch,
+        work,
     } = dial;
     async move {
         let Security::Tunnel(tunnel) = &target.security else {
             unreachable!("a tunnel route is chosen only for a tunnel target");
         };
-        if !progress.try_start() {
-            return Err(ExplicitError::new(
-                Phase::Submit,
-                ErrorKind::Cancelled,
-                "the exchange was claimed before it started",
-            ));
-        }
-        let host = context.host().clone();
-        let started = host.now();
-        let mut timings = Timings {
-            queued: started.saturating_duration_since(submitted_at),
-            ..Timings::default()
-        };
-        shared.stats.record_queued(timings.queued);
-        stages.replace(timings.clone());
+        let (host, started, mut timings) = start_work(WorkStart {
+            context,
+            deadline,
+            cancellation,
+            progress,
+            submitted_at,
+            stats: &shared.stats,
+            stages,
+            work,
+        })?;
         let observed = || observe(context, cancellation, &host, deadline);
         let fail = |error: ExplicitError, timings: &Timings| {
             let error = if progress.finish() {
@@ -1384,17 +1762,6 @@ fn tunnel_dial_and_exchange(
                 ..error.observed(observed())
             })
         };
-        if cancellation.is_cancellation_requested() {
-            let error = ExplicitError::new(
-                Phase::Submit,
-                ErrorKind::Cancelled,
-                "cancelled before dialing",
-            );
-            return fail(error, &timings);
-        }
-        if host.now() >= deadline {
-            return fail(ExplicitError::expired(Phase::Submit), &timings);
-        }
 
         shared.hooks.before_connect();
         let mut sleep = host.sleep_until(deadline);
@@ -1925,8 +2292,9 @@ impl<'a> CoreJob<'a> {
     }
 }
 
-/// The slot table, shared by runtime clones, clients, send futures, worker-side exchanges, and
-/// restart threads. Only the owner's drop takes workers and restart threads out of it.
+/// The slot table, shared by runtime clones, clients, job runners, send and run futures,
+/// worker-side exchanges and jobs, and restart threads. Only the owner's drop takes workers and
+/// restart threads out of it.
 struct Shared {
     slots: Box<[Slot]>,
     next_client: AtomicUsize,
@@ -2640,6 +3008,9 @@ pub(crate) struct RuntimeHooks {
     /// Caller deadline sleeps that sends armed.
     #[cfg(test)]
     pub(crate) caller_sleeps: AtomicUsize,
+    /// Closes the worker that the next send or run observed open, just before it submits.
+    #[cfg(test)]
+    pub(crate) close_before_submit: AtomicBool,
 }
 
 /// The size of the job future that `factory` hands to `call_local`.
@@ -2781,7 +3152,16 @@ impl RuntimeHooks {
         self.caller_sleeps.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn job_finished(&self, result: &Result<Response, ExplicitError>) {
+    fn before_submit(&self, handle: &WorkerHandle) {
+        #[cfg(test)]
+        if self.close_before_submit.swap(false, Ordering::SeqCst) {
+            handle.begin_shutdown();
+        }
+        #[cfg(not(test))]
+        let _ = handle;
+    }
+
+    fn job_finished<T>(&self, result: &Result<T, ExplicitError>) {
         #[cfg(test)]
         if let Err(error) = result {
             self.job_errors.lock().unwrap().push((
@@ -2842,6 +3222,13 @@ impl ExplicitRuntime {
     pub(crate) fn report_closed_generation(&self, slot: usize, generation: u64) {
         let shared = &self.owner.shared;
         shared.slots[slot].observe(shared, Some(generation), None);
+    }
+}
+
+#[cfg(test)]
+impl JobRunner {
+    pub(crate) fn slot(&self) -> usize {
+        self.slot
     }
 }
 
