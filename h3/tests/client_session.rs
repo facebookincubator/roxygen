@@ -8,13 +8,17 @@
 //! The HTTP/3 client session driven through the in-memory transport: a test server writes the
 //! peer's streams and parses what the session sends.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::future::Future;
+use std::future::poll_fn;
 use std::io;
 use std::panic;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::pin::pin;
+use std::process::Command;
+use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -23,14 +27,17 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
+use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
 use bytes::BytesMut;
 use mvfstr_driver::DriverConnectError;
+use mvfstr_driver::QuicSession;
 use mvfstr_proto::AppCode;
 use mvfstr_proto::CloseReason;
 use mvfstr_proto::ConnEvent;
+use mvfstr_proto::ConnectError;
 use mvfstr_proto::Dir;
 use mvfstr_proto::Initiator;
 use mvfstr_proto::Side;
@@ -38,6 +45,8 @@ use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::TransportErrorCode;
+use roxygen_core::body_event_queue::HttpBodySource;
+use roxygen_core::buf_queue::BufQueue;
 use roxygen_core::byte_event::ByteEventType;
 use roxygen_core::byte_event::HttpByteEvent;
 use roxygen_core::byte_event::HttpByteEventCallback;
@@ -47,19 +56,35 @@ use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpBodyEvent;
 use roxygen_core::events::HttpBodyEventKind;
 use roxygen_core::events::HttpHeaderEvent;
+use roxygen_core::events::ResumeFuture;
+use roxygen_core::events::ResumeStatus;
 use roxygen_core::headers::HttpHeaderCode;
+use roxygen_core::headers::HttpHeaders;
+use roxygen_core::ids::StreamId as HttpStreamId;
+use roxygen_core::ingress_completion::IngressCompletion;
 use roxygen_core::message::HttpMessage;
+use roxygen_core::source::HttpSource;
+use roxygen_core::source::LocalSourceFuture;
+use roxygen_core::source_holder::HttpSourceHolder;
 use roxygen_core::stream_source::HttpIngressBody;
 use roxygen_core::stream_source::HttpStreamBodyRead;
 use roxygen_core::stream_source::HttpStreamHeaderRead;
+use roxygen_core::stream_source::HttpStreamSourceCallback;
 use roxygen_core::stream_source::HttpStreamSourceOwner;
+use roxygen_core::stream_source::HttpStreamSourceProducer;
 use roxygen_qpack::FieldLine;
 use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::host::Host;
 use roxygen_session::experimental::OwnedRequestProgressExt;
+use roxygen_session::owned::OwnedUpstreamObserver;
+use rustls::CertificateError;
 
 use crate::client::H3ClientSettings;
+use crate::client::H3Failure;
+use crate::client::H3FailureKind;
+use crate::client::H3FailureScope;
+use crate::client::H3HandshakeTimes;
 use crate::client::OwnedH3ExclusiveResponse;
 use crate::client::OwnedH3ExclusiveSubmission;
 use crate::client::OwnedH3UpstreamHandle;
@@ -155,6 +180,21 @@ fn head(path: &str) -> HttpMessage {
     message.set_method("HEAD").unwrap();
     message
 }
+
+fn post(path: &str) -> HttpMessage {
+    let mut message = get(path);
+    message.set_method("POST").unwrap();
+    message
+}
+
+fn bytes(data: &[u8]) -> BufQueue {
+    BufQueue::from_vec(data.to_vec(), usize::MAX).unwrap()
+}
+
+/// The callbacks of an upload source that the tests write.
+struct NoCallback;
+
+impl HttpStreamSourceCallback for NoCallback {}
 
 fn app(code: H3ErrorCode) -> AppCode {
     AppCode::from_u32(code.as_u64() as u32)
@@ -272,6 +312,15 @@ impl Harness {
         }
     }
 
+    fn quiesce(&mut self) {
+        let Self { conn, session, .. } = self;
+        session
+            .as_mut()
+            .expect("the session is live")
+            .core
+            .on_quiesce(conn);
+    }
+
     fn poll_session(&mut self) {
         let waker = Waker::from(Arc::clone(&self.session_waker));
         let Self { conn, session, .. } = self;
@@ -284,13 +333,19 @@ impl Harness {
 
     /// Calls `poll_send` on `id` until it returns `Pending`, and records what it pushed as sent.
     fn pull(&mut self, id: StreamId) {
+        self.pull_within(id, usize::MAX);
+    }
+
+    /// Pulls as `pull` does, with a sink that takes at most `allowance` bytes on each call.
+    fn pull_within(&mut self, id: StreamId, allowance: usize) {
         loop {
-            let mut sink = FakeSink::new(usize::MAX);
+            let mut sink = FakeSink::new(allowance);
             let waker = self.conn.stream_waker_for(id);
             let poll =
                 self.session()
                     .core
                     .poll_send(&mut Context::from_waker(&waker), id, &mut sink);
+            assert!(sink.pushed.len() <= allowance);
             let stream = self.conn.get(id);
             stream.sent.extend_from_slice(&sink.pushed);
             stream.finished |= sink.finished;
@@ -337,6 +392,60 @@ impl Harness {
         (id, response)
     }
 
+    /// Submits `message` with a body that the returned producer writes, and lets the session
+    /// commit it.
+    fn commit_upload(
+        &mut self,
+        message: HttpMessage,
+    ) -> (StreamId, OwnedH3ExclusiveResponse, HttpStreamSourceProducer) {
+        self.commit_upload_with(message, CancellationToken::never())
+    }
+
+    fn commit_upload_with(
+        &mut self,
+        message: HttpMessage,
+        cancellation: CancellationToken,
+    ) -> (StreamId, OwnedH3ExclusiveResponse, HttpStreamSourceProducer) {
+        let mut head = HttpHeaderEvent::new(message, false).unwrap();
+        let body =
+            HttpIngressBody::new(HttpStreamId::new(1), NoCallback, 1 << 20, Host::tokio()).unwrap();
+        assert!(body.initialize_body_only(head.headers_mut(), false));
+        let producer = body.producer();
+        let (id, response) = self.commit_body(head, body, cancellation);
+        (id, response, producer)
+    }
+
+    /// Submits `head` with `body`, and lets the session commit it.
+    fn commit_body(
+        &mut self,
+        head: HttpHeaderEvent,
+        body: impl Into<HttpBodySource>,
+        cancellation: CancellationToken,
+    ) -> (StreamId, OwnedH3ExclusiveResponse) {
+        let mut submission = pin!(self.handle.reserve_request().unwrap().submit_exclusive(
+            head,
+            body,
+            cancellation
+        ));
+        self.poll_session();
+        let response = ready(poll(submission.as_mut())).expect("the request is committed");
+        let id = client_bidi((response.stream.get() - 1) / 4);
+        (id, response)
+    }
+
+    /// Parses what the client sent on request stream `id` into frames.
+    fn sent_frames(&mut self, id: StreamId) -> Vec<Frame> {
+        let mut input = Bytes::copy_from_slice(&self.conn.get(id).sent);
+        let mut decoder =
+            FrameDecoder::new(StreamKind::Request, Role::Server, FrameLimits::default());
+        let mut frames = Vec::new();
+        while let Some(frame) = decoder.decode(&mut input).unwrap() {
+            frames.push(frame);
+        }
+        assert!(input.is_empty(), "the stream holds whole frames");
+        frames
+    }
+
     /// Parses the client's control stream into its header and frames.
     fn control(&mut self) -> (UniStreamHeader, Vec<Frame>) {
         let mut input = Bytes::copy_from_slice(&self.conn.get(client_uni(0)).sent);
@@ -362,6 +471,21 @@ impl Harness {
             panic!("the request stream starts with HEADERS");
         };
         assert!(input.is_empty(), "the request is one HEADERS frame");
+        fields::decode_request(
+            &mut roxygen_qpack::Decoder::new(),
+            id.into_inner(),
+            &block,
+            u64::MAX,
+            Instant::now(),
+        )
+        .expect("the server accepts the request head")
+    }
+
+    /// Decodes the head of a request that carries a body on stream `id`.
+    fn request_head(&mut self, id: StreamId) -> RequestHead {
+        let Some(Frame::Headers(block)) = self.sent_frames(id).into_iter().next() else {
+            panic!("the request stream starts with HEADERS");
+        };
         fields::decode_request(
             &mut roxygen_qpack::Decoder::new(),
             id.into_inner(),
@@ -500,6 +624,10 @@ fn settings_that_http3_cannot_use_are_refused() {
             H3ClientSettings::builder().max_concurrent_requests(0),
         ),
         (
+            "connect_timeout",
+            H3ClientSettings::builder().connect_timeout(Duration::ZERO),
+        ),
+        (
             "transport.max_streams_uni",
             H3ClientSettings::builder().transport(
                 TransportConfig::builder()
@@ -514,6 +642,16 @@ fn settings_that_http3_cannot_use_are_refused() {
             H3ClientSettings::builder().transport(
                 TransportConfig::builder()
                     .max_streams_bidi(1)
+                    .build()
+                    .unwrap(),
+            ),
+        ),
+        (
+            "transport.max_udp_payload_size",
+            H3ClientSettings::builder().transport(
+                TransportConfig::builder()
+                    .max_streams_bidi(0)
+                    .max_udp_payload_size(4096)
                     .build()
                     .unwrap(),
             ),
@@ -594,11 +732,37 @@ fn a_connection_window_that_unread_responses_could_fill_is_refused() {
 }
 
 #[test]
-fn a_connect_that_a_stopped_driver_refuses_fails_with_dropped() {
-    let stopped = DriverConnectError::Io(io::Error::new(io::ErrorKind::NotConnected, "stopped"));
-    assert_eq!(connect_error(stopped).code(), HttpErrorCode::DROPPED);
-    let failed = DriverConnectError::Io(io::Error::other("no socket"));
-    assert_eq!(connect_error(failed).code(), HttpErrorCode::CONNECT_ERROR);
+fn a_failed_connect_is_typed_by_its_cause() {
+    let remote = "127.0.0.1:0".parse().unwrap();
+    let cases = [
+        (
+            DriverConnectError::Io(io::Error::new(io::ErrorKind::NotConnected, "stopped")),
+            HttpErrorCode::DROPPED,
+            H3FailureKind::WorkerLost,
+        ),
+        (
+            DriverConnectError::Io(io::Error::other("no socket")),
+            HttpErrorCode::CONNECT_ERROR,
+            H3FailureKind::Io,
+        ),
+        (
+            DriverConnectError::Endpoint(ConnectError::InvalidRemoteAddress(remote)),
+            HttpErrorCode::CONNECT_ERROR,
+            H3FailureKind::Io,
+        ),
+        (
+            DriverConnectError::Endpoint(ConnectError::Tls(rustls::Error::General(
+                "no session".to_owned(),
+            ))),
+            HttpErrorCode::CONNECT_ERROR,
+            H3FailureKind::Tls,
+        ),
+    ];
+    for (cause, code, kind) in cases {
+        let error = connect_error(cause);
+        assert_eq!(error.code(), code);
+        assert_eq!(H3Failure::of(&error).map(H3Failure::kind), Some(kind));
+    }
 }
 
 #[test]
@@ -880,7 +1044,6 @@ fn a_request_cancelled_before_the_handshake_fails_at_the_next_session_poll() {
 fn cancelling_a_request_that_waits_for_stream_credit_wakes_the_session() {
     let mut h = Harness::connected();
     h.conn.bi_limit = 0;
-    let available = h.handle.available_capacity();
     let cancellation = CancellationSource::new();
     let head = HttpHeaderEvent::new(get("/"), true).unwrap();
     let mut submission = pin!(h.submit_head(head, cancellation.token()));
@@ -897,14 +1060,13 @@ fn cancelling_a_request_that_waits_for_stream_credit_wakes_the_session() {
         .err()
         .expect("the request fails");
     assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
-    assert_eq!(h.handle.available_capacity(), available);
+    assert_eq!(h.handle.admitted_streams(), 0);
     assert_eq!(h.conn.open_refusals, 1);
 }
 
 #[test]
 fn cancelling_a_committed_request_resets_its_stream() {
     let mut h = Harness::connected();
-    let available = h.handle.available_capacity();
     let cancellation = CancellationSource::new();
     let (id, response) = h.commit_with(get("/"), cancellation.token());
     h.receive(id, &headers_frame(OK), false);
@@ -917,9 +1079,9 @@ fn cancelling_a_committed_request_resets_its_stream() {
     assert_eq!((stream.reset, stream.stop_sending), (cancelled, cancelled));
     let error = reader.body_failure().expect("the response fails");
     assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
-    assert_eq!(h.handle.available_capacity(), available - 1);
+    assert_eq!(h.handle.admitted_streams(), 1);
     h.ready_edge(id, StreamReady::Closed);
-    assert_eq!(h.handle.available_capacity(), available);
+    assert_eq!(h.handle.admitted_streams(), 0);
 }
 
 #[test]
@@ -1109,7 +1271,6 @@ fn response_credit_is_returned_only_as_the_reader_drains() {
 #[test]
 fn a_dropped_response_source_cancels_its_stream() {
     let mut h = Harness::connected();
-    let available = h.handle.available_capacity();
     let (id, response) = h.commit(get("/"));
     let mut bytes = headers_frame(OK);
     bytes.extend(data_frame(b"partial"));
@@ -1120,12 +1281,12 @@ fn a_dropped_response_source_cancels_its_stream() {
     let cancelled = Some(H3ErrorCode::REQUEST_CANCELLED.as_u64());
     assert_eq!((stream.reset, stream.stop_sending), (cancelled, cancelled));
     assert_eq!(
-        h.handle.available_capacity(),
-        available - 1,
+        h.handle.admitted_streams(),
+        1,
         "the stream holds its slot until it closes"
     );
     h.ready_edge(id, StreamReady::Closed);
-    assert_eq!(h.handle.available_capacity(), available);
+    assert_eq!(h.handle.admitted_streams(), 0);
 }
 
 #[test]
@@ -1146,7 +1307,7 @@ fn a_reader_that_stops_reading_cancels_its_stream() {
 }
 
 #[test]
-fn a_cancelled_stream_keeps_a_draining_connection_open_until_it_closes() {
+fn a_cancelled_stream_lets_a_draining_connection_close_at_once() {
     let mut h = Harness::connected();
     let (id, response) = h.commit(get("/"));
     h.handle.close_when_idle().unwrap();
@@ -1156,15 +1317,16 @@ fn a_cancelled_stream_keeps_a_draining_connection_open_until_it_closes() {
         h.conn.get(id).reset,
         Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
     );
-    assert_eq!(h.closed(), None, "the reset stream has not closed");
-    h.ready_edge(id, StreamReady::Closed);
-    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+    assert_eq!(
+        h.closed(),
+        Some(H3ErrorCode::NO_ERROR.as_u64()),
+        "the cancelled request left the connection without work"
+    );
 }
 
 #[test]
 fn a_peer_reset_fails_the_response_with_its_mapped_code() {
     let mut h = Harness::connected();
-    let available = h.handle.available_capacity();
     let (id, response) = h.commit(get("/"));
     h.ready_edge(
         id,
@@ -1181,9 +1343,9 @@ fn a_peer_reset_fails_the_response_with_its_mapped_code() {
         h.conn.get(id).reset,
         Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
     );
-    assert_eq!(h.handle.available_capacity(), available - 1);
+    assert_eq!(h.handle.admitted_streams(), 1);
     h.ready_edge(id, StreamReady::Closed);
-    assert_eq!(h.handle.available_capacity(), available);
+    assert_eq!(h.handle.admitted_streams(), 0);
 }
 
 #[test]
@@ -1278,7 +1440,12 @@ fn interim_heads_over_the_field_section_limit_reset_the_stream() {
 
 #[test]
 fn a_stream_closed_after_its_whole_response_returns_its_capacity() {
-    let mut h = Harness::connected();
+    // A local limit below the peer's credit, which each opened stream spends.
+    let settings = H3ClientSettings::builder()
+        .max_concurrent_requests(2)
+        .build()
+        .unwrap();
+    let mut h = Harness::connected_with(settings);
     let available = h.handle.available_capacity();
     let (id, response) = h.commit(get("/"));
     assert_eq!(h.handle.available_capacity(), available - 1);
@@ -1313,25 +1480,6 @@ fn a_request_over_the_peer_field_section_limit_is_refused() {
     assert!(!submission.request_unprocessed());
     assert_eq!(h.requests_opened(), 0);
     assert_eq!(h.commit(get("/")).1.control.sequence_number(), Some(0));
-}
-
-#[test]
-fn a_request_with_a_body_is_refused() {
-    let h = Harness::connected();
-    let available = h.handle.available_capacity();
-    let mut message = get("/");
-    message.set_method("POST").unwrap();
-    let mut submission = pin!(h.handle.reserve_request().unwrap().submit_exclusive(
-        HttpHeaderEvent::new(message, false).unwrap(),
-        HttpIngressBody::header_only(),
-        CancellationToken::never(),
-    ));
-    let error = ready(poll(submission.as_mut()))
-        .err()
-        .expect("the request fails");
-    assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
-    assert!(!submission.request_unprocessed());
-    assert_eq!(h.handle.available_capacity(), available);
 }
 
 #[test]
@@ -1385,9 +1533,8 @@ fn assert_drained_until_closed(h: &mut Harness, id: StreamId, received: usize) {
         1,
         "the stream keeps its slot until Closed"
     );
-    let available = h.handle.available_capacity();
     h.ready_edge(id, StreamReady::Closed);
-    assert_eq!(h.handle.available_capacity(), available + 1);
+    assert_eq!(h.handle.admitted_streams(), 0, "Closed returns the slot");
     assert!(h.handle.is_idle());
 }
 
@@ -1600,7 +1747,7 @@ fn reservations_and_requests_hold_capacity_until_they_end() {
 }
 
 #[test]
-fn close_when_idle_closes_with_no_error_once_the_last_stream_closes() {
+fn close_when_idle_closes_with_no_error_once_the_last_response_ends() {
     let mut h = Harness::connected();
     let (id, response) = h.commit(get("/"));
     assert_eq!(h.handle.close_when_idle().ok(), Some(true));
@@ -1611,9 +1758,13 @@ fn close_when_idle_closes_with_no_error_once_the_last_stream_closes() {
 
     h.pull(id);
     h.receive(id, &headers_frame(OK), true);
+    assert_eq!(
+        h.closed(),
+        Some(H3ErrorCode::NO_ERROR.as_u64()),
+        "the close does not wait for the stream's Closed edge"
+    );
     assert_eq!(Reader::new(response).status(), 200);
     h.ready_edge(id, StreamReady::Closed);
-    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
 
     let mut closed = pin!(h.handle.closed());
     h.event(ConnEvent::Closed {
@@ -1636,9 +1787,10 @@ fn close_when_idle_closes_with_no_error_once_the_last_stream_closes() {
 fn a_peer_close_fails_live_responses_and_queued_requests_unprocessed() {
     let mut h = Harness::connected();
     h.conn.bi_limit = 1;
-    let (_, response) = h.commit(get("/a"));
+    let mut first = pin!(h.submit(get("/a")));
     let mut queued = pin!(h.submit(get("/b")));
     h.poll_session();
+    let response = ready(poll(first.as_mut())).expect("the first request is committed");
     assert!(poll(queued.as_mut()).is_pending());
 
     h.event(ConnEvent::Closed {
@@ -1659,18 +1811,26 @@ fn a_peer_close_fails_live_responses_and_queued_requests_unprocessed() {
 fn dropping_the_session_resolves_every_future_and_producer() {
     let mut h = Harness::connected();
     h.conn.bi_limit = 1;
-    let (_, response) = h.commit(get("/a"));
+    let mut first = pin!(h.submit(get("/a")));
     let mut queued = pin!(h.submit(get("/b")));
     h.poll_session();
+    let response = ready(poll(first.as_mut())).expect("the first request is committed");
     let mut closed = pin!(h.handle.closed());
     assert!(poll(closed.as_mut()).is_pending());
 
     drop(h.session.take());
-    let error = ready(poll(closed.as_mut())).expect_err("closed fails");
-    assert_eq!(error.code(), HttpErrorCode::DROPPED);
+    let errors = [
+        ready(poll(closed.as_mut())).expect_err("closed fails"),
+        ready(Reader::new(response).head())
+            .err()
+            .expect("the response fails"),
+    ];
+    for error in errors {
+        assert_eq!(error.code(), HttpErrorCode::DROPPED);
+        assert_eq!(failure_of(&error).kind(), H3FailureKind::SessionLost);
+    }
     assert!(ready(poll(queued.as_mut())).is_err());
     assert!(queued.request_unprocessed());
-    assert!(ready(Reader::new(response).head()).is_err());
     assert!(h.handle.is_finished());
     assert!(h.handle.reserve_request().is_err());
 }
@@ -1697,6 +1857,7 @@ fn a_closing_connection_refuses_every_queued_request_and_closes_admission() {
     for submission in [first.as_mut(), second.as_mut()] {
         let error = ready(poll(submission)).err().expect("the request fails");
         assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+        assert_eq!(failure_of(&error).kind(), H3FailureKind::Closed);
     }
     assert!(first.request_unprocessed() && second.request_unprocessed());
     assert_eq!(h.handle.available_capacity(), 0);
@@ -1793,9 +1954,120 @@ fn a_panicking_head_callback_at_commit_still_resolves_the_submission() {
         .err()
         .expect("the request fails");
     assert_eq!(error.code(), HttpErrorCode::DROPPED);
+    assert_eq!(failure_of(&error).kind(), H3FailureKind::SessionLost);
+    assert_eq!(h.handle.admitted_streams(), 0, "the slot is returned");
     // The driver drops a session whose callback panicked.
     drop(h.session.take());
     assert!(h.handle.is_finished());
+    assert_eq!(h.handle.admitted_streams(), 0);
+}
+
+/// A waker that panics when it wakes.
+struct PanicsOnWake;
+
+impl Wake for PanicsOnWake {
+    fn wake(self: Arc<Self>) {
+        panic!("the waker panics");
+    }
+}
+
+/// An observer whose `capacity_available` panics.
+struct PanicsOnCapacity;
+
+impl OwnedUpstreamObserver for PanicsOnCapacity {
+    fn capacity_available(&self) {
+        panic!("the observer panics");
+    }
+}
+
+/// An observer whose `released_submission_retired` panics.
+struct PanicsOnRetire;
+
+impl OwnedUpstreamObserver for PanicsOnRetire {
+    fn released_submission_retired(&self) {
+        panic!("the observer panics");
+    }
+}
+
+/// The environment variable that runs one case of the destructor panic test in a child process.
+const DESTRUCTOR_PANIC_CASE: &str = "ROXYGEN_H3_DESTRUCTOR_PANIC_CASE";
+
+/// Runs one case of the destructor panic test. In `waker` and `observer`, a head callback panics
+/// at commit, and while it unwinds, the dropped submission wakes a submitter whose waker panics,
+/// or returns its reservation to an observer that panics. In `retired`, the owner of a submission
+/// whose slot was released before delivery panics, and while it unwinds, the dropped submission
+/// notifies an observer that panics.
+fn unwind_past_a_panicking(case: &str) {
+    let mut h = Harness::connected();
+    if case == "retired" {
+        h.handle
+            .set_observer(Rc::new(PanicsOnRetire))
+            .expect("the observer installs");
+        let submission = h.submit(get("/"));
+        h.poll_session();
+        h.pull(client_bidi(0));
+        h.receive(client_bidi(0), &headers_frame(OK), true);
+        h.ready_edge(client_bidi(0), StreamReady::Closed);
+        let owner = AssertUnwindSafe(move || {
+            let _owned = submission;
+            panic!("the submission's owner panics");
+        });
+        assert!(panic::catch_unwind(owner).is_err());
+        assert_eq!(h.handle.admitted_streams(), 0);
+        return;
+    }
+    let mut head = HttpHeaderEvent::new(get("/"), true).unwrap();
+    head.set_egress_headers_callback(|_| panic!("the head callback panics"));
+    let mut submission = pin!(h.submit_head(head, CancellationToken::never()));
+    match case {
+        "waker" => {
+            let waker = Waker::from(Arc::new(PanicsOnWake));
+            let mut cx = Context::from_waker(&waker);
+            assert!(submission.as_mut().poll(&mut cx).is_pending());
+        }
+        "observer" => h
+            .handle
+            .set_observer(Rc::new(PanicsOnCapacity))
+            .expect("the observer installs"),
+        _ => panic!("an unknown case: {case}"),
+    }
+    assert!(panic::catch_unwind(AssertUnwindSafe(|| h.poll_session())).is_err());
+    let error = ready(poll(submission.as_mut()))
+        .err()
+        .expect("the request fails");
+    assert_eq!(failure_of(&error).kind(), H3FailureKind::SessionLost);
+    assert_eq!(h.handle.admitted_streams(), 0, "the slot is returned");
+}
+
+/// A panic in a destructor while the thread unwinds aborts the process, so each case runs in a
+/// child test process.
+#[test]
+fn destructor_callbacks_that_panic_while_the_thread_unwinds_do_not_abort() {
+    if let Ok(case) = std::env::var(DESTRUCTOR_PANIC_CASE) {
+        return unwind_past_a_panicking(&case);
+    }
+    let (_, module) = module_path!()
+        .split_once("::")
+        .expect("a crate-qualified module path");
+    let test =
+        format!("{module}::destructor_callbacks_that_panic_while_the_thread_unwinds_do_not_abort");
+    let asan = std::env::var("ASAN_OPTIONS").map_or_else(|_| String::new(), |asan| asan + ":");
+    for case in ["waker", "observer", "retired"] {
+        let child = Command::new(std::env::current_exe().expect("the test binary's path"))
+            .args([test.as_str(), "--exact", "--test-threads=1"])
+            .env(DESTRUCTOR_PANIC_CASE, case)
+            .env("ASAN_OPTIONS", format!("{asan}detect_leaks=0"))
+            .stdin(Stdio::null())
+            .output()
+            .expect("the child test process runs");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{case}: {}\nstdout:\n{stdout}\nstderr:\n{}",
+            child.status,
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
 }
 
 thread_local! {
@@ -1867,4 +2139,1924 @@ fn an_outcome_waker_whose_drop_drops_the_session_is_replaced_safely() {
     assert_eq!(wakes, 1, "the outcome wakes the new waker");
     let error = ready(poll(closed.as_mut())).expect_err("closed fails");
     assert_eq!(error.code(), HttpErrorCode::DROPPED);
+}
+
+#[test]
+fn an_outcome_waker_that_panics_leaves_the_later_waiters_woken() {
+    let mut h = Harness::new();
+    let panics = Waker::from(Arc::new(PanicsOnWake));
+    let counter = Arc::new(CountWake::default());
+    let counts = Waker::from(Arc::clone(&counter));
+    // A waiter registers when its future is created, so each outcome wakes the panicking waker
+    // first.
+    let mut futures: Vec<Pin<Box<dyn Future<Output = Result<(), HttpError>>>>> = vec![
+        Box::pin(h.handle.connected()),
+        Box::pin(h.handle.connected()),
+        Box::pin(h.handle.closed()),
+        Box::pin(h.handle.closed()),
+    ];
+    for (index, future) in futures.iter_mut().enumerate() {
+        let waker = if index % 2 == 0 { &panics } else { &counts };
+        assert!(
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(waker))
+                .is_pending()
+        );
+    }
+    let session = h.session.take();
+    assert!(
+        panic::catch_unwind(AssertUnwindSafe(|| drop(session))).is_err(),
+        "the first waker's panic propagates"
+    );
+    assert_eq!(counter.count(), 2, "each later waiter is woken");
+    for future in &mut futures {
+        let outcome = future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        let error = ready(outcome).expect_err("the outcome is a failure");
+        assert_eq!(failure_of(&error).kind(), H3FailureKind::SessionLost);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Uploads.
+
+#[test]
+fn a_request_body_goes_out_as_data_frames_then_a_fin() {
+    let mut h = Harness::connected();
+    let (id, _response, producer) = h.commit_upload(post("/upload"));
+    producer.body(bytes(b"hello"), 0, false);
+    h.pull(id);
+    assert!(!h.conn.get(id).finished, "the body has not ended");
+    producer.body(bytes(b" world"), 0, true);
+    h.pull(id);
+    let frames = h.sent_frames(id);
+    let [Frame::Headers(_), Frame::Data(first), Frame::Data(second)] = frames.as_slice() else {
+        panic!("HEADERS then two DATA frames: {frames:?}");
+    };
+    assert_eq!((&first[..], &second[..]), (&b"hello"[..], &b" world"[..]));
+    assert!(h.conn.get(id).finished);
+    let head = h.request_head(id);
+    assert_eq!(head.message.request_method(), Some("POST"));
+}
+
+#[test]
+fn an_upload_goes_out_within_the_stream_allowance() {
+    let mut h = Harness::connected();
+    let (id, _response, producer) = h.commit_upload(post("/upload"));
+    let body: Vec<u8> = (0..100).collect();
+    producer.body(bytes(&body), 0, true);
+    h.pull_within(id, 16);
+    let data: Vec<u8> = h
+        .sent_frames(id)
+        .into_iter()
+        .filter_map(|frame| match frame {
+            Frame::Data(data) => Some(data.to_vec()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(data, body);
+    assert!(h.conn.get(id).finished);
+}
+
+#[test]
+fn request_trailers_follow_the_body_and_end_the_request() {
+    let mut h = Harness::connected();
+    let (id, _response, producer) = h.commit_upload(post("/upload"));
+    producer.body(bytes(b"ab"), 0, false);
+    let mut trailers = HttpHeaders::new();
+    trailers.add("x-checksum", "1");
+    assert!(producer.trailers(trailers));
+    assert!(producer.eom());
+    h.pull(id);
+    let frames = h.sent_frames(id);
+    let [Frame::Headers(_), Frame::Data(data), Frame::Headers(block)] = frames.as_slice() else {
+        panic!("HEADERS, DATA and the trailers: {frames:?}");
+    };
+    assert_eq!(&data[..], b"ab");
+    let trailers =
+        fields::decode_trailers(&mut roxygen_qpack::Decoder::new(), 0, block, u64::MAX).unwrap();
+    assert_eq!(trailers.get_single_or_empty("x-checksum"), b"1");
+    assert!(h.conn.get(id).finished);
+}
+
+#[test]
+fn a_failed_upload_resets_its_stream_and_fails_its_response() {
+    let mut h = Harness::connected();
+    let (id, response, producer) = h.commit_upload(post("/upload"));
+    producer.body(bytes(b"part"), 0, false);
+    h.pull(id);
+    producer.abort(HttpErrorCode::READ_TIMEOUT, b"the upload stalled");
+    h.pull(id);
+    h.poll_session();
+    let stream = h.conn.get(id);
+    let cancelled = Some(H3ErrorCode::REQUEST_CANCELLED.as_u64());
+    assert_eq!((stream.reset, stream.stop_sending), (cancelled, cancelled));
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+}
+
+#[test]
+fn an_upload_that_fails_after_the_whole_response_consumes_the_stream() {
+    let mut h = Harness::connected();
+    let (id, response, producer) = h.commit_upload(post("/upload"));
+    producer.body(bytes(b"part"), 0, false);
+    h.pull(id);
+    let mut wire = headers_frame(OK);
+    wire.extend(data_frame(b"done"));
+    h.receive(id, &wire, true);
+    producer.abort(HttpErrorCode::READ_TIMEOUT, b"the upload stalled");
+    h.pull(id);
+    h.poll_session();
+    assert_reset_after_fin(&mut h, id, H3ErrorCode::REQUEST_CANCELLED);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    assert_eq!(reader.chunk(100), (b"done".to_vec(), true));
+    assert_drained_until_closed(&mut h, id, wire.len());
+}
+
+#[test]
+fn an_early_whole_response_with_stop_sending_no_error_stops_only_the_upload() {
+    let mut h = Harness::connected();
+    let (id, response, producer) = h.commit_upload(post("/upload"));
+    producer.body(bytes(b"part"), 0, false);
+    h.pull(id);
+    let mut wire = headers_frame(OK);
+    wire.extend(data_frame(b"done"));
+    h.receive(id, &wire, true);
+    h.conn.get(id).peer_stopped = Some(H3ErrorCode::NO_ERROR.as_u64());
+    h.ready_edge(
+        id,
+        StreamReady::Stopped {
+            code: app(H3ErrorCode::NO_ERROR),
+        },
+    );
+    assert!(!producer.is_live(), "the upload's source is cleared");
+    let sent = h.conn.get(id).sent.len();
+    h.pull(id);
+    assert_eq!(h.conn.get(id).sent.len(), sent, "the upload stopped");
+    assert_eq!(h.conn.get(id).reset, None);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    assert_eq!(reader.chunk(100), (b"done".to_vec(), true));
+    assert_eq!(h.closed(), None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Capacity against the peer's stream credit.
+
+#[test]
+fn capacity_is_the_lower_of_the_local_limit_and_the_peers_stream_credit() {
+    let settings = H3ClientSettings::builder()
+        .max_concurrent_requests(10)
+        .build()
+        .unwrap();
+    let mut h = Harness::with(settings);
+    h.conn.bi_limit = 3;
+    assert_eq!(
+        h.handle.available_capacity(),
+        10,
+        "the peer's credit is unknown before the handshake"
+    );
+    h.event(ConnEvent::Connected);
+    assert_eq!(h.handle.available_capacity(), 3);
+    let _request = h.commit(get("/"));
+    let reservation = h.handle.reserve_request().unwrap();
+    // Local 10 - 1 active, peer 3 - 1 opened, less the reservation.
+    assert_eq!(h.handle.available_capacity(), 1);
+    h.conn.bi_limit = 8;
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Bi });
+    // Local 9, peer 8 - 1, less the reservation.
+    assert_eq!(h.handle.available_capacity(), 6);
+    drop(reservation);
+    assert_eq!(h.handle.available_capacity(), 7);
+}
+
+#[test]
+fn a_connection_out_of_stream_credit_probes_the_peers_limit_once() {
+    let mut h = Harness::new();
+    h.conn.bi_limit = 1;
+    h.event(ConnEvent::Connected);
+    let _request = h.commit(get("/"));
+    assert_eq!(h.handle.available_capacity(), 0);
+    assert_eq!(
+        h.conn.open_refusals, 1,
+        "a refused open makes the transport report the peer's next raise"
+    );
+    h.poll_session();
+    h.receive(server_uni(3), b"", false);
+    assert_eq!(h.conn.open_refusals, 1);
+    h.conn.bi_limit = 2;
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Bi });
+    assert_eq!(h.handle.available_capacity(), 1);
+}
+
+#[test]
+fn every_reservation_within_the_capacity_commits() {
+    let mut h = Harness::new();
+    h.conn.bi_limit = 2;
+    h.event(ConnEvent::Connected);
+    let mut first = pin!(h.submit(get("/a")));
+    let mut second = pin!(h.submit(get("/b")));
+    assert!(
+        h.handle.reserve_request().is_err(),
+        "the peer's credit is spent"
+    );
+    h.poll_session();
+    assert!(ready(poll(first.as_mut())).is_ok());
+    assert!(ready(poll(second.as_mut())).is_ok());
+}
+
+// ---------------------------------------------------------------------------------------------
+// GOAWAY and requests the peer did not process.
+
+#[test]
+fn a_goaway_lets_earlier_requests_finish_and_fails_later_ones_unprocessed() {
+    let mut h = Harness::connected();
+    let (first, first_response) = h.commit(get("/a"));
+    let (second, second_response) = h.commit(get("/b"));
+    h.pull(first);
+    h.pull(second);
+    h.conn.bi_limit = 2;
+    let mut queued = pin!(h.submit(get("/c")));
+    h.poll_session();
+    // The peer processes stream 0 and not stream 4.
+    h.receive(server_uni(0), &encoded(Frame::Goaway(4)), false);
+    assert_eq!(h.handle.available_capacity(), 0);
+
+    let refused = second_response.control.clone();
+    let error = ready(Reader::new(second_response).head())
+        .err()
+        .expect("the excluded request fails");
+    assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+    let failure = failure_of(&error);
+    assert_eq!(
+        (failure.kind(), failure.scope(), failure.initiator()),
+        (
+            H3FailureKind::Goaway,
+            H3FailureScope::Stream,
+            Initiator::Peer
+        )
+    );
+    assert!(refused.request_unprocessed());
+    assert_eq!(
+        h.conn.get(second).stop_sending,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    let error = ready(poll(queued.as_mut()))
+        .err()
+        .expect("the queued request fails");
+    assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+    assert!(queued.request_unprocessed());
+
+    assert_eq!(h.closed(), None, "the earlier request is in flight");
+    h.receive(first, &headers_frame(OK), true);
+    assert_eq!(Reader::new(first_response).status(), 200);
+    assert_eq!(
+        h.closed(),
+        Some(H3ErrorCode::NO_ERROR.as_u64()),
+        "the connection closes once its requests end"
+    );
+}
+
+#[test]
+fn a_stream_that_a_goaway_excludes_after_its_fin_is_consumed() {
+    // A 16-byte window keeps the excluded response open with most of its body unparsed.
+    let transport = TransportConfig::builder()
+        .max_streams_bidi(0)
+        .max_stream_data_bidi_local(16)
+        .build()
+        .unwrap();
+    let settings = H3ClientSettings::builder()
+        .transport(transport)
+        .build()
+        .unwrap();
+    let mut h = Harness::connected_with(settings);
+    let (first, _first_response) = h.commit(get("/a"));
+    h.pull(first);
+    let mut bytes = headers_frame(OK);
+    bytes.extend(data_frame(&[7; 40]));
+    let (second, mut reader) = respond_with_fin(&mut h, get("/b"), &bytes);
+    assert_eq!(reader.status(), 200);
+    h.receive(
+        server_uni(0),
+        &encoded(Frame::Goaway(second.into_inner())),
+        false,
+    );
+    assert_reset_after_fin(&mut h, second, H3ErrorCode::REQUEST_CANCELLED);
+    let error = reader.body_failure().expect("the excluded response fails");
+    assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+    let stream = h.conn.get(second);
+    assert_eq!(stream.readable.chain_length(), 0, "every byte is consumed");
+    assert_eq!(stream.consumed, bytes.len() as u64);
+    assert_eq!(h.handle.admitted_streams(), 2);
+    h.ready_edge(second, StreamReady::Closed);
+    assert_eq!(h.handle.admitted_streams(), 1, "Closed returns the slot");
+    assert_eq!(h.closed(), None, "the earlier request is in flight");
+}
+
+#[test]
+fn stop_sending_request_rejected_before_any_head_fails_the_request_unprocessed() {
+    let mut h = Harness::connected();
+    let (id, response) = h.commit(get("/"));
+    let control = response.control.clone();
+    h.ready_edge(
+        id,
+        StreamReady::Stopped {
+            code: app(H3ErrorCode::REQUEST_REJECTED),
+        },
+    );
+    assert!(control.request_unprocessed());
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the request fails");
+    assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+    assert_eq!(
+        h.conn.get(id).stop_sending,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+}
+
+#[test]
+fn a_peer_rejection_leaves_a_request_unprocessed_only_before_any_head() {
+    for interim in [false, true] {
+        let mut h = Harness::connected();
+        let (id, response) = h.commit(get("/"));
+        if interim {
+            h.receive(id, &headers_frame(&[(":status", "103")]), false);
+        }
+        h.ready_edge(
+            id,
+            StreamReady::Reset {
+                code: app(H3ErrorCode::REQUEST_REJECTED),
+                final_size: 0,
+            },
+        );
+        assert_eq!(
+            response.control.request_unprocessed(),
+            !interim,
+            "interim: {interim}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A close before the last stream edges.
+
+#[test]
+fn a_close_before_the_last_stream_edges_still_finishes_whole_responses() {
+    let mut h = Harness::connected();
+    let (whole, whole_response) = h.commit(get("/whole"));
+    let (partial, partial_response) = h.commit(get("/partial"));
+    // The responses and the peer's close arrive in one packet, and the connection delivers the
+    // close before the streams' edges.
+    let mut wire = headers_frame(&[(":status", "200"), ("content-length", "4")]);
+    wire.extend(data_frame(b"body"));
+    h.conn.receive(whole, &wire);
+    h.conn.get(whole).peer_finished = true;
+    h.conn.receive(partial, &headers_frame(OK));
+    h.event(ConnEvent::Closed {
+        reason: CloseReason::Application {
+            code: app(H3ErrorCode::NO_ERROR),
+            reason: Bytes::new(),
+        },
+        initiator: Initiator::Peer,
+    });
+    let mut reader = Reader::new(whole_response);
+    assert_eq!(reader.status(), 200);
+    assert_eq!(reader.chunk(100), (b"body".to_vec(), true));
+    assert!(Reader::new(partial_response).failed());
+}
+
+#[test]
+fn a_close_before_the_stream_edges_fails_a_cancelled_request_with_its_cause() {
+    let mut h = Harness::connected();
+    let (id, response) = h.commit(get("/"));
+    h.pull(id);
+    let control = response.control.clone();
+    h.conn.receive(id, &whole_response());
+    h.conn.get(id).peer_finished = true;
+    control.cancel(HttpError::new(HttpErrorCode::READ_TIMEOUT));
+    h.event(ConnEvent::Closed {
+        reason: CloseReason::Application {
+            code: app(H3ErrorCode::NO_ERROR),
+            reason: Bytes::new(),
+        },
+        initiator: Initiator::Peer,
+    });
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the cancelled response fails");
+    assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Typed failures.
+
+fn failure_of(error: &HttpError) -> &H3Failure {
+    H3Failure::of(error).expect("the error carries its failure")
+}
+
+#[test]
+fn a_peer_reset_carries_its_raw_code_in_the_failure() {
+    let mut h = Harness::connected();
+    let (id, response) = h.commit(get("/"));
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::EXCESSIVE_LOAD),
+            final_size: 0,
+        },
+    );
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::ENHANCE_YOUR_CALM);
+    let failure = failure_of(&error);
+    assert_eq!(
+        (
+            failure.kind(),
+            failure.scope(),
+            failure.initiator(),
+            failure.code()
+        ),
+        (
+            H3FailureKind::Stream,
+            H3FailureScope::Stream,
+            Initiator::Peer,
+            Some(0x107)
+        )
+    );
+}
+
+#[test]
+fn a_stream_error_of_this_client_carries_its_code_in_the_failure() {
+    let mut h = Harness::connected();
+    let (id, response) = h.commit(get("/"));
+    h.receive(id, &headers_frame(&[(":status", "2000")]), false);
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::MESSAGE_ERROR);
+    let failure = failure_of(&error);
+    assert_eq!(
+        (
+            failure.kind(),
+            failure.scope(),
+            failure.initiator(),
+            failure.code()
+        ),
+        (
+            H3FailureKind::Stream,
+            H3FailureScope::Stream,
+            Initiator::Local,
+            Some(0x10e)
+        )
+    );
+}
+
+#[test]
+fn a_connection_error_of_this_client_fails_live_requests_with_its_code() {
+    let mut h = Harness::connected();
+    let (_, response) = h.commit(get("/"));
+    h.receive(server_uni(1), &[StreamType::PUSH.as_u64() as u8, 0], false);
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    let failure = failure_of(&error);
+    assert_eq!(
+        (
+            failure.kind(),
+            failure.scope(),
+            failure.initiator(),
+            failure.code()
+        ),
+        (
+            H3FailureKind::Closed,
+            H3FailureScope::Connection,
+            Initiator::Local,
+            Some(0x108)
+        )
+    );
+}
+
+/// Closes a connection, after its handshake if `connected`, with `reason` by `initiator`, and
+/// returns the failure that `closed()` reports. A close before the handshake fails `connected()`
+/// with the same failure.
+fn close_failure(
+    reason: CloseReason,
+    initiator: Initiator,
+    connected: bool,
+    local_tls: Option<rustls::Error>,
+) -> H3Failure {
+    let mut h = if connected {
+        Harness::connected()
+    } else {
+        Harness::new()
+    };
+    h.conn.local_tls_error = local_tls;
+    h.event(ConnEvent::Closed { reason, initiator });
+    h.event(ConnEvent::Drained);
+    let error = ready(poll(pin!(h.handle.closed()))).expect_err("closed fails");
+    let failure = failure_of(&error).clone();
+    if !connected {
+        let error = ready(poll(pin!(h.handle.connected()))).expect_err("connected fails");
+        assert_eq!(error.code(), HttpErrorCode::CONNECT_ERROR);
+        assert_eq!(failure_of(&error), &failure);
+    }
+    failure
+}
+
+fn transport(code: TransportErrorCode) -> CloseReason {
+    CloseReason::Transport {
+        code,
+        frame_type: None,
+        reason: Bytes::new(),
+    }
+}
+
+#[test]
+fn connection_closes_are_typed_by_their_cause() {
+    let unverified = rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer);
+    let cases = [
+        // A server that rejects the client's certificate closes after the client's handshake.
+        (
+            transport(TransportErrorCode::crypto(42)),
+            Initiator::Peer,
+            true,
+            None,
+            H3FailureKind::Tls,
+        ),
+        (
+            transport(TransportErrorCode::crypto(48)),
+            Initiator::Local,
+            false,
+            Some(unverified),
+            H3FailureKind::TlsVerification,
+        ),
+        (
+            transport(TransportErrorCode::crypto(40)),
+            Initiator::Local,
+            false,
+            Some(rustls::Error::General("handshake".to_owned())),
+            H3FailureKind::Tls,
+        ),
+        (
+            transport(TransportErrorCode::CONNECTION_REFUSED),
+            Initiator::Peer,
+            false,
+            None,
+            H3FailureKind::Refused,
+        ),
+        (
+            CloseReason::NoCommonVersion,
+            Initiator::Local,
+            false,
+            None,
+            H3FailureKind::Version,
+        ),
+        (
+            CloseReason::Silent,
+            Initiator::IdleTimeout,
+            false,
+            None,
+            H3FailureKind::Timeout,
+        ),
+        (
+            CloseReason::Silent,
+            Initiator::PtoLimit,
+            false,
+            None,
+            H3FailureKind::Timeout,
+        ),
+        (
+            CloseReason::Application {
+                code: app(H3ErrorCode::INTERNAL_ERROR),
+                reason: Bytes::new(),
+            },
+            Initiator::Peer,
+            true,
+            None,
+            H3FailureKind::Closed,
+        ),
+        (
+            CloseReason::Silent,
+            Initiator::StatelessReset,
+            true,
+            None,
+            H3FailureKind::Closed,
+        ),
+    ];
+    for (reason, initiator, connected, tls, kind) in cases {
+        let label = format!("{reason:?} by {initiator:?}");
+        assert_eq!(
+            close_failure(reason, initiator, connected, tls).kind(),
+            kind,
+            "{label}"
+        );
+    }
+    let reason = transport(TransportErrorCode::crypto(42));
+    let failure = close_failure(reason.clone(), Initiator::Peer, true, None);
+    assert_eq!(
+        (
+            failure.scope(),
+            failure.initiator(),
+            failure.code(),
+            failure.close_reason()
+        ),
+        (
+            H3FailureScope::Connection,
+            Initiator::Peer,
+            Some(0x12a),
+            Some(&reason)
+        )
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The handshake: deadline and times.
+
+#[test]
+fn a_handshake_that_outlasts_the_connect_timeout_closes_and_fails_as_a_timeout() {
+    let settings = H3ClientSettings::builder()
+        .connect_timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let mut h = Harness::with(settings);
+    let start = h.conn.now;
+    let mut connected = pin!(h.handle.connected());
+    let mut queued = pin!(h.submit(get("/")));
+    h.poll_session();
+    assert_eq!(h.session().deadline(), Some(start + Duration::from_secs(1)));
+    h.conn.now = start + Duration::from_millis(999);
+    h.poll_session();
+    assert_eq!(h.closed(), None);
+    h.conn.now = start + Duration::from_secs(1);
+    h.poll_session();
+    assert_eq!(
+        h.closed(),
+        Some(H3ErrorCode::NO_ERROR.as_u64()),
+        "an application close, not a silent abort"
+    );
+    assert_eq!(h.session().deadline(), None);
+    let errors = [
+        ready(poll(connected.as_mut())).expect_err("connected fails"),
+        ready(poll(queued.as_mut()))
+            .err()
+            .expect("the request fails"),
+    ];
+    for error in &errors {
+        assert_eq!(error.code(), HttpErrorCode::CONNECT_ERROR);
+        let failure = failure_of(error);
+        assert_eq!(
+            (failure.kind(), failure.initiator()),
+            (H3FailureKind::Timeout, Initiator::Local)
+        );
+    }
+    assert!(queued.request_unprocessed());
+    h.event(ConnEvent::Closed {
+        reason: CloseReason::Application {
+            code: app(H3ErrorCode::NO_ERROR),
+            reason: Bytes::new(),
+        },
+        initiator: Initiator::Local,
+    });
+    h.event(ConnEvent::Drained);
+    let error = ready(poll(pin!(h.handle.closed()))).expect_err("closed fails");
+    assert_eq!(failure_of(&error).kind(), H3FailureKind::Timeout);
+}
+
+#[test]
+fn a_session_dropped_after_its_own_close_keeps_the_close_failure() {
+    let settings = H3ClientSettings::builder()
+        .connect_timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let mut h = Harness::with(settings);
+    h.poll_session();
+    h.conn.now += Duration::from_secs(1);
+    h.poll_session();
+    drop(h.session.take());
+    let error = ready(poll(pin!(h.handle.closed()))).expect_err("closed fails");
+    assert_eq!(failure_of(&error).kind(), H3FailureKind::Timeout);
+}
+
+#[test]
+fn a_handshake_within_the_connect_timeout_clears_the_deadline() {
+    let settings = H3ClientSettings::builder()
+        .connect_timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let mut h = Harness::with(settings);
+    h.poll_session();
+    h.event(ConnEvent::Connected);
+    assert_eq!(h.session().deadline(), None);
+    h.conn.now += Duration::from_secs(2);
+    h.poll_session();
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
+fn the_handshake_times_are_recorded() {
+    let mut h = Harness::new();
+    let start = h.conn.now;
+    h.poll_session();
+    h.conn.now = start + Duration::from_millis(10);
+    h.event(ConnEvent::Connected);
+    h.conn.now = start + Duration::from_millis(25);
+    h.event(ConnEvent::Confirmed);
+    assert_eq!(
+        h.handle.handshake_times(),
+        H3HandshakeTimes {
+            started: Some(start),
+            connected: Some(start + Duration::from_millis(10)),
+            confirmed: Some(start + Duration::from_millis(25)),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cancels.
+
+#[test]
+fn cancelling_an_idle_connection_closes_it_with_no_error() {
+    let mut h = Harness::connected();
+    h.handle.cancel();
+    assert_eq!(h.handle.available_capacity(), 0);
+    assert_eq!(h.closed(), None, "the session closes it");
+    h.poll_session();
+    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+    h.event(ConnEvent::Closed {
+        reason: CloseReason::Application {
+            code: app(H3ErrorCode::NO_ERROR),
+            reason: Bytes::new(),
+        },
+        initiator: Initiator::Local,
+    });
+    h.event(ConnEvent::Drained);
+    let error = ready(poll(pin!(h.handle.closed()))).expect_err("closed fails");
+    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+}
+
+#[test]
+fn cancelling_a_busy_connection_closes_it_with_request_cancelled() {
+    let mut h = Harness::connected();
+    h.conn.bi_limit = 1;
+    let mut first = pin!(h.submit(get("/a")));
+    let mut queued = pin!(h.submit(get("/b")));
+    h.poll_session();
+    let response = ready(poll(first.as_mut())).expect("the first request is committed");
+    h.handle.cancel();
+    h.poll_session();
+    assert_eq!(h.closed(), Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()));
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+    let failure = failure_of(&error);
+    assert_eq!(
+        (failure.kind(), failure.initiator(), failure.code()),
+        (H3FailureKind::Closed, Initiator::Local, Some(0x10c))
+    );
+    assert!(ready(poll(queued.as_mut())).is_err());
+    assert!(queued.request_unprocessed());
+}
+
+#[test]
+fn cancelling_a_connection_with_only_queued_requests_closes_it_with_no_error() {
+    let mut h = Harness::connected();
+    h.conn.bi_limit = 0;
+    let mut queued = pin!(h.submit(get("/")));
+    h.poll_session();
+    assert_eq!(h.requests_opened(), 0);
+    h.handle.cancel();
+    h.poll_session();
+    assert_eq!(
+        h.closed(),
+        Some(H3ErrorCode::NO_ERROR.as_u64()),
+        "the server has not seen a request"
+    );
+    assert!(ready(poll(queued.as_mut())).is_err());
+    assert!(queued.request_unprocessed());
+}
+
+#[test]
+fn cancelling_a_connection_whose_upload_awaits_acknowledgment_closes_it_with_request_cancelled() {
+    let mut h = Harness::connected();
+    let (id, response, producer) = h.commit_upload(post("/upload"));
+    producer.body(bytes(b"whole"), 0, true);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), true);
+    assert_eq!(Reader::new(response).status(), 200);
+    h.handle.cancel();
+    h.poll_session();
+    assert_eq!(h.closed(), Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()));
+}
+
+#[test]
+fn repeated_cancels_of_a_request_queue_its_stream_once() {
+    let mut h = Harness::connected();
+    let (id, response) = h.commit(get("/"));
+    let control = response.control.clone();
+    let _reader = Reader::new(response);
+    let wakes = h.session_waker.count();
+    for _ in 0..3 {
+        control.cancel(HttpError::new(HttpErrorCode::READ_TIMEOUT));
+    }
+    assert_eq!(
+        h.session_waker.count() - wakes,
+        1,
+        "only the cancel that selected the cause queued the stream"
+    );
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+}
+
+#[test]
+fn cancelling_a_committed_request_resets_its_stream_with_its_cause() {
+    let mut h = Harness::connected();
+    let (id, response) = h.commit(get("/"));
+    let control = response.control.clone();
+    let mut reader = Reader::new(response);
+    control.cancel(HttpError::new(HttpErrorCode::READ_TIMEOUT));
+    h.poll_session();
+    let stream = h.conn.get(id);
+    let cancelled = Some(H3ErrorCode::REQUEST_CANCELLED.as_u64());
+    assert_eq!((stream.reset, stream.stop_sending), (cancelled, cancelled));
+    let error = ready(reader.head()).err().expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+    assert!(!control.capacity_released());
+    h.ready_edge(id, StreamReady::Closed);
+    assert!(control.capacity_released());
+}
+
+#[test]
+fn cancelling_a_submission_before_its_response_is_claimed_fails_it() {
+    let mut h = Harness::new();
+    let mut queued = pin!(h.submit(get("/a")));
+    queued.cancel(HttpError::new(HttpErrorCode::READ_TIMEOUT));
+    h.poll_session();
+    let error = ready(poll(queued.as_mut()))
+        .err()
+        .expect("the request fails");
+    assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+    assert!(!queued.request_unprocessed());
+
+    h.event(ConnEvent::Connected);
+    let mut committed = pin!(h.submit(get("/b")));
+    h.poll_session();
+    assert_eq!(h.requests_opened(), 1);
+    committed.cancel(HttpError::new(HttpErrorCode::WRITE_TIMEOUT));
+    let error = ready(poll(committed.as_mut()))
+        .err()
+        .expect("the request fails");
+    assert_eq!(error.code(), HttpErrorCode::WRITE_TIMEOUT);
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(client_bidi(0)).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Submissions with response interest.
+
+impl Harness {
+    fn submit_with_interest(
+        &mut self,
+        message: HttpMessage,
+        producer: Option<IngressCompletion>,
+    ) -> OwnedH3ExclusiveSubmission {
+        self.handle
+            .reserve_request()
+            .unwrap()
+            .submit_with_response_interest(
+                HttpHeaderEvent::new(message, true).unwrap(),
+                HttpIngressBody::header_only(),
+                CancellationToken::never(),
+                producer,
+            )
+    }
+}
+
+#[test]
+fn a_submission_with_response_interest_resolves_at_the_first_head() {
+    let mut h = Harness::connected();
+    let mut submission = pin!(h.submit_with_interest(get("/"), None));
+    h.poll_session();
+    assert_eq!(h.requests_opened(), 1);
+    assert!(
+        poll(submission.as_mut()).is_pending(),
+        "the commit does not resolve it"
+    );
+    h.receive(client_bidi(0), &headers_frame(&[(":status", "103")]), false);
+    let response = ready(poll(submission.as_mut())).expect("the first head resolves it");
+    h.receive(client_bidi(0), &headers_frame(OK), true);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 103);
+    assert_eq!(reader.status(), 200);
+}
+
+#[test]
+fn a_submission_with_response_interest_resolves_when_its_response_fails_first() {
+    let mut h = Harness::connected();
+    let mut submission = pin!(h.submit_with_interest(get("/"), None));
+    h.poll_session();
+    h.ready_edge(
+        client_bidi(0),
+        StreamReady::Reset {
+            code: app(H3ErrorCode::REQUEST_REJECTED),
+            final_size: 0,
+        },
+    );
+    let response = ready(poll(submission.as_mut())).expect("the failed response resolves it");
+    assert!(response.control.request_unprocessed());
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+}
+
+#[test]
+fn dropping_an_unresolved_interest_submission_cancels_its_stream() {
+    let mut h = Harness::connected();
+    let submission = h.submit_with_interest(get("/"), None);
+    h.poll_session();
+    drop(submission);
+    h.poll_session();
+    let stream = h.conn.get(client_bidi(0));
+    let cancelled = Some(H3ErrorCode::REQUEST_CANCELLED.as_u64());
+    assert_eq!((stream.reset, stream.stop_sending), (cancelled, cancelled));
+}
+
+#[test]
+fn a_failed_upload_takes_the_failure_of_the_request_producer() {
+    let mut h = Harness::connected();
+    let producer =
+        HttpIngressBody::new(HttpStreamId::new(1), NoCallback, 1 << 20, Host::tokio()).unwrap();
+    let completion = producer.ingress_completion();
+    producer
+        .producer()
+        .abort(HttpErrorCode::READ_TIMEOUT, b"the producer stalled");
+    let mut head = HttpHeaderEvent::new(post("/upload"), false).unwrap();
+    let upload =
+        HttpIngressBody::new(HttpStreamId::new(1), NoCallback, 1 << 20, Host::tokio()).unwrap();
+    assert!(upload.initialize_body_only(head.headers_mut(), false));
+    let writer = upload.producer();
+    let mut submission = pin!(
+        h.handle
+            .reserve_request()
+            .unwrap()
+            .submit_with_response_interest(head, upload, CancellationToken::never(), completion)
+    );
+    h.poll_session();
+    writer.abort(HttpErrorCode::INTERNAL_ERROR, b"the upload failed");
+    h.pull(client_bidi(0));
+    h.poll_session();
+    let response = ready(poll(submission.as_mut())).expect("the failed response resolves it");
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The upstream observer.
+
+/// The callbacks an observer received, and the handle that they call into.
+#[derive(Default)]
+struct ObserverLog {
+    log: RefCell<Vec<String>>,
+    handle: RefCell<Option<OwnedH3UpstreamHandle>>,
+}
+
+impl ObserverLog {
+    fn record(&self, event: String) {
+        self.log.borrow_mut().push(event);
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.log.borrow_mut())
+    }
+}
+
+/// An observer that logs its callbacks and calls back into its connection's handle.
+struct Recorder(Rc<ObserverLog>);
+
+impl OwnedUpstreamObserver for Recorder {
+    fn capacity_released(&self, stream: HttpStreamId) {
+        self.0.record(format!("released {}", stream.get()));
+    }
+
+    fn capacity_released_before_delivery(&self) {
+        self.0.record("released before delivery".to_owned());
+    }
+
+    fn released_submission_retired(&self) {
+        self.0.record("retired".to_owned());
+    }
+
+    fn capacity_available(&self) {
+        let available = self
+            .0
+            .handle
+            .borrow()
+            .as_ref()
+            .map(OwnedH3UpstreamHandle::available_capacity);
+        self.0.record(format!("available {available:?}"));
+    }
+
+    fn admission_closed(&self) {
+        let goaway = self.0.handle.borrow().as_ref().and_then(|handle| {
+            assert!(handle.reserve_request().is_err());
+            handle.peer_goaway()
+        });
+        self.0
+            .record(format!("admission closed, goaway {goaway:?}"));
+    }
+
+    fn peer_reset(&self, code: HttpErrorCode) {
+        self.0.record(format!("peer reset {}", code.as_u16()));
+    }
+}
+
+/// Installs a recording observer that calls back into the harness's handle.
+fn observe(h: &Harness) -> Rc<ObserverLog> {
+    let observed = Rc::new(ObserverLog::default());
+    *observed.handle.borrow_mut() = Some(h.handle.clone());
+    h.handle
+        .set_observer(Rc::new(Recorder(Rc::clone(&observed))))
+        .expect("the observer installs");
+    observed
+}
+
+#[test]
+fn observer_callbacks_report_resets_releases_and_the_goaway_and_may_call_the_handle() {
+    let mut h = Harness::connected();
+    let observed = observe(&h);
+    let (id, _response) = h.commit(get("/"));
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::REQUEST_REJECTED),
+            final_size: 0,
+        },
+    );
+    h.ready_edge(id, StreamReady::Closed);
+    h.receive(server_uni(0), &encoded(Frame::Goaway(4)), false);
+    observed.handle.take();
+    assert_eq!(
+        observed.take(),
+        [
+            "peer reset 7",
+            "released 1",
+            "available Some(99)",
+            "admission closed, goaway Some(HttpErrorCode(0))",
+        ]
+    );
+}
+
+#[test]
+fn a_slot_released_before_its_response_is_taken_is_reported() {
+    let mut h = Harness::connected();
+    let observed = observe(&h);
+    let mut submission = pin!(h.submit(get("/")));
+    h.poll_session();
+    h.pull(client_bidi(0));
+    h.receive(client_bidi(0), &headers_frame(OK), true);
+    h.ready_edge(client_bidi(0), StreamReady::Closed);
+    assert_eq!(
+        observed.take(),
+        [
+            "released before delivery",
+            "released 1",
+            "available Some(99)"
+        ]
+    );
+    let response = ready(poll(submission.as_mut())).expect("the response is delivered");
+    assert_eq!(observed.take(), ["retired"]);
+    assert_eq!(Reader::new(response).status(), 200);
+    observed.handle.take();
+}
+
+#[test]
+fn an_observer_installs_once_and_gets_a_closed_admission_at_once() {
+    let h = Harness::connected();
+    h.handle.close_when_idle().unwrap();
+    let observed = observe(&h);
+    assert_eq!(observed.take(), ["admission closed, goaway None"]);
+    let again = h
+        .handle
+        .set_observer(Rc::new(Recorder(Rc::clone(&observed))));
+    assert_eq!(
+        again.map_err(|error| error.code()),
+        Err(HttpErrorCode::INVALID_STATE_TRANSITION)
+    );
+    observed.handle.take();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quiesce.
+
+#[test]
+fn a_quiesce_closes_an_idle_connection_at_once() {
+    let mut h = Harness::connected();
+    h.quiesce();
+    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+    assert_eq!(h.handle.available_capacity(), 0);
+}
+
+#[test]
+fn a_quiesce_keeps_a_busy_connection_open_until_its_request_ends() {
+    for cancelled in [false, true] {
+        let mut h = Harness::connected();
+        let (id, response) = h.commit(get("/"));
+        h.pull(id);
+        h.quiesce();
+        assert_eq!(h.closed(), None, "cancelled: {cancelled}");
+        assert_eq!(h.handle.available_capacity(), 0);
+        if cancelled {
+            drop(response);
+            h.poll_session();
+        } else {
+            h.receive(id, &headers_frame(OK), true);
+            assert_eq!(Reader::new(response).status(), 200);
+        }
+        assert_eq!(
+            h.closed(),
+            Some(H3ErrorCode::NO_ERROR.as_u64()),
+            "cancelled: {cancelled}"
+        );
+    }
+}
+
+#[test]
+fn a_quiesce_before_the_handshake_fails_the_connection_as_a_lost_worker() {
+    let mut h = Harness::new();
+    let mut connected = pin!(h.handle.connected());
+    let mut queued = pin!(h.submit(get("/")));
+    h.quiesce();
+    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+    let errors = [
+        ready(poll(connected.as_mut())).expect_err("connected fails"),
+        ready(poll(queued.as_mut()))
+            .err()
+            .expect("the queued request fails"),
+    ];
+    for error in &errors {
+        assert_eq!(error.code(), HttpErrorCode::DROPPED);
+        assert_eq!(failure_of(error).kind(), H3FailureKind::WorkerLost);
+    }
+    assert!(queued.request_unprocessed());
+}
+
+#[test]
+fn a_quiesce_refuses_queued_requests_unprocessed_as_a_lost_worker() {
+    let mut h = Harness::connected();
+    h.conn.bi_limit = 0;
+    let mut queued = pin!(h.submit(get("/")));
+    h.poll_session();
+    assert!(poll(queued.as_mut()).is_pending());
+    h.quiesce();
+    let error = ready(poll(queued.as_mut()))
+        .err()
+        .expect("the queued request fails");
+    assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+    assert_eq!(failure_of(&error).kind(), H3FailureKind::WorkerLost);
+    assert!(queued.request_unprocessed());
+    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request bodies from any source.
+
+/// The shared state of a [`ScriptedBody`]: the maximum of each read, and the event that the test
+/// hands to the read in progress.
+#[derive(Default)]
+struct Script {
+    maxima: RefCell<Vec<u32>>,
+    next: RefCell<Option<HttpBodyEvent>>,
+}
+
+impl Script {
+    fn give(&self, event: HttpBodyEvent) {
+        *self.next.borrow_mut() = Some(event);
+    }
+}
+
+/// A request body whose reads wait for the events that the test gives them.
+struct ScriptedBody(Rc<Script>);
+
+impl HttpSource for ScriptedBody {
+    fn read_header_event(&mut self) -> LocalSourceFuture<Result<HttpHeaderEvent, HttpError>> {
+        Box::pin(async { Err(HttpError::new(HttpErrorCode::INVALID_STATE_TRANSITION)) })
+    }
+
+    fn read_body_event(
+        &mut self,
+        maximum: u32,
+    ) -> LocalSourceFuture<Result<HttpBodyEvent, HttpError>> {
+        self.0.maxima.borrow_mut().push(maximum);
+        let script = Rc::clone(&self.0);
+        Box::pin(poll_fn(move |_| match script.next.borrow_mut().take() {
+            Some(event) => Poll::Ready(Ok(event)),
+            None => Poll::Pending,
+        }))
+    }
+
+    fn stop_reading(&mut self, _error: Option<HttpErrorCode>) {}
+}
+
+impl Harness {
+    /// Submits `message` with a [`ScriptedBody`] and lets the session commit it.
+    fn commit_scripted(
+        &mut self,
+        message: HttpMessage,
+    ) -> (StreamId, OwnedH3ExclusiveResponse, Rc<Script>) {
+        let script = Rc::new(Script::default());
+        let head = HttpHeaderEvent::new(message, false).unwrap();
+        let body = HttpSourceHolder::new(Box::new(ScriptedBody(Rc::clone(&script))));
+        let (id, response) = self.commit_body(head, body, CancellationToken::never());
+        (id, response, script)
+    }
+}
+
+/// The DATA payloads that the client sent on request stream `id`, joined.
+fn sent_data(h: &mut Harness, id: StreamId) -> Vec<u8> {
+    h.sent_frames(id)
+        .into_iter()
+        .filter_map(|frame| match frame {
+            Frame::Data(data) => Some(data.to_vec()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// A resume future that the test completes with a status.
+fn resume_signal() -> (Rc<Cell<Option<ResumeStatus>>>, ResumeFuture) {
+    let status = Rc::new(Cell::new(None));
+    let polled = Rc::clone(&status);
+    let resume = Box::pin(poll_fn(move |_| match polled.get() {
+        Some(status) => Poll::Ready(status),
+        None => Poll::Pending,
+    }));
+    (status, resume)
+}
+
+#[test]
+fn a_pending_body_read_completes_within_the_maximum_it_started_with() {
+    let mut h = Harness::connected();
+    let (id, _response, script) = h.commit_scripted(post("/upload"));
+    h.pull_within(id, 1000);
+    let offered = *script
+        .maxima
+        .borrow()
+        .first()
+        .expect("the body read started");
+    assert!(offered > 100, "a large allowance: {offered}");
+    // The read completes with all it was offered after the allowance shrank.
+    let body = vec![9; offered as usize];
+    script.give(HttpBodyEvent::body(bytes(&body), true));
+    h.pull_within(id, 16);
+    h.poll_session();
+    assert_eq!(h.conn.get(id).reset, None);
+    assert_eq!(sent_data(&mut h, id), body);
+    assert!(h.conn.get(id).finished);
+}
+
+#[test]
+fn a_suspended_upload_goes_on_once_its_source_resumes() {
+    let mut h = Harness::connected();
+    let (id, _response, script) = h.commit_scripted(post("/upload"));
+    let (status, resume) = resume_signal();
+    script.give(HttpBodyEvent::suspend(resume));
+    h.pull(id);
+    script.give(HttpBodyEvent::body(bytes(b"after"), true));
+    h.pull(id);
+    assert_eq!(h.sent_frames(id).len(), 1, "only the head while suspended");
+    status.set(Some(ResumeStatus::Signalled));
+    h.pull(id);
+    assert_eq!(sent_data(&mut h, id), b"after");
+    assert!(h.conn.get(id).finished);
+}
+
+#[test]
+fn a_cancelled_resume_fails_the_upload() {
+    let mut h = Harness::connected();
+    let (id, response, script) = h.commit_scripted(post("/upload"));
+    let (status, resume) = resume_signal();
+    script.give(HttpBodyEvent::suspend(resume));
+    h.pull(id);
+    status.set(Some(ResumeStatus::Cancelled));
+    h.pull(id);
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+}
+
+#[test]
+fn request_trailers_over_the_peers_field_section_limit_reset_the_stream() {
+    let mut h = Harness::new();
+    h.event(ConnEvent::Connected);
+    let mut settings = Settings::new();
+    settings
+        .set(SettingId::MAX_FIELD_SECTION_SIZE, 300)
+        .unwrap();
+    h.receive(server_uni(0), &control_stream(&settings), false);
+    let (id, response, producer) = h.commit_upload(post("/upload"));
+    producer.body(bytes(b"ab"), 0, false);
+    let mut trailers = HttpHeaders::new();
+    trailers.add("x-big", "a".repeat(400));
+    assert!(producer.trailers(trailers));
+    assert!(producer.eom());
+    h.pull(id);
+    h.poll_session();
+    let frames = h.sent_frames(id);
+    assert!(
+        matches!(frames.as_slice(), [Frame::Headers(_), Frame::Data(_)]),
+        "the trailers stay unsent: {frames:?}"
+    );
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::HEADER_PARSE_ERROR);
+}
+
+#[test]
+fn stop_sending_with_another_code_stops_only_the_upload() {
+    let mut h = Harness::connected();
+    let (id, response, producer) = h.commit_upload(post("/upload"));
+    producer.body(bytes(b"part"), 0, false);
+    h.pull(id);
+    let code = H3ErrorCode::EXCESSIVE_LOAD;
+    h.conn.get(id).peer_stopped = Some(code.as_u64());
+    h.ready_edge(id, StreamReady::Stopped { code: app(code) });
+    assert!(!producer.is_live(), "the upload's source is cleared");
+    assert_eq!(h.conn.get(id).stop_sending, None, "the response goes on");
+    let mut wire = headers_frame(OK);
+    wire.extend(data_frame(b"done"));
+    h.receive(id, &wire, true);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    assert_eq!(reader.chunk(100), (b"done".to_vec(), true));
+}
+
+#[test]
+fn a_cancellation_after_an_early_response_resets_the_unfinished_upload() {
+    let mut h = Harness::connected();
+    let cancellation = CancellationSource::new();
+    let (id, response, producer) = h.commit_upload_with(post("/upload"), cancellation.token());
+    producer.body(bytes(b"part"), 0, false);
+    h.pull(id);
+    let mut wire = headers_frame(OK);
+    wire.extend(data_frame(b"done"));
+    h.receive(id, &wire, true);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    assert_eq!(reader.chunk(100), (b"done".to_vec(), true));
+    // Returns the credit of the body read, so that only the cancellation can queue the stream.
+    h.poll_session();
+    assert_eq!(h.conn.get(id).reset, None);
+    cancellation.request_cancellation();
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    assert!(!producer.is_live(), "the upload's source is stopped");
+}
+
+/// The whole request is staged and the whole response read, but the peer has not acknowledged
+/// the upload, so the exchange keeps a draining connection open until a cancellation resets it.
+#[test]
+fn a_cancellation_before_the_peer_acknowledges_the_upload_resets_the_stream() {
+    for token in [false, true] {
+        let mut h = Harness::connected();
+        let cancellation = CancellationSource::new();
+        let (id, response, producer) = h.commit_upload_with(post("/upload"), cancellation.token());
+        let control = response.control.clone();
+        producer.body(bytes(b"whole"), 0, true);
+        h.pull(id);
+        assert!(h.conn.get(id).finished, "token: {token}");
+        let mut wire = headers_frame(OK);
+        wire.extend(data_frame(b"done"));
+        h.receive(id, &wire, true);
+        let mut reader = Reader::new(response);
+        assert_eq!(reader.status(), 200);
+        assert_eq!(reader.chunk(100), (b"done".to_vec(), true));
+        // Returns the credit of the body read, so that only the cancellation can queue the stream.
+        h.poll_session();
+        h.quiesce();
+        assert_eq!(h.closed(), None, "token: {token}");
+        if token {
+            cancellation.request_cancellation();
+        } else {
+            control.cancel(HttpError::new(HttpErrorCode::READ_TIMEOUT));
+        }
+        h.poll_session();
+        assert_eq!(
+            h.conn.get(id).reset,
+            Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+            "token: {token}"
+        );
+        assert_eq!(
+            h.closed(),
+            Some(H3ErrorCode::NO_ERROR.as_u64()),
+            "token: {token}"
+        );
+    }
+}
+
+#[test]
+fn a_draining_connection_waits_for_the_peer_to_acknowledge_an_upload() {
+    let mut h = Harness::connected();
+    let (id, response, producer) = h.commit_upload(post("/upload"));
+    assert_eq!(
+        h.conn.get(id).tracked,
+        Some(u64::MAX),
+        "the whole request is tracked"
+    );
+    producer.body(bytes(b"part"), 0, false);
+    h.pull(id);
+    let mut wire = headers_frame(OK);
+    wire.extend(data_frame(b"done"));
+    h.receive(id, &wire, true);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    assert_eq!(reader.chunk(100), (b"done".to_vec(), true));
+    h.quiesce();
+    assert_eq!(h.closed(), None, "the upload goes on");
+    producer.body(bytes(b"rest"), 0, true);
+    h.pull(id);
+    assert!(h.conn.get(id).finished);
+    h.poll_session();
+    assert_eq!(
+        h.closed(),
+        None,
+        "a close would drop the staged bytes that the peer has not acknowledged"
+    );
+    h.ready_edge(id, StreamReady::Progress);
+    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+}
+
+#[test]
+fn staging_the_last_fin_wakes_a_draining_session() {
+    let mut h = Harness::connected();
+    let (id, response) = h.commit(get("/"));
+    h.pull_within(id, 0);
+    assert!(!h.conn.get(id).finished, "the head waits for the allowance");
+    h.receive(id, &headers_frame(OK), true);
+    assert_eq!(Reader::new(response).status(), 200);
+    h.handle.close_when_idle().unwrap();
+    h.poll_session();
+    assert_eq!(h.closed(), None, "the request is unsent");
+    let wakes = h.session_waker.count();
+    h.pull(id);
+    assert!(h.session_waker.count() > wakes, "the FIN wakes the session");
+    h.poll_session();
+    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+}
+
+#[test]
+fn a_peer_rejection_after_the_whole_upload_is_staged_still_resets_the_send_half() {
+    let mut h = Harness::connected();
+    let (id, _response, producer) = h.commit_upload(post("/upload"));
+    producer.body(bytes(b"whole"), 0, true);
+    h.pull(id);
+    assert!(h.conn.get(id).finished);
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::REQUEST_REJECTED),
+            final_size: 0,
+        },
+    );
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+        "a staged FIN does not stop the queued bytes from being abandoned"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Admission, GOAWAY, closes and teardown at their edges.
+
+#[test]
+fn a_head_callback_cannot_reserve_beyond_the_peers_stream_credit() {
+    let mut h = Harness::new();
+    h.conn.bi_limit = 2;
+    h.event(ConnEvent::Connected);
+    let reserved = Rc::new(RefCell::new(Vec::new()));
+    let mut submissions = Vec::new();
+    for path in ["/a", "/b"] {
+        let mut head = HttpHeaderEvent::new(get(path), true).unwrap();
+        let (handle, reserved) = (h.handle.clone(), Rc::clone(&reserved));
+        head.set_egress_headers_callback(move |_| {
+            reserved.borrow_mut().push(handle.reserve_request().is_ok());
+        });
+        submissions.push(h.submit_head(head, CancellationToken::never()));
+    }
+    h.poll_session();
+    assert_eq!(h.requests_opened(), 2);
+    assert_eq!(
+        *reserved.borrow(),
+        [false, false],
+        "each open spends the peer's credit before the head's callback runs"
+    );
+}
+
+#[test]
+fn a_dropped_interest_submission_leaves_the_observer_balanced() {
+    let mut h = Harness::connected();
+    let observed = observe(&h);
+    let submission = h.submit_with_interest(get("/"), None);
+    h.poll_session();
+    drop(submission);
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(client_bidi(0)).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    h.ready_edge(client_bidi(0), StreamReady::Closed);
+    observed.handle.take();
+    assert_eq!(observed.take(), ["released 1", "available Some(99)"]);
+}
+
+#[test]
+fn a_peer_reset_that_answers_a_local_cancel_is_not_reported_to_the_observer() {
+    let mut h = Harness::connected();
+    let observed = observe(&h);
+    let (id, response) = h.commit(get("/"));
+    let control = response.control.clone();
+    let _reader = Reader::new(response);
+    control.cancel(HttpError::new(HttpErrorCode::READ_TIMEOUT));
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::REQUEST_CANCELLED),
+            final_size: 0,
+        },
+    );
+    observed.handle.take();
+    assert_eq!(observed.take(), Vec::<String>::new());
+}
+
+#[test]
+fn a_selected_cause_outlasts_a_peer_reset_or_rejection_that_arrives_first() {
+    let edges = [
+        StreamReady::Reset {
+            code: app(H3ErrorCode::EXCESSIVE_LOAD),
+            final_size: 0,
+        },
+        StreamReady::Stopped {
+            code: app(H3ErrorCode::REQUEST_REJECTED),
+        },
+    ];
+    for edge in edges {
+        let mut h = Harness::connected();
+        let (id, response) = h.commit(get("/"));
+        let control = response.control.clone();
+        control.cancel(HttpError::new(HttpErrorCode::READ_TIMEOUT));
+        h.ready_edge(id, edge);
+        let error = ready(Reader::new(response).head())
+            .err()
+            .expect("the response fails");
+        assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT, "{edge:?}");
+        assert!(!control.request_unprocessed(), "{edge:?}");
+    }
+}
+
+#[test]
+fn a_second_smaller_goaway_keeps_peer_goaway_and_excludes_more_requests() {
+    let mut h = Harness::connected();
+    let observed = observe(&h);
+    let (first, _first_response) = h.commit(get("/a"));
+    let (second, second_response) = h.commit(get("/b"));
+    h.pull(first);
+    h.pull(second);
+    let refused = second_response.control.clone();
+    let mut reader = Reader::new(second_response);
+    // A two-step drain: the largest client stream ID first, then the first stream not processed.
+    h.receive(server_uni(0), &encoded(Frame::Goaway((1 << 62) - 4)), false);
+    assert_eq!(h.handle.peer_goaway(), Some(HttpErrorCode::NO_ERROR));
+    assert!(!refused.request_unprocessed());
+    h.receive(
+        server_uni(0),
+        &encoded(Frame::Goaway(second.into_inner())),
+        false,
+    );
+    assert_eq!(h.handle.peer_goaway(), Some(HttpErrorCode::NO_ERROR));
+    let error = ready(reader.head())
+        .err()
+        .expect("the excluded request fails");
+    assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+    assert!(refused.request_unprocessed());
+    assert_eq!(h.closed(), None, "the earlier request is in flight");
+    observed.handle.take();
+    let closes = observed
+        .take()
+        .into_iter()
+        .filter(|event| event.starts_with("admission closed"))
+        .count();
+    assert_eq!(closes, 1);
+}
+
+#[test]
+fn a_goaway_after_a_local_drain_still_sets_peer_goaway() {
+    let mut h = Harness::connected();
+    let (id, _response) = h.commit(get("/"));
+    h.pull(id);
+    h.handle.close_when_idle().unwrap();
+    h.poll_session();
+    assert_eq!(h.handle.peer_goaway(), None);
+    h.receive(server_uni(0), &encoded(Frame::Goaway(4)), false);
+    assert_eq!(h.handle.peer_goaway(), Some(HttpErrorCode::NO_ERROR));
+}
+
+#[test]
+fn a_goaway_that_arrives_with_the_close_leaves_the_excluded_request_unprocessed() {
+    let mut h = Harness::connected();
+    let (first, first_response) = h.commit(get("/a"));
+    let (second, second_response) = h.commit(get("/b"));
+    h.pull(first);
+    h.pull(second);
+    let first_control = first_response.control.clone();
+    let second_control = second_response.control.clone();
+    // The GOAWAY and the close arrive in one packet, and the connection delivers the close before
+    // the control stream's edge.
+    h.conn
+        .receive(server_uni(0), &encoded(Frame::Goaway(second.into_inner())));
+    h.event(ConnEvent::Closed {
+        reason: CloseReason::Application {
+            code: app(H3ErrorCode::NO_ERROR),
+            reason: Bytes::new(),
+        },
+        initiator: Initiator::Peer,
+    });
+    let error = ready(Reader::new(second_response).head())
+        .err()
+        .expect("the excluded request fails");
+    assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+    assert_eq!(failure_of(&error).kind(), H3FailureKind::Goaway);
+    assert!(second_control.request_unprocessed());
+    assert!(Reader::new(first_response).failed());
+    assert!(!first_control.request_unprocessed());
+}
+
+#[test]
+fn a_close_delivers_a_whole_response_that_overflows_its_window() {
+    // The autotuned stream window lets the peer send more than the 16-byte response window.
+    let transport = TransportConfig::builder()
+        .max_streams_bidi(0)
+        .max_stream_data_bidi_local(16)
+        .max_stream_data_bidi_remote(16)
+        .max_stream_data_uni(64)
+        .max_stream_data_autotune(Some(64))
+        .build()
+        .unwrap();
+    let settings = H3ClientSettings::builder()
+        .transport(transport)
+        .build()
+        .unwrap();
+    let mut h = Harness::connected_with(settings);
+    let body: Vec<u8> = (0..40).collect();
+    let mut wire = headers_frame(OK);
+    wire.extend(data_frame(&body));
+    let (_id, mut reader) = respond_with_fin(&mut h, get("/"), &wire);
+    assert_eq!(reader.status(), 200);
+    h.event(ConnEvent::Closed {
+        reason: CloseReason::Application {
+            code: app(H3ErrorCode::NO_ERROR),
+            reason: Bytes::new(),
+        },
+        initiator: Initiator::Peer,
+    });
+    let mut read = Vec::new();
+    loop {
+        let (bytes, eom) = reader.chunk(u32::MAX);
+        read.extend(bytes);
+        if eom {
+            break;
+        }
+    }
+    assert_eq!(read, body);
+}
+
+#[test]
+fn a_peer_application_close_fails_live_requests_with_its_mapped_code() {
+    let cases = [
+        (
+            H3ErrorCode::EXCESSIVE_LOAD,
+            HttpErrorCode::ENHANCE_YOUR_CALM,
+        ),
+        (
+            H3ErrorCode::VERSION_FALLBACK,
+            HttpErrorCode::HTTP_1_1_REQUIRED,
+        ),
+        (H3ErrorCode::INTERNAL_ERROR, HttpErrorCode::INTERNAL_ERROR),
+    ];
+    for (code, expected) in cases {
+        let mut h = Harness::connected();
+        let (_, response) = h.commit(get("/"));
+        h.event(ConnEvent::Closed {
+            reason: CloseReason::Application {
+                code: app(code),
+                reason: Bytes::new(),
+            },
+            initiator: Initiator::Peer,
+        });
+        h.event(ConnEvent::Drained);
+        let errors = [
+            ready(Reader::new(response).head())
+                .err()
+                .expect("the response fails"),
+            ready(poll(pin!(h.handle.closed()))).expect_err("closed fails"),
+        ];
+        for error in &errors {
+            assert_eq!(error.code(), expected, "{code:?}");
+            let failure = failure_of(error);
+            assert_eq!(
+                (
+                    failure.kind(),
+                    failure.scope(),
+                    failure.initiator(),
+                    failure.code()
+                ),
+                (
+                    H3FailureKind::Closed,
+                    H3FailureScope::Connection,
+                    Initiator::Peer,
+                    Some(code.as_u64())
+                ),
+                "{code:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_transport_error_that_this_client_detected_fails_live_requests_as_a_protocol_error() {
+    let mut h = Harness::connected();
+    let (_, response) = h.commit(get("/"));
+    h.event(ConnEvent::Closed {
+        reason: transport(TransportErrorCode::FLOW_CONTROL_ERROR),
+        initiator: Initiator::Local,
+    });
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::PROTOCOL_ERROR);
+    assert_eq!(failure_of(&error).initiator(), Initiator::Local);
+}
+
+/// A peer's transport close with an error code fails live requests as a protocol error, and a
+/// CRYPTO_ERROR close stays a TLS failure. A transport close with NO_ERROR is an end of the
+/// connection, which `closed()` also reports as a failure.
+#[test]
+fn a_peer_transport_close_fails_live_requests_by_its_code() {
+    let cases = [
+        (
+            TransportErrorCode::PROTOCOL_VIOLATION,
+            HttpErrorCode::PROTOCOL_ERROR,
+            H3FailureKind::Closed,
+        ),
+        (
+            TransportErrorCode::crypto(42),
+            HttpErrorCode::PROTOCOL_ERROR,
+            H3FailureKind::Tls,
+        ),
+        (
+            TransportErrorCode::NO_ERROR,
+            HttpErrorCode::TRANSPORT_EOF,
+            H3FailureKind::Closed,
+        ),
+    ];
+    for (code, expected, kind) in cases {
+        let mut h = Harness::connected();
+        let (_, response) = h.commit(get("/"));
+        h.event(ConnEvent::Closed {
+            reason: transport(code),
+            initiator: Initiator::Peer,
+        });
+        h.event(ConnEvent::Drained);
+        let errors = [
+            ready(Reader::new(response).head())
+                .err()
+                .expect("the response fails"),
+            ready(poll(pin!(h.handle.closed()))).expect_err("closed fails"),
+        ];
+        for error in &errors {
+            assert_eq!(error.code(), expected, "{code:?}");
+            let failure = failure_of(error);
+            assert_eq!(
+                (failure.kind(), failure.initiator(), failure.code()),
+                (kind, Initiator::Peer, Some(code.into_inner())),
+                "{code:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_connected_event_after_the_connect_timeout_fails_as_a_timeout() {
+    let settings = H3ClientSettings::builder()
+        .connect_timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let mut h = Harness::with(settings);
+    let mut connected = pin!(h.handle.connected());
+    h.poll_session();
+    h.conn.now += Duration::from_secs(1);
+    h.event(ConnEvent::Connected);
+    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+    let error = ready(poll(connected.as_mut())).expect_err("connected fails");
+    assert_eq!(failure_of(&error).kind(), H3FailureKind::Timeout);
+    assert!(
+        !h.conn.streams.contains_key(&client_uni(0)),
+        "the control stream stays unopened"
+    );
+}
+
+#[test]
+fn a_failure_displays_its_raw_code_in_hex() {
+    let mut h = Harness::connected();
+    let (id, response) = h.commit(get("/"));
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::EXCESSIVE_LOAD),
+            final_size: 0,
+        },
+    );
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(
+        failure_of(&error).to_string(),
+        "HTTP/3 Stream failure of the Stream by Peer, code 0x107"
+    );
+}
+
+/// An observer whose `capacity_released` panics.
+struct PanicsOnRelease;
+
+impl OwnedUpstreamObserver for PanicsOnRelease {
+    fn capacity_released(&self, _stream: HttpStreamId) {
+        panic!("the observer panics");
+    }
+}
+
+#[test]
+fn an_observer_that_panics_while_the_session_drops_leaves_every_request_settled() {
+    let mut h = Harness::connected();
+    let mut first = pin!(h.submit(get("/a")));
+    let mut second = pin!(h.submit(get("/b")));
+    let mut queued = pin!(h.submit(get("/c")));
+    h.conn.bi_limit = 2;
+    h.poll_session();
+    let first = ready(poll(first.as_mut())).expect("the first request is committed");
+    let second = ready(poll(second.as_mut())).expect("the second request is committed");
+    assert!(poll(queued.as_mut()).is_pending());
+    h.handle
+        .set_observer(Rc::new(PanicsOnRelease))
+        .expect("the observer installs");
+    let session = h.session.take();
+    assert!(
+        panic::catch_unwind(AssertUnwindSafe(|| drop(session))).is_err(),
+        "the observer's panic propagates once every request is settled"
+    );
+    for response in [first, second] {
+        let error = ready(Reader::new(response).head())
+            .err()
+            .expect("the response fails");
+        assert_eq!(failure_of(&error).kind(), H3FailureKind::SessionLost);
+    }
+    assert!(ready(poll(queued.as_mut())).is_err());
+    assert!(queued.request_unprocessed());
+    assert_eq!(h.handle.admitted_streams(), 0);
+    let error = ready(poll(pin!(h.handle.closed()))).expect_err("closed fails");
+    assert_eq!(failure_of(&error).kind(), H3FailureKind::SessionLost);
 }

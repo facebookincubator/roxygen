@@ -6,7 +6,9 @@
  */
 
 //! The client session of one connection, written against the transport seam. An exchange keeps
-//! its admission slot until its stream's `Closed` edge, however its response ended.
+//! its admission slot until its stream's `Closed` edge, however its response ended, but a draining
+//! connection closes as soon as the response of every exchange has ended and the peer has
+//! acknowledged every request body.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -19,6 +21,8 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
+use std::task::ready;
+use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -36,26 +40,39 @@ use mvfstr_proto::SendError;
 use mvfstr_proto::Side;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
+use mvfstr_proto::TransportErrorCode;
+use roxygen_core::body_event_queue::HttpBodyTransfer;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
+use roxygen_core::events::HttpBodyEvent;
+use roxygen_core::events::HttpBodyEventKind;
+use roxygen_core::events::ResumeFuture;
+use roxygen_core::events::ResumeStatus;
 use roxygen_core::headers::HttpHeaders;
 use roxygen_core::http::HttpHeaderSize;
 use roxygen_core::ids::StreamId as HttpStreamId;
+use roxygen_core::ingress_completion::IngressCompletion;
 use roxygen_core::stream_source::FlowControlState;
 use roxygen_core::stream_source::HttpResponseSource;
 use roxygen_core::stream_source::HttpStreamSourceProducer;
 use roxygen_core::stream_source::HttpStreamSourceSharedCallback;
 use roxygen_qpack::QPACK_DECODER_STREAM_ERROR;
 use roxygen_qpack::QPACK_ENCODER_STREAM_ERROR;
+use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::cancellation::CancellationWakeRegistration;
 use roxygen_runtime::host::Host;
 
 use super::H3ClientSettings;
+use super::H3Failure;
+use super::H3FailureKind;
+use super::H3FailureScope;
 use super::handle::OwnedH3UpstreamHandle;
 use super::handle::RequestStatus;
 use super::handle::Shared;
 use super::handle::Submission;
 use super::handle::cancel_byte_events;
+use super::handle::contain;
+use super::handle::resume;
 use crate::codec::Frame;
 use crate::codec::FrameDecoder;
 use crate::codec::FrameLimits;
@@ -71,9 +88,12 @@ use crate::codec::encode_frame_header;
 use crate::credit::CreditCell;
 use crate::fields;
 use crate::session::CONTROL_ORDER;
+use crate::session::EVENTS_PER_POLL;
+use crate::session::MAX_BODY_POLL;
 use crate::session::Verdict;
 use crate::session::abort_stream;
 use crate::session::app_code;
+use crate::session::body_maximum;
 use crate::session::error_code;
 use crate::session::field_verdict;
 use crate::session::flush;
@@ -108,6 +128,9 @@ impl OwnedH3UpstreamSession {
                 host,
                 max_field_section_size: settings.max_field_section_size,
                 response_window: settings.response_window,
+                source_window: settings.source_window,
+                connect_timeout: settings.connect_timeout,
+                handshake_deadline: None,
                 started: false,
                 connected: false,
                 closed: false,
@@ -121,6 +144,7 @@ impl OwnedH3UpstreamSession {
                 peer_encoder: false,
                 peer_decoder: false,
                 peer_max_field_section_size: None,
+                goaway: None,
                 uni: Vec::new(),
                 qpack_decoder: roxygen_qpack::Decoder::new(),
                 qpack_encoder: roxygen_qpack::Encoder::new(),
@@ -157,6 +181,14 @@ impl QuicSession for OwnedH3UpstreamSession {
     fn poll_session(&mut self, cx: &mut Context<'_>, conn: &mut Conn<'_>) -> Poll<()> {
         self.core.poll_session(cx, conn)
     }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.core.deadline()
+    }
+
+    fn on_quiesce(&mut self, conn: &mut Conn<'_>) {
+        self.core.on_quiesce(conn);
+    }
 }
 
 /// The driver drops a session without `Closed` or `Drained` when it aborts its connections, after
@@ -180,6 +212,12 @@ struct State {
     host: Host,
     max_field_section_size: u64,
     response_window: u32,
+    /// The receive window of each response source: the most that the transport can hold for one
+    /// response, which a close hands over whole.
+    source_window: u32,
+    connect_timeout: Option<Duration>,
+    /// When an unfinished handshake fails, from the first callback and the connect timeout.
+    handshake_deadline: Option<Instant>,
     started: bool,
     connected: bool,
     closed: bool,
@@ -200,6 +238,8 @@ struct State {
     peer_decoder: bool,
     /// The largest field section the peer accepts, once its SETTINGS arrive.
     peer_max_field_section_size: Option<u64>,
+    /// The stream ID of a GOAWAY that the control stream carried and the session has not acted on.
+    goaway: Option<u64>,
     /// The peer's unidirectional streams still being read.
     uni: Vec<UniStream>,
     qpack_decoder: roxygen_qpack::Decoder,
@@ -267,11 +307,15 @@ enum Content {
 }
 
 struct Exchange {
+    id: StreamId,
     decoder: FrameDecoder,
     producer: HttpStreamSourceProducer,
     signals: Rc<ResponseSignals>,
     status: Rc<RequestStatus>,
-    /// Queues the stream when the request's cancellation fires, until the response ends.
+    /// The response source of a submission with response interest, until its first head or its
+    /// end.
+    undelivered: Option<HttpResponseSource>,
+    /// Queues the stream when the request's cancellation fires, while the exchange is busy.
     cancellation_wake: Option<CancellationWakeRegistration>,
     response: Response,
     head_request: bool,
@@ -280,12 +324,26 @@ struct Exchange {
     interim: u64,
     /// The trailers, which reach the source once the FIN ends the response.
     trailers: Option<HttpHeaders>,
+    /// Whether the peer has reset or refused the stream.
+    peer_reset: bool,
+    /// Whether this client has reset the stream.
+    local_reset: bool,
     /// The request's HEADERS frame header and field section, until staged.
     head: Option<(Bytes, Bytes)>,
+    /// The request's body, until its end is staged.
+    upload: Option<Upload>,
+    /// The error of a failed upload, for the session to reset the stream with.
+    upload_failure: Option<HttpError>,
+    /// The request producer's completion of a submission with response interest.
+    producer_completion: Option<IngressCompletion>,
     /// Request bytes that did not fit the allowance.
     pending: BufQueue,
-    /// Whether the request's FIN is staged.
+    /// Whether the request's send half has ended: its FIN is staged, or the stream was reset or
+    /// stopped.
     fin: bool,
+    /// Whether the request's body is acknowledged: true for a request without a body, once the
+    /// peer has acknowledged the body and the FIN, and once the send half is reset.
+    acknowledged: bool,
     /// Whether the stream's bytes are consumed unread, as the response will not be read further.
     discard: bool,
     /// Stream bytes parsed, consumed from the transport, and parsed that are not body data.
@@ -303,11 +361,115 @@ impl Exchange {
         u64::from(window).saturating_sub(self.handed - self.read) as usize
     }
 
-    /// Ends the response, complete or failed, and retires its cancellation listener.
+    /// Whether a message of the exchange is still in progress: its response, or its request,
+    /// until the request's send half ends.
+    fn live(&self) -> bool {
+        self.response.open() || !self.fin
+    }
+
+    /// Whether the exchange keeps a draining connection open: it is live, or the peer has not
+    /// acknowledged its request's body, which a close would drop.
+    fn busy(&self) -> bool {
+        self.live() || !self.acknowledged
+    }
+
+    /// Retires the request's cancellation listener once the exchange is not busy, after which a
+    /// cancellation does not reset the stream.
+    fn retire_cancellation(&mut self) {
+        if !self.busy() {
+            drop(self.cancellation_wake.take());
+        }
+    }
+
+    /// Aborts the response's source with `error` and ends the response as failed, unless it has
+    /// ended.
+    fn fail_response(&mut self, error: &HttpError, reason: &[u8]) {
+        if self.response.open() {
+            self.producer.abort_with_error(error.clone(), reason);
+            self.settle(Response::Failed);
+        }
+    }
+
+    /// Ends the response, complete or failed, and hands the source to a submitter still waiting
+    /// for it.
     fn settle(&mut self, response: Response) {
         self.response = response;
-        drop(self.cancellation_wake.take());
+        self.retire_cancellation();
+        self.deliver();
     }
+
+    /// Hands the response source to a submitter with response interest.
+    fn deliver(&mut self) {
+        if let Some(source) = self.undelivered.take() {
+            self.status.acknowledge(http_stream_id(self.id), source);
+        }
+    }
+
+    /// Ends the send half without sending the rest of the request, and stops its body's source
+    /// with `error`.
+    fn abandon_request(&mut self, error: &HttpError) {
+        self.head = None;
+        drop(self.pending.take());
+        self.fin = true;
+        self.acknowledged = true;
+        self.retire_cancellation();
+        if let Some(mut upload) = self.upload.take() {
+            drop(upload.transfer.prepare_stop_and_clear(error.clone()));
+        }
+    }
+
+    /// The request producer's failure, which a failed upload reports while the submitter waits
+    /// for its response.
+    fn producer_failure(&self) -> Option<HttpError> {
+        self.undelivered.as_ref()?;
+        match self
+            .producer_completion
+            .as_ref()
+            .and_then(IngressCompletion::snapshot)
+        {
+            Some(Err(error)) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// A request body that is still being sent.
+struct Upload {
+    transfer: HttpBodyTransfer,
+    /// The wait of a body source that suspended its events.
+    resume: Option<ResumeFuture>,
+    cancellation: CancellationToken,
+    /// The largest maximum given to the read in progress. A read that waited may complete with
+    /// up to that many bytes after the allowance shrank.
+    offered: usize,
+}
+
+impl Upload {
+    /// Polls the body's next event of at most `maximum` bytes.
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        maximum: u32,
+    ) -> Poll<Result<HttpBodyEvent, HttpError>> {
+        if let Some(resume) = &mut self.resume {
+            if ready!(resume.as_mut().poll(cx)) == ResumeStatus::Cancelled {
+                return Poll::Ready(Err(resume_cancelled()));
+            }
+            self.resume = None;
+        }
+        if ready!(self.transfer.poll_resume(cx)) == Some(ResumeStatus::Cancelled) {
+            return Poll::Ready(Err(resume_cancelled()));
+        }
+        self.transfer
+            .poll_read_body_event(cx, maximum, &self.cancellation)
+    }
+}
+
+fn resume_cancelled() -> HttpError {
+    HttpError::with_message(
+        HttpErrorCode::CORO_CANCELLED,
+        b"request body resume cancelled",
+    )
 }
 
 /// The source's callbacks for one response: consumed bytes return credit through the cell, and
@@ -345,18 +507,34 @@ impl Wake for StreamWaker {
 impl Core {
     pub(crate) fn on_event<T: Transport>(&mut self, t: &mut T, event: ConnEvent) {
         self.start(t);
+        // The driver delivers events before it polls the session for an expired deadline.
+        if matches!(event, ConnEvent::Connected) && self.deadline().is_some_and(|at| t.now() >= at)
+        {
+            self.handshake_timeout(t);
+        }
         match event {
+            ConnEvent::Connected if self.state.closed => {}
             ConnEvent::Connected if t.alpn() != Some(H3_ALPN) => self.refuse_protocol(t),
             ConnEvent::Connected => {
+                let now = t.now();
                 self.state.connected = true;
+                self.state
+                    .shared
+                    .record(|times| times.connected = Some(now));
                 self.state.shared.connected.set(Ok(()));
                 self.open_control(t);
+            }
+            ConnEvent::Confirmed => {
+                let now = t.now();
+                self.state
+                    .shared
+                    .record(|times| times.confirmed = Some(now));
             }
             ConnEvent::StreamsAvailable { dir: Dir::Uni } if self.state.control_waiting => {
                 self.open_control(t);
             }
             ConnEvent::StreamsAvailable { dir: Dir::Bi } => self.state.bidi_blocked = false,
-            ConnEvent::Closed { reason, initiator } => self.connection_closed(reason, initiator),
+            ConnEvent::Closed { reason, initiator } => self.connection_closed(t, reason, initiator),
             ConnEvent::Drained => {
                 if let Some(outcome) = self.state.outcome.take() {
                     self.state.shared.ended.set(outcome);
@@ -390,35 +568,61 @@ impl Core {
     ) -> Poll<()> {
         self.start(t);
         self.state.shared.work.set_waker(cx.waker());
+        if self.deadline().is_some_and(|at| t.now() >= at) {
+            self.handshake_timeout(t);
+        }
         self.service(t);
         Poll::Pending
     }
 
-    /// Stages the request head of stream `id`, then its FIN.
+    /// Returns when an unfinished handshake fails.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.state
+            .handshake_deadline
+            .filter(|_| !self.state.connected && !self.state.closed)
+    }
+
+    /// Closes admission when the driver quiesces, so that the connection closes as soon as every
+    /// request has ended. Queued requests fail unprocessed, and an unfinished handshake fails, as
+    /// on a lost worker.
+    pub(crate) fn on_quiesce<T: Transport>(&mut self, t: &mut T) {
+        self.start(t);
+        if !self.state.connected && !self.state.closed {
+            let code = H3ErrorCode::NO_ERROR;
+            let error = local_close(H3FailureKind::WorkerLost, code).error(
+                HttpErrorCode::DROPPED,
+                b"the HTTP/3 client's worker is draining",
+            );
+            return self.fail_connection(t, code, error);
+        }
+        self.state.shared.drain(
+            H3Failure::connection(H3FailureKind::WorkerLost, Initiator::Local).error(
+                HttpErrorCode::REFUSED_STREAM,
+                b"the HTTP/3 client's worker is draining",
+            ),
+        );
+        self.service(t);
+    }
+
+    /// Stages the request of stream `id`: its head, its body and trailers, then its FIN.
     pub(crate) fn poll_send<S: PullSink>(
         &mut self,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         id: StreamId,
         sink: &mut S,
     ) -> Poll<()> {
         let Some(exchange) = self.exchanges.get_mut(&id) else {
             return Poll::Pending;
         };
-        let staged = match exchange.head.take() {
-            Some((header, block)) => {
-                let len = block.len();
-                let block = BufQueue::from_bytes(block, len)
-                    .expect("a queue sized for its one segment accepts it");
-                stage(sink, &mut exchange.pending, header, block)
-            }
-            None => flush(sink, &mut exchange.pending),
-        };
-        let Ok(mut progress) = staged else {
+        if exchange.fin || exchange.upload_failure.is_some() {
             return Poll::Pending;
-        };
-        if exchange.pending.is_empty() && !exchange.fin && sink.finish().is_ok() {
-            exchange.fin = true;
-            progress = true;
+        }
+        let mut progress = false;
+        if let Err(error) = send_request(&mut self.state, exchange, cx, sink, &mut progress) {
+            // A `PullSink` cannot reset the stream, so the read that this wake queues resets it.
+            exchange.upload_failure = Some(error);
+            exchange.signals.cell.wake_stream();
+            return Poll::Pending;
         }
         if progress {
             Poll::Ready(())
@@ -427,17 +631,25 @@ impl Core {
         }
     }
 
-    /// At the first callback, installs the session handle and turns on coalesced data edges.
+    /// At the first callback, installs the session handle, turns on coalesced data edges and
+    /// starts the handshake's deadline.
     fn start<T: Transport>(&mut self, t: &mut T) {
         if mem::replace(&mut self.state.started, true) {
             return;
         }
+        let now = t.now();
+        self.state.handshake_deadline = self
+            .state
+            .connect_timeout
+            .and_then(|timeout| now.checked_add(timeout));
+        self.state.shared.record(|times| times.started = Some(now));
         self.state.shared.work.set_handle(t.session_handle());
         t.coalesce_data_edges();
     }
 
     /// Runs the work the response sources and cancellations queued, fails cancelled queued
-    /// requests, commits the others, and closes a draining connection once its exchanges are gone.
+    /// requests, commits the others, and closes a draining connection once every request has
+    /// ended.
     fn service<T: Transport>(&mut self, t: &mut T) {
         if self.state.shared.work.take(&mut self.state.work_scratch) {
             let mut queued = mem::take(&mut self.state.work_scratch);
@@ -452,12 +664,44 @@ impl Core {
         if self.state.closed {
             return;
         }
-        self.state.shared.reject_cancelled();
-        if self.state.connected && !self.state.bidi_blocked {
-            self.commit_queued(t);
+        if self.state.shared.cancelled.get() {
+            return self.cancel(t);
         }
-        if self.state.shared.draining.get() && self.exchanges.is_empty() {
+        self.state.shared.reject_cancelled();
+        if self.state.connected {
+            if !self.state.bidi_blocked {
+                self.commit_queued(t);
+            }
+            self.refresh_credit(t);
+        }
+        if self.state.shared.draining.get() && !self.busy() {
             self.close(t, H3ErrorCode::NO_ERROR);
+        }
+    }
+
+    /// Whether a request keeps a draining connection open: one is queued, or an exchange is busy.
+    fn busy(&self) -> bool {
+        !self.state.shared.queued.borrow().is_empty() || self.exchanges.values().any(Exchange::busy)
+    }
+
+    /// Reads the request streams that the peer's limit lets the connection open into the handles'
+    /// state, and notifies the observer when capacity rose. Out of credit, it makes one open that
+    /// the limit refuses, after which the transport reports the limit's next rise with
+    /// `StreamsAvailable`.
+    fn refresh_credit<T: Transport>(&mut self, t: &mut T) {
+        let shared = &self.state.shared;
+        let available = shared.available();
+        let credit = t.openable_bi();
+        shared.peer_credit.set(Some(credit));
+        // The open fails at the peer's limit, so its order does not matter.
+        if credit == 0
+            && !self.state.bidi_blocked
+            && t.open_bi(CONTROL_ORDER) == Err(OpenError::StreamLimit)
+        {
+            self.state.bidi_blocked = true;
+        }
+        if shared.available() > available {
+            shared.notify_available();
         }
     }
 
@@ -468,16 +712,48 @@ impl Core {
         t.close(app_code(code), Bytes::new());
     }
 
-    /// Closes a connection whose handshake did not negotiate HTTP/3, before anything is sent.
-    fn refuse_protocol<T: Transport>(&mut self, t: &mut T) {
-        let error = HttpError::with_message(
-            HttpErrorCode::CONNECT_ERROR,
-            b"the server did not negotiate HTTP/3 through ALPN h3",
-        );
-        self.close(t, H3ErrorCode::GENERAL_PROTOCOL_ERROR);
+    /// Closes the connection with `code` and fails the handshake, if unfinished, every exchange
+    /// and every queued request with `error`, which becomes the connection's outcome.
+    fn fail_connection<T: Transport>(&mut self, t: &mut T, code: H3ErrorCode, error: HttpError) {
+        self.close(t, code);
         self.state.shared.connected.set(Err(error.clone()));
         self.state.local_error = Some(error.clone());
         self.fail_all(&error);
+    }
+
+    /// Closes a connection whose handshake did not negotiate HTTP/3, before anything is sent.
+    fn refuse_protocol<T: Transport>(&mut self, t: &mut T) {
+        let code = H3ErrorCode::GENERAL_PROTOCOL_ERROR;
+        let error = local_close(H3FailureKind::Closed, code).error(
+            HttpErrorCode::CONNECT_ERROR,
+            b"the server did not negotiate HTTP/3 through ALPN h3",
+        );
+        self.fail_connection(t, code, error);
+    }
+
+    /// Closes a connection whose handshake outlasted the connect timeout.
+    fn handshake_timeout<T: Transport>(&mut self, t: &mut T) {
+        let code = H3ErrorCode::NO_ERROR;
+        let error = local_close(H3FailureKind::Timeout, code).error(
+            HttpErrorCode::CONNECT_ERROR,
+            b"the HTTP/3 handshake did not complete within the connect timeout",
+        );
+        self.fail_connection(t, code, error);
+    }
+
+    /// Closes a cancelled connection, with H3_REQUEST_CANCELLED only while an opened request is
+    /// busy, as queued requests have not reached the peer.
+    fn cancel<T: Transport>(&mut self, t: &mut T) {
+        let code = if self.exchanges.values().any(Exchange::busy) {
+            H3ErrorCode::REQUEST_CANCELLED
+        } else {
+            H3ErrorCode::NO_ERROR
+        };
+        let error = local_close(H3FailureKind::Closed, code).error(
+            HttpErrorCode::CORO_CANCELLED,
+            b"owned upstream connection was cancelled",
+        );
+        self.fail_connection(t, code, error);
     }
 
     fn open_control<T: Transport>(&mut self, t: &mut T) {
@@ -563,7 +839,11 @@ impl Core {
                 continue;
             }
             match t.open_bi(fields::request_order(head)) {
-                Ok(id) => self.commit(t, id, submission, size),
+                Ok(id) => {
+                    // Before the head's callbacks, so that the credit they read counts this open.
+                    self.state.shared.peer_credit.set(Some(t.openable_bi()));
+                    self.commit(t, id, submission, size);
+                }
                 Err(OpenError::StreamLimit) => {
                     self.state.out.clear();
                     self.state.bidi_blocked = true;
@@ -572,10 +852,11 @@ impl Core {
                 }
                 Err(OpenError::Closed) => {
                     self.state.out.clear();
-                    let error = HttpError::with_message(
-                        HttpErrorCode::REFUSED_STREAM,
-                        b"HTTP/3 connection is closing",
-                    );
+                    let error = H3Failure::connection(H3FailureKind::Closed, Initiator::Local)
+                        .error(
+                            HttpErrorCode::REFUSED_STREAM,
+                            b"HTTP/3 connection is closing",
+                        );
                     submission.refuse(error.clone(), self.state.shared.committed.get());
                     return self.state.shared.close(error);
                 }
@@ -584,8 +865,9 @@ impl Core {
     }
 
     /// Creates the exchange of a request whose stream opened, and hands its response source to
-    /// the submitter. The submission lives until then, so that a callback that panics first still
-    /// fails the request.
+    /// the submitter, or to the exchange until the first head for a submission with response
+    /// interest. The head's callbacks run before the request takes its slot, so that one that
+    /// panics leaves the submission to fail the request and return the reservation.
     fn commit<T: Transport>(
         &mut self,
         t: &mut T,
@@ -593,6 +875,16 @@ impl Core {
         mut submission: Submission,
         size: HttpHeaderSize,
     ) {
+        let headers = &mut submission.headers;
+        headers.on_headers_encoded(size);
+        cancel_byte_events(
+            headers,
+            &HttpError::with_message(
+                HttpErrorCode::INVALID_STATE_TRANSITION,
+                b"owned HTTP/3 does not deliver byte events",
+            ),
+        );
+
         let state = &mut self.state;
         state.shared.commit(&mut submission.reservation);
         let committed = state.shared.committed.get();
@@ -603,16 +895,24 @@ impl Core {
         let mut header = BytesMut::new();
         encode_frame_header(&mut header, FrameType::HEADERS, block.len() as u64)
             .expect("a field section's length fits a frame header");
-        let headers = &mut submission.headers;
-        headers.on_headers_encoded(size);
-        cancel_byte_events(
-            headers,
-            &HttpError::with_message(
-                HttpErrorCode::INVALID_STATE_TRANSITION,
-                b"owned HTTP/3 does not deliver byte events",
-            ),
-        );
+        let headers = &submission.headers;
         let head_request = headers.headers().request_method() == Some("HEAD");
+        let source = submission
+            .source
+            .take()
+            .expect("a queued submission holds its body");
+        let upload = (!headers.eom()).then(|| Upload {
+            transfer: HttpBodyTransfer::new(source, http_stream_id(id), MAX_BODY_POLL),
+            resume: None,
+            cancellation: submission.status.cancellation().clone(),
+            offered: 0,
+        });
+        // A close drops what the peer has not acknowledged, so a draining connection waits for the
+        // body and the FIN to be acknowledged: an offset past the final size is reached then.
+        let acknowledged = upload.is_none()
+            || !t
+                .stream(id)
+                .is_ok_and(|mut stream| stream.track(u64::MAX).is_ok());
 
         let cell = Arc::new(CreditCell::new(id, Arc::clone(&state.shared.work)));
         let signals = Rc::new(ResponseSignals {
@@ -622,7 +922,7 @@ impl Core {
         let response = HttpResponseSource::new_shared(
             http_stream_id(id),
             Rc::clone(&signals) as Rc<dyn HttpStreamSourceSharedCallback>,
-            state.response_window,
+            state.source_window,
             state.host.clone(),
         )
         .expect("the settings bound the response window to the source's range");
@@ -641,22 +941,38 @@ impl Core {
                 .unwrap_or(usize::MAX),
             ..FrameLimits::default()
         };
+        let producer = response.producer();
+        let status = Rc::clone(&submission.status);
+        status.set_stream(cell);
+        let (delivered, undelivered) = if status.interest {
+            (None, Some(response))
+        } else {
+            (Some(response), None)
+        };
         self.exchanges.insert(
             id,
             Exchange {
+                id,
                 decoder: FrameDecoder::new(StreamKind::Request, Role::Client, limits),
-                producer: response.producer(),
+                producer,
                 signals,
-                status: Rc::clone(&submission.status),
+                status: Rc::clone(&status),
+                undelivered,
                 cancellation_wake,
                 response: Response::Head,
                 head_request,
                 content: Content::Unbounded,
                 interim: 0,
                 trailers: None,
+                peer_reset: false,
+                local_reset: false,
                 head: Some((header.freeze(), block)),
+                upload,
+                upload_failure: None,
+                producer_completion: submission.producer.take(),
                 pending: BufQueue::new(usize::MAX),
                 fin: false,
+                acknowledged,
                 discard: false,
                 parsed: 0,
                 consumed: 0,
@@ -666,7 +982,9 @@ impl Core {
             },
         );
         t.stream_waker(id).wake();
-        submission.status.acknowledge(http_stream_id(id), response);
+        if let Some(response) = delivered {
+            status.acknowledge(http_stream_id(id), response);
+        }
     }
 
     fn request_ready<T: Transport>(&mut self, t: &mut T, id: StreamId, ready: StreamReady) {
@@ -674,59 +992,161 @@ impl Core {
             StreamReady::Opened | StreamReady::Readable | StreamReady::Finished => {
                 self.read_response(t, id);
             }
-            StreamReady::Reset { code, .. } => {
-                let error = HttpError::with_message(
-                    fields::peer_error_code(code.0.into_inner()),
-                    b"peer reset the request stream",
-                );
-                if let Ok(mut stream) = t.stream(id) {
-                    let _ = stream.reset(app_code(H3ErrorCode::REQUEST_CANCELLED));
-                }
-                self.fail_response(id, &error);
-            }
+            StreamReady::Reset { code, .. } => self.peer_reset(t, id, code.0.into_inner()),
+            StreamReady::Stopped { code } => self.peer_stopped(t, id, code.0.into_inner()),
             StreamReady::Closed => self.release_exchange(id),
-            StreamReady::Writable
-            | StreamReady::Sent
-            | StreamReady::Progress
-            | StreamReady::CreditRaised
-            | StreamReady::Stopped { .. } => {}
+            StreamReady::Progress => {
+                if let Some(exchange) = self.exchanges.get_mut(&id) {
+                    exchange.acknowledged = true;
+                    exchange.retire_cancellation();
+                }
+            }
+            StreamReady::Writable | StreamReady::Sent | StreamReady::CreditRaised => {}
+        }
+    }
+
+    /// Fails the response of a stream that the peer reset with `code`, with the cause that the
+    /// request's consumer selected, if any, and abandons the request. A staged FIN does not stop
+    /// the reset of the send half: the transport refuses it once the peer has every byte.
+    fn peer_reset<T: Transport>(&mut self, t: &mut T, id: StreamId, code: u64) {
+        self.peer_refused(id, code);
+        let Some(exchange) = self.exchanges.get_mut(&id) else {
+            return;
+        };
+        let error = peer_error(exchange, code, b"peer reset the request stream");
+        if let Ok(mut stream) = t.stream(id) {
+            let _ = stream.reset(app_code(H3ErrorCode::REQUEST_CANCELLED));
+        }
+        exchange.abandon_request(&error);
+        self.fail_response(id, &error);
+    }
+
+    /// Stops the upload of a stream whose peer sent STOP_SENDING with `code`; the transport
+    /// resets the send half. The response goes on, unless the peer rejected the request before
+    /// any response head.
+    fn peer_stopped<T: Transport>(&mut self, t: &mut T, id: StreamId, code: u64) {
+        let Some(exchange) = self.exchanges.get_mut(&id) else {
+            return;
+        };
+        let error = peer_error(exchange, code, b"peer stopped the request stream");
+        exchange.abandon_request(&error);
+        if code == H3ErrorCode::REQUEST_REJECTED.as_u64() && before_head(exchange) {
+            self.peer_refused(id, code);
+            self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
+        }
+    }
+
+    /// Reports the peer's first reset or refusal of a stream to the observer, as `code` maps,
+    /// unless it only ends a stream whose response arrived whole, or follows this client's reset.
+    /// If the peer rejected the request before any response head, and its consumer did not select
+    /// a cause first, marks the request unprocessed.
+    fn peer_refused(&mut self, id: StreamId, code: u64) {
+        let Some(exchange) = self.exchanges.get_mut(&id) else {
+            return;
+        };
+        if exchange.local_reset || mem::replace(&mut exchange.peer_reset, true) {
+            return;
+        }
+        if code == H3ErrorCode::REQUEST_REJECTED.as_u64()
+            && before_head(exchange)
+            && exchange.status.selected_error().is_none()
+        {
+            exchange.status.mark_unprocessed();
+        }
+        if !exchange.response.open() && code == H3ErrorCode::NO_ERROR.as_u64() {
+            return;
+        }
+        if let Some(observer) = self.state.shared.observer() {
+            observer.peer_reset(fields::peer_error_code(code));
+        }
+    }
+
+    /// Acts on the peer's GOAWAY: admission closes, the requests on the streams from `last` on
+    /// fail unprocessed, and the connection closes once the others end.
+    fn on_goaway<T: Transport>(&mut self, t: &mut T, last: u64) {
+        let failure = H3Failure::new(
+            H3FailureKind::Goaway,
+            H3FailureScope::Stream,
+            Initiator::Peer,
+            None,
+        );
+        let error = failure.error(
+            HttpErrorCode::REFUSED_STREAM,
+            b"the peer's GOAWAY excluded the request",
+        );
+        self.state.shared.close_for_goaway(error.clone());
+        let excluded: Vec<StreamId> = self
+            .exchanges
+            .iter()
+            .filter(|(id, exchange)| id.into_inner() >= last && exchange.response.open())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in excluded {
+            self.peer_refused(id, H3ErrorCode::REQUEST_REJECTED.as_u64());
+            self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
         }
     }
 
     /// Parses what the request stream has received into its response, and applies the credit its
-    /// reader returned. Cancels the stream once the request is cancelled, or its reader dropped or
-    /// stopped an unfinished response, and consumes the bytes of a response that is not read
-    /// further.
+    /// reader returned. Resets the stream once its upload failed, its request is cancelled, or its
+    /// reader dropped or stopped an unfinished response, and consumes the bytes of a response that
+    /// is not read further.
     fn read_response<T: Transport>(&mut self, t: &mut T, id: StreamId) {
-        let Some(exchange) = self.exchanges.get_mut(&id) else {
-            return;
-        };
+        if let Some(code) = self.read_stream(t, id, false) {
+            self.connection_error(t, code);
+        }
+    }
+
+    /// Reads request stream `id` as `read_response` does, and returns the code of a connection
+    /// error that its bytes raised. When `closing`, a response whose FIN has arrived reaches its
+    /// source whole, past the response window.
+    fn read_stream<T: Transport>(
+        &mut self,
+        t: &mut T,
+        id: StreamId,
+        closing: bool,
+    ) -> Option<H3ErrorCode> {
+        let exchange = self.exchanges.get_mut(&id)?;
+        if let Some(error) = exchange.upload_failure.take() {
+            let error = exchange.producer_failure().unwrap_or(error);
+            self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
+            return None;
+        }
+        if exchange.busy()
+            && let Some(error) = exchange.status.selected_error()
+        {
+            self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
+            return None;
+        }
         if exchange.response.open() {
-            if let Some(error) = exchange.status.selected_error() {
-                return self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
-            }
             if !exchange.producer.is_live() || exchange.signals.failed.get() {
                 let error = HttpError::with_message(
                     HttpErrorCode::CANCEL,
                     b"the response's reader stopped",
                 );
-                return self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
+                self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
+                return None;
             }
         } else if !exchange.producer.is_live() || exchange.signals.failed.get() {
             exchange.discard = true;
         }
         if exchange.discard {
-            return release(t, id);
+            release(t, id);
+            return None;
         }
-        match read_frames(t, &mut self.state, id, exchange) {
-            Verdict::Continue => {}
-            Verdict::Stream(code) => self.fail_stream(t, id, code),
-            Verdict::Connection(code) => self.connection_error(t, code),
+        match read_frames(t, &mut self.state, id, exchange, closing) {
+            Verdict::Continue => None,
+            Verdict::Stream(code) => {
+                self.fail_stream(t, id, code);
+                None
+            }
+            Verdict::Connection(code) => Some(code),
         }
     }
 
     fn fail_stream<T: Transport>(&mut self, t: &mut T, id: StreamId, code: H3ErrorCode) {
-        let error = HttpError::with_message(error_code(code), b"HTTP/3 stream error");
+        let error = H3Failure::stream(Initiator::Local, Some(code.as_u64()))
+            .error(error_code(code), b"HTTP/3 stream error");
         self.reset_exchange(t, id, code, &error);
     }
 
@@ -743,40 +1163,38 @@ impl Core {
         abort_stream(t, id, code);
         release(t, id);
         if let Some(exchange) = self.exchanges.get_mut(&id) {
-            exchange.head = None;
-            drop(exchange.pending.take());
-            exchange.fin = true;
+            exchange.abandon_request(error);
             exchange.discard = true;
+            exchange.local_reset = true;
         }
         self.fail_response(id, error);
     }
 
     /// Fails the response of stream `id` with `error` unless it has ended.
     fn fail_response(&mut self, id: StreamId, error: &HttpError) {
-        let Some(exchange) = self.exchanges.get_mut(&id) else {
-            return;
-        };
-        if exchange.response.open() {
-            exchange.settle(Response::Failed);
-            exchange
-                .producer
-                .abort_with_error(error.clone(), b"HTTP/3 request failed");
+        if let Some(exchange) = self.exchanges.get_mut(&id) {
+            exchange.fail_response(error, b"HTTP/3 request failed");
         }
     }
 
     /// Removes the exchange of a closed stream, which returns its slot.
     fn release_exchange(&mut self, id: StreamId) {
-        let Some(exchange) = self.exchanges.remove(&id) else {
+        let Some(mut exchange) = self.exchanges.remove(&id) else {
             return;
         };
-        let shared = &self.state.shared;
-        shared.active.set(shared.active.get() - 1);
         if exchange.response.open() {
-            exchange.producer.abort(
+            let error = H3Failure::stream(Initiator::Peer, None).error(
                 HttpErrorCode::STREAM_CLOSED,
                 b"HTTP/3 stream closed before its response ended",
             );
+            exchange
+                .producer
+                .abort_with_error(error, b"HTTP/3 stream closed");
+            exchange.settle(Response::Failed);
         }
+        self.state
+            .shared
+            .release(http_stream_id(id), &exchange.status);
     }
 
     /// Closes the connection with `code` and fails every exchange.
@@ -784,66 +1202,119 @@ impl Core {
         if self.state.closed {
             return;
         }
-        self.close(t, code);
-        let error = HttpError::with_message(error_code(code), b"HTTP/3 connection error");
-        self.state.local_error = Some(error.clone());
-        self.fail_all(&error);
+        let error = local_close(H3FailureKind::Closed, code)
+            .error(error_code(code), b"HTTP/3 connection error");
+        self.fail_connection(t, code, error);
     }
 
-    /// Fails every exchange whose response is not whole, and every queued request.
+    /// Closes admission, refuses every queued request, fails every exchange whose response is not
+    /// whole and returns every slot, before the observer's `admission_closed` runs. A step that
+    /// panics unwinds once every other step has run.
     fn fail_all(&mut self, error: &HttpError) {
-        for (_, exchange) in self.exchanges.drain() {
-            if exchange.response.open() {
-                exchange
-                    .producer
-                    .abort_with_error(error.clone(), b"HTTP/3 connection closed");
-            }
+        let shared = Rc::clone(&self.state.shared);
+        let mut first = None;
+        let opened = shared.refuse_all(error, &mut first);
+        for (id, mut exchange) in mem::take(&mut self.exchanges) {
+            contain(&mut first, || exchange.abandon_request(error));
+            contain(&mut first, || {
+                exchange.fail_response(error, b"HTTP/3 connection closed");
+            });
+            contain(&mut first, || {
+                shared.release(http_stream_id(id), &exchange.status);
+            });
+            contain(&mut first, || drop(exchange));
         }
-        self.state.shared.active.set(0);
-        self.state.shared.close(error.clone());
+        if opened {
+            contain(&mut first, || shared.notify_closed());
+        }
+        resume(first);
     }
 
-    fn connection_closed(&mut self, reason: CloseReason, initiator: Initiator) {
-        let idle = self.exchanges.is_empty() && self.state.shared.queued.borrow().is_empty();
-        let graceful = match reason {
-            CloseReason::Application { code, .. } => {
-                code.0.into_inner() == H3ErrorCode::NO_ERROR.as_u64()
-            }
-            CloseReason::Silent => {
-                self.state.connected && initiator == Initiator::IdleTimeout && idle
-            }
-            CloseReason::Transport { .. } | CloseReason::NoCommonVersion => false,
-        };
-        let error = match initiator {
-            Initiator::Local => self.state.local_error.take().unwrap_or_else(|| {
-                HttpError::with_message(HttpErrorCode::CANCEL, b"HTTP/3 connection closed")
-            }),
-            Initiator::Internal => {
-                HttpError::with_message(HttpErrorCode::INTERNAL_ERROR, b"HTTP/3 connection failed")
-            }
-            _ => HttpError::with_message(HttpErrorCode::TRANSPORT_EOF, b"HTTP/3 connection closed"),
-        };
-        self.state.closed = true;
-        self.state.shared.finished.set(true);
-        if !self.state.connected {
-            self.state.shared.connected.set(Err(HttpError::with_message(
-                HttpErrorCode::CONNECT_ERROR,
-                b"HTTP/3 connection closed before its handshake completed",
-            )));
+    /// Reads the stream of each open response as `read_response` does, and a GOAWAY that the
+    /// peer's control stream holds. The connection delivers its close before the stream edges of
+    /// the packet that carried it, so a response can be whole here without its edges.
+    fn finish_readable<T: Transport>(&mut self, t: &mut T) {
+        if let Some(index) = self
+            .state
+            .uni
+            .iter()
+            .position(|stream| matches!(stream.kind, UniKind::Control(_)))
+        {
+            self.read_uni(t, index);
         }
+        if let Some(last) = self.state.goaway.take() {
+            self.on_goaway(t, last);
+        }
+        let open: Vec<StreamId> = self
+            .exchanges
+            .iter()
+            .filter(|(_, exchange)| exchange.response.open())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in open {
+            // A response that a connection error leaves open fails with the connection.
+            let _ = self.read_stream(t, id, true);
+        }
+    }
+
+    fn connection_closed<T: Transport>(
+        &mut self,
+        t: &mut T,
+        reason: CloseReason,
+        initiator: Initiator,
+    ) {
+        // Set first, so that what the reads below find does not close the connection again.
+        self.state.closed = true;
+        self.finish_readable(t);
+        let local = self.state.local_error.take();
+        let connected = self.state.connected;
+        let graceful = local.is_none()
+            && match &reason {
+                CloseReason::Application { code, .. } => {
+                    code.0.into_inner() == H3ErrorCode::NO_ERROR.as_u64()
+                }
+                CloseReason::Silent => {
+                    connected && initiator == Initiator::IdleTimeout && !self.busy()
+                }
+                CloseReason::Transport { .. } | CloseReason::NoCommonVersion => false,
+            };
+        let error = local.unwrap_or_else(|| {
+            let code = close_code(&reason, initiator);
+            let failure = H3Failure::closed(reason, initiator, connected, t.local_tls_error());
+            if !connected {
+                return failure.error(
+                    HttpErrorCode::CONNECT_ERROR,
+                    b"HTTP/3 connection closed before its handshake completed",
+                );
+            }
+            failure.error(code, b"HTTP/3 connection closed")
+        });
+        self.state.shared.finished.set(true);
+        self.state.outcome = Some(if graceful { Ok(()) } else { Err(error.clone()) });
+        self.state.shared.connected.set(Err(error.clone()));
         self.fail_all(&error);
-        self.state.outcome = Some(if graceful { Ok(()) } else { Err(error) });
     }
 
     /// Resolves what the handles wait on when the session goes without the connection's
-    /// `Drained` event.
+    /// `Drained` event: with the connection's outcome, or the failure that closed it, if known.
+    /// A waiter or callback that panics unwinds once everything is resolved.
     fn lost(&mut self) {
-        let error = HttpError::with_message(HttpErrorCode::DROPPED, b"HTTP/3 session dropped");
+        let error = H3Failure::connection(H3FailureKind::SessionLost, Initiator::Internal)
+            .error(HttpErrorCode::DROPPED, b"HTTP/3 session dropped");
         self.state.shared.finished.set(true);
-        self.state.shared.connected.set(Err(error.clone()));
-        let outcome = self.state.outcome.take().unwrap_or(Err(error.clone()));
-        self.state.shared.ended.set(outcome);
-        self.fail_all(&error);
+        let outcome = self.state.outcome.take().unwrap_or_else(|| {
+            Err(self
+                .state
+                .local_error
+                .take()
+                .unwrap_or_else(|| error.clone()))
+        });
+        let shared = Rc::clone(&self.state.shared);
+        let mut first = None;
+        contain(&mut first, || shared.connected.set(Err(error.clone())));
+        contain(&mut first, || shared.ended.set(outcome));
+        contain(&mut first, || self.fail_all(&error));
+        resume(first);
     }
 
     fn uni_index(&self, id: StreamId) -> Option<usize> {
@@ -868,6 +1339,11 @@ impl Core {
                     self.state.uni[index].fin = true;
                 }
                 self.read_uni(t, index);
+                if let Some(last) = self.state.goaway.take()
+                    && !self.state.closed
+                {
+                    self.on_goaway(t, last);
+                }
             }
             StreamReady::Reset { .. } | StreamReady::Closed => {
                 if let Some(index) = self.uni_index(id) {
@@ -917,6 +1393,167 @@ impl Core {
             self.state.uni.remove(index);
         }
     }
+}
+
+/// Whether the exchange's stream has not carried a response head yet, interim heads included.
+fn before_head(exchange: &Exchange) -> bool {
+    exchange.response == Response::Head && exchange.interim == 0
+}
+
+/// The error of a peer's reset or STOP_SENDING with `code`: the cause that the request's consumer
+/// selected, if any, or else the code mapped, with the raw code as its failure.
+fn peer_error(exchange: &Exchange, code: u64, message: &[u8]) -> HttpError {
+    exchange.status.selected_error().unwrap_or_else(|| {
+        H3Failure::stream(Initiator::Peer, Some(code)).error(fields::peer_error_code(code), message)
+    })
+}
+
+/// The Roxygen code of the requests that a close after the handshake fails: the mapped code of
+/// the peer's application error, PROTOCOL_ERROR for a transport error of either side, CANCEL for
+/// this client's own close, INTERNAL_ERROR for an internal one, and TRANSPORT_EOF for the peer's
+/// close with NO_ERROR or a silent close. A CRYPTO_ERROR close keeps its TLS kind in the failure.
+fn close_code(reason: &CloseReason, initiator: Initiator) -> HttpErrorCode {
+    match (reason, initiator) {
+        (CloseReason::Application { code, .. }, Initiator::Peer)
+            if code.0.into_inner() != H3ErrorCode::NO_ERROR.as_u64() =>
+        {
+            fields::peer_error_code(code.0.into_inner())
+        }
+        (CloseReason::Transport { .. }, Initiator::Local) => HttpErrorCode::PROTOCOL_ERROR,
+        (CloseReason::Transport { code, .. }, Initiator::Peer)
+            if *code != TransportErrorCode::NO_ERROR =>
+        {
+            HttpErrorCode::PROTOCOL_ERROR
+        }
+        (_, Initiator::Local) => HttpErrorCode::CANCEL,
+        (_, Initiator::Internal) => HttpErrorCode::INTERNAL_ERROR,
+        _ => HttpErrorCode::TRANSPORT_EOF,
+    }
+}
+
+/// The failure of a connection that this client closed with `code`.
+fn local_close(kind: H3FailureKind, code: H3ErrorCode) -> H3Failure {
+    H3Failure::new(
+        kind,
+        H3FailureScope::Connection,
+        Initiator::Local,
+        Some(code.as_u64()),
+    )
+}
+
+/// Stages a request's head, then its body as DATA frames and its trailers as they come, then its
+/// FIN, as far as the sink's allowance and the body's source allow. Fails with the upload's error.
+fn send_request<S: PullSink>(
+    state: &mut State,
+    exchange: &mut Exchange,
+    cx: &mut Context<'_>,
+    sink: &mut S,
+    progress: &mut bool,
+) -> Result<(), HttpError> {
+    if let Some((header, block)) = exchange.head.take() {
+        let len = block.len();
+        let block =
+            BufQueue::from_bytes(block, len).expect("a queue sized for its one segment accepts it");
+        match stage(sink, &mut exchange.pending, header, block) {
+            Ok(pushed) => *progress |= pushed,
+            Err(_) => return Ok(()),
+        }
+    }
+    for _ in 0..EVENTS_PER_POLL {
+        if !exchange.pending.is_empty() {
+            match flush(sink, &mut exchange.pending) {
+                Ok(pushed) => *progress |= pushed,
+                Err(_) => return Ok(()),
+            }
+            if !exchange.pending.is_empty() {
+                return Ok(());
+            }
+        }
+        let Some(upload) = &mut exchange.upload else {
+            if sink.finish().is_ok() {
+                exchange.fin = true;
+                exchange.retire_cancellation();
+                if !exchange.busy() && state.shared.draining.get() {
+                    state.shared.work.wake();
+                }
+                *progress = true;
+            }
+            return Ok(());
+        };
+        let allowance = sink.allowance();
+        if allowance == 0 {
+            return Ok(());
+        }
+        let maximum = body_maximum(allowance);
+        upload.offered = upload.offered.max(maximum);
+        let Poll::Ready(event) = upload.poll(cx, maximum as u32) else {
+            return Ok(());
+        };
+        // An event within `offered` but over the allowance goes out through the pending bytes.
+        let offered = mem::take(&mut upload.offered);
+        let event = event?;
+        let eom = event.eom();
+        let frame = match event.into_kind() {
+            HttpBodyEventKind::Body(body) if body.chain_length() > offered => {
+                return Err(HttpError::with_message(
+                    HttpErrorCode::MESSAGE_ERROR,
+                    b"request body event exceeds its allowance",
+                ));
+            }
+            HttpBodyEventKind::Body(body) if body.is_empty() => None,
+            HttpBodyEventKind::Body(body) => Some((FrameType::DATA, body)),
+            HttpBodyEventKind::Trailers(trailers) => {
+                let size = fields::encode_trailers(
+                    &state.qpack_encoder,
+                    &trailers,
+                    &mut state.names,
+                    &mut state.out,
+                );
+                if state
+                    .peer_max_field_section_size
+                    .is_some_and(|limit| u64::from(size.uncompressed) > limit)
+                {
+                    state.out.clear();
+                    return Err(HttpError::with_message(
+                        HttpErrorCode::HEADER_PARSE_ERROR,
+                        b"request trailers exceed the peer's field section limit",
+                    ));
+                }
+                let block = state.out.split().freeze();
+                let len = block.len();
+                let block = BufQueue::from_bytes(block, len)
+                    .expect("a queue sized for its one segment accepts it");
+                Some((FrameType::HEADERS, block))
+            }
+            HttpBodyEventKind::Suspend(resume) => {
+                upload.resume = Some(resume);
+                None
+            }
+            HttpBodyEventKind::Padding(_) => None,
+            HttpBodyEventKind::Upgrade | HttpBodyEventKind::PushPromise(_) => {
+                return Err(HttpError::with_message(
+                    HttpErrorCode::PROTOCOL_ERROR,
+                    b"HTTP/3 requests do not carry an upgrade or a push",
+                ));
+            }
+        };
+        if eom {
+            exchange.upload = None;
+        }
+        if let Some((frame_type, payload)) = frame {
+            encode_frame_header(&mut state.out, frame_type, payload.chain_length() as u64)
+                .expect("a frame's length fits a frame header");
+            let header = state.out.split().freeze();
+            match stage(sink, &mut exchange.pending, header, payload) {
+                Ok(pushed) => *progress |= pushed,
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+    // The cap ended the call while every poll returned Ready, so the polls did not register a
+    // waker: put the stream back on the pull-ready list.
+    cx.waker().wake_by_ref();
+    Ok(())
 }
 
 /// Returns the control stream's header and SETTINGS frame: a QPACK dynamic table capacity of 0 and
@@ -1024,6 +1661,7 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
                         Ok(Some(Frame::Settings(settings))) => {
                             state.peer_max_field_section_size = settings.max_field_section_size();
                         }
+                        Ok(Some(Frame::Goaway(id))) => state.goaway = Some(id),
                         Ok(Some(_)) => {}
                         Err(error) => {
                             verdict = Verdict::Connection(error.code());
@@ -1067,12 +1705,14 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
 }
 
 /// Parses the request stream's received bytes into the response, within the room its source
-/// has, applies the credit its reader returned, and ends the response at the FIN.
+/// has, or all of them when `closing` and the FIN has arrived, applies the credit its reader
+/// returned, and ends the response at the FIN.
 fn read_frames<T: Transport>(
     t: &mut T,
     state: &mut State,
     id: StreamId,
     exchange: &mut Exchange,
+    closing: bool,
 ) -> Verdict {
     exchange.read = (exchange.read + exchange.signals.cell.take()).min(exchange.handed);
     if !exchange.response.open() {
@@ -1103,11 +1743,18 @@ fn read_frames<T: Transport>(
     'segments: for segment in &segments {
         let mut position = 0;
         while position < segment.len() {
-            let room = exchange.room(state.response_window);
+            // At a close after the FIN, moving bytes that the transport already holds to the
+            // source does not add memory.
+            let room = if closing && fin {
+                usize::MAX
+            } else {
+                exchange.room(state.response_window)
+            };
             if room == 0 {
                 break 'segments;
             }
-            let mut input = segment.slice(position..segment.len().min(position + room));
+            let mut input =
+                segment.slice(position..segment.len().min(position.saturating_add(room)));
             let before = input.len();
             let frame = exchange.decoder.decode(&mut input);
             let used = before - input.len();
@@ -1206,6 +1853,7 @@ fn on_headers(
                     return Verdict::Stream(H3ErrorCode::EXCESSIVE_LOAD);
                 }
                 exchange.producer.headers_boxed(head, false);
+                exchange.deliver();
                 return Verdict::Continue;
             }
             exchange.content = if exchange.head_request || matches!(status, Some(204 | 304)) {
@@ -1219,6 +1867,7 @@ fn on_headers(
                 exchange.settle(Response::Complete);
             } else {
                 exchange.response = Response::Body;
+                exchange.deliver();
             }
             Verdict::Continue
         }
@@ -1245,11 +1894,14 @@ fn end_response(exchange: &mut Exchange) -> Verdict {
     }
     match exchange.response {
         Response::Head => {
-            exchange.settle(Response::Failed);
-            exchange.producer.abort(
+            let error = H3Failure::stream(Initiator::Peer, None).error(
                 HttpErrorCode::PROTOCOL_ERROR,
                 b"HTTP/3 response ended before its final head",
             );
+            exchange
+                .producer
+                .abort_with_error(error, b"HTTP/3 response incomplete");
+            exchange.settle(Response::Failed);
         }
         Response::Body | Response::Trailers => {
             if matches!(exchange.content, Content::Remaining(1..)) {
@@ -1276,11 +1928,15 @@ fn end_response(exchange: &mut Exchange) -> Verdict {
 /// Fails a response whose content does not match its content-length, which makes it malformed
 /// (RFC 9114).
 fn length_mismatch(exchange: &mut Exchange) -> Verdict {
-    exchange.producer.abort(
+    let code = H3ErrorCode::MESSAGE_ERROR;
+    let error = H3Failure::stream(Initiator::Local, Some(code.as_u64())).error(
         HttpErrorCode::CONTENT_LENGTH_MISMATCH,
         b"HTTP/3 response content does not match its content-length",
     );
-    Verdict::Stream(H3ErrorCode::MESSAGE_ERROR)
+    exchange
+        .producer
+        .abort_with_error(error, b"HTTP/3 content-length mismatch");
+    Verdict::Stream(code)
 }
 
 /// Returns the credit of the bytes parsed that are not body data and of the body bytes the

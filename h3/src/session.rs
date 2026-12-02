@@ -116,11 +116,11 @@ pub(crate) use exchanges::Shape;
 
 /// The largest body a single `poll_body` may return, the same limit as Roxygen's owned HTTP/2
 /// driver.
-const MAX_BODY_POLL: usize = 64 << 10;
+pub(crate) const MAX_BODY_POLL: usize = 64 << 10;
 
 /// Application events one `poll_send` call handles at most, so that a producer returning empty
 /// events cannot hold the driver.
-const EVENTS_PER_POLL: usize = 16;
+pub(crate) const EVENTS_PER_POLL: usize = 16;
 
 /// The wire order of control and QPACK streams, which go before every request.
 pub(crate) const CONTROL_ORDER: SendOrder = SendOrder {
@@ -2221,7 +2221,7 @@ fn stage_headers<S: PullSink>(
 
 /// Returns the body limit of one `poll_body`: the allowance, at most 64 KiB, less the DATA frame
 /// header. With a tiny allowance it is still one byte, whose frame goes out over several polls.
-fn body_maximum(allowance: usize) -> usize {
+pub(crate) fn body_maximum(allowance: usize) -> usize {
     let limit = allowance.min(MAX_BODY_POLL);
     limit
         .saturating_sub(frame_header_len(FrameType::DATA, limit as u64))

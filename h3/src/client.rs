@@ -17,20 +17,29 @@
 //! Once the handshake completes, the session checks that it negotiated ALPN `h3` and opens its
 //! control stream with SETTINGS. It does not advertise a QPACK dynamic table or blocked streams, so
 //! it does not open either QPACK stream, and it never permits a server push. It honors the peer's
-//! limit on field sections. Each request is a bidirectional stream that carries only a head, with
-//! the `https` scheme, and the session returns a response's stream credit only as its reader
-//! consumes the body. The session does not write before the handshake completes, so it does not
-//! send early data.
+//! limit on field sections. Each request is a bidirectional stream that carries its head, with the
+//! `https` scheme, then its body and trailers as the stream's credit allows. The session returns a
+//! response's stream credit only as its reader consumes the body. The session does not write before
+//! the handshake completes, so it does not send early data. A connect timeout in the settings bounds
+//! the handshake.
+//!
+//! A peer GOAWAY closes admission: the requests on the streams it excludes fail unprocessed, and
+//! the connection closes once the others end. An error that a wire or connection event caused
+//! carries an [`H3Failure`] with the raw error code, and its own code stays the Roxygen code that
+//! the raw code maps to. When the endpoint's worker quiesces, a connection closes as soon as every
+//! request has ended.
 //!
 //! Each connection opens its own UDP socket, so the endpoint's sockets keep small buffers. A
 //! connection's local address is unspecified: its socket binds the unspecified address.
 
+mod failure;
 mod handle;
 mod session;
 
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mvfstr_driver::ConnInfo;
 use mvfstr_driver::DriverConnectError;
@@ -41,9 +50,12 @@ use mvfstr_driver::QuicApplication;
 use mvfstr_driver::Refusal;
 use mvfstr_io::MmsgBackend;
 use mvfstr_io::MmsgOptions;
+use mvfstr_io::SocketOptions;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::ConnOptions;
+use mvfstr_proto::ConnectError;
 use mvfstr_proto::EndpointConfig;
+use mvfstr_proto::Initiator;
 use mvfstr_proto::TransportConfig;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
@@ -52,6 +64,10 @@ use roxygen_runtime::worker::WorkerContext;
 use rustls::crypto::SecureRandom;
 use rustls::pki_types::ServerName;
 
+pub use self::failure::H3Failure;
+pub use self::failure::H3FailureKind;
+pub use self::failure::H3FailureScope;
+pub use self::handle::H3HandshakeTimes;
 pub use self::handle::OwnedH3ExclusiveResponse;
 pub use self::handle::OwnedH3ExclusiveSubmission;
 pub use self::handle::OwnedH3UpstreamHandle;
@@ -64,12 +80,18 @@ use crate::codec::VARINT_MAX;
 /// The receive window of each response with the default transport settings.
 const RESPONSE_WINDOW: u64 = 64 << 10;
 
+/// The size of each receive buffer of a connection's socket. Without GRO, a buffer holds one
+/// datagram, which is at most the transport's max_udp_payload_size.
+const RX_BUFFER: u16 = 2048;
+
 /// The settings of the connections a client opens.
 #[derive(Clone, Debug)]
 pub struct H3ClientSettings {
     max_field_section_size: u64,
     max_concurrent_requests: u32,
     response_window: u32,
+    source_window: u32,
+    connect_timeout: Option<Duration>,
     transport: Arc<TransportConfig>,
 }
 
@@ -100,6 +122,7 @@ impl Default for H3ClientSettings {
 pub struct H3ClientSettingsBuilder {
     max_field_section_size: u64,
     max_concurrent_requests: u32,
+    connect_timeout: Option<Duration>,
     transport: Option<Arc<TransportConfig>>,
 }
 
@@ -108,6 +131,7 @@ impl Default for H3ClientSettingsBuilder {
         Self {
             max_field_section_size: 64 << 10,
             max_concurrent_requests: 100,
+            connect_timeout: None,
             transport: None,
         }
     }
@@ -129,10 +153,20 @@ impl H3ClientSettingsBuilder {
         self
     }
 
+    /// Sets the most time from the start of a connection until its handshake completes. A
+    /// connection whose handshake takes longer closes with H3_NO_ERROR, and fails with an
+    /// [`H3FailureKind::Timeout`] failure. Unset by default, which leaves the transport's idle
+    /// timeout to end a handshake that stalls. `build` refuses a zero timeout.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
     /// Sets the transport settings of the connections. Their initial credit for the streams the
     /// client opens is each response's receive window. They do not permit server-initiated
     /// bidirectional streams, and they permit at least 3 unidirectional streams, for the server's
-    /// control and QPACK streams. Their connection receive window, `max_data`, holds the stream
+    /// control and QPACK streams, and their max_udp_payload_size is at most 2,048 bytes, the size
+    /// of a socket's receive buffers. Their connection receive window, `max_data`, holds the stream
     /// windows of `max_concurrent_requests` responses at once, an autotuned stream window counting
     /// at its ceiling, so that unread responses cannot stall the one being read. By default
     /// mvfstr's, with 8 unidirectional streams, a 64 KiB response window, and a connection window
@@ -176,6 +210,10 @@ impl H3ClientSettingsBuilder {
             transport.max_streams_bidi() == 0,
             "transport.max_streams_bidi",
         )?;
+        check(
+            transport.max_udp_payload_size() <= RX_BUFFER,
+            "transport.max_udp_payload_size",
+        )?;
         // The response source keeps its window as a signed 32-bit value.
         let response_window = u32::try_from(transport.max_stream_data_bidi_local())
             .ok()
@@ -194,10 +232,20 @@ impl H3ClientSettingsBuilder {
                 >= u64::from(self.max_concurrent_requests).saturating_mul(stream_window),
             "transport.max_data",
         )?;
+        check(
+            self.connect_timeout != Some(Duration::ZERO),
+            "connect_timeout",
+        )?;
+        // A response source's window is the most that the transport holds for one response, so
+        // that a close can hand a whole response to its source.
+        let source_window = u32::try_from(stream_window.min(i32::MAX as u64))
+            .expect("the window is clamped to the source's range");
         Ok(H3ClientSettings {
             max_field_section_size: self.max_field_section_size,
             max_concurrent_requests: self.max_concurrent_requests,
             response_window,
+            source_window,
+            connect_timeout: self.connect_timeout,
             transport,
         })
     }
@@ -243,13 +291,17 @@ impl H3ClientEndpoint {
         let config = EndpointConfig::builder(reset_key)
             .build()
             .map_err(|error| internal(&error))?;
-        // A connection's socket allocates its buffers whole: 4 receive buffers of 64 KiB, which
-        // hold any GRO run, and 64 transmit slots.
+        // A connection's socket preallocates these buffers, so they are kept small, about 55 KiB
+        // in all, for a worker that holds hundreds of connections.
         let options = MmsgOptions {
+            socket: SocketOptions {
+                gro: false,
+                ..SocketOptions::default()
+            },
             rx_batch: 4,
-            rx_buffer: 65_536,
-            tx_slots: 64,
-            tx_batch: 32,
+            rx_buffer: u32::from(RX_BUFFER),
+            tx_slots: 32,
+            tx_batch: 16,
             ..MmsgOptions::default()
         };
         let driver = EndpointDriver::<_, MmsgBackend>::builder(config, H3ClientApplication)
@@ -265,12 +317,13 @@ impl H3ClientEndpoint {
         })
     }
 
-    /// Opens a connection to `remote`, verifying `server_name`, with `config` and `settings`.
-    /// Await [`OwnedH3UpstreamHandle::connected`] for the handshake, which fails unless it
-    /// negotiates ALPN `h3`. Fails with `CONNECT_ERROR` if the rustls config of `config` enables
-    /// early data, or if the socket or connection cannot be created, and with `DROPPED` once the
-    /// endpoint's driver has stopped or its worker is draining. Session resumption is the
-    /// caller's choice, made in the rustls config.
+    /// Opens a connection to `remote`, verifying `server_name`, with `config` and `settings`. The
+    /// transport settings of `settings` replace those of `config`, whose TLS config and QUIC
+    /// versions the connection uses. Await [`OwnedH3UpstreamHandle::connected`] for the
+    /// handshake, which fails unless it negotiates ALPN `h3`. Fails with `CONNECT_ERROR` if the
+    /// rustls config of `config` enables early data, or if the socket or connection cannot be
+    /// created, and with `DROPPED` once the endpoint's driver has stopped or its worker is
+    /// draining. Session resumption is the caller's choice, made in the rustls config.
     pub fn connect(
         &self,
         remote: SocketAddr,
@@ -307,16 +360,19 @@ impl H3ClientEndpoint {
 /// Maps a failed connect to its error. `NotConnected` means that the driver has stopped or its
 /// worker is draining.
 pub(crate) fn connect_error(error: DriverConnectError) -> HttpError {
-    match error {
+    let kind = match &error {
         DriverConnectError::Io(error) if error.kind() == io::ErrorKind::NotConnected => {
-            worker_lost()
+            return worker_lost();
         }
-        error => HttpError::with_message(HttpErrorCode::CONNECT_ERROR, error.to_string()),
-    }
+        DriverConnectError::Endpoint(ConnectError::Tls(_)) => H3FailureKind::Tls,
+        DriverConnectError::Io(_) | DriverConnectError::Endpoint(_) => H3FailureKind::Io,
+    };
+    H3Failure::connection(kind, Initiator::Local)
+        .error(HttpErrorCode::CONNECT_ERROR, error.to_string().as_bytes())
 }
 
 fn worker_lost() -> HttpError {
-    HttpError::with_message(
+    H3Failure::connection(H3FailureKind::WorkerLost, Initiator::Local).error(
         HttpErrorCode::DROPPED,
         b"the HTTP/3 endpoint's driver has stopped or its worker is draining",
     )

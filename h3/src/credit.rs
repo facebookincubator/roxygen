@@ -45,7 +45,8 @@ use crate::transport::SessionWake;
 ///
 /// Each stream is queued at most once per drain for credit, so the queue is bounded by the number
 /// of exchanges plus the other work queued for them: what a server's `poll_send` queues, and a
-/// client's wakes at a response source's end and at its request's cancellation.
+/// client's wakes at a response source's end, at a failed upload, and at the cancellation that
+/// selects a request's cause, each at most once for a stream.
 #[derive(Debug, Default)]
 pub(crate) struct WorkQueue {
     streams: Mutex<Vec<StreamId>>,

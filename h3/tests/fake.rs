@@ -50,6 +50,8 @@ pub(crate) struct FakeStream {
     pub(crate) sent: Vec<u8>,
     pub(crate) finished: bool,
     pub(crate) reset: Option<u64>,
+    /// The offset the session tracks for a `Progress` edge, until a reset cancels it.
+    pub(crate) tracked: Option<u64>,
     pub(crate) stop_sending: Option<u64>,
     pub(crate) order: Option<SendOrder>,
     /// The code of the peer's STOP_SENDING, after which sends fail.
@@ -72,6 +74,7 @@ impl FakeStream {
             sent: Vec::new(),
             finished: false,
             reset: None,
+            tracked: None,
             stop_sending: None,
             order: None,
             peer_stopped: None,
@@ -125,6 +128,8 @@ pub(crate) struct FakeConn {
     pub(crate) open_refusals: usize,
     /// The ALPN protocol the handshake negotiated.
     pub(crate) alpn: Option<Vec<u8>>,
+    /// The TLS error that made this endpoint close the connection.
+    pub(crate) local_tls_error: Option<rustls::Error>,
     /// The send window of the unidirectional streams the session opens.
     pub(crate) uni_send_window: usize,
     pub(crate) closed: Option<u64>,
@@ -152,6 +157,7 @@ impl FakeConn {
             bi_limit: 100,
             open_refusals: 0,
             alpn: Some(b"h3".to_vec()),
+            local_tls_error: None,
             uni_send_window: usize::MAX,
             closed: None,
             shutdown: false,
@@ -256,6 +262,17 @@ impl Transport for FakeConn {
         stream.send_window = self.uni_send_window;
         self.streams.insert(id, stream);
         Ok(id)
+    }
+
+    fn openable_bi(&self) -> u64 {
+        if self.closed.is_some() || self.shutdown {
+            return 0;
+        }
+        self.bi_limit.saturating_sub(self.next_bi)
+    }
+
+    fn local_tls_error(&self) -> Option<&rustls::Error> {
+        self.local_tls_error.as_ref()
     }
 
     fn open_bi(&mut self, order: SendOrder) -> Result<StreamId, OpenError> {
@@ -375,6 +392,20 @@ impl TransportStream for &mut FakeStream {
             return Err(SendError::Ended);
         }
         self.reset = Some(code.0.into_inner());
+        self.tracked = None;
+        Ok(())
+    }
+
+    fn track(&mut self, offset: u64) -> Result<(), SendError> {
+        if let Some(code) = self.peer_stopped {
+            return Err(SendError::Stopped {
+                code: AppCode::from_u64(code),
+            });
+        }
+        if self.reset.is_some() {
+            return Err(SendError::Ended);
+        }
+        self.tracked = Some(offset);
         Ok(())
     }
 

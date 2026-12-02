@@ -52,6 +52,13 @@ pub(crate) trait Transport {
     /// Opens a bidirectional stream at `order` in the wire order.
     fn open_bi(&mut self, order: SendOrder) -> Result<StreamId, OpenError>;
 
+    /// Returns how many more bidirectional streams `open_bi` would open now: the peer's limit less
+    /// the streams opened, or 0 once the connection is closing.
+    fn openable_bi(&self) -> u64;
+
+    /// Returns the TLS error that made this endpoint close the connection, if one did.
+    fn local_tls_error(&self) -> Option<&rustls::Error>;
+
     /// Gives mutable access to an open stream.
     fn stream(&mut self, id: StreamId) -> Result<Self::Stream<'_>, StreamError>;
 
@@ -114,6 +121,10 @@ pub(crate) trait TransportStream {
 
     /// Abandons the send half with RESET_STREAM.
     fn reset(&mut self, code: AppCode) -> Result<(), SendError>;
+
+    /// Tracks `offset`, for a `Progress` edge once the peer has acknowledged every byte below it.
+    /// The FIN counts as the byte at the final size.
+    fn track(&mut self, offset: u64) -> Result<(), SendError>;
 
     /// Sends STOP_SENDING to the peer and drops further ingress.
     fn stop_sending(&mut self, code: AppCode) -> Result<(), StreamError>;
@@ -218,6 +229,14 @@ impl Transport for Conn<'_> {
         Connection::open_stream(self, Dir::Bi, order)
     }
 
+    fn openable_bi(&self) -> u64 {
+        Connection::openable_streams(self, Dir::Bi)
+    }
+
+    fn local_tls_error(&self) -> Option<&rustls::Error> {
+        Connection::local_tls_error(self)
+    }
+
     fn stream(&mut self, id: StreamId) -> Result<StreamMut<'_>, StreamError> {
         Connection::stream(self, id)
     }
@@ -287,6 +306,10 @@ impl TransportStream for StreamMut<'_> {
 
     fn reset(&mut self, code: AppCode) -> Result<(), SendError> {
         StreamMut::reset(self, code)
+    }
+
+    fn track(&mut self, offset: u64) -> Result<(), SendError> {
+        StreamMut::track(self, offset)
     }
 
     fn stop_sending(&mut self, code: AppCode) -> Result<(), StreamError> {

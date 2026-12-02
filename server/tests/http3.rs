@@ -139,7 +139,7 @@ impl HttpHandler for Echo {
     }
 }
 
-fn echo_handlers() -> crate::server::HandlerFactory {
+pub(crate) fn echo_handlers() -> crate::server::HandlerFactory {
     Arc::new(|_| Rc::new(Echo) as HttpHandlerRef)
 }
 
@@ -457,7 +457,7 @@ fn a_post_over_http3_delivers_its_body_to_the_handler() {
 
 /// Returns server settings with a TLS listener offering h2 and HTTP/1.1 and a QUIC listener on
 /// its addresses, both with one `localhost` certificate, and that certificate as a root store.
-fn tls_and_quic() -> (ServerConfig, RootCertStore) {
+pub(crate) fn tls_and_quic() -> (ServerConfig, RootCertStore) {
     let generated =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("a certificate");
     let certificate = generated.cert.der().to_vec();
@@ -492,7 +492,17 @@ fn tls_and_quic() -> (ServerConfig, RootCertStore) {
 
 /// Sends a GET for `path` to `addr` over TLS with ALPN `h2`, and returns the response's status
 /// and body.
-fn h2_get(addr: SocketAddr, roots: RootCertStore, path: &str) -> (u16, Vec<u8>) {
+pub(crate) fn h2_get(addr: SocketAddr, roots: RootCertStore, path: &str) -> (u16, Vec<u8>) {
+    let (status, _fields, body) = h2_fetch(addr, roots, path);
+    (status, body)
+}
+
+/// Sends a GET for `path` over h2 and returns the response's status, fields and body.
+pub(crate) fn h2_fetch(
+    addr: SocketAddr,
+    roots: RootCertStore,
+    path: &str,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let mut config =
         rustls::ClientConfig::builder_with_provider(Arc::new(builtin_crypto_provider()))
             .with_safe_default_protocol_versions()
@@ -525,6 +535,16 @@ fn h2_get(addr: SocketAddr, roots: RootCertStore, path: &str) -> (u16, Vec<u8>) 
                 let (response, _) = sender.send_request(request, true).expect("request sent");
                 let response = response.await.expect("a response head");
                 let status = response.status().as_u16();
+                let fields = response
+                    .headers()
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_owned(),
+                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                        )
+                    })
+                    .collect();
                 let mut body = response.into_body();
                 let mut bytes = Vec::new();
                 while let Some(chunk) = body.data().await {
@@ -532,7 +552,7 @@ fn h2_get(addr: SocketAddr, roots: RootCertStore, path: &str) -> (u16, Vec<u8>) 
                     let _ = body.flow_control().release_capacity(chunk.len());
                     bytes.extend_from_slice(&chunk);
                 }
-                (status, bytes)
+                (status, fields, bytes)
             })
             .await
             .expect("the h2 exchange finishes")
@@ -673,7 +693,7 @@ impl HttpHandler for Held {
 
 /// Returns handlers that hold their responses until `release` is sent `true`, counting the
 /// requests they hold in `started`.
-fn held_handlers(
+pub(crate) fn held_handlers(
     started: &Arc<AtomicUsize>,
     release: &watch::Receiver<bool>,
 ) -> crate::server::HandlerFactory {
@@ -686,7 +706,7 @@ fn held_handlers(
     })
 }
 
-fn wait_until(what: &str, done: impl Fn() -> bool) {
+pub(crate) fn wait_until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !done() {
         assert!(Instant::now() < deadline, "still waiting until {what}");
@@ -1424,16 +1444,16 @@ fn a_drain_after_the_client_closed_its_connection_finishes() {
 }
 
 /// A UDP relay between clients and a server that holds every client datagram after the first
-/// until `release` is called.
-struct HoldingRelay {
-    addr: SocketAddr,
+/// until `release` is called, and again after `hold` until the next `release`.
+pub(crate) struct HoldingRelay {
+    pub(crate) addr: SocketAddr,
     released: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl HoldingRelay {
-    fn new(server: SocketAddr) -> Self {
+    pub(crate) fn new(server: SocketAddr) -> Self {
         let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a relay socket");
         let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a relay socket");
         back.connect(server)
@@ -1457,13 +1477,14 @@ impl HoldingRelay {
                 let mut held: Vec<Vec<u8>> = Vec::new();
                 let mut first = true;
                 while !stop.load(Ordering::SeqCst) {
+                    let received = front.recv_from(&mut buffer);
                     let open = released.load(Ordering::SeqCst);
                     if open {
                         for datagram in held.drain(..) {
                             let _ = back.send(&datagram);
                         }
                     }
-                    let Ok((len, from)) = front.recv_from(&mut buffer) else {
+                    let Ok((len, from)) = received else {
                         continue;
                     };
                     *client.lock().expect("the client lock is sound") = Some(from);
@@ -1499,8 +1520,12 @@ impl HoldingRelay {
         }
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         self.released.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn hold(&self) {
+        self.released.store(false, Ordering::SeqCst);
     }
 }
 
