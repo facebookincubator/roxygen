@@ -83,7 +83,7 @@ impl ExplicitStats {
         Self::default()
     }
 
-    /// A point-in-time copy of every metric.
+    /// A point-in-time copy of every metric except `contained_panics`, which reads 0.
     pub fn snapshot(&self) -> RuntimeStats {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         RuntimeStats {
@@ -91,6 +91,7 @@ impl ExplicitStats {
             restarts: load(&self.restarts),
             failed_restarts: load(&self.failed_restarts),
             panics: load(&self.panics),
+            contained_panics: 0,
             overloads: load(&self.overloads),
             worker_losses: load(&self.worker_losses),
             caller_cancellations: load(&self.caller_cancellations),
@@ -244,7 +245,8 @@ impl Drop for TeardownGuard {
     }
 }
 
-/// A point-in-time copy of [`ExplicitStats`].
+/// A point-in-time copy of a runtime's metrics. [`ExplicitStats::snapshot`] fills every field
+/// except `contained_panics`, which it reports as 0.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RuntimeStats {
     /// Count of `ExplicitClient::send` calls.
@@ -258,6 +260,11 @@ pub struct RuntimeStats {
     /// returned future, or an output that its caller did not take, but not one from a job future
     /// that its worker drops at shutdown or restart.
     pub panics: u64,
+    /// Count of panics contained on the runtime's workers by owned connection drivers, such as
+    /// those of a job's sessions: the sum of the workers' `WorkerPollStats` contained-panic
+    /// counters, including those of workers that restarts replaced, which count until their
+    /// runtimes and tasks have been dropped.
+    pub contained_panics: u64,
     /// Count of sends and jobs that returned `ErrorKind::Overloaded`.
     pub overloads: u64,
     /// Count of sends and jobs that returned `ErrorKind::WorkerLost`.
@@ -280,7 +287,9 @@ pub struct RuntimeStats {
     /// teardown guard counts each of its streams from just before adoption until the stream is
     /// destroyed.
     pub pending_teardowns: u64,
-    /// Gauge of published restarts still joining their old worker.
+    /// Gauge of published restarts still joining their old worker. A restart joins until that
+    /// worker's runtime and tasks have been dropped, before its thread's thread-local destructors
+    /// run.
     pub restarts_joining: u64,
     /// Microseconds from `send` to the exchange's start on its worker or, for a send whose
     /// deadline passed before that start, to the send's expiry (`Timings::queued`).

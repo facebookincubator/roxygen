@@ -98,3 +98,7 @@ mod tunnel_tests;
 #[cfg(test)]
 #[path = "../tests/jobs.rs"]
 mod jobs_tests;
+
+#[cfg(test)]
+#[path = "../tests/teardown.rs"]
+mod teardown_tests;

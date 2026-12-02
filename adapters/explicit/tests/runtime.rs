@@ -50,6 +50,8 @@ mod runtime {
     use roxygen_core::headers::HttpHeaderCode;
     use roxygen_core::headers::HttpHeaders;
     use roxygen_core::message::SocketAddress;
+    use roxygen_runtime::worker::ContainedPanicScope;
+    use roxygen_runtime::worker::WorkerContext;
     use roxygen_runtime::worker::WorkerState;
     use rustls::pki_types::ServerName;
     use tokio::io::AsyncReadExt;
@@ -131,6 +133,19 @@ mod runtime {
             })
             .expect("command admitted");
         block_on(call).expect("cleanup registered");
+    }
+
+    /// Hooks whose teardown grace outlasts any hold that a test releases itself.
+    fn holding_hooks() -> Arc<RuntimeHooks> {
+        let hooks = Arc::new(RuntimeHooks::default());
+        *hooks.teardown_grace.lock().unwrap() = HANG_GUARD * 3;
+        hooks
+    }
+
+    /// Starts a runtime whose teardown grace outlasts any hold that the test releases itself.
+    fn start_holding(workers: usize, prefix: &'static str) -> ExplicitRuntime {
+        ExplicitRuntime::start_with_hooks(config(workers, 64, prefix), holding_hooks())
+            .expect("runtime starts")
     }
 
     /// Blocks the slot's worker thread until the returned sender is dropped.
@@ -922,7 +937,7 @@ mod runtime {
     #[test]
     fn restart_publishes_before_old_worker_cleanup_finishes() {
         let server = ok_server();
-        let runtime = start(1, "rpb");
+        let runtime = start_holding(1, "rpb");
         let mut client = runtime.client(plain_target(server.address));
         let barrier = TestPause::new();
         let _release = ReleaseOnDrop(barrier.clone());
@@ -1614,7 +1629,7 @@ mod runtime {
         let server = ok_server();
         let mut capped = config(1, 8, "rcp");
         capped.max_restarts_per_minute = 2;
-        let hooks = Arc::new(RuntimeHooks::default());
+        let hooks = holding_hooks();
         *hooks.cap_window.lock().unwrap() = Duration::from_millis(300);
         let runtime = ExplicitRuntime::start_with_hooks(capped, hooks).expect("runtime");
         let mut client = runtime.client(plain_target(server.address));
@@ -1811,6 +1826,71 @@ mod runtime {
         assert!(stats.queued_us.sum_us >= after_refusal.queued_us.sum_us + 100_000);
     }
 
+    fn record_contained_panic(context: &WorkerContext, scope: ContainedPanicScope) {
+        context.record_contained_panic(scope, "test", None, &"injected");
+    }
+
+    #[test]
+    fn contained_panics_sum_every_worker_and_survive_a_restart() {
+        let runtime = start_holding(2, "rcn");
+        for (slot, scope) in [
+            (0, ContainedPanicScope::Exchange),
+            (1, ContainedPanicScope::Connection),
+        ] {
+            let worker = runtime.worker_handle(slot).expect("published worker");
+            let call = worker
+                .call(move |context| record_contained_panic(context, scope))
+                .expect("command admitted");
+            block_on(call).expect("panic recorded");
+        }
+        assert_eq!(runtime.stats().contained_panics, 2);
+
+        // Slot 0's old worker contains one more panic as its teardown ends, after a restart has
+        // replaced it.
+        let barrier = TestPause::new();
+        let _release = ReleaseOnDrop(barrier.clone());
+        let held = barrier.clone();
+        let call = runtime
+            .worker_handle(0)
+            .expect("published worker")
+            .call(move |context| {
+                let worker = context.clone();
+                context
+                    .register_cleanup_task(async move {
+                        held.pause().await;
+                        record_contained_panic(&worker, ContainedPanicScope::Driver);
+                    })
+                    .expect("cleanup reserved")
+                    .activate()
+                    .expect("cleanup activated")
+                    .detach();
+            })
+            .expect("command admitted");
+        block_on(call).expect("cleanup registered");
+        force_close(&runtime, 0);
+        assert!(!runtime.is_healthy());
+        wait_until("the restart's join of the old worker", || {
+            runtime.stats().restarts_joining == 1
+        });
+        assert_eq!(
+            runtime.stats().contained_panics,
+            2,
+            "the replaced worker's count stays in the sum"
+        );
+        barrier.release();
+        wait_until("the end of that join", || {
+            runtime.stats().restarts_joining == 0
+        });
+        assert_eq!(runtime.stats().contained_panics, 3);
+
+        let worker = runtime.worker_handle(0).expect("published worker");
+        let call = worker
+            .call(|context| record_contained_panic(context, ContainedPanicScope::Exchange))
+            .expect("command admitted");
+        block_on(call).expect("panic recorded");
+        assert_eq!(runtime.stats().contained_panics, 4);
+    }
+
     #[test]
     fn teardown_guards_count_each_stream_until_it_is_destroyed() {
         let fixture = tls_fixture();
@@ -1945,10 +2025,10 @@ mod runtime {
         drop(other);
         release.release();
 
-        // While the drop still joins slot 0, slot 1's worker is published and open, but a send
-        // on it does not start an exchange.
+        // While the drop still joins slot 0, slot 1's handle is still published, but its worker
+        // is already shutting down, and a send on slot 1 does not start an exchange.
         let server = responding(OK);
-        let runtime = start(2, "rdk");
+        let runtime = start_holding(2, "rdk");
         let barrier = TestPause::new();
         let _release = ReleaseOnDrop(barrier.clone());
         hold_cleanup(&runtime, 0, &barrier);
@@ -2403,7 +2483,7 @@ mod runtime {
             ("rqc", 1, true, false),
         ] {
             let server = ok_server();
-            let runtime = start(workers, prefix);
+            let runtime = start_holding(workers, prefix);
             let hooks = Arc::clone(runtime.hooks());
             let barrier = TestPause::new();
             let _release_barrier = ReleaseOnDrop(barrier.clone());
@@ -2456,7 +2536,7 @@ mod runtime {
     fn last_drop_from_a_publication_waker_waits_for_its_requesters_registration() {
         for (prefix, extra_clone) in [("rqr", false), ("rqq", true)] {
             let server = ok_server();
-            let runtime = start(1, prefix);
+            let runtime = start_holding(1, prefix);
             let hooks = Arc::clone(runtime.hooks());
             let barrier = TestPause::new();
             let _release_barrier = ReleaseOnDrop(barrier.clone());
@@ -2782,7 +2862,7 @@ mod runtime {
             ("rqu", JoiningDrop::PublishedWorker, true),
         ] {
             let (server, read_rx, release) = parking_server();
-            let runtime = start(1, prefix);
+            let runtime = start_holding(1, prefix);
             let hooks = Arc::clone(runtime.hooks());
             let barrier = TestPause::new();
             let _release_barrier = ReleaseOnDrop(barrier.clone());
@@ -5002,7 +5082,7 @@ mod runtime {
         let target = plain_target(server.address);
         let mut capped = config(2, 8, "abg");
         capped.max_restarts_per_minute = 1;
-        let hooks = Arc::new(RuntimeHooks::default());
+        let hooks = holding_hooks();
         *hooks.cap_window.lock().unwrap() = Duration::from_millis(300);
         let runtime = ExplicitRuntime::start_with_hooks(capped, hooks).expect("runtime");
         assert_eq!(pins(&runtime, &target, 1), [0]);

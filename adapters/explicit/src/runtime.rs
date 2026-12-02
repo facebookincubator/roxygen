@@ -52,6 +52,7 @@ use std::time::Instant;
 
 use futures::FutureExt as _;
 use futures::channel::oneshot;
+use futures::executor::block_on;
 use futures::future::select;
 use roxygen_client::connector::ClientAttachOptions;
 use roxygen_client::connector::ClientSession;
@@ -125,6 +126,10 @@ use crate::tunnel::TunnelLink;
 /// The trailing window over which a slot counts its restart starts.
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 
+/// Bounds the teardown of each worker that the last runtime drop or a restart retires. Cleanup
+/// still running at the deadline is dropped. A normal teardown ends well inside it.
+pub(crate) const TEARDOWN_GRACE: Duration = Duration::from_secs(5);
+
 /// Configuration for [`ExplicitRuntime::start`].
 pub struct ExplicitRuntimeConfig {
     /// Number of slots, each with one `HostedWorker` thread.
@@ -143,14 +148,28 @@ pub struct ExplicitRuntimeConfig {
     /// Slot `i` runs on `{prefix}-{i}`, and its restarts on `{prefix}-restart-{i}`.
     pub thread_name_prefix: &'static str,
     /// Bounds, per slot, both the restarts started within the trailing minute and the restarts
-    /// still joining their old worker.
+    /// still joining their old worker. A restart joins until the old worker's runtime and tasks
+    /// have been dropped, even when that outlasts the 5-second bound on the worker's teardown.
+    /// The old thread's thread-local destructors run after that, so one that blocks keeps that
+    /// thread alive outside this bound.
     pub max_restarts_per_minute: u32,
 }
 
 /// A set of `HostedWorker` slots that run explicit-connection exchanges and application jobs.
 ///
-/// Only `ExplicitRuntime` clones own the workers. Dropping the last clone joins every worker
-/// and restart thread without a deadline, so drop it from a blocking context.
+/// Only `ExplicitRuntime` clones own the workers. Dropping the last clone starts every worker's
+/// shutdown at once and then joins each worker and restart thread, so drop it from a blocking
+/// context.
+///
+/// The drop waits at most 5 seconds in all, apart from the time that it spends running waiting
+/// sends' wakers, and joining a restart thread that has finished its restart step but still runs
+/// the wakers of the sends that its failure woke. It sets that deadline when it starts and
+/// applies it to every worker's teardown, including that of a worker that a restart is retiring,
+/// and to its waits for restarts. Cleanup still running at the deadline is dropped, possibly
+/// after the drop has stopped waiting, and a worker or restart thread still running then exits
+/// on its own. Blocking-pool work that a worker started may also outlive the drop, as may the
+/// helper thread that joins each worker thread, which exits once that worker thread has. If that
+/// helper thread cannot be spawned, the drop does not wait for that worker thread.
 ///
 /// The exception is a last drop from caller code, such as a send's waker or a job's closure,
 /// future or abandoned output, that the runtime runs on a thread that its teardown would wait
@@ -158,8 +177,13 @@ pub struct ExplicitRuntimeConfig {
 /// drop does not wait for a restart step held by its own thread. It does not join its own
 /// thread, or a restart thread that is joining its own thread's worker. A runtime thread left
 /// unjoined this way exits when its closure ends, without a join point. An embedder that needs
-/// every thread joined should drop the last clone from a thread that the runtime does not own.
-/// The drop's other waits and joins run on whichever thread runs it, including a worker's.
+/// every worker and restart thread joined, as far as the 5-second bound allows, should drop the
+/// last clone from a thread that the runtime does not own. The drop's other waits and joins run
+/// on whichever thread runs it, including a worker's.
+///
+/// A restart bounds the teardown of the worker that it replaces by 5 seconds, or by the last
+/// drop's deadline if that is earlier, and joins until that worker's runtime and tasks have been
+/// dropped. It does not wait for the thread-local destructors that its thread runs after that.
 #[derive(Clone)]
 pub struct ExplicitRuntime {
     owner: Arc<Owner>,
@@ -222,6 +246,7 @@ impl ExplicitRuntime {
             max_restarts_per_minute,
             stats: Arc::new(ExplicitStats::new()),
             hooks,
+            teardown_deadline: Mutex::new(None),
         });
         Ok(Self {
             owner: Arc::new(Owner { shared }),
@@ -273,7 +298,11 @@ impl ExplicitRuntime {
 
     /// A snapshot of the runtime's statistics.
     pub fn stats(&self) -> RuntimeStats {
-        self.owner.shared.stats.snapshot()
+        let shared = &self.owner.shared;
+        RuntimeStats {
+            contained_panics: shared.slots.iter().map(Slot::contained_panics).sum(),
+            ..shared.stats.snapshot()
+        }
     }
 
     /// Returns whether every slot's worker is open, and requests a restart of each slot with a
@@ -2208,7 +2237,8 @@ impl<Io: AsyncWrite + Unpin> AsyncWrite for WatchedStream<Io> {
 ///
 /// - the proxy leg's write shutdown or retirement, once the inner stream has retired;
 /// - the deadline;
-/// - the worker's quiescing, since worker shutdown runs registered cleanup without a deadline.
+/// - the worker's quiescing, since worker shutdown runs registered cleanup until it ends or the
+///   teardown deadline passes.
 ///
 /// It owns the guard's handoff, so dropping it, polled or not, cancels the proxy session.
 ///
@@ -2306,11 +2336,39 @@ struct Shared {
     max_restarts_per_minute: u32,
     stats: Arc<ExplicitStats>,
     hooks: Arc<RuntimeHooks>,
+    /// The last drop's deadline for every teardown, set as that drop begins. It is set and read
+    /// together with the current time under its lock, so a restart that reads it unset has
+    /// taken a deadline earlier than the one the drop then sets.
+    teardown_deadline: Mutex<Option<Instant>>,
 }
 
 impl Shared {
     fn restart_window(&self) -> Duration {
         self.hooks.restart_window().unwrap_or(RESTART_WINDOW)
+    }
+
+    fn teardown_grace(&self) -> Duration {
+        self.hooks.teardown_grace().unwrap_or(TEARDOWN_GRACE)
+    }
+
+    /// Sets the last drop's teardown deadline, one grace from now.
+    fn set_teardown_deadline(&self) -> Instant {
+        let mut deadline = self
+            .teardown_deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *deadline.insert(Instant::now() + self.teardown_grace())
+    }
+
+    /// The deadline for the teardown of a worker that a restart retires now: one grace from now,
+    /// or the last drop's deadline if that is earlier.
+    fn retirement_deadline(&self) -> Instant {
+        let last_drop = self
+            .teardown_deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now() + self.teardown_grace();
+        last_drop.map_or(deadline, |last_drop| last_drop.min(deadline))
     }
 
     /// A new client's candidate slots, chosen without reading any slot.
@@ -2346,40 +2404,57 @@ impl Shared {
 
     fn shut_down(&self) {
         let current = std::thread::current().id();
-        let mut panic = None;
-        for slot in self.slots.iter() {
+        let deadline = self.set_teardown_deadline();
+        // Once the shutdown flag is set, a restart does not replace the slot's worker. Every
+        // worker is bounded before any waiting send's waker runs, since a waker may block.
+        let (workers, signals): (Vec<_>, Vec<_>) = self
+            .slots
+            .iter()
+            .map(|slot| {
+                let mut inner = slot.lock();
+                inner.shutdown = true;
+                let signal = inner.raise();
+                let worker = inner.worker.take();
+                drop(inner);
+                if let Some(worker) = &worker {
+                    bound_teardown(worker, deadline);
+                    self.hooks.teardown_bounded(slot.index);
+                }
+                (worker, signal)
+            })
+            .unzip();
+        let panic = signals
+            .into_iter()
+            .filter_map(Signal::wake)
+            .fold(None, first_panic);
+        for (slot, worker) in self.slots.iter().zip(workers) {
             let mut inner = slot.lock();
-            inner.shutdown = true;
-            let signal = inner.raise();
-            drop(inner);
-            if let Some(payload) = signal.wake() {
-                panic = first_panic(panic, payload);
-            }
-        }
-        for slot in self.slots.iter() {
-            let mut inner = slot.lock();
-            let exempt = loop {
+            let mut left_running = loop {
                 let exempt = inner.exempt(current);
-                if inner
+                let waiting = inner
                     .restart_steps
                     .iter()
-                    .all(|held| exempt.contains(&held.holder))
-                {
+                    .any(|held| !exempt.contains(&held.holder));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !waiting || remaining.is_zero() {
                     break exempt;
                 }
                 inner = slot
                     .restarts_done
-                    .wait(inner)
-                    .unwrap_or_else(PoisonError::into_inner);
+                    .wait_timeout(inner, remaining)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             };
-            let worker = inner.worker.take();
+            // A restart that still holds a step at the deadline finishes on its own.
+            left_running.extend(inner.restart_steps.iter().map(|held| held.holder));
             inner.handle = None;
             let threads = std::mem::take(&mut inner.restart_threads);
             drop(inner);
+            self.hooks.teardown_joining(slot.index);
             drop(worker);
             let (unjoined, joined): (Vec<_>, Vec<_>) = threads
                 .into_iter()
-                .partition(|thread| exempt.contains(&thread.thread().id()));
+                .partition(|thread| left_running.contains(&thread.thread().id()));
             drop(unjoined);
             joined.into_iter().for_each(join_restart_thread);
         }
@@ -2415,11 +2490,28 @@ fn first_panic(
     }
 }
 
+/// Starts `worker`'s shutdown with its teardown bounded by `deadline`, so that a later join waits
+/// for its owner thread only until then. A panic from a waker that the shutdown wakes is disposed
+/// of, as the worker's Drop disposes of it.
+fn bound_teardown(worker: &HostedWorker, deadline: Instant) {
+    contain(|| {
+        worker.shutdown_by(deadline);
+    });
+}
+
 /// Joins a restart thread and disposes of any panic it ended with.
 fn join_restart_thread(thread: JoinHandle<()>) {
     if let Err(payload) = thread.join() {
         discard_panic(payload);
     }
+}
+
+/// The panics that owned connection drivers contained on `handle`'s worker.
+fn worker_contained_panics(handle: &WorkerHandle) -> u64 {
+    let stats = handle.poll_stats();
+    stats.contained_exchange_panics
+        + stats.contained_connection_panics
+        + stats.contained_driver_panics
 }
 
 fn spawn_worker(
@@ -2522,7 +2614,8 @@ struct SlotInner {
     generation: u64,
     restarting: bool,
     restart_starts: VecDeque<Instant>,
-    /// Restarts still joining their old worker, from the swap until that join returns.
+    /// Restarts still joining their old worker, from the swap until that worker's runtime and
+    /// tasks have been dropped.
     joining: Vec<Joining>,
     /// The outstanding steps of the admitted restarts, two per restart until each completes.
     restart_steps: Vec<RestartStep>,
@@ -2530,6 +2623,8 @@ struct SlotInner {
     restart_threads: Vec<JoinHandle<()>>,
     /// Admitted restarts that ended without publishing.
     restart_failures: u64,
+    /// The final contained-panic counts of the workers that restarts replaced and joined.
+    replaced_contained_panics: u64,
     shutdown: bool,
     /// Publication signals raised: one when a restart publishes or fails, and one when the
     /// shutdown flag is set. A waiting send rechecks the slot under its lock once this changes.
@@ -2589,7 +2684,12 @@ impl SlotInner {
     fn exempt(&self, current: ThreadId) -> Vec<ThreadId> {
         self.joining
             .iter()
-            .filter(|joining| joining.owner == Some(current))
+            .filter(|joining| {
+                joining
+                    .retired
+                    .as_ref()
+                    .is_some_and(|retired| retired.owner_thread() == current)
+            })
             .map(|joining| joining.restart)
             .chain([current])
             .collect()
@@ -2615,8 +2715,8 @@ enum Step {
 
 /// A restart thread that is joining the worker it retired.
 struct Joining {
-    /// The retired worker's owner thread.
-    owner: Option<ThreadId>,
+    /// The retired worker's handle, which reports its owner thread and contained panics.
+    retired: Option<WorkerHandle>,
     restart: ThreadId,
 }
 
@@ -2708,6 +2808,7 @@ impl Slot {
                 next_restart: 0,
                 restart_threads: Vec::new(),
                 restart_failures: 0,
+                replaced_contained_panics: 0,
                 shutdown: false,
                 signals: 0,
                 waiting: Vec::new(),
@@ -2725,6 +2826,24 @@ impl Slot {
 
     fn published_handle(&self) -> Option<WorkerHandle> {
         self.lock().handle.clone()
+    }
+
+    /// The contained panics of the published worker and of each worker that a restart is still
+    /// joining, plus the final counts of the workers already joined. A restart moves its worker's
+    /// count into those under the slot lock, so the sum never falls.
+    fn contained_panics(&self) -> u64 {
+        let inner = self.lock();
+        let joining = inner
+            .joining
+            .iter()
+            .filter_map(|joining| joining.retired.as_ref());
+        let live: u64 = inner
+            .handle
+            .iter()
+            .chain(joining)
+            .map(worker_contained_panics)
+            .sum();
+        inner.replaced_contained_panics + live
     }
 
     /// The slot's state as `observe` would report it, read under the slot lock alone, without
@@ -2930,14 +3049,11 @@ fn restart(shared: Arc<Shared>, mut admission: RestartAdmission) {
     }
     let handle = worker.handle();
     let old = inner.worker.replace(worker);
-    let retired = inner
-        .handle
-        .replace(handle)
-        .map(|retired| retired.owner_thread());
+    let retired = inner.handle.replace(handle);
     inner.generation += 1;
     inner.restarting = false;
     inner.joining.push(Joining {
-        owner: retired,
+        retired,
         restart: current,
     });
     let signal = inner.raise();
@@ -2945,6 +3061,12 @@ fn restart(shared: Arc<Shared>, mut admission: RestartAdmission) {
     shared.stats.count_restart();
     shared.stats.restart_joining();
     drop(inner);
+    // Bounded before the publication wakers run, so that a last drop that one of them starts
+    // finds the old worker's teardown bounded by a deadline no later than its own.
+    let completion = old.as_ref().map(|old| {
+        bound_teardown(old, shared.retirement_deadline());
+        old.completion()
+    });
     let panic = signal.wake();
 
     #[cfg(test)]
@@ -2955,9 +3077,22 @@ fn restart(shared: Arc<Shared>, mut admission: RestartAdmission) {
         .unwrap()
         .push(std::thread::current().name().unwrap_or_default().to_owned());
     drop(old);
-    slot.lock()
+    // The join stops at the deadline, possibly while the old worker's thread still drops its
+    // tasks, so the restart keeps counting toward the cap until that worker's completion.
+    if let Some(mut completion) = completion {
+        let _ = block_on(completion.wait_for(Option::is_some));
+    }
+    let mut inner = slot.lock();
+    let joined = inner
         .joining
-        .retain(|joining| joining.restart != current);
+        .iter()
+        .position(|joining| joining.restart == current)
+        .map(|index| inner.joining.swap_remove(index));
+    if let Some(retired) = joined.as_ref().and_then(|joined| joined.retired.as_ref()) {
+        inner.replaced_contained_panics += worker_contained_panics(retired);
+    }
+    drop(inner);
+    drop(joined);
     shared.stats.restart_joined();
     resume(panic);
 }
@@ -2994,6 +3129,9 @@ pub(crate) struct RuntimeHooks {
     pub(crate) inner_shutdown_pause: Mutex<Option<TestPause>>,
     #[cfg(test)]
     pub(crate) cap_window: Mutex<Duration>,
+    /// Replaces `TEARDOWN_GRACE` unless zero.
+    #[cfg(test)]
+    pub(crate) teardown_grace: Mutex<Duration>,
     #[cfg(test)]
     pub(crate) join_threads: Mutex<Vec<String>>,
     #[cfg(test)]
@@ -3011,6 +3149,22 @@ pub(crate) struct RuntimeHooks {
     /// Closes the worker that the next send or run observed open, just before it submits.
     #[cfg(test)]
     pub(crate) close_before_submit: AtomicBool,
+    /// The last drop's teardown steps, in order.
+    #[cfg(test)]
+    pub(crate) teardown_steps: Mutex<Vec<TeardownStep>>,
+    /// Holds the last drop after it bounds a slot's worker, before it takes the next slot's.
+    #[cfg(test)]
+    pub(crate) teardown_bound_pause: Mutex<Option<TestPause>>,
+}
+
+/// One step of the last drop's teardown of a slot's worker.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TeardownStep {
+    /// `shutdown_by` on the slot's worker.
+    Bound(usize),
+    /// The start of the slot's worker's join.
+    Join(usize),
 }
 
 /// The size of the job future that `factory` hands to `call_local`.
@@ -3161,6 +3315,32 @@ impl RuntimeHooks {
         let _ = handle;
     }
 
+    fn teardown_bounded(&self, slot: usize) {
+        #[cfg(test)]
+        {
+            self.teardown_steps
+                .lock()
+                .unwrap()
+                .push(TeardownStep::Bound(slot));
+            let pause = self.teardown_bound_pause.lock().unwrap().clone();
+            if let Some(pause) = pause {
+                pause.pause_blocking();
+            }
+        }
+        #[cfg(not(test))]
+        let _ = slot;
+    }
+
+    fn teardown_joining(&self, slot: usize) {
+        #[cfg(test)]
+        self.teardown_steps
+            .lock()
+            .unwrap()
+            .push(TeardownStep::Join(slot));
+        #[cfg(not(test))]
+        let _ = slot;
+    }
+
     fn job_finished<T>(&self, result: &Result<T, ExplicitError>) {
         #[cfg(test)]
         if let Err(error) = result {
@@ -3181,6 +3361,17 @@ impl RuntimeHooks {
             let window = *self.cap_window.lock().unwrap();
             if !window.is_zero() {
                 return Some(window);
+            }
+        }
+        None
+    }
+
+    fn teardown_grace(&self) -> Option<Duration> {
+        #[cfg(test)]
+        {
+            let grace = *self.teardown_grace.lock().unwrap();
+            if !grace.is_zero() {
+                return Some(grace);
             }
         }
         None
