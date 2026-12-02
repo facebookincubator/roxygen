@@ -5747,6 +5747,11 @@ fn a_changed_clone_is_encoded_and_does_not_replace_the_cache() {
 /// tests' recorder: two allocations per line, and the growth of the recorder's list.
 #[test]
 fn a_cached_head_allocates_nothing_on_a_hit() {
+    // The shared header-name table is initialized outside the per-request count.
+    let _ = HttpCommonHeaders::name(
+        HttpHeaderCode::ContentType,
+        HttpCommonHeaderTable::Lowercase,
+    );
     let plan = Plan {
         head: Some(shared_head(200, SHARED_FIELDS)),
         ..fixed(Bytes::from_static(FIXED_BODY))
@@ -5778,8 +5783,16 @@ fn a_cached_head_allocates_nothing_on_a_hit() {
             eprintln!("allocations of each response: {counts:?}");
             // The first response also makes the connection's first exchange and frame buffer, and
             // the cache's copy of the encoded section. The first hit promotes that copy's handle to
-            // a shared one, and later hits allocate nothing for the head.
-            assert_eq!(counts, [105, 12, 11, 11, 11, 11, 11, 11]);
+            // a shared one, and later hits allocate nothing for the head. With debug assertions,
+            // each hit also encodes the head again to check the cached section: 9 allocations for
+            // its buffer and the recorder's copies of its 4 lines, and 1 more when the recorder's
+            // list grows, at its 5th, 9th and 17th lines.
+            let expected = if cfg!(debug_assertions) {
+                [29, 22, 21, 20, 21, 20, 20, 20]
+            } else {
+                [29, 12, 11, 11, 11, 11, 11, 11]
+            };
+            assert_eq!(counts, expected);
         }
         None => eprintln!("the allocation count needs a statically linked std"),
     }
