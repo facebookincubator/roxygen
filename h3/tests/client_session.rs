@@ -45,6 +45,7 @@ use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::TransportErrorCode;
+use mvfstr_proto::config::TransportConfigBuilder;
 use roxygen_core::body_event_queue::HttpBodySource;
 use roxygen_core::buf_queue::BufQueue;
 use roxygen_core::byte_event::ByteEventType;
@@ -609,7 +610,8 @@ fn the_transport_settings_refuse_server_streams_and_carry_the_response_window() 
     let transport = options.transport.expect("the settings set the transport");
     assert_eq!(transport.max_streams_bidi(), 0);
     assert!(transport.max_streams_uni() >= 3);
-    assert_eq!(transport.max_stream_data_bidi_local(), 64 << 10);
+    // 65 KiB, the window that mvfst and proxygen-ligen advertise.
+    assert_eq!(transport.max_stream_data_bidi_local(), 65 << 10);
 }
 
 #[test]
@@ -666,6 +668,26 @@ fn settings_that_http3_cannot_use_are_refused() {
                     .unwrap(),
             ),
         ),
+        (
+            "transport.max_stream_data_bidi_local",
+            H3ClientSettings::builder().transport_base(
+                TransportConfig::builder()
+                    .max_stream_data_bidi_local(1 << 31)
+                    .build()
+                    .unwrap(),
+            ),
+        ),
+        (
+            "transport.stream_ack_progress",
+            H3ClientSettings::builder().transport(
+                TransportConfig::builder()
+                    .max_streams_bidi(0)
+                    .max_data(16 << 20)
+                    .stream_ack_progress(true)
+                    .build()
+                    .unwrap(),
+            ),
+        ),
     ];
     for (field, builder) in refused {
         assert_eq!(
@@ -684,10 +706,10 @@ fn the_default_connection_window_holds_every_response_window() {
             .transport
             .expect("the settings set the transport")
     };
-    let window = 64 << 10;
+    // 100 response windows of 65 KiB, the window that mvfst and proxygen-ligen advertise.
     assert_eq!(
         transport(H3ClientSettings::default()).max_data(),
-        100 * window
+        100 * (65 << 10)
     );
     let few = H3ClientSettings::builder()
         .max_concurrent_requests(4)
@@ -698,6 +720,127 @@ fn the_default_connection_window_holds_every_response_window() {
         1 << 20,
         "never below the transport's default"
     );
+}
+
+/// A transport base keeps its own settings, here a client's initial RTT and idle timeout, under
+/// the ones that HTTP/3 needs, and replaces an exact transport set before it. The connections do
+/// not queue the acknowledgment progress that the session does not poll, and the connection
+/// window's autotune ceiling rises to the connection window.
+#[test]
+fn a_transport_base_keeps_its_settings_under_the_http3_ones() {
+    let base = || {
+        TransportConfig::builder()
+            .initial_rtt(Duration::from_millis(50))
+            .idle_timeout(Some(Duration::from_secs(60)))
+    };
+    let overlaid = |requests, base: TransportConfigBuilder| {
+        let refused = TransportConfig::builder()
+            .max_streams_bidi(1)
+            .build()
+            .unwrap();
+        H3ClientSettings::builder()
+            .max_concurrent_requests(requests)
+            .transport(refused)
+            .transport_base(base.build().unwrap())
+            .build()
+            .unwrap()
+            .conn_options()
+            .transport
+            .expect("the settings set the transport")
+    };
+    // 4 of the base's 65 KiB response windows stay below its 1 MiB connection window.
+    let expected = base()
+        .max_streams_bidi(0)
+        .max_streams_uni(8)
+        .max_data(1 << 20)
+        .build()
+        .unwrap();
+    assert_eq!(*overlaid(4, base()), *expected);
+    assert!(!overlaid(4, base().stream_ack_progress(true)).stream_ack_progress());
+    // 40 response windows of 65 KiB exceed the base's 2 MiB ceiling.
+    let autotuned = overlaid(40, base().max_data_autotune(Some(2 << 20)));
+    assert_eq!(
+        (autotuned.max_data(), autotuned.max_data_autotune()),
+        (40 * (65 << 10), Some(40 * (65 << 10)))
+    );
+}
+
+/// A transport base keeps a response window larger than 64 KiB, such as mvfstr's default of
+/// 65 KiB, and a smaller one rises to 64 KiB. The connection window holds the default 100 of it.
+#[test]
+fn a_transport_base_keeps_a_response_window_above_64_kib() {
+    let overlaid = |base_window| {
+        let base = TransportConfig::builder()
+            .max_stream_data_bidi_local(base_window)
+            .build()
+            .unwrap();
+        let transport = H3ClientSettings::builder()
+            .transport_base(base)
+            .build()
+            .unwrap()
+            .conn_options()
+            .transport
+            .expect("the settings set the transport");
+        (transport.max_stream_data_bidi_local(), transport.max_data())
+    };
+    assert_eq!(
+        [16 << 10, 65 << 10, 1 << 20].map(overlaid),
+        [
+            (64 << 10, 100 * (64 << 10)),
+            (65 << 10, 100 * (65 << 10)),
+            (1 << 20, 100 << 20),
+        ]
+    );
+}
+
+/// A peer's unidirectional streams get at least 8 KiB of credit, room for its control stream's
+/// type, SETTINGS and GOAWAY: a transport base with less is raised to it, and an exact transport
+/// with less is refused.
+#[test]
+fn the_peer_s_unidirectional_streams_get_credit_for_its_control_stream() {
+    let zero = || {
+        TransportConfig::builder()
+            .max_streams_bidi(0)
+            .max_stream_data_uni(0)
+            .max_data(16 << 20)
+            .build()
+            .unwrap()
+    };
+    let raised = H3ClientSettings::builder()
+        .transport_base(zero())
+        .build()
+        .unwrap()
+        .conn_options()
+        .transport
+        .expect("the settings set the transport");
+    let exact = H3ClientSettings::builder().transport(zero()).build().err();
+    assert_eq!(
+        (raised.max_stream_data_uni(), exact),
+        (
+            8 << 10,
+            Some(crate::H3ConfigError::OutOfRange {
+                field: "transport.max_stream_data_uni"
+            })
+        )
+    );
+}
+
+#[test]
+fn a_transport_base_s_autotuned_stream_window_counts_at_its_ceiling() {
+    let base = TransportConfig::builder()
+        .max_stream_data_autotune(Some(128 << 10))
+        .build()
+        .unwrap();
+    let settings = H3ClientSettings::builder()
+        .max_concurrent_requests(16)
+        .transport_base(base)
+        .build()
+        .expect("the connection window holds 16 autotuned windows");
+    let transport = settings
+        .conn_options()
+        .transport
+        .expect("the settings set the transport");
+    assert_eq!(transport.max_data(), 16 * (128 << 10));
 }
 
 #[test]
@@ -3833,8 +3976,8 @@ fn a_close_delivers_a_whole_response_that_overflows_its_window() {
         .max_streams_bidi(0)
         .max_stream_data_bidi_local(16)
         .max_stream_data_bidi_remote(16)
-        .max_stream_data_uni(64)
-        .max_stream_data_autotune(Some(64))
+        .max_stream_data_uni(8 << 10)
+        .max_stream_data_autotune(Some(8 << 10))
         .build()
         .unwrap();
     let settings = H3ClientSettings::builder()

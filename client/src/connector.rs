@@ -1209,6 +1209,13 @@ pub(crate) struct SessionCompletionState {
 /// outcome takes precedence over a later close, and both are sticky.
 pub(crate) type SessionCompletion = Rc<RefCell<SessionCompletionState>>;
 
+/// Whether the scope has published its outcome or closed.
+#[cfg(all(target_os = "linux", feature = "http3"))]
+pub(crate) fn session_completed(completion: &SessionCompletion) -> bool {
+    let state = completion.borrow();
+    state.outcome.is_some() || state.closed
+}
+
 fn session_completion_outcome(completion: &SessionCompletion) -> Option<SessionOutcome> {
     let state = completion.borrow();
     if let Some(outcome) = &state.outcome {

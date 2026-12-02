@@ -77,8 +77,13 @@ pub use self::session::OwnedH3UpstreamSession;
 use crate::H3ConfigError;
 use crate::codec::VARINT_MAX;
 
-/// The receive window of each response with the default transport settings.
-const RESPONSE_WINDOW: u64 = 64 << 10;
+/// The least receive window of each response when the transport settings come from a base.
+const MIN_RESPONSE_WINDOW: u64 = 64 << 10;
+
+/// The least credit of each unidirectional stream that the server opens: room for the control
+/// stream's type, a SETTINGS frame as large as the client accepts and a GOAWAY, so that the server
+/// sends them without waiting for credit.
+const MIN_UNI_WINDOW: u64 = 8 << 10;
 
 /// The size of each receive buffer of a connection's socket. Without GRO, a buffer holds one
 /// datagram, which is at most the transport's max_udp_payload_size.
@@ -123,7 +128,16 @@ pub struct H3ClientSettingsBuilder {
     max_field_section_size: u64,
     max_concurrent_requests: u32,
     connect_timeout: Option<Duration>,
-    transport: Option<Arc<TransportConfig>>,
+    transport: Transport,
+}
+
+/// The transport settings given to a builder.
+#[derive(Clone, Debug)]
+enum Transport {
+    /// These settings under the ones that HTTP/3 needs.
+    Base(Arc<TransportConfig>),
+    /// These settings as they are.
+    Exact(Arc<TransportConfig>),
 }
 
 impl Default for H3ClientSettingsBuilder {
@@ -132,7 +146,7 @@ impl Default for H3ClientSettingsBuilder {
             max_field_section_size: 64 << 10,
             max_concurrent_requests: 100,
             connect_timeout: None,
-            transport: None,
+            transport: Transport::Base(Arc::new(TransportConfig::default())),
         }
     }
 }
@@ -165,14 +179,38 @@ impl H3ClientSettingsBuilder {
     /// Sets the transport settings of the connections. Their initial credit for the streams the
     /// client opens is each response's receive window. They do not permit server-initiated
     /// bidirectional streams, and they permit at least 3 unidirectional streams, for the server's
-    /// control and QPACK streams, and their max_udp_payload_size is at most 2,048 bytes, the size
-    /// of a socket's receive buffers. Their connection receive window, `max_data`, holds the stream
-    /// windows of `max_concurrent_requests` responses at once, an autotuned stream window counting
-    /// at its ceiling, so that unread responses cannot stall the one being read. By default
-    /// mvfstr's, with 8 unidirectional streams, a 64 KiB response window, and a connection window
-    /// of that many response windows, or mvfstr's 1 MiB if that is larger.
+    /// control and QPACK streams, with at least 8 KiB of credit each, room for the control
+    /// stream's type, SETTINGS and GOAWAY. Their max_udp_payload_size is at most 2,048 bytes, the
+    /// size of a socket's receive buffers, and they do not turn on `stream_ack_progress`, whose
+    /// queue the session does not poll. Their connection receive window, `max_data`, holds the
+    /// stream windows of `max_concurrent_requests` responses at once, an autotuned stream window
+    /// counting at its ceiling. That does not keep unread responses from stalling the one being
+    /// read: mvfstr advertises more connection credit only once less than half of `max_data` is
+    /// left unconsumed, so while unread responses hold half of it or more, the response being read
+    /// can wait for credit until another one is read. Replaces the base that
+    /// [`transport_base`](Self::transport_base) set.
     pub fn transport(mut self, transport: Arc<TransportConfig>) -> Self {
-        self.transport = Some(transport);
+        self.transport = Transport::Exact(transport);
+        self
+    }
+
+    /// Sets the transport settings that the connections start from, mvfstr's by default, and
+    /// replaces a transport that [`transport`](Self::transport) set. The connections keep the
+    /// settings of `base`, such as its initial RTT and idle timeout, except the ones that HTTP/3
+    /// needs: they do not permit server-initiated bidirectional streams, they permit 8
+    /// unidirectional streams with at least 8 KiB of credit each, each response's window is
+    /// `base`'s `max_stream_data_bidi_local` but at least 64 KiB, and they do not queue
+    /// acknowledgment progress. `build` refuses a `max_stream_data_bidi_local` above `i32::MAX`,
+    /// which a response source cannot hold. The
+    /// connection window, `max_data`, holds `max_concurrent_requests` response windows, an
+    /// autotuned stream window counting at its ceiling, or is `base`'s `max_data` if that is
+    /// larger, and an autotune ceiling of the connection window rises to it. A window above
+    /// 64 KiB is kept, so the connection window, and what one connection may buffer for responses
+    /// that are not read, grows with it: a 1 MiB window with 100 requests allows 100 MiB. Lower
+    /// `max_concurrent_requests` or the window to bound it. As for
+    /// [`transport`](Self::transport), unread responses can stall the one being read.
+    pub fn transport_base(mut self, base: Arc<TransportConfig>) -> Self {
+        self.transport = Transport::Base(base);
         self
     }
 
@@ -190,21 +228,38 @@ impl H3ClientSettingsBuilder {
         )?;
         check(self.max_concurrent_requests > 0, "max_concurrent_requests")?;
         let transport = match self.transport {
-            Some(transport) => transport,
-            None => TransportConfig::builder()
-                .max_streams_bidi(0)
-                .max_streams_uni(8)
-                .max_stream_data_bidi_local(RESPONSE_WINDOW)
-                .max_data(
-                    (u64::from(self.max_concurrent_requests) * RESPONSE_WINDOW)
-                        .max(TransportConfig::default().max_data()),
-                )
-                .build()
-                .map_err(H3ConfigError::Transport)?,
+            Transport::Exact(transport) => transport,
+            Transport::Base(base) => {
+                let response_window = base.max_stream_data_bidi_local().max(MIN_RESPONSE_WINDOW);
+                let window = base
+                    .max_stream_data_autotune()
+                    .unwrap_or(0)
+                    .max(response_window);
+                let max_data = u64::from(self.max_concurrent_requests)
+                    .saturating_mul(window)
+                    .max(base.max_data());
+                base.to_builder()
+                    .max_streams_bidi(0)
+                    .max_streams_uni(8)
+                    .max_stream_data_bidi_local(response_window)
+                    .max_stream_data_uni(base.max_stream_data_uni().max(MIN_UNI_WINDOW))
+                    .max_data(max_data)
+                    .max_data_autotune(
+                        base.max_data_autotune()
+                            .map(|ceiling| ceiling.max(max_data)),
+                    )
+                    .stream_ack_progress(false)
+                    .build()
+                    .map_err(H3ConfigError::Transport)?
+            }
         };
         check(
             transport.max_streams_uni() >= 3,
             "transport.max_streams_uni",
+        )?;
+        check(
+            transport.max_stream_data_uni() >= MIN_UNI_WINDOW,
+            "transport.max_stream_data_uni",
         )?;
         check(
             transport.max_streams_bidi() == 0,
@@ -213,6 +268,10 @@ impl H3ClientSettingsBuilder {
         check(
             transport.max_udp_payload_size() <= RX_BUFFER,
             "transport.max_udp_payload_size",
+        )?;
+        check(
+            !transport.stream_ack_progress(),
+            "transport.stream_ack_progress",
         )?;
         // The response source keeps its window as a signed 32-bit value.
         let response_window = u32::try_from(transport.max_stream_data_bidi_local())

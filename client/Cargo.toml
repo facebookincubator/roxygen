@@ -5,7 +5,7 @@ name = "ferroxygen_client"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "An HTTP/1.1 and HTTP/2 client built on Roxygen"
+description = "An HTTP/1.1 and HTTP/2 client built on Roxygen, with experimental HTTP/3 on Linux"
 readme = "../README.md"
 repository = "https://github.com/facebookincubator/roxygen"
 license = "MIT"
@@ -18,6 +18,7 @@ autotests = false
 [package.metadata.docs]
 
 [package.metadata.docs.rs]
+features = ["http3"]
 targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 
 [lib]
@@ -51,10 +52,16 @@ rustls = { version = "0.23.46", features = ["std", "tls12"], default-features = 
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = false }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ferroxygen_h3 = { version = "0.1.0", path = "../h3", optional = true, default-features = false }
+mvfstr_proto = { version = "0.1.0", git = "https://github.com/meta/mvfst.git", branch = "main", optional = true, default-features = false }
+rustls = { version = "0.23.46", features = ["std", "tls12"], optional = true, default-features = false }
+
 [features]
-aws-lc-rs = ["ferroxygen_connect/aws-lc-rs", "ferroxygen_session/aws-lc-rs", "ferroxygen_transport/aws-lc-rs"]
+aws-lc-rs = ["ferroxygen_connect/aws-lc-rs", "ferroxygen_h3?/aws-lc-rs", "ferroxygen_session/aws-lc-rs", "ferroxygen_transport/aws-lc-rs", "mvfstr_proto?/aws-lc-rs"]
 default = ["aws-lc-rs"]
-ring = ["ferroxygen_connect/ring", "ferroxygen_session/ring", "ferroxygen_transport/ring"]
+http3 = ["dep:ferroxygen_h3", "dep:mvfstr_proto", "dep:rustls", "ferroxygen_server/http3"]
+ring = ["ferroxygen_connect/ring", "ferroxygen_h3?/ring", "ferroxygen_session/ring", "ferroxygen_transport/ring", "mvfstr_proto?/ring"]
 
 [lints]
 workspace = true

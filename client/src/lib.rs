@@ -33,8 +33,10 @@
 //! - [`experimental::owned`] runs client connections on the experimental owned session drivers,
 //!   one future per connection. With an [`OwnedClientSession`], or a session from an
 //!   [`OwnedHttpSessionPool`], the caller reserves a slot, submits a request head and body, and
-//!   reads the response from an `HttpResponseSource`. Both dial plaintext TCP only, and
-//!   `OwnedClientSession::attach` takes a TLS connection that the caller established.
+//!   reads the response from an `HttpResponseSource`. `OwnedClientSession::connect` and the pool
+//!   dial plaintext TCP, and `OwnedClientSession::attach` takes a TLS connection that the caller
+//!   established. With the `http3` feature, on Linux, `OwnedClientSession::connect_http3` dials
+//!   HTTP/3 over QUIC.
 //!
 //! TLS connections offer `h2` and `http/1.1` through ALPN by default. Plaintext connections use
 //! `ConnectionParams::plaintext_protocol`, which defaults to HTTP/1.1. The default

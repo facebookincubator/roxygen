@@ -12,8 +12,11 @@ use std::future::Future;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
+use std::net::UdpSocket;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -1230,4 +1233,176 @@ fn a_certificate_verifier_that_panics_fails_the_connect_as_a_lost_session() {
     assert_eq!(second.expect("the next connection works"), 200);
     assert!(accepting, "the worker stays open");
     server.force_stop().expect("the server stops");
+}
+
+/// A handler that answers each request with a 64 KiB body.
+struct Answers64KiB;
+
+impl HttpHandler for Answers64KiB {
+    fn handle_request(
+        &self,
+        _context: HandlerSessionContext,
+        mut request: HttpSourceHolder,
+    ) -> LocalHandlerFuture {
+        Box::pin(async move {
+            request.read_header_event().await?;
+            let body = BufQueue::from_vec(vec![b'x'; 64 << 10], usize::MAX).map_err(internal)?;
+            let response =
+                HttpFixedSource::make_fixed_response(200, Some(body)).map_err(internal)?;
+            Ok(HttpSourceHolder::new(Box::new(response)))
+        })
+    }
+}
+
+/// A UDP relay between one client and a server that forwards each datagram `delay` after it
+/// arrives, so that the path's round trip is twice `delay`.
+struct DelayRelay {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl DelayRelay {
+    fn new(server: SocketAddr, delay: Duration) -> Self {
+        let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a relay socket");
+        let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a relay socket");
+        back.connect(server)
+            .expect("the relay addresses the server");
+        for socket in [&front, &back] {
+            socket
+                .set_read_timeout(Some(Duration::from_millis(5)))
+                .expect("a read timeout");
+        }
+        let addr = front.local_addr().expect("the relay's address");
+        let (front, back) = (Arc::new(front), Arc::new(back));
+        let client = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = {
+            let (front, back, client) =
+                (Arc::clone(&front), Arc::clone(&back), Arc::clone(&client));
+            Self::delay_line(
+                &stop,
+                delay,
+                move |buffer| {
+                    let (len, from) = front.recv_from(buffer).ok()?;
+                    *client.lock().expect("the client lock is sound") = Some(from);
+                    Some(len)
+                },
+                move |datagram| {
+                    let _ = back.send(datagram);
+                },
+            )
+        };
+        threads.extend(Self::delay_line(
+            &stop,
+            delay,
+            move |buffer| back.recv(buffer).ok(),
+            move |datagram| {
+                let to = *client.lock().expect("the client lock is sound");
+                if let Some(to) = to {
+                    let _ = front.send_to(datagram, to);
+                }
+            },
+        ));
+        Self {
+            addr,
+            stop,
+            threads,
+        }
+    }
+
+    /// Starts a thread that takes datagrams from `receive` until `stop`, and one that hands each
+    /// to `send` `delay` after it arrived, so that a burst keeps its spacing.
+    fn delay_line(
+        stop: &Arc<AtomicBool>,
+        delay: Duration,
+        mut receive: impl FnMut(&mut [u8]) -> Option<usize> + Send + 'static,
+        send: impl Fn(&[u8]) + Send + 'static,
+    ) -> Vec<std::thread::JoinHandle<()>> {
+        let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+        let stop = Arc::clone(stop);
+        let receiver = std::thread::spawn(move || {
+            let mut buffer = vec![0; 65536];
+            while !stop.load(Ordering::SeqCst) {
+                if let Some(len) = receive(&mut buffer) {
+                    let _ = tx.send((Instant::now() + delay, buffer[..len].to_vec()));
+                }
+            }
+        });
+        let sender = std::thread::spawn(move || {
+            for (due, datagram) in rx {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                send(&datagram);
+            }
+        });
+        vec![receiver, sender]
+    }
+}
+
+impl Drop for DelayRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// With the default settings, a 64 KiB response on a connection whose congestion window has
+/// opened arrives in one round trip, although its HEADERS and DATA framing take the stream past
+/// 64 KiB: the response's receive window holds the whole stream, so the server does not stop at
+/// the window and wait a round trip for MAX_STREAM_DATA.
+#[test]
+fn a_64_kib_response_on_a_warm_connection_arrives_in_one_round_trip() {
+    let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let config = ServerConfig {
+        shutdown_on_signals: Vec::new(),
+        quic: Some(quic_listener(vec![listen])),
+        ..ServerConfig::default()
+    };
+    let handlers: crate::server::HandlerFactory =
+        Arc::new(|_| Rc::new(Answers64KiB) as HttpHandlerRef);
+    let server = HttpServer::start(config, handlers, None).expect("the server starts");
+    let delay = Duration::from_millis(50);
+    let relay = DelayRelay::new(server.quic_addresses()[0], delay);
+    let relay_addr = relay.addr;
+    let worker = ManagedWorker::new(64).expect("a client worker");
+    let warm = run(&worker.handle(), move |context| async move {
+        let settings = H3ClientSettings::default();
+        let (_endpoint, handle) =
+            connect_with(&context, relay_addr, client_config(), &settings).await?;
+        handle.connected().await?;
+        // The first responses open the server's congestion window past one response.
+        for _ in 0..3 {
+            fetch(&handle, "/").await?;
+        }
+        let mut warm = Vec::new();
+        for _ in 0..3 {
+            let started = Instant::now();
+            let fetched = fetch(&handle, "/").await?;
+            warm.push((started.elapsed(), fetched.status, fetched.body.len()));
+        }
+        Ok::<_, HttpError>(warm)
+    })
+    .expect("every request succeeds");
+    worker
+        .shutdown()
+        .expect("the client worker shuts down cleanly");
+    drop(relay);
+    server.force_stop().expect("the server stops");
+    assert!(
+        warm.iter()
+            .all(|&(_, status, len)| (status, len) == (200, 64 << 10)),
+        "every response is whole: {warm:?}"
+    );
+    // A response that waits for MAX_STREAM_DATA crosses the relay four times in turn (request,
+    // first window, credit, tail), each crossing at least `delay` long, so it takes at least two
+    // round trips; the threshold sits just under that floor. The fastest of three rides out a
+    // one-off stall, not a host slowed throughout.
+    let rtt = 2 * delay;
+    let fastest = warm.iter().map(|&(elapsed, ..)| elapsed).min();
+    assert!(
+        fastest.expect("three responses") < rtt * 19 / 10,
+        "warm 64 KiB responses took {warm:?} on a {rtt:?} round trip"
+    );
 }

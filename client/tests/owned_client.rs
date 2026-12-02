@@ -90,6 +90,13 @@ const UPLOAD: usize = 128 * 1024;
 const LARGE: usize = 300_000;
 const ENABLE_PUSH: u16 = 2;
 const MAX_CONCURRENT_STREAMS: u16 = 3;
+/// The protocols of the sessions that `OwnedClientSession` dials.
+const DIALED: &[CodecProtocol] = &[
+    CodecProtocol::Http11,
+    CodecProtocol::Http2,
+    #[cfg(all(target_os = "linux", feature = "http3"))]
+    CodecProtocol::Http3,
+];
 /// `/slow` streams `SLOW_CHUNKS` chunks of `chunk` this far apart.
 const CHUNK_GAP: Duration = Duration::from_millis(40);
 const SLOW_CHUNKS: usize = 10;
@@ -262,15 +269,28 @@ async fn serve(stream: tokio::net::TcpStream, protocol: CodecProtocol) {
 }
 
 /// A hyper origin on its own thread, serving `protocol` (HTTP/2 with prior
-/// knowledge) on loopback until dropped.
+/// knowledge) on loopback until dropped. For HTTP/3 it is an `HttpServer`
+/// that serves `/fixed` and `/hang` on its QUIC listener.
 struct Origin {
     address: SocketAddr,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(all(target_os = "linux", feature = "http3"))]
+    http3: Option<roxygen_server::server::HttpServer>,
 }
 
 impl Origin {
     fn start(protocol: CodecProtocol) -> Self {
+        #[cfg(all(target_os = "linux", feature = "http3"))]
+        if protocol == CodecProtocol::Http3 {
+            let server = http3::origin();
+            return Self {
+                address: server.quic_addresses()[0],
+                stop: None,
+                thread: None,
+                http3: Some(server),
+            };
+        }
         let listener = TcpListener::bind("127.0.0.1:0").expect("origin binds");
         listener.set_nonblocking(true).expect("nonblocking origin");
         let address = listener.local_addr().expect("origin address");
@@ -301,6 +321,8 @@ impl Origin {
             address,
             stop: Some(stop),
             thread: Some(thread),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            http3: None,
         }
     }
 }
@@ -455,12 +477,20 @@ async fn reserve_owned(session: &OwnedClientSession) -> OwnedClientReservation {
     }
 }
 
+/// Connects an owned session for `protocol`. An HTTP/3 session has default
+/// settings and ignores `session`.
 async fn connect_owned(
     context: &WorkerContext,
     address: SocketAddr,
     protocol: CodecProtocol,
     session: SessionParams,
 ) -> OwnedClientSession {
+    #[cfg(all(target_os = "linux", feature = "http3"))]
+    if protocol == CodecProtocol::Http3 {
+        return http3::connect(context, address, http3::Dial::default())
+            .await
+            .expect("owned session connects");
+    }
     OwnedClientSession::connect(
         context,
         socket_address(address),
@@ -902,7 +932,7 @@ fn a_connection_close_response_finishes_the_session() {
 
 #[test]
 fn cancelling_the_session_fails_its_exchange_and_closes_it() {
-    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+    for &protocol in DIALED {
         let origin = Origin::start(protocol);
         let address = origin.address;
         let observed = run_on_worker(move |context| async move {
@@ -1064,7 +1094,7 @@ fn a_cancelled_session_resets_its_connection_by_default_and_ends_it_with_fin_whe
 /// once claimed, and the release of the response's capacity once read.
 #[test]
 fn submissions_and_responses_report_request_progress() {
-    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+    for &protocol in DIALED {
         let origin = Origin::start(protocol);
         let address = origin.address;
         let observed = run_on_worker(move |context| async move {
@@ -1110,7 +1140,7 @@ fn submissions_and_responses_report_request_progress() {
 /// submitted, and the drained session closes.
 #[test]
 fn a_drained_session_refuses_a_reserved_request_unprocessed() {
-    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+    for &protocol in DIALED {
         let origin = Origin::start(protocol);
         let address = origin.address;
         let observed = run_on_worker(move |context| async move {
@@ -1140,7 +1170,7 @@ fn a_drained_session_refuses_a_reserved_request_unprocessed() {
 /// it resolves when the origin sends the head.
 #[test]
 fn a_response_interest_submission_waits_for_the_response_head() {
-    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+    for &protocol in DIALED {
         let origin = Origin::start(protocol);
         let address = origin.address;
         let observed = run_on_worker(move |context| async move {
@@ -1184,7 +1214,7 @@ fn a_response_interest_submission_waits_for_the_response_head() {
 /// Cancelling a claimed request fails its response with the cancel's error.
 #[test]
 fn cancelling_a_claimed_request_fails_its_response() {
-    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+    for &protocol in DIALED {
         let origin = Origin::start(protocol);
         let address = origin.address;
         let observed = run_on_worker(move |context| async move {
@@ -1793,15 +1823,17 @@ fn quiesce_with_an_idle_session(
     (outcome.ok(), quiesced.is_ok(), forced)
 }
 
+/// On HTTP/3 the endpoint's driver and the session's run both drain the
+/// connection, and it closes once, without error.
 #[test]
 fn worker_quiescence_closes_an_idle_session() {
-    assert_eq!(
-        [CodecProtocol::Http11, CodecProtocol::Http2].map(quiesce_with_an_idle_session),
-        [
+    for &protocol in DIALED {
+        assert_eq!(
+            quiesce_with_an_idle_session(protocol),
             (Some((Some(200), true, true)), true, 0),
-            (Some((Some(200), true, true)), true, 0),
-        ]
-    );
+            "{protocol:?}"
+        );
+    }
 }
 
 /// Runs `factory` on a one-worker runtime, with a handle to that runtime so
@@ -1894,7 +1926,7 @@ fn attachment_cancellation_closes_admission_before_the_run_observes_it() {
 /// `ClientSession::reserve_request` does. The session then closes.
 #[test]
 fn worker_quiescence_closes_admission_before_the_run_observes_it() {
-    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+    for &protocol in DIALED {
         let origin = Origin::start(protocol);
         let address = origin.address;
         let observed = run_on_quiescing_worker(move |context, runtime| async move {
@@ -2514,41 +2546,47 @@ fn owned_pool_replaces_a_session_after_an_h1_upload_panic() {
     );
 }
 
-/// On HTTP/2, which has no pull-through exchanges, a pull-through submission
-/// is refused with `INVALID_STATE_TRANSITION` before it reaches the driver. It
-/// does not report `request_unprocessed`, so a stale-connection retry would not
-/// repeat it. The session then serves a plain exchange as its first committed
-/// request.
+/// On HTTP/2 and HTTP/3, which have no pull-through exchanges, a pull-through
+/// submission is refused with `INVALID_STATE_TRANSITION` before it reaches the
+/// driver. It does not report `request_unprocessed`, so a stale-connection
+/// retry would not repeat it. The session then serves a plain exchange as its
+/// first committed request.
 #[test]
-fn submit_pull_through_is_refused_on_http2() {
-    let origin = Origin::start(CodecProtocol::Http2);
-    let address = origin.address;
-    let observed = run_on_worker(move |context| async move {
-        let session = connect_owned(&context, address, CodecProtocol::Http2, untimed()).await;
-        let (head, body) = Exchange::Fixed.request().await;
-        let mut submission = reserve_owned(&session).await.submit_pull_through(
-            head,
-            body,
-            CancellationToken::never(),
+fn submit_pull_through_is_refused_on_multiplexed_sessions() {
+    for &protocol in DIALED
+        .iter()
+        .filter(|&&protocol| protocol != CodecProtocol::Http11)
+    {
+        let origin = Origin::start(protocol);
+        let address = origin.address;
+        let observed = run_on_worker(move |context| async move {
+            let session = connect_owned(&context, address, protocol, untimed()).await;
+            let (head, body) = Exchange::Fixed.request().await;
+            let mut submission = reserve_owned(&session).await.submit_pull_through(
+                head,
+                body,
+                CancellationToken::never(),
+            );
+            let refused = (&mut submission).await.err().map(|error| error.code());
+            let progress = (
+                submission.request_unprocessed(),
+                submission.sequence_number(),
+            );
+            let next = exchange(&session, Exchange::Fixed).await;
+            close(&session).await;
+            (refused, progress, next.status, next.sequence)
+        });
+        assert_eq!(
+            observed,
+            (
+                Some(HttpErrorCode::INVALID_STATE_TRANSITION),
+                (false, None),
+                Some(200),
+                0
+            ),
+            "{protocol:?}"
         );
-        let refused = (&mut submission).await.err().map(|error| error.code());
-        let progress = (
-            submission.request_unprocessed(),
-            submission.sequence_number(),
-        );
-        let next = exchange(&session, Exchange::Fixed).await;
-        close(&session).await;
-        (refused, progress, next.status, next.sequence)
-    });
-    assert_eq!(
-        observed,
-        (
-            Some(HttpErrorCode::INVALID_STATE_TRANSITION),
-            (false, None),
-            Some(200),
-            0
-        )
-    );
+    }
 }
 
 /// Every owned HTTP/1.1 session runs with `run_pull_through`, so each exchange
@@ -3079,4 +3117,713 @@ fn admission_closed_during_an_inline_drive_reaches_the_pool() {
             (Some(200), b"ok".to_vec(), true)
         )
     );
+}
+
+/// HTTP/3 sessions against `HttpServer`'s QUIC listener.
+#[cfg(all(target_os = "linux", feature = "http3"))]
+mod http3 {
+    use std::net::Ipv4Addr;
+    use std::net::UdpSocket;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::sync::LazyLock;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
+    use std::time::Instant;
+
+    use mvfstr_proto::ClientConfig;
+    use mvfstr_proto::TransportConfig;
+    use roxygen_core::handler::HandlerSessionContext;
+    use roxygen_core::handler::HttpHandler;
+    use roxygen_core::handler::HttpHandlerRef;
+    use roxygen_core::handler::LocalHandlerFuture;
+    use roxygen_h3::client::H3ClientEndpoint;
+    use roxygen_h3::client::H3ClientSettings;
+    use roxygen_h3::client::H3ClientSettingsBuilder;
+    use roxygen_h3::client::H3Failure;
+    use roxygen_h3::client::H3FailureKind;
+    use roxygen_server::quic::QuicListenerConfig;
+    use roxygen_server::quic::QuicTls;
+    use roxygen_server::server::HttpServer;
+    use roxygen_server::server::ServerConfig;
+    use roxygen_transport::tls::builtin_crypto_provider;
+    use rustls::NamedGroup;
+    use rustls::RootCertStore;
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use rustls::pki_types::ServerName;
+
+    use super::*;
+    use crate::experimental::owned::Http3ConnectParams;
+
+    /// How soon a silent peer must receive a connection's close: well before the client would
+    /// resend its Initial, three times the default 333 ms initial RTT after sending it.
+    const CLOSE_BOUND: Duration = Duration::from_millis(500);
+
+    /// The DER certificate and key of `localhost`, which the origin presents and the client
+    /// trusts.
+    static LOCALHOST: LazyLock<(Vec<u8>, Vec<u8>)> = LazyLock::new(|| {
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("a certificate");
+        (
+            generated.cert.der().to_vec(),
+            generated.signing_key.serialized_der().to_vec(),
+        )
+    });
+
+    /// Serves `/fixed` as the hyper origin does, without its `x-route` field, and never answers
+    /// `/hang`.
+    struct Routes;
+
+    impl HttpHandler for Routes {
+        fn handle_request(
+            &self,
+            _context: HandlerSessionContext,
+            mut request: HttpSourceHolder,
+        ) -> LocalHandlerFuture {
+            Box::pin(async move {
+                let mut head = request.read_header_event().await?;
+                let (status, body) = match head.headers_mut().path() {
+                    Ok(b"/fixed") => (200, &b"fixed body"[..]),
+                    Ok(b"/hang") => std::future::pending().await,
+                    _ => (404, &b""[..]),
+                };
+                let body = BufQueue::copy_from_slice(body, body.len()).expect("a bounded body");
+                let response = HttpFixedSource::make_fixed_response(status, Some(body))
+                    .expect("a valid response");
+                Ok(HttpSourceHolder::new(Box::new(response)))
+            })
+        }
+    }
+
+    /// Starts an `HttpServer` that serves the routes over HTTP/3 on an IPv4 loopback port.
+    pub(super) fn origin() -> HttpServer {
+        let (certificate, key) = &*LOCALHOST;
+        let tls = QuicTls::Certificate {
+            chain: vec![CertificateDer::from(certificate.clone())],
+            key: PrivatePkcs8KeyDer::from(key.clone()).into(),
+        };
+        let config = ServerConfig {
+            shutdown_on_signals: Vec::new(),
+            quic: Some(QuicListenerConfig {
+                bind_addresses: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
+                ..QuicListenerConfig::new(tls)
+            }),
+            ..ServerConfig::default()
+        };
+        HttpServer::start(
+            config,
+            Arc::new(|_| Rc::new(Routes) as HttpHandlerRef),
+            None,
+        )
+        .expect("the HTTP/3 origin starts")
+    }
+
+    /// A QUIC client config with `transport` that trusts the origin and offers ALPN `h3`, with
+    /// `tweak` applied to its rustls config. It offers X25519 alone, so that its first Initial
+    /// fits in one datagram.
+    fn client_config(
+        transport: Arc<TransportConfig>,
+        tweak: fn(&mut rustls::ClientConfig),
+    ) -> Arc<ClientConfig> {
+        let mut provider = builtin_crypto_provider();
+        provider
+            .kx_groups
+            .retain(|group| group.name() == NamedGroup::X25519);
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(LOCALHOST.0.clone()))
+            .expect("the origin's certificate is a root");
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        tweak(&mut tls);
+        ClientConfig::builder(Arc::new(tls))
+            .transport(transport)
+            .build()
+            .expect("a QUIC client config")
+    }
+
+    /// How `connect` dials.
+    pub(super) struct Dial {
+        transport: Arc<TransportConfig>,
+        tls: fn(&mut rustls::ClientConfig),
+        settings: H3ClientSettingsBuilder,
+        connect_timeout: Duration,
+        cancellation: CancellationToken,
+    }
+
+    impl Default for Dial {
+        fn default() -> Self {
+            Self {
+                transport: Arc::new(TransportConfig::default()),
+                tls: |_| {},
+                settings: H3ClientSettings::builder(),
+                connect_timeout: TIMEOUT,
+                cancellation: CancellationToken::never(),
+            }
+        }
+    }
+
+    /// Connects an HTTP/3 session to `localhost` at `address` from a new endpoint on the worker.
+    pub(super) async fn connect(
+        context: &WorkerContext,
+        address: SocketAddr,
+        dial: Dial,
+    ) -> Result<OwnedClientSession, HttpError> {
+        let config = client_config(dial.transport, dial.tls);
+        let endpoint = H3ClientEndpoint::spawn(context, config.tls().secure_random())?;
+        let params = Http3ConnectParams {
+            remote: address,
+            server_name: ServerName::try_from("localhost").expect("a DNS name"),
+            config,
+            settings: dial.settings,
+            connect_timeout: dial.connect_timeout,
+        };
+        OwnedClientSession::connect_http3(context, &endpoint, params, dial.cancellation).await
+    }
+
+    fn limited_to(max_concurrent_requests: u32) -> Dial {
+        Dial {
+            settings: H3ClientSettings::builder().max_concurrent_requests(max_concurrent_requests),
+            ..Dial::default()
+        }
+    }
+
+    /// Binds a UDP socket on an IPv4 loopback port: a server that never answers.
+    fn silent_peer() -> (UdpSocket, SocketAddr) {
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a silent peer");
+        peer.set_nonblocking(true).expect("a nonblocking peer");
+        let address = peer.local_addr().expect("the peer's address");
+        (peer, address)
+    }
+
+    /// Whether `peer` receives a datagram within `bound`.
+    async fn receives_within(peer: &tokio::net::UdpSocket, bound: Duration) -> bool {
+        let mut buffer = [0; 2048];
+        tokio::time::timeout(bound, peer.recv(&mut buffer))
+            .await
+            .is_ok_and(|received| received.is_ok())
+    }
+
+    /// An HTTP/3 session serves an exchange and reports its protocol and its connection, whose
+    /// local endpoint is unknown. Cancelling the dial's token after the session connected does not
+    /// affect it.
+    #[test]
+    fn an_http3_session_serves_exchanges_and_reports_its_connection() {
+        let origin = Origin::start(CodecProtocol::Http3);
+        let address = origin.address;
+        let observed = run_on_worker(move |context| async move {
+            let dial = CancellationSource::new();
+            let session = connect(
+                &context,
+                address,
+                Dial {
+                    cancellation: dial.token(),
+                    ..Dial::default()
+                },
+            )
+            .await
+            .expect("the session connects");
+            dial.request_cancellation();
+            let received = exchange(&session, Exchange::Fixed).await;
+            let metadata = session.connection_context();
+            let observed = (
+                session.protocol(),
+                metadata.http_protocol(),
+                metadata.local_endpoint().clone(),
+                metadata.peer_endpoint() == &endpoint(address),
+                metadata.security(),
+                received.status,
+                received.body,
+            );
+            close(&session).await;
+            observed
+        });
+        assert_eq!(
+            observed,
+            (
+                CodecProtocol::Http3,
+                Some(CodecProtocol::Http3),
+                TransportEndpoint::Unknown,
+                true,
+                TransportSecurity::Tls,
+                Some(200),
+                b"fixed body".to_vec()
+            )
+        );
+    }
+
+    /// Cancelling the dial's token while the handshake is unfinished fails the dial with
+    /// `CORO_CANCELLED` and closes the connection, whose close reaches the peer long before the
+    /// client would resend its Initial (three times the 333 ms initial RTT).
+    #[test]
+    fn cancelling_the_dial_closes_the_unfinished_connection() {
+        let (peer, address) = silent_peer();
+        let observed = run_on_worker(move |context| async move {
+            let peer = tokio::net::UdpSocket::from_std(peer).expect("the peer's socket");
+            let dial = CancellationSource::new();
+            let mut connecting = pin!(connect(
+                &context,
+                address,
+                Dial {
+                    cancellation: dial.token(),
+                    ..Dial::default()
+                },
+            ));
+            let initial = tokio::select! {
+                initial = receives_within(&peer, TIMEOUT) => initial,
+                dialed = &mut connecting => panic!("the dial ended: {:?}", dialed.err()),
+            };
+            dial.request_cancellation();
+            let failed = connecting.await.err().map(|error| error.code());
+            (initial, failed, receives_within(&peer, CLOSE_BOUND).await)
+        });
+        assert_eq!(
+            observed,
+            (true, Some(HttpErrorCode::CORO_CANCELLED), true),
+            "(the Initial arrived, the dial's error, the close arrived)"
+        );
+    }
+
+    /// Dropping the dial's future while the handshake is unfinished closes the connection, also
+    /// when the dial's token was cancelled just before.
+    #[test]
+    fn dropping_the_dial_closes_the_unfinished_connection() {
+        for cancelled in [false, true] {
+            let (peer, address) = silent_peer();
+            let observed = run_on_worker(move |context| async move {
+                let peer = tokio::net::UdpSocket::from_std(peer).expect("the peer's socket");
+                let dial = CancellationSource::new();
+                let mut connecting = Box::pin(connect(
+                    &context,
+                    address,
+                    Dial {
+                        cancellation: dial.token(),
+                        ..Dial::default()
+                    },
+                ));
+                let initial = tokio::select! {
+                    initial = receives_within(&peer, TIMEOUT) => initial,
+                    dialed = &mut connecting => panic!("the dial ended: {:?}", dialed.err()),
+                };
+                if cancelled {
+                    dial.request_cancellation();
+                }
+                drop(connecting);
+                (initial, receives_within(&peer, CLOSE_BOUND).await)
+            });
+            assert_eq!(
+                observed,
+                (true, true),
+                "token cancelled: {cancelled}; (the Initial arrived, the close arrived)"
+            );
+        }
+    }
+
+    /// A dial to a silent peer fails with `CONNECT_ERROR` and a `Timeout` cause once its connect
+    /// timeout passes, and its close reaches the peer after the Initial.
+    #[test]
+    fn the_connect_timeout_bounds_the_dial() {
+        let (peer, address) = silent_peer();
+        let timeout = Duration::from_millis(200);
+        let (failed, elapsed, datagrams) = run_on_worker(move |context| async move {
+            let peer = tokio::net::UdpSocket::from_std(peer).expect("the peer's socket");
+            let started = Instant::now();
+            let failed = connect(
+                &context,
+                address,
+                Dial {
+                    connect_timeout: timeout,
+                    ..Dial::default()
+                },
+            )
+            .await
+            .err()
+            .map(|error| (error.code(), H3Failure::of(&error).map(H3Failure::kind)));
+            let elapsed = started.elapsed();
+            let initial = receives_within(&peer, CLOSE_BOUND).await;
+            (
+                failed,
+                elapsed,
+                (initial, receives_within(&peer, CLOSE_BOUND).await),
+            )
+        });
+        assert_eq!(
+            failed,
+            Some((HttpErrorCode::CONNECT_ERROR, Some(H3FailureKind::Timeout)))
+        );
+        assert!(
+            (timeout..timeout + CLOSE_BOUND).contains(&elapsed),
+            "the dial failed after {elapsed:?}"
+        );
+        assert_eq!(datagrams, (true, true), "(the Initial, the close)");
+    }
+
+    /// `connect_http3` refuses settings that HTTP/3 cannot use, and a TLS config that enables
+    /// early data or does not offer ALPN `h3`, with `INVALID_STATE_TRANSITION`, and does not send
+    /// a datagram to the server.
+    #[test]
+    fn connect_http3_refuses_what_http3_cannot_use_before_dialing() {
+        let cases: [(&str, fn() -> Dial); 3] = [
+            ("settings", || Dial {
+                settings: H3ClientSettings::builder().max_concurrent_requests(0),
+                ..Dial::default()
+            }),
+            ("early data", || Dial {
+                tls: |tls| tls.enable_early_data = true,
+                ..Dial::default()
+            }),
+            ("no h3", || Dial {
+                tls: |tls| tls.alpn_protocols = vec![b"h2".to_vec()],
+                ..Dial::default()
+            }),
+        ];
+        for (case, dial) in cases {
+            let (peer, address) = silent_peer();
+            let observed = run_on_worker(move |context| async move {
+                let peer = tokio::net::UdpSocket::from_std(peer).expect("the peer's socket");
+                let dial = Dial {
+                    connect_timeout: Duration::from_millis(200),
+                    ..dial()
+                };
+                let refused = connect(&context, address, dial)
+                    .await
+                    .err()
+                    .map(|error| error.code());
+                let sent = receives_within(&peer, Duration::from_millis(100)).await;
+                (refused, sent)
+            });
+            assert_eq!(
+                observed,
+                (Some(HttpErrorCode::INVALID_STATE_TRANSITION), false),
+                "{case}: (the error, whether the peer received a datagram)"
+            );
+        }
+    }
+
+    /// An HTTP/3 session is finished once its run completes, when its connection has drained
+    /// after its close, not when the close starts.
+    #[test]
+    fn an_http3_session_finishes_once_its_connection_drains() {
+        let origin = Origin::start(CodecProtocol::Http3);
+        let address = origin.address;
+        let observed = run_on_worker(move |context| async move {
+            let session = connect(&context, address, Dial::default())
+                .await
+                .expect("the session connects");
+            let open = session.is_finished();
+            session.close_when_idle().expect("the session drains");
+            // The connection stops being idle once its close starts.
+            until(|| !session.is_idle()).await;
+            let closing = session.is_finished();
+            let closed = session.wait_closed().await.is_ok();
+            (open, closing, closed, session.is_finished())
+        });
+        assert_eq!(
+            observed,
+            (false, false, true, true),
+            "(open, closing, closed, then finished)"
+        );
+    }
+
+    /// A session dialed at the origin's IPv4-mapped IPv6 address connects to the IPv4 address and
+    /// records it, as `HttpServer` records a QUIC connection's peer.
+    #[test]
+    fn a_v4_mapped_server_address_is_dialed_as_ipv4() {
+        let origin = Origin::start(CodecProtocol::Http3);
+        let address = origin.address;
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), address.port()));
+        let peer = run_on_worker(move |context| async move {
+            let session = connect(&context, mapped, Dial::default())
+                .await
+                .expect("the session connects");
+            let peer = session.connection_context().peer_endpoint().clone();
+            close(&session).await;
+            peer
+        });
+        assert_eq!(peer, endpoint(address));
+    }
+
+    /// The capacity of a session with a limit of 2 requests, before and after each of two
+    /// reservations, and after each is dropped, plus the error for a third. A dropped
+    /// reservation returns its slot once.
+    #[test]
+    fn a_dropped_http3_reservation_returns_its_slot_once() {
+        let origin = Origin::start(CodecProtocol::Http3);
+        let address = origin.address;
+        let observed = run_on_worker(move |context| async move {
+            let session = connect(&context, address, limited_to(2))
+                .await
+                .expect("the session connects");
+            let mut capacities = vec![session.available_capacity()];
+            let first = session.reserve_request().expect("a slot is free");
+            capacities.push(session.available_capacity());
+            let second = session.reserve_request().expect("a slot is free");
+            capacities.push(session.available_capacity());
+            let refused = session.reserve_request().err().map(|error| error.code());
+            drop(first);
+            capacities.push(session.available_capacity());
+            drop(second);
+            capacities.push(session.available_capacity());
+            close(&session).await;
+            (capacities, refused)
+        });
+        assert_eq!(
+            observed,
+            (vec![2, 1, 0, 1, 2], Some(HttpErrorCode::REFUSED_STREAM))
+        );
+    }
+
+    /// Dropping a committed request's submission before it is polled cancels the request's
+    /// stream, which returns its slot, and the connection serves the next request.
+    #[test]
+    fn dropping_an_http3_submission_cancels_its_request() {
+        let origin = Origin::start(CodecProtocol::Http3);
+        let address = origin.address;
+        let observed = run_on_worker(move |context| async move {
+            let session = connect(&context, address, limited_to(2))
+                .await
+                .expect("the session connects");
+            let before = session.available_capacity();
+            let (head, body) = Exchange::Hang.request().await;
+            let submission =
+                reserve_owned(&session)
+                    .await
+                    .submit(head, body, CancellationToken::never());
+            until(|| submission.sequence_number().is_some()).await;
+            let committed = session.available_capacity();
+            drop(submission);
+            until(|| session.is_idle()).await;
+            let after = session.available_capacity();
+            let next = exchange(&session, Exchange::Fixed).await;
+            close(&session).await;
+            (before, committed, after, next.status, next.sequence)
+        });
+        assert_eq!(observed, (2, 1, 2, Some(200), 1));
+    }
+
+    /// A peer GOAWAY closes admission. A request reserved before it is refused unprocessed with
+    /// `REFUSED_STREAM` and a `Goaway` cause. The connection closes cleanly once the request in
+    /// flight is dropped.
+    #[test]
+    fn a_peer_goaway_refuses_a_reserved_http3_request_unprocessed() {
+        let origin = Origin::start(CodecProtocol::Http3);
+        let address = origin.address;
+        let server = origin.http3.as_ref().expect("an HTTP/3 origin").control();
+        let observed = run_on_worker(move |context| async move {
+            let session = connect_owned(&context, address, CodecProtocol::Http3, untimed()).await;
+            let (head, body) = Exchange::Hang.request().await;
+            let held = reserve_owned(&session)
+                .await
+                .submit(head, body, CancellationToken::never())
+                .await
+                .expect("request is committed");
+            let reservation = reserve_owned(&session).await;
+            assert!(server.drain(), "the origin drains");
+            until(|| session.available_capacity() == 0).await;
+            let (head, body) = Exchange::Fixed.request().await;
+            let submission = reservation.submit(head, body, CancellationToken::never());
+            let progress = (
+                submission.request_unprocessed(),
+                submission.sequence_number(),
+            );
+            let refused = submission
+                .await
+                .err()
+                .map(|error| (error.code(), H3Failure::of(&error).map(H3Failure::kind)));
+            drop(held);
+            let closed = session.wait_closed().await.is_ok();
+            (progress, refused, closed)
+        });
+        assert_eq!(
+            observed,
+            (
+                (true, Some(1)),
+                Some((HttpErrorCode::REFUSED_STREAM, Some(H3FailureKind::Goaway))),
+                true
+            )
+        );
+    }
+
+    /// A UDP relay between one client and `server` that drops the client's first datagram, its
+    /// first Initial, and forwards everything else after a delay.
+    struct InitialDroppingRelay {
+        address: SocketAddr,
+        stop: Arc<AtomicBool>,
+        threads: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl InitialDroppingRelay {
+        /// Starts a relay that forwards each datagram `delay` after it arrives, one at a time.
+        fn new(server: SocketAddr, delay: Duration) -> Self {
+            let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a relay socket");
+            let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a relay socket");
+            back.connect(server)
+                .expect("the relay addresses the server");
+            for socket in [&front, &back] {
+                socket
+                    .set_read_timeout(Some(Duration::from_millis(5)))
+                    .expect("a read timeout");
+            }
+            let address = front.local_addr().expect("the relay's address");
+            let (front, back) = (Arc::new(front), Arc::new(back));
+            let client = Arc::new(Mutex::new(None));
+            let stop = Arc::new(AtomicBool::new(false));
+            let upstream = {
+                let (front, back, client, stop) = (
+                    Arc::clone(&front),
+                    Arc::clone(&back),
+                    Arc::clone(&client),
+                    Arc::clone(&stop),
+                );
+                std::thread::spawn(move || {
+                    let mut buffer = vec![0; 65536];
+                    let mut dropped = false;
+                    while !stop.load(Ordering::SeqCst) {
+                        let Ok((len, from)) = front.recv_from(&mut buffer) else {
+                            continue;
+                        };
+                        *client.lock().expect("the client lock is sound") = Some(from);
+                        if dropped {
+                            std::thread::sleep(delay);
+                            let _ = back.send(&buffer[..len]);
+                        }
+                        dropped = true;
+                    }
+                })
+            };
+            let downstream = {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut buffer = vec![0; 65536];
+                    while !stop.load(Ordering::SeqCst) {
+                        let Ok(len) = back.recv(&mut buffer) else {
+                            continue;
+                        };
+                        let to = *client.lock().expect("the client lock is sound");
+                        if let Some(to) = to {
+                            std::thread::sleep(delay);
+                            let _ = front.send_to(&buffer[..len], to);
+                        }
+                    }
+                })
+            };
+            Self {
+                address,
+                stop,
+                threads: vec![upstream, downstream],
+            }
+        }
+    }
+
+    impl Drop for InitialDroppingRelay {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            for thread in self.threads.drain(..) {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Connects within a 1 s connect timeout through a relay that drops the first Initial and
+    /// delays every other datagram by 50 ms each way, with `initial_rtt` in the config's transport
+    /// settings. Returns the dial's error code and cause kind if it fails.
+    fn connect_after_a_lost_initial(
+        initial_rtt: Duration,
+    ) -> Result<(), (HttpErrorCode, Option<H3FailureKind>)> {
+        let origin = Origin::start(CodecProtocol::Http3);
+        let relay = InitialDroppingRelay::new(origin.address, Duration::from_millis(50));
+        let address = relay.address;
+        run_on_worker(move |context| async move {
+            let transport = TransportConfig::builder()
+                .initial_rtt(initial_rtt)
+                .build()
+                .expect("valid transport settings");
+            let dial = Dial {
+                transport,
+                connect_timeout: Duration::from_secs(1),
+                ..Dial::default()
+            };
+            let session = connect(&context, address, dial)
+                .await
+                .map_err(|error| (error.code(), H3Failure::of(&error).map(H3Failure::kind)))?;
+            close(&session).await;
+            Ok(())
+        })
+    }
+
+    /// The session keeps its config's initial RTT, which sets when a lost first Initial is
+    /// resent: after the first probe timeout, three initial RTTs. With 50 ms, as mvfst has, the
+    /// session connects well within a 1 s connect timeout. With mvfstr's default 333 ms, the
+    /// resend leaves at 999 ms, so the relay's 100 ms round trip ends the handshake past the
+    /// timeout.
+    #[test]
+    fn the_config_s_initial_rtt_bounds_the_handshake_after_a_lost_initial() {
+        assert_eq!(
+            connect_after_a_lost_initial(Duration::from_millis(50)),
+            Ok(()),
+            "50 ms"
+        );
+        assert_eq!(
+            connect_after_a_lost_initial(Duration::from_millis(333)),
+            Err((HttpErrorCode::CONNECT_ERROR, Some(H3FailureKind::Timeout))),
+            "333 ms"
+        );
+    }
+
+    /// Lends a worker's context and an endpoint to another thread for one call.
+    struct Lent(WorkerContext, H3ClientEndpoint);
+
+    // SAFETY: both are `!Send` because they hold `Rc`s and cells that one thread may use at a
+    // time. The worker's thread blocks in `join` while the other thread holds them, and the other
+    // thread only reaches the owner check, which reads the worker handle's owner thread.
+    unsafe impl Send for Lent {}
+
+    /// `connect_http3` called off its worker's owner thread is refused with
+    /// `INVALID_STATE_TRANSITION` before it uses the endpoint.
+    #[test]
+    fn connect_http3_off_the_owner_thread_is_refused() {
+        let origin = Origin::start(CodecProtocol::Http3);
+        let address = origin.address;
+        let refused = run_on_worker(move |context| async move {
+            let config = client_config(Arc::new(TransportConfig::default()), |_| {});
+            let endpoint = H3ClientEndpoint::spawn(&context, config.tls().secure_random())
+                .expect("the endpoint starts");
+            let lent = Lent(context, endpoint);
+            let (_lent, refused) = std::thread::spawn(move || {
+                let params = Http3ConnectParams {
+                    remote: address,
+                    server_name: ServerName::try_from("localhost").expect("a DNS name"),
+                    config,
+                    settings: H3ClientSettings::builder(),
+                    connect_timeout: TIMEOUT,
+                };
+                let refused = {
+                    let connecting = pin!(OwnedClientSession::connect_http3(
+                        &lent.0,
+                        &lent.1,
+                        params,
+                        CancellationToken::never(),
+                    ));
+                    match connecting.poll(&mut Context::from_waker(Waker::noop())) {
+                        Poll::Ready(result) => result.err().map(|error| error.code()),
+                        Poll::Pending => None,
+                    }
+                };
+                (lent, refused)
+            })
+            .join()
+            .expect("the other thread ends");
+            refused
+        });
+        assert_eq!(refused, Some(HttpErrorCode::INVALID_STATE_TRANSITION));
+    }
 }

@@ -16,6 +16,8 @@
 //! - [`owned::OwnedClientReservation::submit_pull_through`]: HTTP/1.1 owned
 //!   exchanges whose response body reads drive the connection
 //!   (`roxygen_session::owned_h1::OwnedH1UpstreamSession::run_pull_through`).
+//! - `owned::OwnedClientSession::connect_http3`: with the `http3` feature, on
+//!   Linux, HTTP/3 sessions on `roxygen_h3`'s owned client.
 
 pub mod owned;
 

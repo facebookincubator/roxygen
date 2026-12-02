@@ -10,7 +10,11 @@
 //! [`OwnedClientSession`] runs one client connection on an owned upstream driver,
 //! `OwnedH1UpstreamSession` for HTTP/1.1 or `OwnedH2UpstreamSession` for HTTP/2. The driver
 //! polls the codec, the request uploads and the response sources from one future per
-//! connection, with no task per request.
+//! connection, with no task per request. With the `http3` feature, on Linux,
+//! `OwnedClientSession::connect_http3` runs an HTTP/3 connection as a session of `roxygen_h3`'s
+//! client endpoint driver, which serves all of the worker's HTTP/3 connections. The session's
+//! run waits for the connection to close, and worker quiescence drains the connection through
+//! both the endpoint driver and the run.
 //!
 //! It takes `ClientSession`'s inputs ([`ConnectionParams`], [`SessionParams`],
 //! [`ClientAttachOptions`]) and keeps its lifetime rules. The driver's run is rooted in a
@@ -68,8 +72,8 @@
 //! response is read: [`OwnedClientReservation::submit`] as on any session, or
 //! [`OwnedClientReservation::submit_pull_through`], which resolves to an
 //! [`OwnedClientPullThroughBody`] whose reads drive the connection once the request is
-//! written. On HTTP/2 a pull-through submission is rejected with `INVALID_STATE_TRANSITION`
-//! before it reaches the driver, and is not reported unprocessed.
+//! written. On HTTP/2 and HTTP/3 a pull-through submission is rejected with
+//! `INVALID_STATE_TRANSITION` before it reaches the driver, and is not reported unprocessed.
 //!
 //! # Pooling
 //!
@@ -77,7 +81,8 @@
 //! scheduler and `PoolParams`. See [`OwnedSessionAcquisition`] for how acquisitions select,
 //! wait and dial. A reservation taken on a pooled session's handle counts in the
 //! pool as one made by the pool's acquisition. A session the pool retires or drains rejects
-//! the handle's reservations, as a `ClientSession`'s draining flag does.
+//! the handle's reservations, as a `ClientSession`'s draining flag does. The pool dials
+//! HTTP/1.1 and HTTP/2 sessions only.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -107,6 +112,14 @@ use roxygen_core::http::CodecProtocol;
 use roxygen_core::ingress_completion::IngressCompletion;
 use roxygen_core::message::SocketAddress;
 use roxygen_core::stream_source::HttpResponseSource;
+#[cfg(all(target_os = "linux", feature = "http3"))]
+use roxygen_h3::client::OwnedH3ExclusiveSubmission;
+#[cfg(all(target_os = "linux", feature = "http3"))]
+use roxygen_h3::client::OwnedH3UpstreamHandle;
+#[cfg(all(target_os = "linux", feature = "http3"))]
+use roxygen_h3::client::OwnedH3UpstreamRequest;
+#[cfg(all(target_os = "linux", feature = "http3"))]
+use roxygen_h3::client::OwnedH3UpstreamReservation;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::cancellation::CancellationWakeRegistration;
 use roxygen_runtime::panic::discard_panic;
@@ -152,6 +165,8 @@ use crate::connector::connection_context;
 use crate::connector::dial_plaintext;
 use crate::connector::http2_session_config;
 use crate::connector::non_abortive_close_with_tls;
+#[cfg(all(target_os = "linux", feature = "http3"))]
+use crate::connector::session_completed;
 use crate::connector::uniplex_config_for_session_params;
 use crate::connector::wait_session_completion;
 use crate::pool::PoolState;
@@ -162,8 +177,12 @@ use crate::pool::notify_session_event;
 use crate::pool::record_reservation;
 use crate::pool::record_returning;
 
+#[cfg(all(target_os = "linux", feature = "http3"))]
+mod http3;
 mod pool;
 
+#[cfg(all(target_os = "linux", feature = "http3"))]
+pub use http3::Http3ConnectParams;
 pub use pool::OwnedGetSessionResult;
 pub use pool::OwnedHttpSessionPool;
 pub use pool::OwnedPoolStats;
@@ -182,7 +201,6 @@ pub struct OwnedClientSession {
 
 struct SessionInner {
     upstream: Upstream,
-    protocol: CodecProtocol,
     connection: Arc<ConnectionContext>,
     completion: SessionCompletion,
     attachment: CancellationToken,
@@ -378,13 +396,26 @@ fn report_returning(inner: &Rc<SessionInner>) {
 enum Upstream {
     Http1(OwnedH1UpstreamHandle),
     Http2(OwnedH2UpstreamHandle),
+    #[cfg(all(target_os = "linux", feature = "http3"))]
+    Http3(OwnedH3UpstreamHandle),
 }
 
 impl Upstream {
+    fn protocol(&self) -> CodecProtocol {
+        match self {
+            Self::Http1(_) => CodecProtocol::Http11,
+            Self::Http2(_) => CodecProtocol::Http2,
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Self::Http3(_) => CodecProtocol::Http3,
+        }
+    }
+
     fn available_capacity(&self) -> u32 {
         match self {
             Self::Http1(handle) => handle.available_capacity(),
             Self::Http2(handle) => handle.available_capacity(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Self::Http3(handle) => handle.available_capacity(),
         }
     }
 
@@ -392,14 +423,18 @@ impl Upstream {
         match self {
             Self::Http1(handle) => handle.is_idle(),
             Self::Http2(handle) => handle.is_idle(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Self::Http3(handle) => handle.is_idle(),
         }
     }
 
-    /// HTTP/1.1 only. An HTTP/2 stream's capacity returns immediately.
+    /// HTTP/1.1 only. An HTTP/2 or HTTP/3 stream's capacity returns immediately.
     fn returning_capacity(&self) -> u32 {
         match self {
             Self::Http1(handle) => handle.returning_capacity(),
             Self::Http2(_) => 0,
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Self::Http3(_) => 0,
         }
     }
 
@@ -407,6 +442,8 @@ impl Upstream {
         match self {
             Self::Http1(handle) => handle.close_when_idle(),
             Self::Http2(handle) => handle.close_when_idle(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Self::Http3(handle) => handle.close_when_idle(),
         }
     }
 
@@ -414,6 +451,8 @@ impl Upstream {
         match self {
             Self::Http1(handle) => handle.cancel(),
             Self::Http2(handle) => handle.cancel(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Self::Http3(handle) => handle.cancel(),
         }
     }
 }
@@ -496,7 +535,7 @@ impl OwnedClientSession {
 
     /// The wire protocol of the session's driver.
     pub fn protocol(&self) -> CodecProtocol {
-        self.inner.protocol
+        self.inner.upstream.protocol()
     }
 
     /// Immutable connection metadata that can cross a thread boundary.
@@ -510,7 +549,9 @@ impl OwnedClientSession {
     /// session's pool closes its admission. Otherwise, on HTTP/1.1 it is 1 while the one
     /// slot is free or returning and the driver's admission is open. On HTTP/2 it is the
     /// lower of the local and the peer's `MAX_CONCURRENT_STREAMS`, less the reserved and
-    /// active streams.
+    /// active streams. On HTTP/3 it is the local limit less the active requests, or the
+    /// request streams that the peer's limit lets the connection open if fewer, less the
+    /// reservations.
     pub fn available_capacity(&self) -> u32 {
         if self.admission_closed() {
             return 0;
@@ -523,11 +564,14 @@ impl OwnedClientSession {
         self.inner.upstream.is_idle()
     }
 
-    /// Whether the driver's run has completed.
+    /// Whether the driver's run has completed. An HTTP/3 session's run completes once its
+    /// connection has drained after its close, or its session is dropped.
     pub fn is_finished(&self) -> bool {
         match &self.inner.upstream {
             Upstream::Http1(handle) => handle.is_finished(),
             Upstream::Http2(handle) => handle.is_finished(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Upstream::Http3(_) => session_completed(&self.inner.completion),
         }
     }
 
@@ -594,6 +638,8 @@ impl OwnedClientSession {
             upstream: match &self.inner.upstream {
                 Upstream::Http1(handle) => Reservation::Http1(handle.reserve_request()?),
                 Upstream::Http2(handle) => Reservation::Http2(handle.reserve_request()?),
+                #[cfg(all(target_os = "linux", feature = "http3"))]
+                Upstream::Http3(handle) => Reservation::Http3(handle.reserve_request()?),
             },
             dialed_for_acquisition: false,
         })
@@ -606,14 +652,16 @@ impl OwnedClientSession {
     }
 
     /// Fails the connection with `CORO_CANCELLED`: admission closes, live
-    /// exchanges fail and the transport resets.
+    /// exchanges fail and the transport resets, or on HTTP/3 the connection
+    /// closes.
     pub fn cancel(&self) {
         self.inner.unsettle_pool();
         self.inner.upstream.cancel();
     }
 
     /// Waits for the driver's outcome once its run, including I/O cleanup, has
-    /// completed. Dropping the future does not affect the session.
+    /// completed. Dropping the future does not affect the session. An HTTP/3
+    /// session's summary is empty.
     pub fn wait_closed(&self) -> LocalClientFuture<Result<UniplexRunSummary, HttpError>> {
         wait_session_completion(&self.inner.completion)
     }
@@ -702,6 +750,8 @@ impl OwnedClientSession {
         match &self.inner.upstream {
             Upstream::Http1(_) => u32::from(!self.is_idle() && !self.is_returning()),
             Upstream::Http2(handle) => handle.admitted_streams(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Upstream::Http3(handle) => handle.admitted_streams(),
         }
     }
 
@@ -751,6 +801,8 @@ impl OwnedClientSession {
         let _ = match &self.inner.upstream {
             Upstream::Http1(handle) => handle.set_observer(observer),
             Upstream::Http2(handle) => handle.set_observer(observer),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Upstream::Http3(handle) => handle.set_observer(observer),
         };
         if let Upstream::Http1(handle) = &self.inner.upstream {
             let session = Rc::downgrade(&self.inner);
@@ -892,14 +944,57 @@ fn refusal(message: impl AsRef<[u8]>) -> HttpError {
     client_error(HttpErrorCode::INVALID_STATE_TRANSITION, message)
 }
 
-/// Starts the driver on its own worker scope, which publishes its outcome.
-/// Cancelling `attachment` cancels the session.
+/// Starts the driver of `config` on `transport`. Cancelling `attachment` cancels the session.
 fn start(
     context: &WorkerContext,
     transport: Rc<dyn UniplexTransport>,
     config: DriverConfig,
     connection: Arc<ConnectionContext>,
     attachment: CancellationToken,
+) -> Result<OwnedClientSession, HttpError> {
+    match config {
+        DriverConfig::Http1(io) => {
+            let (session, handle) = OwnedH1UpstreamSession::new(OwnedH1Options {
+                context: context.clone(),
+                transport,
+                io,
+                http1: Http1DriverConfig::default(),
+            })?;
+            let run = session.run_pull_through();
+            register(
+                context,
+                Upstream::Http1(handle),
+                connection,
+                attachment,
+                run,
+            )
+        }
+        DriverConfig::Http2(io, http2) => {
+            let (session, handle) = OwnedH2UpstreamSession::new(OwnedH2Options {
+                context: context.clone(),
+                transport,
+                io,
+                http2,
+            })?;
+            register(
+                context,
+                Upstream::Http2(handle),
+                connection,
+                attachment,
+                session.run(),
+            )
+        }
+    }
+}
+
+/// Roots `run`, the run of `upstream`'s driver, in its own worker scope, which publishes the
+/// run's outcome. Cancelling `attachment` cancels the session.
+fn register(
+    context: &WorkerContext,
+    upstream: Upstream,
+    connection: Arc<ConnectionContext>,
+    attachment: CancellationToken,
+    run: impl Future<Output = Result<UniplexRunSummary, HttpError>> + 'static,
 ) -> Result<OwnedClientSession, HttpError> {
     let completion = SessionCompletion::default();
     let scope = RunScope {
@@ -912,54 +1007,22 @@ fn start(
         draining: false,
         failure: None,
     };
-    let inner = |upstream, protocol| {
-        Rc::new(SessionInner {
-            upstream,
-            protocol,
-            connection,
-            completion,
-            attachment,
-            worker: context.handle().clone(),
-            worker_id: context.worker_id(),
-            started: Instant::now(),
-            pool: PoolBinding::default(),
-        })
+    let inner = Rc::new(SessionInner {
+        upstream,
+        connection,
+        completion,
+        attachment,
+        worker: context.handle().clone(),
+        worker_id: context.worker_id(),
+        started: Instant::now(),
+        pool: PoolBinding::default(),
+    });
+    let scope = RunScope {
+        session: Rc::downgrade(&inner),
+        ..scope
     };
-    let (inner, registration) = match config {
-        DriverConfig::Http1(io) => {
-            let (session, handle) = OwnedH1UpstreamSession::new(OwnedH1Options {
-                context: context.clone(),
-                transport,
-                io,
-                http1: Http1DriverConfig::default(),
-            })?;
-            let inner = inner(Upstream::Http1(handle), CodecProtocol::Http11);
-            let scope = RunScope {
-                session: Rc::downgrade(&inner),
-                ..scope
-            };
-            let registration = context
-                .register_scope(scope.run(inner.upstream.clone(), session.run_pull_through()));
-            (inner, registration)
-        }
-        DriverConfig::Http2(io, http2) => {
-            let (session, handle) = OwnedH2UpstreamSession::new(OwnedH2Options {
-                context: context.clone(),
-                transport,
-                io,
-                http2,
-            })?;
-            let inner = inner(Upstream::Http2(handle), CodecProtocol::Http2);
-            let scope = RunScope {
-                session: Rc::downgrade(&inner),
-                ..scope
-            };
-            let registration =
-                context.register_scope(scope.run(inner.upstream.clone(), session.run()));
-            (inner, registration)
-        }
-    };
-    registration
+    context
+        .register_scope(scope.run(inner.upstream.clone(), run))
         .map_err(|error| client_error(HttpErrorCode::INVALID_STATE_TRANSITION, error.to_string()))?
         .activate()
         .map_err(|error| client_error(HttpErrorCode::DROPPED, error.to_string()))?
@@ -1091,6 +1154,8 @@ pub struct OwnedClientReservation {
 enum Reservation {
     Http1(OwnedH1UpstreamReservation),
     Http2(OwnedH2UpstreamReservation),
+    #[cfg(all(target_os = "linux", feature = "http3"))]
+    Http3(OwnedH3UpstreamReservation),
 }
 
 impl OwnedClientReservation {
@@ -1127,6 +1192,10 @@ impl OwnedClientReservation {
             Reservation::Http2(reservation) => {
                 Submission::Http2(reservation.submit_exclusive(headers, source, cancellation))
             }
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Reservation::Http3(reservation) => {
+                Submission::Http3(reservation.submit_exclusive(headers, source, cancellation))
+            }
         })
     }
 
@@ -1157,13 +1226,22 @@ impl OwnedClientReservation {
                     producer_completion,
                 ))
             }
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Reservation::Http3(reservation) => {
+                Submission::Http3(reservation.submit_with_response_interest(
+                    headers,
+                    source,
+                    cancellation,
+                    producer_completion,
+                ))
+            }
         })
     }
 
     /// Like [`submit`](Self::submit), but the response's [`OwnedClientPullThroughBody`]
     /// drives the HTTP/1.1 connection from inside its reads
-    /// (`OwnedH1UpstreamReservation::submit_pull_through`). On HTTP/2 the request is
-    /// rejected immediately with `INVALID_STATE_TRANSITION`, without reporting
+    /// (`OwnedH1UpstreamReservation::submit_pull_through`). On HTTP/2 and HTTP/3 the request
+    /// is rejected immediately with `INVALID_STATE_TRANSITION`, without reporting
     /// `request_unprocessed`.
     pub fn submit_pull_through(
         self,
@@ -1178,6 +1256,10 @@ impl OwnedClientReservation {
             Reservation::Http2(_) => PullThroughSubmission::Refused(Some(refusal(
                 "owned HTTP/2 client sessions have no pull-through exchanges",
             ))),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Reservation::Http3(_) => PullThroughSubmission::Refused(Some(refusal(
+                "owned HTTP/3 client sessions have no pull-through exchanges",
+            ))),
         })
     }
 }
@@ -1189,6 +1271,8 @@ pub struct OwnedClientSubmission(Submission);
 enum Submission {
     Http1(OwnedH1ExclusiveSubmission),
     Http2(OwnedH2ExclusiveSubmission),
+    #[cfg(all(target_os = "linux", feature = "http3"))]
+    Http3(OwnedH3ExclusiveSubmission),
 }
 
 impl OwnedClientSubmission {
@@ -1198,6 +1282,8 @@ impl OwnedClientSubmission {
         match &self.0 {
             Submission::Http1(submission) => submission.cancel(error),
             Submission::Http2(submission) => submission.cancel(error),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Submission::Http3(submission) => submission.cancel(error),
         }
     }
 }
@@ -1207,6 +1293,8 @@ impl OwnedRequestProgressExt for OwnedClientSubmission {
         match &self.0 {
             Submission::Http1(submission) => submission.request_unprocessed(),
             Submission::Http2(submission) => submission.request_unprocessed(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Submission::Http3(submission) => submission.request_unprocessed(),
         }
     }
 
@@ -1214,6 +1302,8 @@ impl OwnedRequestProgressExt for OwnedClientSubmission {
         match &self.0 {
             Submission::Http1(submission) => submission.sequence_number(),
             Submission::Http2(submission) => submission.sequence_number(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Submission::Http3(submission) => submission.sequence_number(),
         }
     }
 }
@@ -1236,6 +1326,15 @@ impl Future for OwnedClientSubmission {
                     OwnedClientResponse::new(
                         response.source,
                         OwnedClientRequest(Request::Http2(response.control)),
+                    )
+                })
+            }),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Submission::Http3(submission) => Pin::new(submission).poll(context).map(|response| {
+                response.map(|response| {
+                    OwnedClientResponse::new(
+                        response.source,
+                        OwnedClientRequest(Request::Http3(response.control)),
                     )
                 })
             }),
@@ -1374,6 +1473,8 @@ pub struct OwnedClientRequest(Request);
 enum Request {
     Http1(OwnedH1UpstreamRequest),
     Http2(OwnedH2UpstreamRequest),
+    #[cfg(all(target_os = "linux", feature = "http3"))]
+    Http3(OwnedH3UpstreamRequest),
 }
 
 impl OwnedClientRequest {
@@ -1382,16 +1483,20 @@ impl OwnedClientRequest {
         match &self.0 {
             Request::Http1(request) => request.capacity_released(),
             Request::Http2(request) => request.capacity_released(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Request::Http3(request) => request.capacity_released(),
         }
     }
 
     /// Selects `error` for the request: its response fails with it. Before
-    /// both messages end, HTTP/1.1 closes the connection and HTTP/2 resets
-    /// the stream.
+    /// both messages end, HTTP/1.1 closes the connection, and HTTP/2 and
+    /// HTTP/3 reset the stream.
     pub fn cancel(&self, error: HttpError) {
         match &self.0 {
             Request::Http1(request) => request.cancel(error),
             Request::Http2(request) => request.cancel(error),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Request::Http3(request) => request.cancel(error),
         }
     }
 }
@@ -1401,6 +1506,8 @@ impl OwnedRequestProgressExt for OwnedClientRequest {
         match &self.0 {
             Request::Http1(request) => request.request_unprocessed(),
             Request::Http2(request) => request.request_unprocessed(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Request::Http3(request) => request.request_unprocessed(),
         }
     }
 
@@ -1408,6 +1515,8 @@ impl OwnedRequestProgressExt for OwnedClientRequest {
         match &self.0 {
             Request::Http1(request) => request.sequence_number(),
             Request::Http2(request) => request.sequence_number(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Request::Http3(request) => request.sequence_number(),
         }
     }
 }
