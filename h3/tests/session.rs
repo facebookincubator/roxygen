@@ -1295,9 +1295,10 @@ fn a_credit_edge_is_inert_on_every_kind_of_stream() {
 }
 
 /// A peer stream of an unknown type whose bytes and FIN arrive together, which coalesced edges
-/// report in one edge, is stopped and forgotten, and its Closed edge leaves it forgotten.
+/// report in one edge, is drained and forgotten, and its Closed edge leaves it forgotten. The
+/// transport refuses its STOP_SENDING, as the FIN has arrived.
 #[test]
-fn an_unknown_stream_with_its_fin_is_stopped_and_forgotten_at_one_edge() {
+fn an_unknown_stream_with_its_fin_is_drained_and_forgotten_at_one_edge() {
     in_each_edge_mode(|edges| {
         let mut h = Harness::new().ready_in(edges);
         let tracked = h.session.core.peer_uni_streams();
@@ -1310,10 +1311,7 @@ fn an_unknown_stream_with_its_fin_is_stopped_and_forgotten_at_one_edge() {
             .unwrap();
         bytes.extend_from_slice(b"ignored");
         h.receive(id, &bytes, true);
-        assert_eq!(
-            h.conn.get(id).stop_sending,
-            Some(H3ErrorCode::STREAM_CREATION_ERROR.as_u64())
-        );
+        assert_eq!(h.conn.get(id).stop_sending, None);
         assert!(h.conn.get(id).readable.is_empty());
         assert_eq!(
             h.session.core.peer_uni_streams(),
@@ -2322,7 +2320,9 @@ fn malformed_requests_are_reset_before_delivery() {
             );
             let stream = h.conn.get(id);
             assert_eq!(stream.reset, Some(message_error), "{class}");
-            assert_eq!(stream.stop_sending, Some(message_error), "{class}");
+            // The transport refuses STOP_SENDING once the FIN has arrived.
+            let stop = (!*fin).then_some(message_error);
+            assert_eq!(stream.stop_sending, stop, "{class}");
             assert_eq!(
                 h.log(),
                 vec![
@@ -3077,7 +3077,8 @@ fn quiesce_sends_goaway_and_closes_after_the_last_exchange() {
     h.receive(late, &headers_frame(GET), true);
     let rejected = Some(H3ErrorCode::REQUEST_REJECTED.as_u64());
     assert_eq!(h.conn.get(late).reset, rejected);
-    assert_eq!(h.conn.get(late).stop_sending, rejected);
+    // The transport refuses STOP_SENDING once the FIN has arrived.
+    assert_eq!(h.conn.get(late).stop_sending, None);
     assert!(!h.log().contains(&Ev::New(9)));
 
     // The connection closes with H3_NO_ERROR once the last request stream is done: a staged
@@ -4054,7 +4055,8 @@ fn concurrent_exchange_limit_rejects_streams() {
     h.receive(client_bidi(1), &headers_frame(GET), true);
     let rejected = Some(H3ErrorCode::REQUEST_REJECTED.as_u64());
     assert_eq!(h.conn.get(client_bidi(1)).reset, rejected);
-    assert_eq!(h.conn.get(client_bidi(1)).stop_sending, rejected);
+    // The transport refuses STOP_SENDING once the FIN has arrived.
+    assert_eq!(h.conn.get(client_bidi(1)).stop_sending, None);
     assert!(!h.log().contains(&Ev::New(5)));
 
     gate.open();
@@ -4585,7 +4587,8 @@ fn an_inline_response_error_resets_as_a_polled_one_does() {
     assert_eq!(h.conn.session_wakes(), wakes + 1);
     let cancelled = Some(H3ErrorCode::REQUEST_CANCELLED.as_u64());
     let stream = h.conn.get(id);
-    assert_eq!((stream.reset, stream.stop_sending), (cancelled, cancelled));
+    // The transport refuses STOP_SENDING once the FIN has arrived.
+    assert_eq!((stream.reset, stream.stop_sending), (cancelled, None));
     assert!(stream.sent.is_empty());
     assert!(h.conn.take_stream_wakes().is_empty(), "no wake fires");
     assert_eq!(h.conn.stream_wakers.get(), 0);
@@ -4783,7 +4786,9 @@ fn cancel_before_the_head<A: OwnedApplication>(mut h: Harness<A>) -> Harness<A> 
         h.receive(id, &malformed, fin);
         let stream = h.conn.get(id);
         assert_eq!(stream.reset, message_error, "FIN {fin}");
-        assert_eq!(stream.stop_sending, message_error, "FIN {fin}");
+        // The transport refuses STOP_SENDING once the FIN has arrived.
+        let stop = if fin { None } else { message_error };
+        assert_eq!(stream.stop_sending, stop, "FIN {fin}");
     }
     let reset = client_bidi(2);
     h.receive(reset, &[], false);
@@ -5853,7 +5858,8 @@ fn a_head_http3_cannot_carry_fails_although_its_entries_are_cached() {
     open_with_fin(&mut h, id, &headers_frame(GET));
     let cancelled = Some(H3ErrorCode::REQUEST_CANCELLED.as_u64());
     let stream = h.conn.get(id);
-    assert_eq!((stream.reset, stream.stop_sending), (cancelled, cancelled));
+    // The transport refuses STOP_SENDING once the FIN has arrived.
+    assert_eq!((stream.reset, stream.stop_sending), (cancelled, None));
     assert!(stream.sent.is_empty());
     assert_eq!(
         h.log().last(),

@@ -5,7 +5,7 @@ name = "ferroxygen_h3"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Roxygen's HTTP/3: framing, and a server session over mvfstr that hosts Roxygen applications"
+description = "Roxygen's HTTP/3: framing, a server session over mvfstr that hosts Roxygen applications, and an experimental owned client"
 readme = "../README.md"
 repository = "https://github.com/facebookincubator/roxygen"
 license = "MIT"
@@ -33,12 +33,14 @@ thiserror = "2.0.21"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mvfstr_driver = { version = "0.1.0", git = "https://github.com/meta/mvfst.git", branch = "main", default-features = false }
+mvfstr_io = { version = "0.1.0", git = "https://github.com/meta/mvfst.git", branch = "main", default-features = false }
 mvfstr_proto = { version = "0.1.0", git = "https://github.com/meta/mvfst.git", branch = "main", default-features = false }
+rustls = { version = "0.23.46", features = ["std", "tls12"], default-features = false }
 
 [features]
-aws-lc-rs = ["ferroxygen_session/aws-lc-rs", "mvfstr_driver/aws-lc-rs", "mvfstr_proto/aws-lc-rs"]
+aws-lc-rs = ["ferroxygen_session/aws-lc-rs", "mvfstr_driver/aws-lc-rs", "mvfstr_io/aws-lc-rs", "mvfstr_proto/aws-lc-rs"]
 default = ["aws-lc-rs"]
-ring = ["ferroxygen_session/ring", "mvfstr_driver/ring", "mvfstr_proto/ring"]
+ring = ["ferroxygen_session/ring", "mvfstr_driver/ring", "mvfstr_io/ring", "mvfstr_proto/ring"]
 
 [lints]
 workspace = true

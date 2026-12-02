@@ -15,12 +15,16 @@
     doc = "",
     doc = "[`H3Application`] serves HTTP/3 over mvfstr: it is the driver's application for one \
            endpoint, and runs an [`H3Session`] on each connection that hosts a Roxygen \
-           [`OwnedApplication`](roxygen_session::owned::OwnedApplication) unchanged."
+           [`OwnedApplication`](roxygen_session::owned::OwnedApplication) unchanged.",
+    doc = "",
+    doc = "[`client`] is an experimental owned HTTP/3 client over mvfstr."
 )]
 //!
-//! The server session runs on mvfstr, which is Linux only, so it is built only on Linux. On other
+//! The sessions run on mvfstr, which is Linux only, so they are built only on Linux. On other
 //! systems the crate holds just [`codec`].
 
+#[cfg(target_os = "linux")]
+pub mod client;
 pub mod codec;
 #[cfg(target_os = "linux")]
 mod credit;
@@ -73,3 +77,7 @@ mod fake;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/session.rs"]
 mod session_contract;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/client_session.rs"]
+mod client_session_contract;

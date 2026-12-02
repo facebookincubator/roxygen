@@ -43,8 +43,14 @@ pub(crate) trait Transport {
     /// Returns the time the driver read when the current phase began.
     fn now(&self) -> Instant;
 
+    /// Returns the ALPN protocol the handshake negotiated, if any.
+    fn alpn(&self) -> Option<&[u8]>;
+
     /// Opens a unidirectional stream at `order` in the wire order.
     fn open_uni(&mut self, order: SendOrder) -> Result<StreamId, OpenError>;
+
+    /// Opens a bidirectional stream at `order` in the wire order.
+    fn open_bi(&mut self, order: SendOrder) -> Result<StreamId, OpenError>;
 
     /// Gives mutable access to an open stream.
     fn stream(&mut self, id: StreamId) -> Result<Self::Stream<'_>, StreamError>;
@@ -200,8 +206,16 @@ impl Transport for Conn<'_> {
         Conn::now(self)
     }
 
+    fn alpn(&self) -> Option<&[u8]> {
+        Connection::alpn(self)
+    }
+
     fn open_uni(&mut self, order: SendOrder) -> Result<StreamId, OpenError> {
         Connection::open_stream(self, Dir::Uni, order)
+    }
+
+    fn open_bi(&mut self, order: SendOrder) -> Result<StreamId, OpenError> {
+        Connection::open_stream(self, Dir::Bi, order)
     }
 
     fn stream(&mut self, id: StreamId) -> Result<StreamMut<'_>, StreamError> {

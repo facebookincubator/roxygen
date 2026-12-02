@@ -1698,3 +1698,370 @@ fn each_header_code_has_the_first_static_entry_with_its_name() {
         assert_eq!(QPACK_NAMES[usize::from(code.as_u8())], expected, "{code:?}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Request heads that a client sends, and response heads that it receives.
+
+/// Builds a request head with `method`, `target` and `headers`, in order.
+fn request(method: &str, target: &str, headers: &[(&str, &str)]) -> HttpMessage {
+    let mut message = HttpMessage::new();
+    message
+        .set_method(MethodToken::from(method.to_owned()))
+        .unwrap();
+    message.set_url(target, false).unwrap();
+    for (name, value) in headers {
+        message.headers_mut().add(*name, value);
+    }
+    message
+}
+
+/// Encodes a request head and returns its lines with the static table entry each came from.
+fn encoded_request(message: &HttpMessage) -> Option<Vec<(String, String, StaticRef)>> {
+    let mut block = BytesMut::new();
+    encode_request(&Encoder::new(), message, &mut Vec::new(), &mut block)?;
+    let mut lines = Vec::new();
+    Decoder::new()
+        .decode_resolved_section(&block, |line, static_ref| {
+            lines.push((
+                String::from_utf8(line.name.to_vec()).unwrap(),
+                String::from_utf8(line.value.to_vec()).unwrap(),
+                static_ref,
+            ));
+        })
+        .unwrap();
+    Some(lines)
+}
+
+fn line(name: &str, value: &str, static_ref: StaticRef) -> (String, String, StaticRef) {
+    (name.to_owned(), value.to_owned(), static_ref)
+}
+
+#[test]
+fn a_request_head_carries_method_scheme_authority_and_path_then_lowercase_fields() {
+    let message = request(
+        "GET",
+        "/index.html?q=1",
+        &[
+            ("Host", "Example.com"),
+            ("User-Agent", "probe"),
+            ("X-Probe-Id", "Abc"),
+            ("Connection", "keep-alive"),
+            ("TE", "trailers"),
+        ],
+    );
+    assert_eq!(
+        encoded_request(&message),
+        Some(vec![
+            line(":method", "GET", StaticRef::Entry(17)),
+            line(":scheme", "https", StaticRef::Entry(23)),
+            line(":authority", "Example.com", StaticRef::Name(0)),
+            line(":path", "/index.html?q=1", StaticRef::Name(1)),
+            line("te", "trailers", StaticRef::Unresolved),
+            line("user-agent", "probe", StaticRef::Name(95)),
+            line("x-probe-id", "Abc", StaticRef::Unresolved),
+        ])
+    );
+}
+
+#[test]
+fn a_request_head_carries_te_only_as_trailers() {
+    let te = |values: &[&str]| {
+        let mut headers = vec![("host", "example.com")];
+        headers.extend(values.iter().map(|value| ("te", *value)));
+        let lines = encoded_request(&request("GET", "/", &headers)).unwrap();
+        lines
+            .into_iter()
+            .filter(|(name, _, _)| name == "te")
+            .map(|(_, value, _)| value)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(te(&["Trailers"]), vec!["trailers"]);
+    assert_eq!(te(&["gzip", "trailers"]), vec!["trailers"]);
+    assert_eq!(te(&["gzip"]), Vec::<String>::new());
+    assert_eq!(te(&["trailers, gzip"]), Vec::<String>::new());
+}
+
+#[test]
+fn a_request_head_is_sent_with_https_whatever_the_message_scheme() {
+    let mut message = request("GET", "/", &[("host", "example.com")]);
+    message.set_secure(false);
+    let lines = encoded_request(&message).unwrap();
+    assert_eq!(lines[1], line(":scheme", "https", StaticRef::Entry(23)));
+    assert_eq!(lines[3], line(":path", "/", StaticRef::Entry(1)));
+}
+
+#[test]
+fn an_empty_request_target_is_sent_as_the_root_path() {
+    let mut message = HttpMessage::new();
+    message.set_method(HttpMethod::Get).unwrap();
+    message
+        .headers_mut()
+        .add(HttpHeaderCode::Host, "example.com");
+    let lines = encoded_request(&message).unwrap();
+    assert_eq!(lines[3], line(":path", "/", StaticRef::Entry(1)));
+}
+
+#[test]
+fn a_connect_head_carries_only_method_and_authority() {
+    let message = request("CONNECT", "example.com:443", &[("host", "example.com:443")]);
+    assert_eq!(
+        encoded_request(&message),
+        Some(vec![
+            line(":method", "CONNECT", StaticRef::Entry(15)),
+            line(":authority", "example.com:443", StaticRef::Name(0)),
+        ])
+    );
+}
+
+#[test]
+fn an_options_request_may_target_the_asterisk() {
+    let message = request("OPTIONS", "*", &[("host", "example.com")]);
+    let lines = encoded_request(&message).unwrap();
+    assert_eq!(lines[0], line(":method", "OPTIONS", StaticRef::Entry(19)));
+    assert_eq!(lines[3], line(":path", "*", StaticRef::Name(1)));
+}
+
+#[test]
+fn a_request_head_that_http3_cannot_carry_is_refused() {
+    let host = [("host", "example.com")];
+    let refused = [
+        ("no authority", request("GET", "/", &[])),
+        ("an empty authority", request("GET", "/", &[("host", "")])),
+        (
+            "two authorities",
+            request("GET", "/", &[("host", "a.example"), ("host", "b.example")]),
+        ),
+        (
+            "an authority with userinfo",
+            request("GET", "/", &[("host", "user@example.com")]),
+        ),
+        (
+            "an authority that does not parse",
+            request("GET", "/", &[("host", "exa mple.com")]),
+        ),
+        (
+            "an absolute-form target",
+            request("GET", "https://example.com/", &host),
+        ),
+        ("an asterisk target on GET", request("GET", "*", &host)),
+        (
+            "a target with a fragment",
+            request("GET", "/index.html#top", &host),
+        ),
+        (
+            "a CONNECT without a port",
+            request("CONNECT", "example.com", &host),
+        ),
+    ];
+    for (what, message) in refused {
+        assert_eq!(encoded_request(&message), None, "{what}");
+    }
+    let mut response = HttpMessage::new();
+    response.set_status_code(200).unwrap();
+    assert_eq!(encoded_request(&response), None, "a response");
+    let mut upgrade = request("CONNECT", "example.com:443", &[("host", "example.com:443")]);
+    upgrade.set_upgrade_protocol(b"websocket");
+    assert_eq!(encoded_request(&upgrade), None, "an extended CONNECT");
+}
+
+#[test]
+fn the_server_decodes_each_request_head_the_client_encodes() {
+    let heads = [
+        request(
+            "GET",
+            "/a/b?c=d&e",
+            &[
+                ("Host", "example.com:8443"),
+                ("Accept", "*/*"),
+                ("X-Upper", "V"),
+            ],
+        ),
+        request("HEAD", "/", &[("host", "[2001:db8::1]:443")]),
+        request(
+            "POST",
+            "/upload",
+            &[("host", "example.com"), ("content-length", "5")],
+        ),
+        request("OPTIONS", "*", &[("host", "example.com")]),
+        request("CONNECT", "example.com:443", &[("host", "example.com:443")]),
+        request("PURGE", "/cache", &[("host", "example.com")]),
+    ];
+    for message in heads {
+        let mut block = BytesMut::new();
+        let size = encode_request(&Encoder::new(), &message, &mut Vec::new(), &mut block)
+            .unwrap_or_else(|| panic!("{message:?} encodes"));
+        let mut head = decode_request(&mut Decoder::new(), 0, &block, u64::MAX, Instant::now())
+            .unwrap_or_else(|error| panic!("{message:?} decodes: {error:?}"));
+        let decoded = &mut head.message;
+        assert_eq!(
+            decoded.request_method(),
+            message.request_method(),
+            "{message:?}"
+        );
+        let host = HttpHeaderCode::Host;
+        assert_eq!(
+            decoded.headers().get_single_or_empty(host),
+            message.headers().get_single_or_empty(host)
+        );
+        if message.request_method() != Some("CONNECT") {
+            assert!(decoded.is_secure(), "{message:?}");
+            assert_eq!(decoded.request_url(), message.request_url(), "{message:?}");
+        }
+        for (code, name, value) in message.headers().iter() {
+            if code != host {
+                let name = String::from_utf8(name.to_ascii_lowercase()).unwrap();
+                assert_eq!(decoded.headers().get_single_or_empty(name.as_str()), value);
+            }
+        }
+        assert_eq!(size.compressed, block.len() as u32);
+        assert_eq!(
+            size.uncompressed,
+            decoded.ingress_header_size().uncompressed
+        );
+    }
+}
+
+/// Decodes a response head from `block` with a 16 KiB limit.
+fn response(block: &Block) -> Result<Box<HttpMessage>, FieldError> {
+    decode_response(&mut Decoder::new(), 0, &block.0, 16 << 10, Instant::now())
+}
+
+#[test]
+fn a_response_head_takes_its_status_from_the_static_table_or_a_literal() {
+    let mut block = Block::new();
+    block.indexed(25);
+    block.name_ref(44, b"text/plain");
+    block.literal(b"x-trace", b"Abc");
+    let mut head = response(&block).expect("a 200 with fields is valid");
+    assert_eq!(head.response_status(), Some(200));
+    assert_eq!(
+        head.headers()
+            .get_single_or_empty(HttpHeaderCode::ContentType),
+        b"text/plain"
+    );
+    assert_eq!(head.headers().get_single_or_empty("x-trace"), b"Abc");
+    assert_eq!(head.http_version(), (1, 1));
+    assert!(head.is_final().unwrap());
+
+    for (status, value) in [(201, &b"201"[..]), (599, b"599"), (999, b"999")] {
+        let mut by_name = Block::new();
+        by_name.name_ref(24, value);
+        assert_eq!(response(&by_name).unwrap().response_status(), Some(status));
+        let mut literal = Block::new();
+        literal.literal(b":status", value);
+        assert_eq!(response(&literal).unwrap().response_status(), Some(status));
+    }
+}
+
+#[test]
+fn an_interim_response_head_is_not_final() {
+    let mut block = Block::new();
+    block.indexed(24);
+    block.literal(b"link", b"</style.css>; rel=preload");
+    let mut head = response(&block).expect("a 103 is valid");
+    assert_eq!(head.response_status(), Some(103));
+    assert!(!head.is_final().unwrap());
+}
+
+#[test]
+fn equal_content_lengths_are_kept_once() {
+    let mut block = Block::new();
+    block.indexed(25);
+    block.name_ref(4, b"5");
+    block.name_ref(4, b"5");
+    let head = response(&block).expect("equal content-length values are valid");
+    assert_eq!(
+        head.headers()
+            .number_of_values(HttpHeaderCode::ContentLength),
+        1
+    );
+}
+
+#[test]
+fn a_response_head_that_breaks_the_message_rules_is_malformed() {
+    type Build = fn(&mut Block);
+    let cases: [(&str, Build); 18] = [
+        ("no status", |b| b.literal(b"server", b"x")),
+        ("an empty section", |_| {}),
+        ("two statuses", |b| {
+            b.indexed(25);
+            b.indexed(27);
+        }),
+        ("101", |b| b.name_ref(24, b"101")),
+        ("a status below 100", |b| b.name_ref(24, b"099")),
+        ("a two-digit status", |b| b.name_ref(24, b"99")),
+        ("a four-digit status", |b| b.name_ref(24, b"2000")),
+        ("a status that is not digits", |b| b.name_ref(24, b"2x0")),
+        ("a request pseudo-header", |b| {
+            b.indexed(25);
+            b.indexed(17);
+        }),
+        ("a :path", |b| {
+            b.indexed(25);
+            b.name_ref(1, b"/");
+        }),
+        ("an undefined pseudo-header", |b| {
+            b.indexed(25);
+            b.literal(b":other", b"x");
+        }),
+        ("a pseudo-header after a field", |b| {
+            b.literal(b"server", b"x");
+            b.indexed(25);
+        }),
+        ("connection", |b| {
+            b.indexed(25);
+            b.literal(b"connection", b"close");
+        }),
+        ("transfer-encoding", |b| {
+            b.indexed(25);
+            b.literal(b"transfer-encoding", b"chunked");
+        }),
+        ("te", |b| {
+            b.indexed(25);
+            b.literal(b"te", b"trailers");
+        }),
+        ("an uppercase name", |b| {
+            b.indexed(25);
+            b.literal(b"Server", b"x");
+        }),
+        ("a value with a control character", |b| {
+            b.indexed(25);
+            b.name_ref(92, b"a\x01b");
+        }),
+        ("content-lengths that differ", |b| {
+            b.indexed(25);
+            b.name_ref(4, b"5");
+            b.name_ref(4, b"6");
+        }),
+    ];
+    for (what, build) in cases {
+        let mut block = Block::new();
+        build(&mut block);
+        assert_eq!(
+            response(&block).err(),
+            Some(FieldError::Malformed),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn a_response_head_over_the_size_limit_is_malformed() {
+    let mut block = Block::new();
+    block.indexed(25);
+    block.literal(b"x-pad", &[b'a'; 100]);
+    // `:status 200` and `x-pad` count 32 bytes of overhead each.
+    let size = (7 + 3 + 32) + (5 + 100 + 32);
+    let decode = |max| decode_response(&mut Decoder::new(), 0, &block.0, max, Instant::now());
+    assert!(decode(size).is_ok());
+    assert_eq!(decode(size - 1).err(), Some(FieldError::Malformed));
+}
+
+#[test]
+fn a_response_section_that_qpack_cannot_decode_is_a_qpack_error() {
+    let block = [0, 0, 0xff];
+    assert!(matches!(
+        decode_response(&mut Decoder::new(), 0, &block, u64::MAX, Instant::now()),
+        Err(FieldError::Qpack(_))
+    ));
+}

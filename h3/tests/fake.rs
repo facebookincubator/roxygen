@@ -41,7 +41,8 @@ use crate::transport::TransportStream;
 pub(crate) struct FakeStream {
     /// Received bytes not yet consumed.
     pub(crate) readable: BufQueue,
-    /// Whether the peer's FIN arrived with every byte before it.
+    /// Whether the peer's FIN arrived with every byte before it, which puts the receive half in
+    /// Data Recvd. `TransportStream::peer_finished` reads false once STOP_SENDING was requested.
     pub(crate) peer_finished: bool,
     /// Bytes consumed so far: the credit returned.
     pub(crate) consumed: u64,
@@ -112,11 +113,18 @@ pub(crate) struct FakeConn {
     /// How the harness delivers the data edges of what the peer sends, whatever
     /// `coalesce_requests` is, so that a test chooses the edges the session handles.
     pub(crate) data_edges: DataEdges,
+    /// The side of the session, whose streams it opens. A server by default.
+    pub(crate) side: Side,
     pub(crate) next_uni: u64,
-    /// The server unidirectional streams the peer permits.
+    /// The unidirectional streams the peer permits the session to open.
     pub(crate) uni_limit: u64,
+    pub(crate) next_bi: u64,
+    /// The bidirectional streams the peer permits the session to open.
+    pub(crate) bi_limit: u64,
     /// The opens that the peer's stream limit refused.
     pub(crate) open_refusals: usize,
+    /// The ALPN protocol the handshake negotiated.
+    pub(crate) alpn: Option<Vec<u8>>,
     /// The send window of the unidirectional streams the session opens.
     pub(crate) uni_send_window: usize,
     pub(crate) closed: Option<u64>,
@@ -137,9 +145,13 @@ impl FakeConn {
             streams: BTreeMap::new(),
             coalesce_requests: 0,
             data_edges: DataEdges::Separate,
+            side: Side::Server,
             next_uni: 0,
             uni_limit: 100,
+            next_bi: 0,
+            bi_limit: 100,
             open_refusals: 0,
+            alpn: Some(b"h3".to_vec()),
             uni_send_window: usize::MAX,
             closed: None,
             shutdown: false,
@@ -155,10 +167,11 @@ impl FakeConn {
         self.streams.get_mut(&id).expect("the stream exists")
     }
 
-    /// Opens a peer stream, if new, and appends received bytes to it.
+    /// Opens a peer stream, if new, and appends received bytes to it, unless the session sent
+    /// STOP_SENDING, after which ingress is dropped.
     pub(crate) fn receive(&mut self, id: StreamId, bytes: &[u8]) {
         let stream = self.streams.entry(id).or_insert_with(FakeStream::new);
-        if !bytes.is_empty() {
+        if !bytes.is_empty() && stream.stop_sending.is_none() {
             stream
                 .readable
                 .push_bytes(Bytes::copy_from_slice(bytes))
@@ -224,6 +237,10 @@ impl Transport for FakeConn {
         self.now
     }
 
+    fn alpn(&self) -> Option<&[u8]> {
+        self.alpn.as_deref()
+    }
+
     fn open_uni(&mut self, order: SendOrder) -> Result<StreamId, OpenError> {
         if self.closed.is_some() || self.shutdown {
             return Err(OpenError::Closed);
@@ -232,11 +249,27 @@ impl Transport for FakeConn {
             self.open_refusals += 1;
             return Err(OpenError::StreamLimit);
         }
-        let id = StreamId::new(Side::Server, Dir::Uni, self.next_uni).unwrap();
+        let id = StreamId::new(self.side, Dir::Uni, self.next_uni).unwrap();
         self.next_uni += 1;
         let mut stream = FakeStream::new();
         stream.order = Some(order);
         stream.send_window = self.uni_send_window;
+        self.streams.insert(id, stream);
+        Ok(id)
+    }
+
+    fn open_bi(&mut self, order: SendOrder) -> Result<StreamId, OpenError> {
+        if self.closed.is_some() || self.shutdown {
+            return Err(OpenError::Closed);
+        }
+        if self.next_bi >= self.bi_limit {
+            self.open_refusals += 1;
+            return Err(OpenError::StreamLimit);
+        }
+        let id = StreamId::new(self.side, Dir::Bi, self.next_bi).unwrap();
+        self.next_bi += 1;
+        let mut stream = FakeStream::new();
+        stream.order = Some(order);
         self.streams.insert(id, stream);
         Ok(id)
     }
@@ -278,7 +311,7 @@ impl TransportStream for &mut FakeStream {
     }
 
     fn peer_finished(&self) -> bool {
-        self.peer_finished
+        self.peer_finished && self.stop_sending.is_none()
     }
 
     fn consume(&mut self, n: usize) -> Result<CreditDue, StreamError> {
@@ -336,16 +369,19 @@ impl TransportStream for &mut FakeStream {
         Ok(())
     }
 
+    /// Resets the send half, which a staged FIN does not prevent (Data Sent).
     fn reset(&mut self, code: AppCode) -> Result<(), SendError> {
-        if self.finished || self.reset.is_some() {
+        if self.reset.is_some() {
             return Err(SendError::Ended);
         }
         self.reset = Some(code.0.into_inner());
         Ok(())
     }
 
+    /// Stops the receive half and drops its readable bytes, unless every byte up to the FIN has
+    /// arrived (Data Recvd): then the bytes stay readable, and only consuming them ends the half.
     fn stop_sending(&mut self, code: AppCode) -> Result<(), StreamError> {
-        if self.stop_sending.is_some() {
+        if self.stop_sending.is_some() || self.peer_finished {
             return Err(StreamError::ReceiveEnded);
         }
         self.stop_sending = Some(code.0.into_inner());

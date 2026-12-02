@@ -19,6 +19,8 @@
 //! `ConnHandle` before the first `poll_session`. A `ConnHandle` wake is dropped when the driver's
 //! command queue is full, so later additions retry a dropped wake until the session drains the
 //! queue.
+//!
+//! A client session uses the same cells and queue for the credit of response bodies.
 
 #[cfg(test)]
 use std::cell::RefCell;
@@ -42,7 +44,8 @@ use crate::transport::SessionWake;
 /// Streams with work for the session, and the waker and handle that wake the session.
 ///
 /// Each stream is queued at most once per drain for credit, so the queue is bounded by the number
-/// of exchanges plus the work `poll_send` queues for them.
+/// of exchanges plus the other work queued for them: what a server's `poll_send` queues, and a
+/// client's wakes at a response source's end and at its request's cancellation.
 #[derive(Debug, Default)]
 pub(crate) struct WorkQueue {
     streams: Mutex<Vec<StreamId>>,
@@ -207,6 +210,12 @@ impl CreditCell {
     /// Takes the consumed bytes recorded so far.
     pub(crate) fn take(&self) -> u64 {
         self.consumed.swap(0, Ordering::AcqRel)
+    }
+
+    /// Queues the stream and wakes the session without adding credit, so that the session reads
+    /// the stream again.
+    pub(crate) fn wake_stream(&self) {
+        self.queue.push(self.stream);
     }
 }
 

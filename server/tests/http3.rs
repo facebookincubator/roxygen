@@ -152,7 +152,8 @@ pub(crate) fn quic_listener(bind_addresses: Vec<SocketAddr>) -> QuicListenerConf
     }
 }
 
-fn start(quic: QuicListenerConfig, workers: usize) -> HttpServer {
+/// Starts a server whose handlers echo each request, with `workers` workers serving `quic`.
+pub(crate) fn start(quic: QuicListenerConfig, workers: usize) -> HttpServer {
     let config = ServerConfig {
         num_io_threads: workers,
         shutdown_on_signals: Vec::new(),

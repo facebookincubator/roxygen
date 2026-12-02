@@ -693,7 +693,9 @@ dependencies = [
  "ferroxygen_runtime",
  "ferroxygen_session",
  "mvfstr_driver",
+ "mvfstr_io",
  "mvfstr_proto",
+ "rustls",
  "thiserror",
 ]
 

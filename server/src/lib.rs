@@ -272,3 +272,7 @@ mod http3_tests;
 #[cfg(all(test, target_os = "linux", feature = "http3"))]
 #[path = "../tests/http3_respond_now.rs"]
 mod http3_respond_now_tests;
+
+#[cfg(all(test, target_os = "linux", feature = "http3"))]
+#[path = "../tests/h3_owned_client.rs"]
+mod h3_owned_client_tests;

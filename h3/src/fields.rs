@@ -7,9 +7,11 @@
 
 //! HTTP/3 message rules for field sections (RFC 9114) and the `priority` header (RFC 9218).
 //!
-//! Request heads and trailers are decoded through QPACK into Roxygen's message types, and the
-//! field lines of responses and trailers are encoded through QPACK.
+//! A server decodes request heads and trailers through QPACK into Roxygen's message types, and
+//! encodes the field lines of responses and trailers. A client encodes request heads and decodes
+//! response heads.
 
+use std::mem;
 use std::net::Ipv6Addr;
 use std::time::Instant;
 
@@ -241,6 +243,24 @@ pub(crate) fn decode_trailers(
         return Err(FieldError::Malformed);
     }
     Ok(trailers)
+}
+
+/// Decodes and validates a response head, final or interim, in `block`, sent on the request
+/// stream with QUIC stream ID `stream_id`. The head starts at `start_time`.
+pub(crate) fn decode_response(
+    decoder: &mut Decoder,
+    stream_id: u64,
+    block: &[u8],
+    max_size: u64,
+    start_time: Instant,
+) -> Result<Box<HttpMessage>, FieldError> {
+    let mut builder = ResponseBuilder::new(max_size, start_time);
+    decoder
+        .decode_section(stream_id, block, |line, static_ref| {
+            builder.field(line, static_ref)
+        })
+        .map_err(FieldError::Qpack)?;
+    builder.finish(block.len())
 }
 
 /// Returns the wire order that a request's `priority` header sets, with the defaults of RFC 9218
@@ -565,6 +585,83 @@ pub(crate) fn encode_response(
     ))
 }
 
+/// Encodes the field section of a request head into `dst` and returns its size, or `None` if
+/// HTTP/3 cannot carry the request. The request must not set an upgrade protocol, and needs a
+/// method and one `host` with a host and without userinfo, which goes out as `:authority`. A
+/// CONNECT also needs a port in its authority, and carries neither `:scheme` nor `:path`. Any
+/// other request needs an origin-form target, or `*` for OPTIONS, where an empty target is `/`,
+/// and goes out with `:scheme` `https` whatever the message's scheme, because HTTP/3 runs only
+/// over TLS. A `te` header goes out only as `te: trailers`, the one value a request may carry.
+pub(crate) fn encode_request(
+    encoder: &Encoder,
+    message: &HttpMessage,
+    names: &mut Vec<u8>,
+    dst: &mut BytesMut,
+) -> Option<HttpHeaderSize> {
+    let method = message
+        .request_method()
+        .filter(|method| !method.is_empty())?;
+    let headers = message.headers();
+    if message.upgrade_protocol().is_some() || headers.number_of_values(HttpHeaderCode::Host) != 1 {
+        return None;
+    }
+    let authority = headers.get_single_or_empty(HttpHeaderCode::Host);
+    let parts = check_authority(authority).filter(|parts| parts.host && !parts.userinfo)?;
+    let connect = method == HttpMethod::Connect.as_str();
+    let path: &[u8] = match message.request_url()? {
+        _ if connect => b"",
+        b"" => b"/",
+        b"*" if method == HttpMethod::Options.as_str() => b"*",
+        target @ [b'/', ..] if check_path(target).is_some() => target,
+        _ => return None,
+    };
+    if connect && !parts.port {
+        return None;
+    }
+    let line = |name: &'static [u8], value, code: HttpHeaderCode| {
+        (
+            FieldLine::new(name, value),
+            QPACK_NAMES[usize::from(code.as_u8())],
+        )
+    };
+    let pseudo = [
+        Some(line(
+            b":method",
+            method.as_bytes(),
+            HttpHeaderCode::ColonMethod,
+        )),
+        (!connect).then(|| line(b":scheme", b"https", HttpHeaderCode::ColonScheme)),
+        Some(line(
+            b":authority",
+            authority,
+            HttpHeaderCode::ColonAuthority,
+        )),
+        (!connect).then(|| line(b":path", path, HttpHeaderCode::ColonPath)),
+    ];
+    let te = headers
+        .iter()
+        .any(|(code, _, value)| {
+            code == HttpHeaderCode::Te && value.eq_ignore_ascii_case(b"trailers")
+        })
+        .then(|| line(b"te", b"trailers", HttpHeaderCode::Te));
+    Some(encode_fields(
+        encoder,
+        pseudo.into_iter().flatten().chain(te),
+        headers,
+        names,
+        dst,
+    ))
+}
+
+/// Returns the content-length of a decoded response head, which the decoder has checked.
+pub(crate) fn content_length(message: &HttpMessage) -> Option<u64> {
+    parse_content_length(
+        message
+            .headers()
+            .get_single_or_empty(HttpHeaderCode::ContentLength),
+    )
+}
+
 /// Encodes a trailer section into `dst` and returns its size.
 pub(crate) fn encode_trailers(
     encoder: &Encoder,
@@ -575,14 +672,14 @@ pub(crate) fn encode_trailers(
     encode_fields(encoder, None, trailers, names, dst)
 }
 
-/// Encodes the `:status` line when given, then each header that HTTP/3 carries, with lowercase
-/// names. Names outside the common table that hold uppercase letters are lowercased into `names`
-/// first, so the second pass can borrow them.
-fn encode_fields(
+/// Encodes the `leading` lines, which hold the pseudo-headers, then each header that HTTP/3
+/// carries, with lowercase names. Names outside the common table that hold uppercase letters are
+/// lowercased into `names` first, so the second pass can borrow them.
+fn encode_fields<'a>(
     encoder: &Encoder,
-    status: Option<(FieldLine<'_>, StaticRef)>,
-    headers: &HttpHeaders,
-    names: &mut Vec<u8>,
+    leading: impl IntoIterator<Item = (FieldLine<'a>, StaticRef)>,
+    headers: &'a HttpHeaders,
+    names: &'a mut Vec<u8>,
     dst: &mut BytesMut,
 ) -> HttpHeaderSize {
     names.clear();
@@ -591,7 +688,7 @@ fn encode_fields(
             names.extend(name.iter().map(u8::to_ascii_lowercase));
         }
     }
-    let names: &[u8] = names;
+    let names: &'a [u8] = names;
     let mut lowered = 0;
     let lines = headers.iter().filter_map(|(code, name, value)| {
         if !carried(code, name) {
@@ -609,7 +706,7 @@ fn encode_fields(
         };
         Some((FieldLine::new(name, value), static_ref))
     });
-    let lines = status.into_iter().chain(lines);
+    let lines = leading.into_iter().chain(lines);
     #[cfg(test)]
     let lines = lines.inspect(|(line, static_ref)| tests::record_encoded_line(line, *static_ref));
     let mut uncompressed = 0u64;
@@ -1067,6 +1164,128 @@ impl RequestBuilder {
             connect: self.method == Some(Method::Connect),
             head_request: self.method == Some(Method::Head),
         })
+    }
+}
+
+/// The state of a response head while its field lines arrive.
+struct ResponseBuilder {
+    message: Box<HttpMessage>,
+    max_size: u64,
+    size: u64,
+    status: bool,
+    regular: bool,
+    content_length: Option<u64>,
+    malformed: bool,
+}
+
+impl ResponseBuilder {
+    fn new(max_size: u64, start_time: Instant) -> Self {
+        Self {
+            message: Box::new(HttpMessage::with_start_time(start_time)),
+            max_size,
+            size: 0,
+            status: false,
+            regular: false,
+            content_length: None,
+            malformed: false,
+        }
+    }
+
+    /// Applies one field line, given the static table entry of its name or of its name and value.
+    /// After the first error the rest are only decoded, so that QPACK errors still surface.
+    fn field(&mut self, line: FieldLine<'_>, static_ref: StaticRef) {
+        if self.malformed {
+            return;
+        }
+        self.size = self.size.saturating_add(line_size(&line));
+        let (name, value) = (line.name, line.value);
+        let ok = self.size <= self.max_size
+            && match static_ref {
+                // The static table's names are lowercase tokens and its values are valid.
+                StaticRef::Entry(index) => {
+                    self.coded(STATIC_CODES[usize::from(index)], name, value)
+                }
+                StaticRef::Name(index) => {
+                    let code = STATIC_CODES[usize::from(index)];
+                    (is_pseudo(code) || valid_value(value)) && self.coded(code, name, value)
+                }
+                StaticRef::Unresolved | StaticRef::Unlisted => {
+                    let code = match name {
+                        b":status" => Some(HttpHeaderCode::ColonStatus),
+                        [b':', ..] => None,
+                        _ if valid_name(name) => Some(HttpCommonHeaders::hash(name)),
+                        _ => None,
+                    };
+                    code.is_some_and(|code| {
+                        (is_pseudo(code) || valid_value(value)) && self.coded(code, name, value)
+                    })
+                }
+            };
+        self.malformed = !ok;
+    }
+
+    /// Applies a line whose name has the header code `code`.
+    fn coded(&mut self, code: HttpHeaderCode, name: &[u8], value: &[u8]) -> bool {
+        if is_pseudo(code) {
+            // A response has one pseudo-header field, `:status`, before every other field.
+            return code == HttpHeaderCode::ColonStatus
+                && !self.regular
+                && !mem::replace(&mut self.status, true)
+                && self.set_status(value);
+        }
+        self.regular = true;
+        if connection_specific(code) {
+            return false;
+        }
+        if code == HttpHeaderCode::ContentLength {
+            let Some(length) = parse_content_length(value) else {
+                return false;
+            };
+            match self.content_length.replace(length) {
+                Some(previous) if previous != length => return false,
+                Some(_) => return true,
+                None => {}
+            }
+        }
+        if code == HttpHeaderCode::Other {
+            self.message
+                .headers_mut()
+                .add_uncommon_verbatim(name, value);
+        } else {
+            self.message.headers_mut().add_verbatim(code, value);
+        }
+        true
+    }
+
+    /// Sets a status of three digits, from 100 to 999 but not 101, which HTTP/3 does not support.
+    fn set_status(&mut self, value: &[u8]) -> bool {
+        let &[
+            hundreds @ b'1'..=b'9',
+            tens @ b'0'..=b'9',
+            ones @ b'0'..=b'9',
+        ] = value
+        else {
+            return false;
+        };
+        let status = [hundreds, tens, ones]
+            .iter()
+            .fold(0, |status, &digit| status * 10 + u16::from(digit - b'0'));
+        status != 101 && self.message.set_status_code(status).is_ok()
+    }
+
+    fn finish(mut self, encoded_len: usize) -> Result<Box<HttpMessage>, FieldError> {
+        if self.malformed || !self.status {
+            return Err(FieldError::Malformed);
+        }
+        self.message.set_http_version(1, 1);
+        self.message.set_advanced_protocol_string(b"h3");
+        let encoded = u32::try_from(encoded_len).unwrap_or(u32::MAX);
+        self.message.set_ingress_header_size(HttpHeaderSize {
+            compressed: encoded,
+            uncompressed: u32::try_from(self.size).unwrap_or(u32::MAX),
+            compressed_block: encoded,
+        });
+        Ok(self.message)
     }
 }
 

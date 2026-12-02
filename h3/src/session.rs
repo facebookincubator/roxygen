@@ -123,7 +123,7 @@ const MAX_BODY_POLL: usize = 64 << 10;
 const EVENTS_PER_POLL: usize = 16;
 
 /// The wire order of control and QPACK streams, which go before every request.
-const CONTROL_ORDER: SendOrder = SendOrder {
+pub(crate) const CONTROL_ORDER: SendOrder = SendOrder {
     class: 0,
     urgency: 0,
     incremental: false,
@@ -160,7 +160,9 @@ const MAX_UNSENT_DECODER_BYTES: usize = 64 << 10;
 /// it is lost, before the connection closes.
 const QUIESCE_CLOSE_DELAY: Duration = Duration::from_secs(1);
 
-/// Why [`H3ApplicationBuilder::build`] refused its settings.
+/// Why [`H3ApplicationBuilder`] or [`H3ClientSettingsBuilder`] refused its settings.
+///
+/// [`H3ClientSettingsBuilder`]: crate::client::H3ClientSettingsBuilder
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum H3ConfigError {
     /// A limit is zero or too large.
@@ -654,13 +656,13 @@ fn ingress_body(state: &State, id: StreamId) -> (HttpIngressBody, IngressFeed) {
 
 /// Returns the Roxygen stream ID of request stream `id`. QUIC's first request stream is 0, which
 /// Roxygen reserves for "unspecified".
-fn http_stream_id(id: StreamId) -> HttpStreamId {
+pub(crate) fn http_stream_id(id: StreamId) -> HttpStreamId {
     HttpStreamId::new(id.into_inner() + 1)
 }
 
 /// The outcome of a step of ingress processing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Verdict {
+pub(crate) enum Verdict {
     Continue,
     /// A stream error: reset the stream with the code.
     Stream(H3ErrorCode),
@@ -1842,7 +1844,7 @@ fn on_headers<E>(
     }
 }
 
-fn field_verdict(error: FieldError) -> Verdict {
+pub(crate) fn field_verdict(error: FieldError) -> Verdict {
     match error {
         FieldError::Malformed => Verdict::Stream(H3ErrorCode::MESSAGE_ERROR),
         FieldError::Qpack(error) if error.is_connection_error() => {
@@ -2228,7 +2230,7 @@ fn body_maximum(allowance: usize) -> usize {
 
 /// Stages a frame header and its payload: as `push_parts` when they fit the allowance, so the
 /// payload is not copied, and otherwise through the pending bytes.
-fn stage<S: PullSink>(
+pub(crate) fn stage<S: PullSink>(
     sink: &mut S,
     pending: &mut BufQueue,
     header: Bytes,
@@ -2255,7 +2257,7 @@ fn stage<S: PullSink>(
 }
 
 /// Pushes as many pending bytes as the allowance takes.
-fn flush<S: PullSink>(sink: &mut S, pending: &mut BufQueue) -> Result<bool, SinkError> {
+pub(crate) fn flush<S: PullSink>(sink: &mut S, pending: &mut BufQueue) -> Result<bool, SinkError> {
     let allowance = sink.allowance();
     if allowance == 0 || pending.is_empty() {
         return Ok(false);
@@ -2308,7 +2310,7 @@ fn cancel<E: OwnedExchange>(exchange: &mut Exchange<E>, error: &HttpError, peer_
 }
 
 /// Abandons both directions of a request stream (RFC 9114).
-fn abort_stream<T: Transport>(t: &mut T, id: StreamId, code: H3ErrorCode) {
+pub(crate) fn abort_stream<T: Transport>(t: &mut T, id: StreamId, code: H3ErrorCode) {
     if let Ok(mut stream) = t.stream(id) {
         let _ = stream.reset(app_code(code));
         let _ = stream.stop_sending(app_code(code));
@@ -2316,7 +2318,7 @@ fn abort_stream<T: Transport>(t: &mut T, id: StreamId, code: H3ErrorCode) {
 }
 
 /// Returns the credit of every byte left on a stream whose body will not be read.
-fn release<T: Transport>(t: &mut T, id: StreamId) {
+pub(crate) fn release<T: Transport>(t: &mut T, id: StreamId) {
     if let Ok(mut stream) = t.stream(id) {
         let left = stream.readable().chain_length();
         if left > 0 {
@@ -2325,19 +2327,19 @@ fn release<T: Transport>(t: &mut T, id: StreamId) {
     }
 }
 
-fn app_code(code: H3ErrorCode) -> AppCode {
+pub(crate) fn app_code(code: H3ErrorCode) -> AppCode {
     AppCode(
         VarInt::from_u64(code.as_u64()).expect("HTTP/3 error codes fit a variable-length integer"),
     )
 }
 
-fn qpack_code(code: u64) -> H3ErrorCode {
+pub(crate) fn qpack_code(code: u64) -> H3ErrorCode {
     H3ErrorCode::new(code).expect("QPACK error codes fit a variable-length integer")
 }
 
 /// Maps a local stream or connection error code to the Roxygen error code an exchange is
 /// cancelled with.
-fn error_code(code: H3ErrorCode) -> HttpErrorCode {
+pub(crate) fn error_code(code: H3ErrorCode) -> HttpErrorCode {
     match code {
         H3ErrorCode::MESSAGE_ERROR => HttpErrorCode::MESSAGE_ERROR,
         H3ErrorCode::REQUEST_REJECTED => HttpErrorCode::REFUSED_STREAM,
