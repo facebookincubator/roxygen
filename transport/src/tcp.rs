@@ -246,12 +246,16 @@ impl OwnedRead {
 
     /// Makes an exact-size copy of `bytes` the read's only buffer.
     pub(crate) fn copy_from_slice(&mut self, bytes: &[u8]) {
+        #[cfg(test)]
+        record_owned_read_copy(bytes);
         self.tail = bytes.to_vec();
     }
 
     /// Appends an exact-size copy of `bytes` as the read's next buffer.
     pub(crate) fn push_copy(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.push_tail()?;
+        #[cfg(test)]
+        record_owned_read_copy(bytes);
         self.tail = bytes.to_vec();
         Ok(())
     }
@@ -267,7 +271,7 @@ impl OwnedRead {
 
     /// Makes `bytes`, a view of an allocation of `backing` bytes that a
     /// reader's [`ReadRoom`] handed out, the read's first buffer.
-    fn push_first(&mut self, bytes: Bytes, backing: usize) -> io::Result<()> {
+    pub(crate) fn push_first(&mut self, bytes: Bytes, backing: usize) -> io::Result<()> {
         self.filled
             .push_bytes_with_backing(bytes, backing)
             .map_err(|_| io::Error::other("owned read exceeded its queue bound"))
@@ -384,6 +388,20 @@ std::thread_local! {
     static TCP_FIRST_RESERVATION_START: Cell<Option<usize>> = const { Cell::new(None) };
     static READ_POLLS: Cell<usize> = const { Cell::new(0) };
     static TCP_QUEUE_CHECKS: Cell<usize> = const { Cell::new(0) };
+    static OWNED_READ_COPIES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_owned_read_copy(bytes: &[u8]) {
+    if !bytes.is_empty() {
+        OWNED_READ_COPIES.with(|copies| copies.set(copies.get() + 1));
+    }
+}
+
+/// Exact-size copies of bytes into reads' buffers made on this thread.
+#[cfg(test)]
+pub(crate) fn owned_read_copies_for_test() -> usize {
+    OWNED_READ_COPIES.with(Cell::get)
 }
 
 #[cfg(test)]
@@ -543,11 +561,12 @@ fn take_free_read_room(capacity: usize) -> Option<(BytesMut, usize)> {
         .flatten()
 }
 
-/// The buffer, if any, whose tailroom a TCP stream's next `OwnedReader` read
-/// fills. A read hands out the bytes it filled as a view of the buffer, and the
-/// buffer does not hold unread bytes between reads. A reader read that pends or
-/// drains the stream, or dropping the room, releases the buffer to the thread's
-/// free list, so the room of an idle connection does not hold an allocation.
+/// The buffer, if any, whose tailroom a TCP or TLS stream's next `OwnedReader`
+/// read fills. A read hands out the bytes it filled as a view of the buffer,
+/// and the buffer does not hold unread bytes between reads. A reader read that
+/// pends or drains the stream, a TLS reader read that ends it, or dropping the
+/// room, releases the buffer to the thread's free list, so the room of an idle
+/// connection does not hold an allocation.
 #[derive(Default)]
 pub(crate) struct ReadRoom {
     buffer: BytesMut,
@@ -569,7 +588,7 @@ impl ReadRoom {
     /// buffer is reclaimed if no view of it is left. Otherwise the tailroom is
     /// offered while it holds at least `min(MIN_READ_SIZE, capacity)` bytes,
     /// and a new buffer of `capacity` bytes replaces it when it holds less.
-    fn prepare(&mut self, capacity: usize) -> usize {
+    pub(crate) fn prepare(&mut self, capacity: usize) -> usize {
         if self.backing == 0
             && let Some((buffer, backing)) = take_free_read_room(capacity)
         {
@@ -622,15 +641,22 @@ impl ReadRoom {
         Poll::Ready(Ok(length))
     }
 
+    /// Copies `bytes` after the bytes already filled. They must fit in the rest
+    /// of the offer that `prepare` returned, so the buffer does not grow.
+    pub(crate) fn copy_into(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.len() <= self.buffer.capacity() - self.buffer.len());
+        self.buffer.extend_from_slice(bytes);
+    }
+
     /// Hands out the filled bytes as a view of the buffer, with the capacity
     /// of the allocation that the view keeps alive.
-    fn take_filled(&mut self) -> (Bytes, usize) {
+    pub(crate) fn take_filled(&mut self) -> (Bytes, usize) {
         (self.buffer.split().freeze(), self.backing)
     }
 
     /// Moves the buffer to this thread's free list, or drops it when the list
     /// is full.
-    fn release(&mut self) {
+    pub(crate) fn release(&mut self) {
         if self.backing == 0 {
             return;
         }

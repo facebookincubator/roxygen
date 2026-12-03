@@ -106,6 +106,7 @@ use crate::tcp::AcceptedTcpStream;
 use crate::tcp::AwaitError;
 use crate::tcp::ConnectDeadline;
 use crate::tcp::OwnedRead;
+use crate::tcp::ReadRoom;
 use crate::tcp::TcpConnectOptions;
 use crate::tcp::TokioByteStream;
 use crate::tcp::await_with_deadline;
@@ -1640,6 +1641,25 @@ fn push_decrypted_plaintext<T: TlsStreamAccess>(
     Ok(())
 }
 
+/// Copies whole rustls chunks of the plaintext that rustls has already decrypted into `room`
+/// while each fits in the `left` bytes that remain of the room's offer. It stops at the first
+/// chunk that does not fit, and leaves close_notify or an error for the next read.
+fn copy_decrypted_plaintext_into_room<T: TlsStreamAccess>(
+    tls: &mut T,
+    mut left: usize,
+    room: &mut ReadRoom,
+) {
+    while let Ok(plaintext) = tls.decrypted_plaintext()
+        && !plaintext.is_empty()
+        && plaintext.len() <= left
+    {
+        let length = plaintext.len();
+        room.copy_into(plaintext);
+        Pin::new(&mut *tls).consume(length);
+        left -= length;
+    }
+}
+
 impl<T> TokioByteStream for OwnedTlsStream<T>
 where
     T: TlsStreamAccess,
@@ -1681,6 +1701,65 @@ where
                 }
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        };
+        tls.transport().set_foreground_role(previous);
+        result
+    }
+
+    /// Reads as `poll_read_owned` does, except that whole rustls chunks are copied into the
+    /// reader's `room` while each fits what is left of the first offer, and the room's bytes
+    /// become the read's first buffer. A first chunk that does not fit the room, such as an
+    /// upload's 16 KiB record, is read as `poll_read_owned` reads it.
+    fn poll_read_reusing(
+        &mut self,
+        context: &mut Context<'_>,
+        maximum: usize,
+        allocation_size: usize,
+        read: &mut OwnedRead,
+        room: &mut ReadRoom,
+    ) -> Poll<io::Result<bool>> {
+        let Some(tls) = self.tls.as_mut() else {
+            return Poll::Ready(Err(Self::closed_error()));
+        };
+        let previous = tls.transport().set_foreground_role(ForegroundRole::Read);
+        let result = match Pin::new(&mut *tls).poll_fill_buf(context) {
+            // No later read fills the room once the stream has ended, so EOF and an error
+            // release its buffer, as a pending read does.
+            Poll::Ready(Ok([])) => {
+                room.release();
+                Poll::Ready(Ok(true))
+            }
+            Poll::Ready(Ok(available)) => {
+                let length = available.len();
+                let offer = allocation_size.min(maximum);
+                // Only a first chunk that fits the offer readies the room, so a larger one
+                // does not take a buffer for it.
+                let offered = if length <= offer {
+                    room.prepare(offer)
+                } else {
+                    0
+                };
+                let gathered = if length <= offered {
+                    room.copy_into(available);
+                    Pin::new(&mut *tls).consume(length);
+                    copy_decrypted_plaintext_into_room(tls, offered - length, room);
+                    let (bytes, backing) = room.take_filled();
+                    let filled = bytes.len();
+                    read.push_first(bytes, backing)
+                        .and_then(|()| push_decrypted_plaintext(tls, maximum - filled, read))
+                } else {
+                    let amount = maximum.min(length);
+                    read.copy_from_slice(&available[..amount]);
+                    Pin::new(&mut *tls).consume(amount);
+                    push_decrypted_plaintext(tls, maximum - amount, read)
+                };
+                Poll::Ready(gathered.map(|()| false))
+            }
+            Poll::Ready(Err(error)) => {
+                room.release();
+                Poll::Ready(Err(error))
+            }
             Poll::Pending => Poll::Pending,
         };
         tls.transport().set_foreground_role(previous);

@@ -10920,6 +10920,7 @@ mod tcp_tls {
         use crate::tcp::ReadRoom;
         use crate::tcp::free_read_rooms_for_test;
         use crate::tcp::io_read_futures_for_test;
+        use crate::tcp::owned_read_copies_for_test;
         use crate::tcp_tls_tests::tcp_tls::native_write_queue::with_accepted_tcp;
 
         /// As `with_accepted_tcp`, with a peer that disables Nagle's algorithm and a clone of the
@@ -13658,6 +13659,352 @@ mod tcp_tls {
                         "the woken write observes the writer's failure",
                     );
                     drop(peer);
+                },
+            );
+        }
+
+        /// Limits under which a TLS reader read can ask for up to 64 KiB.
+        fn wide_read_limits() -> ByteStreamLimits {
+            ByteStreamLimits::new(65_536, 1024, 8).unwrap()
+        }
+
+        /// Sends each of `records` from `peer` as its own TLS record, then waits until the
+        /// accepted socket, which `observer` clones, holds all of their ciphertext. A TLS 1.3
+        /// record adds a 5-byte header, the content type and a 16-byte tag to its plaintext.
+        async fn send_tls_records(
+            peer: &mut tokio_rustls::client::TlsStream<TcpStream>,
+            observer: &std::net::TcpStream,
+            records: &[Vec<u8>],
+        ) {
+            for record in records {
+                peer.write_all(record).await.unwrap();
+            }
+            peer.flush().await.unwrap();
+            wait_until_queued(
+                observer,
+                records.iter().map(|record| record.len() + 22).sum(),
+            )
+            .await;
+        }
+
+        fn segment_lengths(read: &TransportRead) -> Vec<usize> {
+            read.data()
+                .segments()
+                .map(|segment| segment.len())
+                .collect()
+        }
+
+        /// Ten small records that one TLS reader read finds decrypted, all within its first offer,
+        /// are copied into the reader's buffer and come back as one view of it, with no
+        /// exact-size copy.
+        #[test]
+        fn tls_reader_reads_copy_small_records_into_the_readers_buffer() {
+            with_accepted_tls(
+                wide_read_limits(),
+                |context, transport, mut peer, observer| async move {
+                    let mut reader = transport
+                        .reader(&context, Duration::ZERO, CancellationToken::never())
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its reader");
+                    let records: Vec<_> = (0..10)
+                        .map(|index| pattern(20 + usize::from(index), index))
+                        .collect();
+                    send_tls_records(&mut peer, &observer, &records).await;
+                    let copies = owned_read_copies_for_test();
+                    let signal = Arc::new(WakeSignal::default());
+                    let read = read_through(&mut reader, &signal, 65_536, 4_000)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        (
+                            owned_read_copies_for_test() - copies,
+                            segment_lengths(&read)
+                        ),
+                        (0, vec![245]),
+                        "the records are copied into the reader's buffer and come back as one \
+                         view of it, not as an exact-size buffer each",
+                    );
+                    assert_eq!(read_bytes(read), records.concat());
+                    transport.close(&context).unwrap();
+                },
+            );
+        }
+
+        /// TLS reader reads fill the tailroom of the reader's one buffer while each returned view
+        /// is held, as owned TCP reader reads do: three reads come back as consecutive views of
+        /// one 4_000-byte buffer.
+        #[test]
+        fn tls_reader_reads_fill_one_buffer_while_their_views_are_held() {
+            with_accepted_tls(
+                wide_read_limits(),
+                |context, transport, mut peer, observer| async move {
+                    let mut reader = transport
+                        .reader(&context, Duration::ZERO, CancellationToken::never())
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its reader");
+                    let signal = Arc::new(WakeSignal::default());
+                    let mut held = Vec::new();
+                    for chunk in [&b"one "[..], b"two ", b"six "] {
+                        send_tls_records(&mut peer, &observer, &[chunk.to_vec()]).await;
+                        let read = read_through(&mut reader, &signal, 65_536, 4_000)
+                            .await
+                            .unwrap();
+                        assert_eq!(read_bytes_ref(&read), chunk);
+                        held.push(read);
+                    }
+                    let starts: Vec<_> = held
+                        .iter()
+                        .map(|read| read.data().front().unwrap().as_ptr() as usize)
+                        .collect();
+                    assert_eq!(
+                        starts,
+                        [starts[0], starts[0] + 4, starts[0] + 8],
+                        "each read continues where the held view of the previous read ends",
+                    );
+                    assert!(
+                        held.iter()
+                            .all(|read| read.data().backing_capacity_upper_bound() == Some(4_000)),
+                        "each view reports the reader's buffer as its backing",
+                    );
+                    transport.close(&context).unwrap();
+                },
+            );
+        }
+
+        /// A TLS reader read whose first record is larger than its first offer, as an upload's
+        /// 16 KiB records are, copies the record into a buffer of exactly its length and takes no
+        /// buffer for the reader.
+        #[test]
+        fn a_tls_reader_read_of_a_record_above_its_offer_copies_it_exactly() {
+            with_accepted_tls(
+                wide_read_limits(),
+                |context, transport, mut peer, _| async move {
+                    let mut reader = transport
+                        .reader(&context, Duration::ZERO, CancellationToken::never())
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its reader");
+                    let record = pattern(16 * 1024, 7);
+                    let copies = owned_read_copies_for_test();
+                    let reservations = tcp_first_reservations_for_test();
+                    let signal = Arc::new(WakeSignal::default());
+                    // The record's ciphertext is larger than the socket buffers, so the peer
+                    // writes it while the read runs.
+                    let ((), read) = tokio::join!(
+                        async {
+                            peer.write_all(&record).await.unwrap();
+                            peer.flush().await.unwrap();
+                        },
+                        read_through(&mut reader, &signal, 65_536, 4_000),
+                    );
+                    let read = read.unwrap();
+                    assert_eq!(
+                        (
+                            owned_read_copies_for_test() - copies,
+                            tcp_first_reservations_for_test() - reservations,
+                        ),
+                        (1, 0),
+                        "the record is copied once, and the reader takes no buffer",
+                    );
+                    assert_eq!(segment_lengths(&read), [16 * 1024]);
+                    assert_eq!(read.data().backing_capacity_upper_bound(), Some(16 * 1024));
+                    assert_eq!(read_bytes(read), record);
+                    transport.close(&context).unwrap();
+                },
+            );
+        }
+
+        /// A TLS reader read copies whole records into the reader's buffer while they fit its
+        /// first offer, then copies each later record exactly, up to the read's maximum. The next
+        /// read resumes inside the record that the maximum split, so the reads return every byte
+        /// once and in order.
+        #[test]
+        fn tls_reader_reads_split_records_at_the_offer_and_at_the_maximum() {
+            with_accepted_tls(
+                wide_read_limits(),
+                |context, transport, mut peer, observer| async move {
+                    let mut reader = transport
+                        .reader(&context, Duration::ZERO, CancellationToken::never())
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its reader");
+                    let records: Vec<_> = (0..10).map(|index| pattern(30, index)).collect();
+                    send_tls_records(&mut peer, &observer, &records).await;
+                    let signal = Arc::new(WakeSignal::default());
+                    let first = read_through(&mut reader, &signal, 250, 100).await.unwrap();
+                    let second = read_through(&mut reader, &signal, 250, 100).await.unwrap();
+                    assert_eq!(
+                        [segment_lengths(&first), segment_lengths(&second)],
+                        [vec![90, 30, 30, 30, 30, 30, 10], vec![50]],
+                        "three records fill the first offer of 100 bytes, the maximum of 250 \
+                         splits the ninth record, and the second read's 50 bytes fit its offer",
+                    );
+                    assert!(!first.is_eof() && !second.is_eof());
+                    assert_eq!(
+                        [read_bytes(first), read_bytes(second)].concat(),
+                        records.concat(),
+                    );
+                    transport.close(&context).unwrap();
+                },
+            );
+        }
+
+        /// A TLS reader read that finds records and close_notify returns the records without EOF,
+        /// and the next read returns EOF.
+        #[test]
+        fn a_tls_reader_read_leaves_close_notify_for_the_next_read() {
+            with_accepted_tls(
+                wide_read_limits(),
+                |context, transport, mut peer, observer| async move {
+                    let mut reader = transport
+                        .reader(&context, Duration::ZERO, CancellationToken::never())
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its reader");
+                    let records: Vec<_> = (0..3).map(|index| pattern(30, index)).collect();
+                    for record in &records {
+                        peer.write_all(record).await.unwrap();
+                    }
+                    peer.shutdown().await.unwrap();
+                    // The close_notify alert's record holds 2 bytes of plaintext.
+                    wait_until_queued(&observer, 3 * (30 + 22) + 2 + 22).await;
+                    let signal = Arc::new(WakeSignal::default());
+                    let read = read_through(&mut reader, &signal, 65_536, 4_000)
+                        .await
+                        .unwrap();
+                    assert!(!read.is_eof(), "the records come back without EOF");
+                    assert_eq!(read_bytes(read), records.concat());
+                    let read = read_through(&mut reader, &signal, 65_536, 4_000)
+                        .await
+                        .unwrap();
+                    assert!(read.is_eof(), "close_notify ends the next read");
+                    assert!(read.data().is_empty());
+                    transport.close(&context).unwrap();
+                },
+            );
+        }
+
+        /// A pending TLS reader read releases the reader's buffer to its thread's free list, so an
+        /// idle TLS connection does not hold one, and the next read takes it back.
+        #[test]
+        fn a_pending_tls_reader_read_releases_the_readers_buffer() {
+            with_accepted_tls(
+                wide_read_limits(),
+                |context, transport, mut peer, observer| async move {
+                    let mut reader = transport
+                        .reader(&context, Duration::ZERO, CancellationToken::never())
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its reader");
+                    let signal = Arc::new(WakeSignal::default());
+                    send_tls_records(&mut peer, &observer, &[b"one ".to_vec()]).await;
+                    let read = read_through(&mut reader, &signal, 65_536, 4_000)
+                        .await
+                        .unwrap();
+                    assert_eq!(read_bytes(read), b"one ");
+                    let free = free_read_rooms_for_test();
+                    let waker = Waker::from(Arc::clone(&signal));
+                    let mut context_ = Context::from_waker(&waker);
+                    assert!(
+                        reader
+                            .poll_start_read(&mut context_, 65_536, 4_000)
+                            .is_pending()
+                    );
+                    assert_eq!(
+                        free_read_rooms_for_test(),
+                        free + 1,
+                        "the pending read releases the reader's buffer",
+                    );
+                    send_tls_records(&mut peer, &observer, &[b"two ".to_vec()]).await;
+                    let read = loop {
+                        signal.wait().await;
+                        if let Poll::Ready(read) = reader.poll_read(&mut context_) {
+                            break read.unwrap();
+                        }
+                    };
+                    assert_eq!(read_bytes(read), b"two ");
+                    assert_eq!(
+                        free_read_rooms_for_test(),
+                        free,
+                        "the next read takes the released buffer back",
+                    );
+                    transport.close(&context).unwrap();
+                },
+            );
+        }
+
+        /// Reads one record through `reader`, a read that completes without pending again once
+        /// it has bytes and so leaves the reader's buffer in place, then starts the read that
+        /// the peer's close ends at its first poll. Returns that read's result and the length of
+        /// its thread's free list before it.
+        async fn read_to_the_close(
+            reader: &mut OwnedReader,
+            signal: &Arc<WakeSignal>,
+        ) -> (Result<TransportRead, HttpError>, usize) {
+            let read = read_through(reader, signal, 65_536, 4_000).await.unwrap();
+            assert!(!read.is_eof(), "the record comes back without the close");
+            assert_eq!(read_bytes(read), b"one ");
+            let free = free_read_rooms_for_test();
+            let waker = Waker::from(Arc::clone(signal));
+            let mut context = Context::from_waker(&waker);
+            let Poll::Ready(ended) = reader.poll_start_read(&mut context, 65_536, 4_000) else {
+                panic!("the close is queued behind the record");
+            };
+            (ended, free)
+        }
+
+        /// A TLS reader read that ends at close_notify releases the reader's buffer to its
+        /// thread's free list, as a pending read does, so a connection that keeps writing after
+        /// the peer's close does not hold it.
+        #[test]
+        fn a_tls_reader_read_that_ends_at_close_notify_releases_the_readers_buffer() {
+            with_accepted_tls(
+                wide_read_limits(),
+                |context, transport, mut peer, observer| async move {
+                    let mut reader = transport
+                        .reader(&context, Duration::ZERO, CancellationToken::never())
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its reader");
+                    peer.write_all(b"one ").await.unwrap();
+                    peer.shutdown().await.unwrap();
+                    // The close_notify alert's record holds 2 bytes of plaintext.
+                    wait_until_queued(&observer, (4 + 22) + (2 + 22)).await;
+                    let signal = Arc::new(WakeSignal::default());
+                    let (ended, free) = read_to_the_close(&mut reader, &signal).await;
+                    let ended = ended.unwrap();
+                    assert!(ended.is_eof() && ended.data().is_empty());
+                    assert_eq!(
+                        free_read_rooms_for_test(),
+                        free + 1,
+                        "the read that ends the stream releases the reader's buffer",
+                    );
+                    transport.close(&context).unwrap();
+                },
+            );
+        }
+
+        /// A TLS reader read that ends at a FIN without close_notify, which fails with
+        /// `TRANSPORT_EOF`, releases the reader's buffer to its thread's free list.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_tls_reader_read_that_ends_without_close_notify_releases_the_readers_buffer() {
+            with_accepted_tls(
+                wide_read_limits(),
+                |context, transport, mut peer, observer| async move {
+                    let mut reader = transport
+                        .reader(&context, Duration::ZERO, CancellationToken::never())
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its reader");
+                    peer.write_all(b"one ").await.unwrap();
+                    peer.flush().await.unwrap();
+                    peer.get_mut().0.shutdown().await.unwrap();
+                    wait_until_queued(&observer, 4 + 22).await;
+                    wait_until_peer_closed(&observer);
+                    let signal = Arc::new(WakeSignal::default());
+                    let (ended, free) = read_to_the_close(&mut reader, &signal).await;
+                    assert_eq!(ended.unwrap_err().code(), HttpErrorCode::TRANSPORT_EOF);
+                    assert_eq!(
+                        free_read_rooms_for_test(),
+                        free + 1,
+                        "the read that ends the stream releases the reader's buffer",
+                    );
+                    transport.close(&context).unwrap();
                 },
             );
         }
