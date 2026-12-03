@@ -9019,7 +9019,14 @@ mod tcp_tls {
     }
 
     mod native_write_queue {
+        use std::time::Instant;
+
         use bytes::Bytes;
+        use roxygen_runtime::host::Host;
+        use roxygen_runtime::host::LocalFuture;
+        use roxygen_runtime::host::LocalHost;
+        use roxygen_runtime::host::timer::WheelTimer;
+        use roxygen_runtime::host::timer::WheelWakeup;
         use roxygen_runtime::worker::WorkerContext;
 
         use super::*;
@@ -9029,6 +9036,7 @@ mod tcp_tls {
         use crate::byte_stream::write_registrations_for_test;
         use crate::tcp::held_queued_writes_for_test;
         use crate::tcp::io_write_futures_for_test;
+        use crate::tcp_tls_tests::tcp_tls::owned_reader::with_accepted_tls;
         use crate::tcp_tls_tests::tcp_tls::owned_reader::with_observed_tcp;
         #[cfg(target_os = "linux")]
         use crate::tcp_zero_copy::send_iovec_arrays_for_test;
@@ -9054,6 +9062,15 @@ mod tcp_tls {
             F: FnOnce(WorkerContext, OwnedByteStream, TcpStream) -> Fut + Send + 'static,
             Fut: Future<Output = ()> + 'static,
         {
+            with_accepted_tcp_on(None, limits, test);
+        }
+
+        /// `with_accepted_tcp` on a worker with `host`, or with the Tokio host.
+        fn with_accepted_tcp_on<F, Fut>(host: Option<Host>, limits: ByteStreamLimits, test: F)
+        where
+            F: FnOnce(WorkerContext, OwnedByteStream, TcpStream) -> Fut + Send + 'static,
+            Fut: Future<Output = ()> + 'static,
+        {
             Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -9069,7 +9086,11 @@ mod tcp_tls {
                         .unwrap();
                     let (accepted, _) = listener.accept().await.unwrap();
                     let accepted = accepted.into_std().unwrap();
-                    let (worker, driver) = WorkerDriver::new(8).unwrap();
+                    let (worker, driver) = match host {
+                        Some(host) => WorkerDriver::with_host(8, host),
+                        None => WorkerDriver::new(8),
+                    }
+                    .unwrap();
                     let call = worker
                         .call_local(move |context| async move {
                             let transport =
@@ -9087,8 +9108,449 @@ mod tcp_tls {
                 }));
         }
 
+        /// The write timeout the owned drivers get by default.
+        const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+        struct ManualWakeup(Rc<Cell<Option<Instant>>>);
+
+        impl WheelWakeup for ManualWakeup {
+            fn arm(&self, deadline: Instant) {
+                self.0.set(Some(deadline));
+            }
+
+            fn disarm(&self) {
+                self.0.set(None);
+            }
+        }
+
+        /// A host on the running `LocalSet` whose clock moves only when a test advances it, which
+        /// counts its clock reads and times out on a wheel timer with a 1 ms tick. Its clock runs a
+        /// day ahead of Tokio's.
+        struct WheelClockHost {
+            now: Cell<Instant>,
+            reads: Cell<usize>,
+            wheel: Rc<WheelTimer>,
+            wakeup: Rc<Cell<Option<Instant>>>,
+        }
+
+        impl WheelClockHost {
+            fn advance(&self, duration: Duration) {
+                self.now.set(self.now.get() + duration);
+                while let Some(wakeup) = self.wakeup.get()
+                    && wakeup <= self.now.get()
+                {
+                    self.wakeup.set(None);
+                    self.wheel.expire(self.now.get());
+                }
+            }
+
+            fn reads(&self) -> usize {
+                self.reads.get()
+            }
+        }
+
+        impl LocalHost for WheelClockHost {
+            fn spawn_local(&self, future: LocalFuture) {
+                tokio::task::spawn_local(future);
+            }
+
+            fn now(&self) -> Instant {
+                self.reads.set(self.reads.get() + 1);
+                self.now.get()
+            }
+
+            fn sleep_until(&self, _deadline: Instant) -> LocalFuture {
+                unreachable!("the wheel clock host times out only on its wheel")
+            }
+
+            fn yield_to_io(&self) -> LocalFuture {
+                Box::pin(tokio::task::yield_now())
+            }
+
+            fn wheel_timer(&self) -> Option<Rc<WheelTimer>> {
+                Some(Rc::clone(&self.wheel))
+            }
+        }
+
+        std::thread_local! {
+            static WHEEL_CLOCK_HOST: RefCell<Option<Rc<WheelClockHost>>> =
+                const { RefCell::new(None) };
+        }
+
+        /// The running test's host. A worker command must be `Send`, so the `!Send` host reaches
+        /// the test through its thread.
+        fn wheel_clock_host() -> Rc<WheelClockHost> {
+            WHEEL_CLOCK_HOST.with_borrow(|host| {
+                Rc::clone(
+                    host.as_ref()
+                        .expect("the test runs on its wheel clock host"),
+                )
+            })
+        }
+
+        /// `with_accepted_tcp` on a worker whose host is a `WheelClockHost`.
+        fn with_accepted_tcp_on_wheel_clock<F, Fut>(limits: ByteStreamLimits, test: F)
+        where
+            F: FnOnce(WorkerContext, OwnedByteStream, TcpStream) -> Fut + Send + 'static,
+            Fut: Future<Output = ()> + 'static,
+        {
+            let now = Instant::now() + Duration::from_secs(86_400);
+            let wakeup = Rc::new(Cell::new(None));
+            let host = Rc::new(WheelClockHost {
+                now: Cell::new(now),
+                reads: Cell::new(0),
+                wheel: WheelTimer::new(
+                    Duration::from_millis(1),
+                    now,
+                    Box::new(ManualWakeup(Rc::clone(&wakeup))),
+                ),
+                wakeup,
+            });
+            WHEEL_CLOCK_HOST.set(Some(Rc::clone(&host)));
+            with_accepted_tcp_on(Some(Host::new(host)), limits, test);
+            WHEEL_CLOCK_HOST.set(None);
+        }
+
+        /// I/O write futures, write operations, progress cells and deadline batons built, and clock
+        /// reads made, on this thread.
+        fn write_costs() -> [usize; 5] {
+            [
+                io_write_futures_for_test(),
+                write_operations_for_test(),
+                write_progress_cells_for_test(),
+                write_deadline_batons_for_test(),
+                wheel_clock_host().reads(),
+            ]
+        }
+
+        fn write_costs_since(before: [usize; 5]) -> [usize; 5] {
+            let now = write_costs();
+            std::array::from_fn(|index| now[index] - before[index])
+        }
+
+        /// Three timed writes that the socket takes whole, issued as the owned drivers issue them:
+        /// through the transport's write queue when it offers one for the timeout, otherwise
+        /// through `write`. The queue builds its one write operation and progress cell, and its
+        /// writes build no I/O write future or deadline baton and do not read the clock.
         #[test]
-        fn tcp_transport_offers_an_untimed_native_write_queue() {
+        fn timed_queued_writes_build_no_io_write_future() {
+            with_accepted_tcp_on_wheel_clock(limits(), |context, transport, mut peer| async move {
+                // The first write waits until the new socket is reported writable.
+                transport
+                    .write(
+                        &context,
+                        queue(&[b"new "]),
+                        Duration::ZERO,
+                        CancellationToken::never(),
+                    )
+                    .await
+                    .unwrap();
+                let before = write_costs();
+                let mut writer = transport
+                    .write_queue(&context, 1024, WRITE_TIMEOUT, CancellationToken::never())
+                    .unwrap();
+                for chunk in [&b"one "[..], b"two ", b"six "] {
+                    let written = match writer.as_mut() {
+                        Some(writer) => {
+                            writer.start_write(queue(&[chunk])).unwrap();
+                            poll_fn(|context| writer.poll_complete(context))
+                                .await
+                                .result
+                        }
+                        None => {
+                            transport
+                                .write(
+                                    &context,
+                                    queue(&[chunk]),
+                                    WRITE_TIMEOUT,
+                                    CancellationToken::never(),
+                                )
+                                .await
+                        }
+                    };
+                    assert_eq!(written.unwrap().bytes_written, 4);
+                }
+                assert_eq!(
+                    write_costs_since(before),
+                    [0, 1, 1, 0, 0],
+                    "timed writes through the queue keep their I/O state in the backend, reuse its \
+                     one operation slot and progress cell, and arm no deadline"
+                );
+                drop(writer);
+                // Control: the single-write API builds an I/O future, a write operation and a
+                // progress cell per timed write, and reads the clock at its first poll.
+                let before = write_costs();
+                transport
+                    .write(
+                        &context,
+                        queue(&[b"ten "]),
+                        WRITE_TIMEOUT,
+                        CancellationToken::never(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(write_costs_since(before), [1, 1, 1, 0, 1]);
+                let mut received = [0; 20];
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, b"new one two six ten ");
+                transport.close(&context).unwrap();
+            });
+        }
+
+        /// Starts a timed write larger than the socket buffers on `transport`'s write queue and
+        /// drives it until `peer` has received some of its bytes, so the queue holds it.
+        async fn held_timed_write(
+            context: &WorkerContext,
+            transport: &OwnedByteStream,
+            peer: &TcpStream,
+            payload: &[u8],
+            cancellation: CancellationToken,
+        ) -> crate::byte_stream::OwnedWriteQueue {
+            let mut writer = transport
+                .write_queue(context, STALLING_WRITE, WRITE_TIMEOUT, cancellation)
+                .unwrap()
+                .expect("a timed TCP transport offers its native write queue");
+            writer.start_write(queue(&[payload])).unwrap();
+            stall_after_progress(&mut writer, peer).await;
+            writer
+        }
+
+        /// A held timed write takes a timeout slot and arms it at its first pending poll, which
+        /// reads the clock once. The deadline wakes the task that last polled the write and fails
+        /// it as it fails a timed write: WRITE_TIMEOUT after the bytes the socket took, with the
+        /// write retired, its slot released and the transport left open.
+        #[test]
+        fn a_held_timed_write_fails_at_its_deadline() {
+            let limits = ByteStreamLimits::new(64, STALLING_WRITE, 8).unwrap();
+            with_accepted_tcp_on_wheel_clock(limits, |context, transport, peer| async move {
+                let host = wheel_clock_host();
+                let idle = host.wheel.stats();
+                let reads = host.reads();
+                let mut writer = held_timed_write(
+                    &context,
+                    &transport,
+                    &peer,
+                    &pattern(STALLING_WRITE, 23),
+                    CancellationToken::never(),
+                )
+                .await;
+                assert_eq!(host.reads(), reads + 1, "the deadline reads the clock once");
+                assert_eq!(host.wheel.stats().armed, idle.armed + 1);
+                assert_eq!(host.wheel.stats().live_slots, idle.live_slots + 1);
+
+                let signal = Arc::new(WakeSignal::default());
+                let waker = Waker::from(Arc::clone(&signal));
+                assert!(
+                    writer
+                        .poll_complete(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                host.advance(WRITE_TIMEOUT - Duration::from_millis(1));
+                assert!(
+                    !signal.take(),
+                    "the write is not woken one millisecond short of its deadline"
+                );
+                host.advance(Duration::from_millis(1));
+                assert!(signal.take(), "the deadline wakes the write's last poller");
+                let Poll::Ready(receipt) = writer.poll_complete(&mut Context::from_waker(&waker))
+                else {
+                    panic!("the expired write delivers its receipt");
+                };
+                assert_eq!(receipt.requested_bytes, STALLING_WRITE);
+                let error = receipt.result.unwrap_err();
+                assert_eq!(error.code(), HttpErrorCode::WRITE_TIMEOUT);
+                assert!(
+                    error.bytes_written() > 0 && error.bytes_written() < STALLING_WRITE,
+                    "the receipt reports the bytes the socket took: {}",
+                    error.bytes_written(),
+                );
+                assert_eq!(host.wheel.stats().armed, idle.armed);
+                assert_eq!(host.wheel.stats().live_slots, idle.live_slots);
+                assert!(
+                    !transport.has_pending_write(&context).unwrap(),
+                    "the timed-out write is retired"
+                );
+                assert!(
+                    writer.is_idle() && !writer.is_saturated(),
+                    "a write timeout leaves the transport open, as a timed write's does"
+                );
+                transport.close_with_reset(&context).unwrap();
+            });
+        }
+
+        /// A held timed write keeps its deadline through a graceful close, and its completion
+        /// releases the deadline's slot.
+        #[test]
+        fn a_held_timed_write_keeps_its_deadline_until_it_completes() {
+            let limits = ByteStreamLimits::new(64, STALLING_WRITE, 8).unwrap();
+            with_accepted_tcp_on_wheel_clock(limits, |context, transport, mut peer| async move {
+                let host = wheel_clock_host();
+                let idle = host.wheel.stats();
+                let payload = pattern(STALLING_WRITE, 29);
+                let mut writer = held_timed_write(
+                    &context,
+                    &transport,
+                    &peer,
+                    &payload,
+                    CancellationToken::never(),
+                )
+                .await;
+                transport.close(&context).unwrap();
+                assert_eq!(host.wheel.stats().armed, idle.armed + 1);
+                let reader = async {
+                    let mut received = Vec::new();
+                    peer.read_to_end(&mut received).await.unwrap();
+                    received
+                };
+                let (receipt, received) =
+                    tokio::join!(poll_fn(|context| writer.poll_complete(context)), reader);
+                assert_eq!(receipt.result.unwrap().bytes_written, STALLING_WRITE);
+                assert!(
+                    received == payload,
+                    "the peer reads the whole write, then the FIN"
+                );
+                assert_eq!(
+                    (host.wheel.stats().armed, host.wheel.stats().live_slots),
+                    (idle.armed, idle.live_slots),
+                    "the completion releases the deadline's slot"
+                );
+                host.advance(WRITE_TIMEOUT);
+                assert_eq!(host.wheel.stats().fired, idle.fired);
+            });
+        }
+
+        /// Dropping a queue that holds a timed write resets the transport, as for an untimed
+        /// write, and releases the write's timeout slot.
+        #[test]
+        fn dropping_a_queue_with_a_held_timed_write_releases_its_slot() {
+            let limits = ByteStreamLimits::new(64, STALLING_WRITE, 8).unwrap();
+            with_accepted_tcp_on_wheel_clock(limits, |context, transport, mut peer| async move {
+                let host = wheel_clock_host();
+                let idle = host.wheel.stats();
+                let writer = held_timed_write(
+                    &context,
+                    &transport,
+                    &peer,
+                    &pattern(STALLING_WRITE, 31),
+                    CancellationToken::never(),
+                )
+                .await;
+                drop(writer);
+                assert_eq!(host.wheel.stats().armed, idle.armed);
+                assert_eq!(host.wheel.stats().live_slots, idle.live_slots);
+                assert!(!transport.has_pending_write(&context).unwrap());
+                let mut drained = Vec::new();
+                assert_eq!(
+                    peer.read_to_end(&mut drained).await.unwrap_err().kind(),
+                    io::ErrorKind::ConnectionReset,
+                );
+            });
+        }
+
+        /// A reset ends a held timed write, which releases its timeout slot at once, and the
+        /// queue's next poll delivers the failure.
+        #[test]
+        fn a_reset_fails_a_held_timed_write_and_releases_its_deadline() {
+            let limits = ByteStreamLimits::new(64, STALLING_WRITE, 8).unwrap();
+            with_accepted_tcp_on_wheel_clock(limits, |context, transport, peer| async move {
+                let host = wheel_clock_host();
+                let idle = host.wheel.stats();
+                let mut writer = held_timed_write(
+                    &context,
+                    &transport,
+                    &peer,
+                    &pattern(STALLING_WRITE, 37),
+                    CancellationToken::never(),
+                )
+                .await;
+                transport.close_with_reset(&context).unwrap();
+                assert_eq!(
+                    (host.wheel.stats().armed, host.wheel.stats().live_slots),
+                    (idle.armed, idle.live_slots),
+                );
+                let receipt = poll_fn(|context| writer.poll_complete(context)).await;
+                assert_eq!(
+                    receipt.result.unwrap_err().code(),
+                    HttpErrorCode::TRANSPORT_WRITE_ERROR
+                );
+            });
+        }
+
+        /// A wheel that stops under a held timed write cancels it, as it cancels a timed write's
+        /// wait: CORO_CANCELLED, with the transport reset.
+        #[test]
+        fn a_stopped_wheel_cancels_a_held_timed_write() {
+            let limits = ByteStreamLimits::new(64, STALLING_WRITE, 8).unwrap();
+            with_accepted_tcp_on_wheel_clock(limits, |context, transport, mut peer| async move {
+                let host = wheel_clock_host();
+                let mut writer = held_timed_write(
+                    &context,
+                    &transport,
+                    &peer,
+                    &pattern(STALLING_WRITE, 41),
+                    CancellationToken::never(),
+                )
+                .await;
+                assert_eq!(host.wheel.stop(), 1, "the held write's deadline is armed");
+                let receipt = poll_fn(|context| writer.poll_complete(context)).await;
+                let error = receipt.result.unwrap_err();
+                assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+                assert!(error.bytes_written() > 0);
+                assert!(
+                    writer.is_saturated(),
+                    "the cancellation reset the transport"
+                );
+                let mut drained = Vec::new();
+                assert_eq!(
+                    peer.read_to_end(&mut drained).await.unwrap_err().kind(),
+                    io::ErrorKind::ConnectionReset,
+                );
+            });
+        }
+
+        /// A cancellation requested before the queue observes an elapsed deadline cancels the held
+        /// timed write, as it cancels a timed write whose wait has not observed its expiry:
+        /// CORO_CANCELLED, with the transport reset and the write's slot released.
+        #[test]
+        fn a_cancellation_wins_over_an_unobserved_deadline_of_a_held_timed_write() {
+            let limits = ByteStreamLimits::new(64, STALLING_WRITE, 8).unwrap();
+            with_accepted_tcp_on_wheel_clock(limits, |context, transport, mut peer| async move {
+                let host = wheel_clock_host();
+                let idle = host.wheel.stats();
+                let cancellation = CancellationSource::new();
+                let mut writer = held_timed_write(
+                    &context,
+                    &transport,
+                    &peer,
+                    &pattern(STALLING_WRITE, 43),
+                    cancellation.token(),
+                )
+                .await;
+                host.advance(WRITE_TIMEOUT);
+                assert_eq!(host.wheel.stats().fired, idle.fired + 1);
+                cancellation.request_cancellation();
+                let receipt = poll_fn(|context| writer.poll_complete(context)).await;
+                let error = receipt.result.unwrap_err();
+                assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+                assert!(error.bytes_written() > 0);
+                assert!(
+                    writer.is_saturated(),
+                    "the cancellation reset the transport"
+                );
+                assert_eq!(
+                    (host.wheel.stats().armed, host.wheel.stats().live_slots),
+                    (idle.armed, idle.live_slots),
+                );
+                let mut drained = Vec::new();
+                assert_eq!(
+                    peer.read_to_end(&mut drained).await.unwrap_err().kind(),
+                    io::ErrorKind::ConnectionReset,
+                );
+            });
+        }
+
+        #[test]
+        fn tcp_transport_offers_an_untimed_or_timed_native_write_queue() {
             with_accepted_tcp(limits(), |context, transport, _peer| async move {
                 let queue = transport
                     .write_queue(&context, 1024, Duration::ZERO, CancellationToken::never())
@@ -9100,19 +9562,31 @@ mod tcp_tls {
                     "an idle queue on an open transport is not saturated"
                 );
                 assert!(queue.can_write(1024));
+                assert!(!queue.is_timed());
+                let timed = transport
+                    .write_queue(&context, 1024, WRITE_TIMEOUT, CancellationToken::never())
+                    .unwrap()
+                    .expect("a timed TCP transport offers its native write queue");
+                assert!(timed.is_timed());
+                assert!(
+                    timed.is_idle() && !timed.is_saturated() && timed.can_write(1024),
+                    "a timed queue reports capacity and saturation as an untimed one does"
+                );
+                drop((queue, timed));
+                transport.close(&context).unwrap();
+            });
+        }
+
+        /// TLS keeps the single-write API, which times each write, under a write timeout.
+        #[test]
+        fn a_tls_transport_offers_no_timed_write_queue() {
+            with_accepted_tls(limits(), |context, transport, _peer, _| async move {
                 assert!(
                     transport
-                        .write_queue(
-                            &context,
-                            1024,
-                            Duration::from_secs(5),
-                            CancellationToken::never(),
-                        )
+                        .write_queue(&context, 1024, WRITE_TIMEOUT, CancellationToken::never())
                         .unwrap()
-                        .is_none(),
-                    "a write timeout keeps the single-write API, which times each write",
+                        .is_none()
                 );
-                drop(queue);
                 transport.close(&context).unwrap();
             });
         }
@@ -13323,7 +13797,7 @@ mod tcp_tls {
         /// loopback connection, the connecting peer's TLS stream, which disables Nagle's
         /// algorithm, and a clone of the accepted socket through which the test checks how many
         /// bytes are queued. Both sockets have `TLS_SOCKET_BUFFER`-byte buffers.
-        fn with_accepted_tls<F, Fut>(limits: ByteStreamLimits, test: F)
+        pub(super) fn with_accepted_tls<F, Fut>(limits: ByteStreamLimits, test: F)
         where
             F: FnOnce(
                     WorkerContext,
@@ -13393,7 +13867,7 @@ mod tcp_tls {
                     let driver_task = tokio::task::spawn_local(driver);
                     time::timeout(Duration::from_secs(10), call)
                         .await
-                        .expect("the TLS reader test is bounded")
+                        .expect("the TLS test is bounded")
                         .unwrap();
                     worker.begin_shutdown();
                     driver_task.await.unwrap();

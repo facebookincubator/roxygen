@@ -264,7 +264,8 @@ pub trait UniplexWriteQueue: 'static {
 }
 
 /// The native TCP byte stream's queue (`ByteStreamTransport::write_queue`), which implements
-/// `is_saturated`.
+/// `is_saturated`. A timed queue always answers saturated, so every stream keeps its write fence
+/// under a nonzero write timeout.
 impl UniplexWriteQueue for OwnedWriteQueue {
     fn can_write(&self, bytes: usize) -> bool {
         OwnedWriteQueue::can_write(self, bytes)
@@ -286,7 +287,7 @@ impl UniplexWriteQueue for OwnedWriteQueue {
     }
 
     fn is_saturated(&self) -> bool {
-        OwnedWriteQueue::is_saturated(self)
+        self.is_timed() || OwnedWriteQueue::is_saturated(self)
     }
 }
 
@@ -369,8 +370,9 @@ fn uniplex_read(result: Result<TransportRead, HttpError>) -> Result<UniplexRead,
 /// surface. The separate trait permits deterministic session tests without
 /// exposing the transport crate's private I/O adapter.
 pub trait UniplexTransport: 'static {
-    /// Acquires an optional exclusive writer. Unsupported configurations retain
-    /// the ordinary single-write API, including its timeout behavior.
+    /// Acquires an optional exclusive writer, which times its writes with
+    /// `timeout`. Unsupported configurations retain the ordinary single-write
+    /// API, including its timeout behavior.
     ///
     /// A queue may observe `cancellation` only when polled, as the native TCP
     /// queue does. A cancellation requested from another task then wakes the

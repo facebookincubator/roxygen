@@ -35,6 +35,8 @@ use roxygen_core::message::SocketAddress;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::cancellation::CancellationWakeRegistration;
 use roxygen_runtime::host::Host;
+use roxygen_runtime::host::timer::Expiry;
+use roxygen_runtime::host::timer::Timeout;
 use roxygen_runtime::thread::current_id;
 use roxygen_runtime::wait::TimedBaton;
 use roxygen_runtime::wait::TimedWait;
@@ -368,9 +370,11 @@ pub trait ByteStreamTransport: 'static {
     ) -> Result<(), ByteEventRegistrationError>;
 
     /// Acquires the transport's native write queue, which writes at most
-    /// `maximum_write_size` bytes per submission and is untimed, so it is
-    /// offered only for a zero `timeout`. `None` keeps the single-write API,
-    /// including its timeout.
+    /// `maximum_write_size` bytes per submission, or returns `None` when the
+    /// transport has no queue. A zero `timeout` gets an untimed queue. A
+    /// nonzero one gets a timed queue where the transport supports one, as
+    /// plaintext TCP does, and `None` elsewhere. `None` keeps the single-write
+    /// API, including its timeout.
     ///
     /// The queue observes `cancellation` when it is polled. A cancellation
     /// requested from another task wakes the task that last polled the
@@ -795,9 +799,16 @@ enum QueuedReceipt {
 /// unfinished, because the socket took only part of it or would block, is
 /// registered with the transport. The rest of its bytes are written as
 /// [`OwnedWriteQueue::poll_complete`] polls it, with the transport's
-/// single-write semantics except for timing. The write has no deadline, does
-/// not allocate, and its completion does not wake a task. Either way the
-/// submission holds the queue's capacity until a poll observes its completion.
+/// single-write semantics except for timing. The write does not allocate, and
+/// its completion does not wake a task. Either way the submission holds the
+/// queue's capacity until a poll observes its completion.
+///
+/// A queue acquired for a zero write timeout is untimed: its writes have no
+/// deadline. A timed queue ([`OwnedWriteQueue::is_timed`]) gives a registered
+/// write a deadline at its first pending poll, the write timeout from then, on
+/// a timeout slot that the write releases when it ends. The deadline fails the
+/// write with WRITE_TIMEOUT, as a timed single write's deadline does. A write
+/// finished at entry does not read the clock.
 ///
 /// The outstanding write observes a cancellation at its next poll, and the next
 /// submission observes it at entry. A cancellation requested from another task
@@ -806,10 +817,11 @@ enum QueuedReceipt {
 /// transport, as dropping a write future does.
 pub struct OwnedWriteQueue {
     worker: WorkerHandle,
-    limits: ByteStreamLimits,
+    transport_maximum_write_size: usize,
     byte_event_capability: ByteEventCapability,
     context: WorkerContext,
     maximum_write_size: usize,
+    timeout: Duration,
     cancellation: CancellationToken,
     /// Wakes the task that last polled the outstanding write when another task
     /// requests cancellation. It does not install a listener until a write
@@ -874,7 +886,7 @@ impl OwnedWriteQueue {
             io: &self.operation.io,
             state: &self.operation.state,
             worker: &self.worker,
-            limits: self.limits,
+            maximum_write_size: self.transport_maximum_write_size,
             byte_event_capability: self.byte_event_capability,
         };
         match start_write_operation(
@@ -885,6 +897,7 @@ impl OwnedWriteQueue {
             WriteKind::Queued {
                 progress: &self.operation.progress,
                 cancellation: &self.cancellation,
+                timeout: self.timeout,
             },
         ) {
             WriteStart::Started {
@@ -977,6 +990,12 @@ impl OwnedWriteQueue {
     /// Whether every receipt was consumed.
     pub fn is_idle(&self) -> bool {
         self.first_receipt.is_none() && self.later_receipts.is_empty()
+    }
+
+    /// Whether the queue times its writes, because it was acquired for a
+    /// nonzero write timeout.
+    pub fn is_timed(&self) -> bool {
+        !self.timeout.is_zero()
     }
 
     /// The capacity allocated for receipts behind the oldest one.
@@ -1707,6 +1726,12 @@ pub(crate) trait QueuedWriter {
 
     /// Ends an unfinished write, as dropping `ByteStreamIo::write`'s future does.
     fn retire_write(&self);
+
+    /// Whether a timed [`OwnedWriteQueue`] may hold this backend's writes. The
+    /// default, `false`, offers the queue only for a zero write timeout.
+    fn allows_timed_queue(&self) -> bool {
+        false
+    }
 }
 
 /// How a [`PolledReader::try_read`] attempt ended.
@@ -1755,10 +1780,14 @@ enum WriteWait {
     /// An unarmed write that `WriteOperation::finish` retires, waking its task
     /// at the point where an armed write's `TimedBaton::drop` wakes it.
     Retired { _wake: CompletionWake },
-    /// An [`OwnedWriteQueue`]'s write: no deadline, and the queue's
-    /// cancellation is observed when the write is polled, which does not wake a
-    /// task.
-    Untimed,
+    /// An [`OwnedWriteQueue`]'s write. The queue's cancellation is observed
+    /// when the write is polled, which does not wake a task. A nonzero
+    /// `timeout` arms `deadline` at the write's first pending poll, for
+    /// `timeout` from then.
+    Queued {
+        timeout: Duration,
+        deadline: Option<Timeout>,
+    },
 }
 
 struct CompletionWake(Option<Waker>);
@@ -2258,7 +2287,7 @@ impl OwnedByteStream {
             io: &self.io,
             state: &self.state,
             worker: &self.worker,
-            limits: self.limits,
+            maximum_write_size: self.limits.maximum_write_size,
             byte_event_capability: self.byte_event_capability,
         }
     }
@@ -2295,7 +2324,7 @@ struct WriteTarget<'a> {
     io: &'a Weak<dyn ByteStreamIo>,
     state: &'a Rc<RefCell<TransportState>>,
     worker: &'a WorkerHandle,
-    limits: ByteStreamLimits,
+    maximum_write_size: usize,
     byte_event_capability: ByteEventCapability,
 }
 
@@ -2633,11 +2662,12 @@ enum WriteKind<'a> {
         timeout: Duration,
         cancellation: CancellationToken,
     },
-    /// An [`OwnedWriteQueue`]'s write: untimed, counting its progress in the
-    /// queue's cell and observing the queue's `cancellation`.
+    /// An [`OwnedWriteQueue`]'s write, counting its progress in the queue's
+    /// cell, observing the queue's `cancellation` and timed by its `timeout`.
     Queued {
         progress: &'a WriteProgress,
         cancellation: &'a CancellationToken,
+        timeout: Duration,
     },
 }
 
@@ -2676,7 +2706,7 @@ fn start_write_operation(
         )));
     }
     let length = data.chain_length();
-    if length > target.limits.maximum_write_size {
+    if length > target.maximum_write_size {
         return WriteStart::Finished(Err(TransportWriteError::new(
             write_error(b"byte-stream write exceeds the configured bound"),
             0,
@@ -2703,11 +2733,13 @@ fn start_write_operation(
                 0,
             )));
         }
-        if let WriteKind::Queued { progress, .. } = kind
+        if let WriteKind::Queued {
+            progress, timeout, ..
+        } = kind
             && target.byte_event_capability == ByteEventCapability::Unsupported
         {
             drop(state);
-            return write_through(&target, data, length, progress);
+            return write_through(&target, data, length, progress, timeout);
         }
         let operation = state.next_operation();
         for pending in &mut state.registrations {
@@ -2738,11 +2770,16 @@ fn start_write_operation(
                 None,
             )
         }
-        WriteKind::Queued { progress, .. } => {
+        WriteKind::Queued {
+            progress, timeout, ..
+        } => {
             io.prepare_write_timeout(Duration::ZERO);
             (
                 progress.restart(length),
-                WriteWait::Untimed,
+                WriteWait::Queued {
+                    timeout,
+                    deadline: None,
+                },
                 io.queued_writer(),
             )
         }
@@ -2785,6 +2822,7 @@ fn write_through(
     data: BufQueue,
     length: usize,
     progress: &WriteProgress,
+    timeout: Duration,
 ) -> WriteStart {
     let Some(io) = target.io.upgrade() else {
         return WriteStart::Finished(Err(TransportWriteError::new(dropped_error(), 0)));
@@ -2798,7 +2836,7 @@ fn write_through(
             ByteEventWriteFlags::default(),
             None,
         ));
-        let operation = register_queued_write(target, active_io, &progress);
+        let operation = register_queued_write(target, active_io, &progress, timeout);
         release_write_backend_owner(io, target.state, operation);
         return WriteStart::Started {
             operation,
@@ -2815,8 +2853,12 @@ fn write_through(
             )
         }
         WriteThrough::Held => {
-            let operation =
-                register_queued_write(target, ActiveIo::Queued(QueuedIo(writer)), &progress);
+            let operation = register_queued_write(
+                target,
+                ActiveIo::Queued(QueuedIo(writer)),
+                &progress,
+                timeout,
+            );
             release_write_backend_owner(io, target.state, operation);
             WriteStart::Started {
                 operation,
@@ -2825,8 +2867,12 @@ fn write_through(
             }
         }
         WriteThrough::Panicked(panic) => {
-            let operation =
-                register_queued_write(target, ActiveIo::Queued(QueuedIo(writer)), &progress);
+            let operation = register_queued_write(
+                target,
+                ActiveIo::Queued(QueuedIo(writer)),
+                &progress,
+                timeout,
+            );
             release_write_backend_owner(io, target.state, operation);
             WriteStart::Unwinding {
                 operation,
@@ -2839,7 +2885,12 @@ fn write_through(
 }
 
 /// Registers an unfinished [`write_through`] write with its transport.
-fn register_queued_write(target: &WriteTarget<'_>, io: ActiveIo, progress: &WriteProgress) -> u64 {
+fn register_queued_write(
+    target: &WriteTarget<'_>,
+    io: ActiveIo,
+    progress: &WriteProgress,
+    timeout: Duration,
+) -> u64 {
     let mut state = target.state.borrow_mut();
     debug_assert!(
         state.registrations.is_empty(),
@@ -2853,7 +2904,10 @@ fn register_queued_write(target: &WriteTarget<'_>, io: ActiveIo, progress: &Writ
         io,
         byte_events: None,
         _progress: progress.clone(),
-        wait: WriteWait::Untimed,
+        wait: WriteWait::Queued {
+            timeout,
+            deadline: None,
+        },
         waker: None,
     });
     operation
@@ -3061,20 +3115,21 @@ impl ByteStreamTransport for OwnedByteStream {
         timeout: Duration,
         cancellation: CancellationToken,
     ) -> Result<Option<OwnedWriteQueue>, HttpError> {
-        if !timeout.is_zero()
-            || !self
-                .io
-                .upgrade()
-                .is_some_and(|io| io.queued_writer().is_some())
+        if !self
+            .io
+            .upgrade()
+            .and_then(|io| io.queued_writer())
+            .is_some_and(|writer| timeout.is_zero() || writer.allows_timed_queue())
         {
             return Ok(None);
         }
         Ok(Some(OwnedWriteQueue {
             worker: self.worker.clone(),
-            limits: self.limits,
+            transport_maximum_write_size: self.limits.maximum_write_size,
             byte_event_capability: self.byte_event_capability,
             context: context.clone(),
             maximum_write_size,
+            timeout,
             cancellation_wake: cancellation.wake_registration(),
             cancellation,
             operation: WriteOperation::idle(
@@ -3718,16 +3773,33 @@ impl WriteOperation {
                         }
                     }
                 },
-                WriteWait::Untimed => {
+                WriteWait::Queued { timeout, deadline } => {
                     let cancellation =
-                        queue_cancellation.expect("an untimed write is polled by its queue");
-                    if cancellation.is_cancellation_requested() {
-                        WritePoll::Cancelled
-                    } else {
-                        match active.io.poll(context) {
+                        queue_cancellation.expect("a queued write is polled by its queue");
+                    match deadline
+                        .as_mut()
+                        .map(|deadline| deadline.poll_expired(context))
+                    {
+                        // A cancellation wins over an expiry that no earlier poll observed, as it
+                        // does in a timed write's wait.
+                        _ if cancellation.is_cancellation_requested() => WritePoll::Cancelled,
+                        Some(Poll::Ready(Expiry::Elapsed)) => WritePoll::TimedOut,
+                        // A stopped wheel cancels the write, as it cancels a timed write's wait.
+                        Some(Poll::Ready(Expiry::Stopped)) => WritePoll::Cancelled,
+                        _ => match active.io.poll(context) {
                             Poll::Ready(result) => WritePoll::Io(result),
-                            Poll::Pending => WritePoll::Pending,
-                        }
+                            Poll::Pending => {
+                                if deadline.is_none() && !timeout.is_zero() {
+                                    let mut slot = Timeout::new(host);
+                                    slot.schedule_at(
+                                        host.deadline_after(*timeout),
+                                        context.waker(),
+                                    );
+                                    *deadline = Some(slot);
+                                }
+                                WritePoll::Pending
+                            }
+                        },
                     }
                 }
                 WriteWait::Retired { .. } => {

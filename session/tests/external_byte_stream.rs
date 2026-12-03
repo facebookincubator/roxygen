@@ -348,7 +348,8 @@ fn tcp_byte_stream_offers_its_reader_through_uniplex() {
 
 /// A native TCP byte stream offers its write queue through `UniplexTransport`, and the queue
 /// reports `is_saturated`. On TCP, the owned drivers can therefore retire a downstream exchange
-/// once its response's end is serialized, while the queue is not saturated.
+/// once its response's end is serialized, while the queue is not saturated. Under a write timeout
+/// the queue answers saturated even while idle, so every exchange keeps its write fence.
 #[test]
 fn tcp_byte_stream_offers_its_write_queue_through_uniplex() {
     use tokio::io::AsyncReadExt;
@@ -374,18 +375,20 @@ fn tcp_byte_stream_offers_its_write_queue_through_uniplex() {
                     );
                     let (mut peer, transport) = tokio::join!(accept, connect);
                     let transport: Rc<dyn UniplexTransport> = Rc::new(transport.unwrap());
+                    let timed = transport
+                        .try_write_queue(
+                            &context,
+                            1024,
+                            Duration::from_secs(5),
+                            CancellationToken::never(),
+                        )
+                        .unwrap()
+                        .expect("a timed TCP transport offers its native write queue");
                     assert!(
-                        transport
-                            .try_write_queue(
-                                &context,
-                                1024,
-                                Duration::from_secs(5),
-                                CancellationToken::never(),
-                            )
-                            .unwrap()
-                            .is_none(),
-                        "a write timeout keeps the single-write API"
+                        timed.is_idle() && timed.is_saturated(),
+                        "an idle timed queue answers saturated"
                     );
+                    drop(timed);
                     let mut writer = transport
                         .try_write_queue(&context, 1024, Duration::ZERO, CancellationToken::never())
                         .unwrap()

@@ -803,6 +803,11 @@ pub(crate) trait TokioByteStream: AsyncRead + AsyncWrite + Unpin + 'static {
     /// stream. Only plaintext TCP does.
     const WRITE_QUEUE: bool = false;
 
+    /// Whether that queue is also offered for a nonzero write timeout. A timed queue times its
+    /// held writes itself, which matches the single-write API only for a stream whose
+    /// `prepare_write_timeout` does nothing. Only plaintext TCP's is.
+    const TIMED_WRITE_QUEUE: bool = false;
+
     /// Whether `poll_read_drained` can report a drained stream. Only plaintext
     /// TCP can.
     const READ_DRAINS: bool = false;
@@ -970,6 +975,7 @@ pub(crate) trait TokioByteStream: AsyncRead + AsyncWrite + Unpin + 'static {
 
 impl TokioByteStream for TcpStream {
     const WRITE_QUEUE: bool = true;
+    const TIMED_WRITE_QUEUE: bool = true;
     const READ_DRAINS: bool = true;
     const FLUSH_IS_NOOP: bool = true;
     const SHUTDOWN_INLINE: bool = true;
@@ -1176,6 +1182,7 @@ impl AsyncWrite for AcceptedTcpStream {
 
 impl TokioByteStream for AcceptedTcpStream {
     const WRITE_QUEUE: bool = true;
+    const TIMED_WRITE_QUEUE: bool = true;
     const READ_DRAINS: bool = true;
     const FLUSH_IS_NOOP: bool = true;
     const SHUTDOWN_INLINE: bool = true;
@@ -1388,6 +1395,7 @@ impl<S: TokioByteStream> AsyncWrite for ObservedStream<S> {
 
 impl<S: TokioByteStream> TokioByteStream for ObservedStream<S> {
     const WRITE_QUEUE: bool = S::WRITE_QUEUE;
+    const TIMED_WRITE_QUEUE: bool = S::TIMED_WRITE_QUEUE;
     const READ_DRAINS: bool = S::READ_DRAINS;
     const FLUSH_IS_NOOP: bool = S::FLUSH_IS_NOOP;
     const SHUTDOWN_INLINE: bool = S::SHUTDOWN_INLINE;
@@ -2344,6 +2352,10 @@ where
         if self.queued_write.borrow().is_some() {
             self.end_queued_write();
         }
+    }
+
+    fn allows_timed_queue(&self) -> bool {
+        S::TIMED_WRITE_QUEUE
     }
 }
 
