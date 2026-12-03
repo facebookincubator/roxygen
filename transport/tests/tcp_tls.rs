@@ -10916,6 +10916,7 @@ mod tcp_tls {
         use crate::byte_stream::OwnedReader;
         use crate::byte_stream::read_operations_for_test;
         use crate::byte_stream::read_registrations_for_test;
+        use crate::byte_stream::reader_wake_registrations_for_test;
         use crate::tcp::ReadRoom;
         use crate::tcp::free_read_rooms_for_test;
         use crate::tcp::io_read_futures_for_test;
@@ -13311,6 +13312,354 @@ mod tcp_tls {
                 assert_eq!(read_bytes(read), b"two ");
                 transport.close(&context).unwrap();
             });
+        }
+
+        /// The send and receive buffer size of both ends of a `with_accepted_tls` connection, small
+        /// enough that a write the peer does not read leaves ciphertext staged.
+        const TLS_SOCKET_BUFFER: u32 = 4 << 10;
+
+        /// Runs `test` on a worker with a TLS transport bounded by `limits` and accepted from a
+        /// loopback connection, the connecting peer's TLS stream, which disables Nagle's
+        /// algorithm, and a clone of the accepted socket through which the test checks how many
+        /// bytes are queued. Both sockets have `TLS_SOCKET_BUFFER`-byte buffers.
+        fn with_accepted_tls<F, Fut>(limits: ByteStreamLimits, test: F)
+        where
+            F: FnOnce(
+                    WorkerContext,
+                    TlsTransport,
+                    tokio_rustls::client::TlsStream<TcpStream>,
+                    std::net::TcpStream,
+                ) -> Fut
+                + Send
+                + 'static,
+            Fut: Future<Output = ()> + 'static,
+        {
+            Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(LocalSet::new().run_until(async move {
+                    let (certificate, server_config) = tls_fixture();
+                    let options =
+                        TlsServerOptions::from_rustls_config(Arc::unwrap_or_clone(server_config));
+                    let mut roots = RootCertStore::empty();
+                    roots.add(CertificateDer::from(certificate)).unwrap();
+                    let client_config =
+                        ClientConfig::builder_with_provider(Arc::new(builtin_crypto_provider()))
+                            .with_safe_default_protocol_versions()
+                            .unwrap()
+                            .with_root_certificates(roots)
+                            .with_no_client_auth();
+                    let small_socket = || {
+                        let socket = TcpSocket::new_v4().unwrap();
+                        socket.set_send_buffer_size(TLS_SOCKET_BUFFER).unwrap();
+                        socket.set_recv_buffer_size(TLS_SOCKET_BUFFER).unwrap();
+                        socket
+                    };
+                    let listener = small_socket();
+                    listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                    // Accepted sockets inherit the listener's buffers.
+                    let listener = listener.listen(1).unwrap();
+                    let stream = small_socket()
+                        .connect(listener.local_addr().unwrap())
+                        .await
+                        .unwrap();
+                    stream.set_nodelay(true).unwrap();
+                    let (accepted, _) = listener.accept().await.unwrap();
+                    let accepted = accepted.into_std().unwrap();
+                    let observer = accepted.try_clone().unwrap();
+                    let peer = tokio::task::spawn_local(
+                        TlsConnector::from(Arc::new(client_config))
+                            .connect(ServerName::try_from("localhost").unwrap(), stream),
+                    );
+                    let (worker, driver) = WorkerDriver::new(8).unwrap();
+                    let call = worker
+                        .call_local(move |context| async move {
+                            let transport = TlsTransport::accept(
+                                &context,
+                                accepted,
+                                options,
+                                limits,
+                                Duration::from_secs(5),
+                                CancellationToken::never(),
+                            )
+                            .await
+                            .unwrap();
+                            let peer = peer.await.unwrap().unwrap();
+                            test(context, transport, peer, observer).await;
+                        })
+                        .unwrap();
+                    let driver_task = tokio::task::spawn_local(driver);
+                    time::timeout(Duration::from_secs(10), call)
+                        .await
+                        .expect("the TLS reader test is bounded")
+                        .unwrap();
+                    worker.begin_shutdown();
+                    driver_task.await.unwrap();
+                }));
+        }
+
+        /// A TLS transport offers its reader, whose reads keep their I/O state in the backend and
+        /// reuse the reader's one read operation: three reads through the read API build three
+        /// I/O read futures and three read operations, and three reader reads build neither. The
+        /// reader builds its operation slot and its cancellation wake registration once.
+        #[test]
+        fn tls_reader_reads_build_no_io_read_future() {
+            with_accepted_tls(limits(), |context, transport, mut peer, _| async move {
+                let chunks = [&b"one "[..], b"two ", b"six "];
+                let futures = io_read_futures_for_test();
+                let operations = read_operations_for_test();
+                for chunk in chunks {
+                    peer.write_all(chunk).await.unwrap();
+                    peer.flush().await.unwrap();
+                    let read = transport
+                        .read(&context, 64, 64, Duration::ZERO, CancellationToken::never())
+                        .await
+                        .unwrap();
+                    assert_eq!(read_bytes(read), chunk);
+                }
+                assert_eq!(
+                    (
+                        io_read_futures_for_test() - futures,
+                        read_operations_for_test() - operations,
+                    ),
+                    (3, 3),
+                    "each read through the read API builds an I/O read future and a read operation",
+                );
+
+                let futures = io_read_futures_for_test();
+                let operations = read_operations_for_test();
+                let registrations = reader_wake_registrations_for_test();
+                let mut reader = transport
+                    .reader(&context, Duration::ZERO, CancellationToken::never())
+                    .unwrap()
+                    .expect("an untimed TLS transport offers its reader");
+                for chunk in chunks {
+                    peer.write_all(chunk).await.unwrap();
+                    peer.flush().await.unwrap();
+                    reader.start_read(64, 64).unwrap();
+                    let read = poll_fn(|context| reader.poll_read(context)).await.unwrap();
+                    assert_eq!(read_bytes(read), chunk);
+                }
+                assert_eq!(
+                    (
+                        io_read_futures_for_test() - futures,
+                        read_operations_for_test() - operations,
+                        reader_wake_registrations_for_test() - registrations,
+                    ),
+                    (0, 1, 1),
+                    "reader reads build no I/O read future and reuse the reader's operation slot \
+                     and cancellation wake registration",
+                );
+                transport.close(&context).unwrap();
+            });
+        }
+
+        /// The poll that completes a TLS reader read, with one record or with several records in
+        /// one read, does not wake the waker it was polled with, so an owner that polls its reader
+        /// inline is not woken by its own read. The first poll of a read can pend until the
+        /// runtime sees the queued bytes, so the reads go through `read_through`, which takes the
+        /// wake before the completing poll.
+        #[test]
+        fn completing_tls_reader_reads_do_not_wake_their_waker() {
+            with_accepted_tls(
+                ByteStreamLimits::new(65_536, 1024, 8).unwrap(),
+                |context, transport, mut peer, observer| async move {
+                    let mut reader = transport
+                        .reader(&context, Duration::ZERO, CancellationToken::never())
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its reader");
+                    let signal = Arc::new(WakeSignal::default());
+                    for records in [&[&b"one "[..]][..], &[b"two ", b"six ", b"ten "]] {
+                        for record in records {
+                            peer.write_all(record).await.unwrap();
+                        }
+                        peer.flush().await.unwrap();
+                        // A TLS 1.3 record adds a 5-byte header, the content type and a 16-byte
+                        // tag to its plaintext.
+                        let ciphertext = records.iter().map(|record| record.len() + 22).sum();
+                        wait_until_queued(&observer, ciphertext).await;
+                        let read = read_through(&mut reader, &signal, 65_536, 1_024)
+                            .await
+                            .unwrap();
+                        assert_eq!(read_bytes(read), records.concat());
+                        assert!(
+                            !signal.take(),
+                            "the poll that completes a read does not wake its waker",
+                        );
+                    }
+                    transport.close(&context).unwrap();
+                },
+            );
+        }
+
+        /// A pending TLS reader read registers its reader's cancellation wake: cancelling wakes it
+        /// and fails it, and the TLS stream stays readable for the next read.
+        #[test]
+        fn a_cancellation_wakes_and_fails_a_pending_tls_reader_read() {
+            with_accepted_tls(limits(), |context, transport, mut peer, _| async move {
+                let cancel = CancellationSource::new();
+                let mut reader = transport
+                    .reader(&context, Duration::ZERO, cancel.token())
+                    .unwrap()
+                    .expect("an untimed TLS transport offers its reader");
+                let signal = Arc::new(WakeSignal::default());
+                let waker = Waker::from(Arc::clone(&signal));
+                let mut context_ = Context::from_waker(&waker);
+                assert!(reader.poll_start_read(&mut context_, 64, 64).is_pending());
+                cancel.request_cancellation();
+                assert!(signal.take(), "cancelling the pending read wakes its waker");
+                let Poll::Ready(Err(error)) = reader.poll_read(&mut context_) else {
+                    panic!("the woken read observes its cancellation");
+                };
+                assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+                peer.write_all(b"next").await.unwrap();
+                peer.flush().await.unwrap();
+                let read = transport
+                    .read(&context, 64, 64, Duration::ZERO, CancellationToken::never())
+                    .await
+                    .unwrap();
+                assert_eq!(read_bytes(read), b"next");
+                transport.close(&context).unwrap();
+            });
+        }
+
+        /// Closing, resetting or dropping a TLS transport wakes a pending reader read, which then
+        /// observes the end as a read through the read API does.
+        fn ending_a_pending_tls_reader_read(ending: Ending) {
+            with_accepted_tls(limits(), move |context, transport, peer, _| async move {
+                let mut reader = transport
+                    .reader(&context, Duration::ZERO, CancellationToken::never())
+                    .unwrap()
+                    .expect("an untimed TLS transport offers its reader");
+                let signal = Arc::new(WakeSignal::default());
+                let waker = Waker::from(Arc::clone(&signal));
+                let mut context_ = Context::from_waker(&waker);
+                assert!(reader.poll_start_read(&mut context_, 64, 64).is_pending());
+                match ending {
+                    Ending::Close => transport.close(&context).unwrap(),
+                    Ending::Reset => transport.close_with_reset(&context).unwrap(),
+                    Ending::DropTransport => drop(transport),
+                }
+                assert!(signal.take(), "{ending:?} wakes the pending read");
+                let Poll::Ready(result) = reader.poll_read(&mut context_) else {
+                    panic!("the woken read observes the {ending:?}");
+                };
+                match ending {
+                    Ending::Close => assert!(result.unwrap().is_eof()),
+                    Ending::Reset => assert_eq!(
+                        result.unwrap_err().code(),
+                        HttpErrorCode::TRANSPORT_READ_ERROR
+                    ),
+                    Ending::DropTransport => {
+                        assert_eq!(result.unwrap_err().code(), HttpErrorCode::DROPPED)
+                    }
+                }
+                drop(peer);
+            });
+        }
+
+        #[test]
+        fn closing_a_tls_transport_ends_a_pending_reader_read() {
+            ending_a_pending_tls_reader_read(Ending::Close);
+        }
+
+        #[test]
+        fn resetting_a_tls_transport_ends_a_pending_reader_read() {
+            ending_a_pending_tls_reader_read(Ending::Reset);
+        }
+
+        #[test]
+        fn dropping_a_tls_transport_ends_a_pending_reader_read() {
+            ending_a_pending_tls_reader_read(Ending::DropTransport);
+        }
+
+        /// A ciphertext writer failure in the background wakes a pending TLS reader read and a
+        /// pending write through their own wakers, and both then fail. The peer reads nothing, so
+        /// 64 KiB writes stage ciphertext behind the full socket buffers until one waits for
+        /// staging room, and shutting down the socket's sending side fails the writer's next
+        /// write without making the socket readable. The read pends first and the write registers
+        /// its waker after it, as in `tls_background_failure_wakes_distinct_read_and_write_waiters`.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_tls_background_failure_wakes_a_pending_reader_read_and_a_pending_write() {
+            with_accepted_tls(
+                ByteStreamLimits::new(64, 64 * 1024, 8).unwrap(),
+                |context, transport, peer, observer| async move {
+                    let mut reader = transport
+                        .reader(&context, Duration::ZERO, CancellationToken::never())
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its reader");
+                    let read_signal = Arc::new(WakeSignal::default());
+                    let read_waker = Waker::from(Arc::clone(&read_signal));
+                    let mut read_context = Context::from_waker(&read_waker);
+                    assert!(
+                        reader
+                            .poll_start_read(&mut read_context, 64, 64)
+                            .is_pending()
+                    );
+
+                    let write_signal = Arc::new(WakeSignal::default());
+                    let write_waker = Waker::from(Arc::clone(&write_signal));
+                    let mut write_context = Context::from_waker(&write_waker);
+                    let write = || {
+                        transport.write(
+                            &context,
+                            queue(&[&pattern(64 * 1024, 3)]),
+                            Duration::ZERO,
+                            CancellationToken::never(),
+                        )
+                    };
+                    let mut pending_write = write();
+                    // The background writer's progress wakes the waiters, which poll again.
+                    // Writing stops once neither is woken for longer than a delayed
+                    // acknowledgement takes to free socket room.
+                    loop {
+                        if let Poll::Ready(written) =
+                            pending_write.as_mut().poll(&mut write_context)
+                        {
+                            written.unwrap();
+                            pending_write = write();
+                            continue;
+                        }
+                        let woken = time::timeout(Duration::from_millis(250), async {
+                            tokio::select! {
+                                biased;
+                                () = read_signal.wait() => true,
+                                () = write_signal.wait() => false,
+                            }
+                        })
+                        .await;
+                        match woken {
+                            Err(_) => break,
+                            Ok(true) => {
+                                assert!(reader.poll_read(&mut read_context).is_pending());
+                            }
+                            Ok(false) => {}
+                        }
+                    }
+
+                    observer.shutdown(std::net::Shutdown::Write).unwrap();
+                    time::timeout(Duration::from_secs(5), read_signal.wait())
+                        .await
+                        .expect("the writer's failure wakes the pending read");
+                    time::timeout(Duration::from_secs(5), write_signal.wait())
+                        .await
+                        .expect("the writer's failure wakes the pending write");
+                    let Poll::Ready(Err(error)) = reader.poll_read(&mut read_context) else {
+                        panic!("the woken read observes the writer's failure");
+                    };
+                    assert_eq!(error.code(), HttpErrorCode::TRANSPORT_READ_ERROR);
+                    assert!(
+                        matches!(
+                            pending_write.as_mut().poll(&mut write_context),
+                            Poll::Ready(Err(_)),
+                        ),
+                        "the woken write observes the writer's failure",
+                    );
+                    drop(peer);
+                },
+            );
         }
     }
 

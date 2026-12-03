@@ -96,6 +96,7 @@ use crate::byte_stream::ByteStreamLimits;
 use crate::byte_stream::ByteStreamTransport;
 use crate::byte_stream::LocalTransportFuture;
 use crate::byte_stream::OwnedByteStream;
+use crate::byte_stream::OwnedReader;
 use crate::byte_stream::PeerIdentity;
 use crate::byte_stream::TransportRead;
 use crate::byte_stream::TransportRetirement;
@@ -3107,6 +3108,15 @@ impl ByteStreamTransport for TlsTransport {
         registration: HttpByteEventRegistration,
     ) -> Result<(), ByteEventRegistrationError> {
         self.stream.register_byte_event(context, registration)
+    }
+
+    fn reader(
+        &self,
+        context: &WorkerContext,
+        timeout: Duration,
+        cancellation: CancellationToken,
+    ) -> Result<Option<OwnedReader>, HttpError> {
+        self.stream.reader(context, timeout, cancellation)
     }
 }
 
