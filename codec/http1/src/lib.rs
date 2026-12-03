@@ -152,11 +152,19 @@ enum ParseErrorKind {
 #[cfg(test)]
 std::thread_local! {
     static DYN_INGRESS_DELIVERIES: Cell<usize> = const { Cell::new(0) };
+    /// Copies of request-target, header-name and header-value input into the codec's scratch
+    /// buffers.
+    static SCRATCH_COPIES: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 fn dyn_ingress_deliveries() -> usize {
     DYN_INGRESS_DELIVERIES.with(Cell::get)
+}
+
+#[cfg(test)]
+fn scratch_copies() -> usize {
+    SCRATCH_COPIES.with(Cell::get)
 }
 
 /// Work counts of the egress path, checked by tests.

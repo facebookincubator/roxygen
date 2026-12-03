@@ -10,12 +10,14 @@ use roxygen_core::http::is_tchar;
 use super::*;
 use crate::llhttp::Callbacks;
 
+/// A request target, header name or header value, borrowed from the input while it lies in one
+/// range of it and copied into owned storage otherwise.
 #[derive(Default)]
-struct HeaderSpan {
+struct HeadSpan {
     borrowed: Option<Range<usize>>,
 }
 
-impl HeaderSpan {
+impl HeadSpan {
     #[inline(always)]
     fn append(&mut self, owned: &mut Vec<u8>, input: &Bytes, range: Range<usize>) {
         if owned.is_empty() && self.borrowed.is_none() {
@@ -28,6 +30,8 @@ impl HeaderSpan {
     #[inline(never)]
     fn append_owned(&mut self, owned: &mut Vec<u8>, input: &Bytes, range: Range<usize>) {
         self.spill(owned, input);
+        #[cfg(test)]
+        SCRATCH_COPIES.with(|copies| count_work(copies, 1));
         owned.extend_from_slice(&input[range]);
     }
 
@@ -40,6 +44,8 @@ impl HeaderSpan {
 
     fn spill(&mut self, owned: &mut Vec<u8>, input: &Bytes) {
         if let Some(range) = self.borrowed.take() {
+            #[cfg(test)]
+            SCRATCH_COPIES.with(|copies| count_work(copies, 1));
             owned.extend_from_slice(&input[range]);
         }
     }
@@ -47,8 +53,8 @@ impl HeaderSpan {
 
 #[derive(Default)]
 struct HeaderSpans {
-    name: HeaderSpan,
-    value: HeaderSpan,
+    name: HeadSpan,
+    value: HeadSpan,
 }
 
 /// The codec state that parser callbacks update while the parser runs over one
@@ -57,6 +63,7 @@ struct Execution<'a, C: ?Sized> {
     codec: &'a mut Http1xCodec,
     input: &'a Bytes,
     metadata_cursor: usize,
+    target_span: HeadSpan,
     header_spans: HeaderSpans,
     callback: &'a mut C,
     callback_egress: &'a mut BufQueue,
@@ -72,12 +79,14 @@ impl<C: IngressDelivery + ?Sized> Callbacks for Execution<'_, C> {
 
 impl<C: IngressDelivery + ?Sized> Execution<'_, C> {
     /// Parses `input` until it is consumed or a callback pauses or fails, then
-    /// moves unfinished header spans into owned storage because `input` is not
-    /// retained after this call. Returns the consumed length and parser error.
+    /// moves an unfinished target or header span into owned storage because
+    /// `input` is not retained after this call. Returns the consumed length and
+    /// parser error.
     #[inline(always)]
     fn execute(&mut self, parser: &mut Parser) -> (usize, ParserError) {
         let input = self.input;
         let parsed = parser.execute_callbacks(input, self);
+        self.target_span.spill(&mut self.codec.target, input);
         self.header_spans
             .name
             .spill(&mut self.codec.header_name, input);
@@ -211,6 +220,7 @@ impl<C: IngressDelivery + ?Sized> Execution<'_, C> {
                     self.codec.protocol_bytes = 0;
                     self.codec.http09_request = false;
                     self.codec.target.clear();
+                    self.target_span = HeadSpan::default();
                     self.codec.target_complete = false;
                     self.codec.parsed_target = None;
                     self.codec.reason.clear();
@@ -238,7 +248,8 @@ impl<C: IngressDelivery + ?Sized> Execution<'_, C> {
                 ParserEvent::Url => {
                     self.codec.http09_request |=
                         matches!(self.input.get(range.end), Some(b'\r' | b'\n'));
-                    self.codec.target.extend_from_slice(&self.input[range]);
+                    self.target_span
+                        .append(&mut self.codec.target, self.input, range);
                 }
                 ParserEvent::MethodComplete => {
                     if let Some(message) = self.codec.current_message.as_mut() {
@@ -258,9 +269,14 @@ impl<C: IngressDelivery + ?Sized> Execution<'_, C> {
                 ParserEvent::UrlComplete => {
                     self.codec.target_complete = true;
                     if let Some(message) = self.codec.current_message.as_mut() {
-                        self.codec.parsed_target =
-                            message.set_url_components(&self.codec.target, true).ok();
+                        let target = self.target_span.bytes(self.input, &self.codec.target);
+                        self.codec.parsed_target = message.set_url_components(target, true).ok();
                         message.set_http_version(parser.http_major, parser.http_minor);
+                    }
+                    // A parsed target is copied into the message, so it is not spilled into the
+                    // scratch buffer.
+                    if self.codec.parsed_target.is_some() {
+                        self.target_span = HeadSpan::default();
                     }
                     self.codec.http09_request = parser.http_major == 0 && parser.http_minor == 9;
                 }
@@ -280,6 +296,9 @@ impl<C: IngressDelivery + ?Sized> Execution<'_, C> {
                     }
                 }
                 ParserEvent::HeadersComplete => {
+                    // `finish_headers` parses the target from the scratch buffer when `UrlComplete`
+                    // did not parse it.
+                    self.target_span.spill(&mut self.codec.target, self.input);
                     let mut message = self.codec.finish_headers(parser)?;
                     self.codec.header_reserve_hint = message.headers().len().min(64) as u16;
                     self.codec.header_spill_hint =
@@ -751,6 +770,7 @@ impl Http1xCodec {
                 codec: self,
                 input: segment,
                 metadata_cursor: 0,
+                target_span: HeadSpan::default(),
                 header_spans: HeaderSpans::default(),
                 callback,
                 callback_egress,
@@ -865,6 +885,7 @@ impl Http1xCodec {
             codec: self,
             input: &empty_headers,
             metadata_cursor: 0,
+            target_span: HeadSpan::default(),
             header_spans: HeaderSpans::default(),
             callback,
             callback_egress,
@@ -914,6 +935,7 @@ impl Http1xCodec {
                 codec: self,
                 input: &empty,
                 metadata_cursor: 0,
+                target_span: HeadSpan::default(),
                 header_spans: HeaderSpans::default(),
                 callback,
                 callback_egress,

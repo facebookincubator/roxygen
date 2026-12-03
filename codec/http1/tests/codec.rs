@@ -40,6 +40,7 @@ use super::Http1xCodec;
 use super::IngressPhase;
 use super::MAX_HEADER_BYTES;
 use super::dyn_ingress_deliveries;
+use super::scratch_copies;
 use super::server_accepted_upgrade;
 
 static_assertions::assert_not_impl_any!(Http1xCodec: Clone, Send, Sync);
@@ -2477,6 +2478,140 @@ fn head_past_the_limit_after_the_target_gets_431() {
             rejection_per_fragmentation(&request),
             [(ProxygenError::PARSE_HEADER, Some(431)); 3]
         );
+    }
+}
+
+/// Renders the events, heads and errors that `recorder` saw, with each error's partial message.
+fn render_request_outcome(recorder: &Recorder) -> String {
+    let mut rendered = recorder.events.join(" ");
+    for message in &recorder.messages {
+        let _ = write!(rendered, "\n{}", render_message(message));
+    }
+    for ((error, status, partial), text) in recorder.errors.iter().zip(&recorder.error_messages) {
+        let partial = partial.as_ref().map(render_message).unwrap_or_default();
+        let _ = write!(
+            rendered,
+            "\nerror {error:?} {status:?} \"{}\" partial={partial}",
+            text.escape_ascii()
+        );
+    }
+    rendered
+}
+
+/// Parses `reads` in order on a new downstream codec, passing the bytes that a read leaves
+/// unconsumed on with the next read, and renders what the callback saw.
+fn parse_request_reads(dispatch: CallbackDispatch, strict: bool, reads: &[BufQueue]) -> String {
+    let mut codec = Http1xCodec::with_options(TransportDirection::Downstream, false, strict);
+    let mut recorder = Recorder::default();
+    let mut egress = BufQueue::new(QUEUE_LIMIT);
+    let mut unconsumed = Vec::new();
+    for read in reads {
+        let mut input = BufQueue::new(QUEUE_LIMIT);
+        if !unconsumed.is_empty() {
+            input.push_vec(std::mem::take(&mut unconsumed)).unwrap();
+        }
+        for segment in read.segments() {
+            input.push_bytes(segment.clone()).unwrap();
+        }
+        let consumed = dispatch
+            .ingress(&mut codec, &input, &mut recorder, &mut egress)
+            .consumed;
+        unconsumed = queue_bytes(&input)[consumed..].to_vec();
+    }
+    render_request_outcome(&recorder)
+}
+
+/// A request target split across reads, or across the segments of one read, gives the same URL,
+/// Host header and errors as the same target in one segment.
+#[test]
+fn split_request_targets_parse_like_whole_ones() {
+    let long_target = [
+        b"GET /".as_slice(),
+        &[b'a'; 2_048],
+        b"?q=1 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    ]
+    .concat();
+    let requests: [&[u8]; 9] = [
+        b"GET /index.html?q=1 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET http://example.com:8080/path?x=y HTTP/1.1\r\nHost: other\r\n\r\n",
+        b"GET http://user@example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        "GET /Ñoño HTTP/1.1\r\nHost: example.com\r\n\r\n".as_bytes(),
+        b"CONNECT example.com:443 HTTP/1.1\r\n\r\n",
+        b"OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        b"GET /yeah\r\n",
+        b"GET /yeah HTTP/0.9\r\n",
+        &long_target,
+    ];
+    for request in requests {
+        for dispatch in CallbackDispatch::ALL {
+            for strict in [false, true] {
+                let whole = parse_request_reads(dispatch, strict, &[ingress_queue(request)]);
+                assert!(whole.contains("begin"), "{whole}");
+                for split in 1..request.len() {
+                    let (first, second) = request.split_at(split);
+                    let context = format!(
+                        "{} | {} {dispatch:?} strict={strict}",
+                        first.escape_ascii(),
+                        second.escape_ascii()
+                    );
+                    let reads = [ingress_queue(first), ingress_queue(second)];
+                    assert_eq!(
+                        parse_request_reads(dispatch, strict, &reads),
+                        whole,
+                        "{context}: two reads"
+                    );
+                    let mut segments = BufQueue::new(QUEUE_LIMIT);
+                    segments.push_copy(first).unwrap();
+                    segments.push_copy(second).unwrap();
+                    assert_eq!(segments.segment_count(), 2, "{context}");
+                    assert_eq!(
+                        parse_request_reads(dispatch, strict, &[segments]),
+                        whole,
+                        "{context}: two segments"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The codec parses a request target that arrives in one read where it lies, and copies a target
+/// split across reads into its scratch once per read, as it copies split header fields.
+#[test]
+fn a_request_target_in_one_read_is_not_copied() {
+    const REQUEST: &[u8] =
+        b"GET /index.html?q=1 HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n";
+    let split = find_bytes(REQUEST, b"?").unwrap();
+    for dispatch in CallbackDispatch::ALL {
+        let mut codec = Http1xCodec::new(TransportDirection::Downstream);
+        let mut recorder = Recorder::default();
+        let mut egress = BufQueue::new(QUEUE_LIMIT);
+        let mut copies = |reads: &[&[u8]]| {
+            let before = scratch_copies();
+            for read in reads {
+                let parsed =
+                    dispatch.ingress(&mut codec, &ingress_queue(read), &mut recorder, &mut egress);
+                assert_eq!(parsed.consumed, read.len(), "{dispatch:?}");
+            }
+            scratch_copies() - before
+        };
+        let one_read = copies(&[REQUEST]);
+        let split_target = copies(&[&REQUEST[..split], &REQUEST[split..]]);
+        assert_eq!(
+            (one_read, split_target),
+            (0, 2),
+            "{dispatch:?}: scratch copies for a target in one read and for one split in two"
+        );
+        assert_eq!(
+            recorder.events,
+            [
+                "begin", "headers", "complete", "begin", "headers", "complete"
+            ],
+            "{dispatch:?}"
+        );
+        for message in &mut recorder.messages {
+            assert_eq!(message.url().unwrap(), b"/index.html?q=1", "{dispatch:?}");
+        }
     }
 }
 
@@ -9229,6 +9364,41 @@ fn one_head_allocation_per_request() {
     }
 }
 
+/// A long request target that arrives in one read is copied only into its head. A copy into the
+/// codec's scratch buffer would allocate for each such request, because the codec frees a scratch
+/// buffer over 1 KiB when its message completes.
+#[test]
+fn a_long_request_target_in_one_read_is_copied_only_into_its_head() {
+    let request = [
+        b"GET /".as_slice(),
+        &[b'a'; 2_047],
+        b" HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n",
+    ]
+    .concat();
+    for dispatch in CallbackDispatch::ALL {
+        let mut codec = Http1xCodec::new(TransportDirection::Downstream);
+        let mut heads = HeadAddresses::default();
+        let mut egress = BufQueue::new(QUEUE_LIMIT);
+        let input = ingress_queue(&request);
+        let warm_up = dispatch.ingress(&mut codec, &input, &mut heads, &mut egress);
+        assert_eq!(warm_up.consumed, request.len(), "{dispatch:?}");
+        let (consumed, allocations) = count_allocations(|| {
+            dispatch
+                .ingress(&mut codec, &input, &mut heads, &mut egress)
+                .consumed
+        });
+        assert_eq!(consumed, request.len(), "{dispatch:?}");
+        if std_allocations_observable() {
+            assert_eq!(
+                allocations, 3,
+                "{dispatch:?}: the head's box, its header entries and its 2 KiB URL"
+            );
+        } else {
+            eprintln!("{dispatch:?}: allocation counts need a static std, as in optimized builds");
+        }
+    }
+}
+
 /// Header values too long to keep inside a head's header entries share one allocation, which the
 /// previous head's long values size.
 #[test]
@@ -10513,10 +10683,17 @@ fn large_scratch_is_released_between_messages() {
     let mut codec = Http1xCodec::new(TransportDirection::Downstream);
     let mut recorder = Recorder::default();
     for head in [small_head, large_head, small_head] {
-        // The reads split the header name and value, so that both are copied into scratch.
+        // The reads split the target, the header name and the value, so that each is copied into
+        // scratch.
+        let target = find_bytes(head, b"/").unwrap() + 1;
         let name = find_bytes(head, b"\r\nX-").unwrap() + 4;
         let value = find_bytes(head, b": ").unwrap() + 4;
-        for read in [&head[..name], &head[name..value], &head[value..]] {
+        for read in [
+            &head[..target],
+            &head[target..name],
+            &head[name..value],
+            &head[value..],
+        ] {
             assert_eq!(parse(&mut codec, &mut recorder, read), read.len());
         }
         let scratch = [
