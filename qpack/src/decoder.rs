@@ -40,14 +40,16 @@ pub struct Decoder {
     owed: Vec<u8>,
 }
 
-/// A dynamic table entry: its name and value in one allocation, and the static entry its name
-/// came from. The allocation may end in room that a Huffman decoding did not use.
+/// A dynamic table entry: its name and value in one allocation, the static entry its name came
+/// from, and whether it passed the checks of a [`Decoder::decode_checked_section`] caller. The
+/// allocation may end in room that a Huffman decoding did not use.
 #[derive(Debug)]
 struct Entry {
     bytes: Box<[u8]>,
     name_len: usize,
     len: usize,
     static_name: Option<u8>,
+    checked: bool,
 }
 
 impl Decoder {
@@ -77,7 +79,27 @@ impl Decoder {
         &mut self,
         stream_id: u64,
         block: &[u8],
-        on_field: impl FnMut(FieldLine<'_>, StaticRef),
+        mut on_field: impl FnMut(FieldLine<'_>, StaticRef),
+    ) -> Result<(), DecodeError> {
+        self.decode_checked_section(stream_id, block, |line, static_ref, _| {
+            on_field(line, static_ref);
+            false
+        })
+    }
+
+    /// Decodes like [`Self::decode_section`], and also remembers which dynamic table entries
+    /// passed the caller's checks, so that the caller can skip those checks on later references.
+    /// `on_field` also receives whether the line is a dynamic table entry that passed the checks
+    /// earlier, and returns whether the line passed them now. Only the Indexed Field Lines that
+    /// reference the dynamic table use and record the result, and only a pass is recorded. The
+    /// checks must depend only on the line's name and value, and be the same in every call on this
+    /// decoder, because the record lasts as long as the entry.
+    #[doc(hidden)]
+    pub fn decode_checked_section(
+        &mut self,
+        stream_id: u64,
+        block: &[u8],
+        on_field: impl FnMut(FieldLine<'_>, StaticRef, bool) -> bool,
     ) -> Result<(), DecodeError> {
         let required = self.decode(block, true, on_field)?;
         if required != 0 {
@@ -158,18 +180,23 @@ impl Decoder {
     pub fn decode_resolved_section(
         &mut self,
         block: &[u8],
-        on_field: impl FnMut(FieldLine<'_>, StaticRef),
+        mut on_field: impl FnMut(FieldLine<'_>, StaticRef),
     ) -> Result<(), DecodeError> {
-        self.decode(block, false, on_field).map(drop)
+        self.decode(block, false, |line, static_ref, _| {
+            on_field(line, static_ref);
+            false
+        })
+        .map(drop)
     }
 
     /// Decodes a field section, which may use the dynamic table only if `dynamic`, and returns
-    /// its Required Insert Count.
+    /// its Required Insert Count. Marks the entry of an Indexed Field Line as checked when
+    /// `on_field` returns true.
     fn decode(
         &mut self,
         block: &[u8],
         dynamic: bool,
-        mut on_field: impl FnMut(FieldLine<'_>, StaticRef),
+        mut on_field: impl FnMut(FieldLine<'_>, StaticRef, bool) -> bool,
     ) -> Result<u64, DecodeError> {
         let mut input = Input(block);
         let encoded = input.integer(8)?;
@@ -197,13 +224,14 @@ impl Decoder {
             required + delta
         };
         // A line may use the entries below the Required Insert Count that are still in the table.
-        let dropped = self.inserts - self.entries.len() as u64;
-        let entries = &self.entries;
+        let len = self.entries.len();
+        let dropped = self.inserts - len as u64;
         let entry = |absolute: Option<u64>| {
             absolute
                 .filter(|&a| a < required)
                 .and_then(|a| a.checked_sub(dropped))
-                .and_then(|i| entries.get(usize::try_from(i).ok()?))
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|&i| i < len)
                 .ok_or(DecodeError::DynamicTableReference)
         };
         while let Some(first) = input.first() {
@@ -214,11 +242,15 @@ impl Decoder {
             if dynamic && required == 0 {
                 return Err(DecodeError::DynamicTableReference);
             }
+            // The entry's index, for an Indexed Field Line that references the dynamic table.
+            let mut indexed = None;
             let (line, static_ref) = if first & 0b1000_0000 != 0 {
                 // Indexed Field Line: 1, T, then a 6-bit prefix index.
                 let index = input.integer(6)?;
                 if first & 0b0100_0000 == 0 {
-                    entry(base.checked_sub(index + 1))?.line()
+                    let i = entry(base.checked_sub(index + 1))?;
+                    indexed = Some(i);
+                    self.entries[i].line()
                 } else {
                     let index = static_index(index)?;
                     let (name, value) = STATIC_TABLE[usize::from(index)];
@@ -233,7 +265,8 @@ impl Decoder {
                 // Literal Field Line with Name Reference: 01, N, T, then a 4-bit prefix index.
                 let index = input.integer(4)?;
                 let (name, static_ref) = if first & 0b0001_0000 == 0 {
-                    let (line, static_ref) = entry(base.checked_sub(index + 1))?.line();
+                    let (line, static_ref) =
+                        self.entries[entry(base.checked_sub(index + 1))?].line();
                     (line.name, static_ref)
                 } else {
                     let index = static_index(index)?;
@@ -257,10 +290,13 @@ impl Decoder {
                 (line, StaticRef::Unresolved)
             } else if first & 0b0001_0000 != 0 {
                 // Indexed Field Line with Post-Base Index: 0001, then a 4-bit prefix index.
-                entry(base.checked_add(input.integer(4)?))?.line()
+                let i = entry(base.checked_add(input.integer(4)?))?;
+                indexed = Some(i);
+                self.entries[i].line()
             } else {
                 // Literal Field Line with Post-Base Name Reference: 0000, N, a 3-bit prefix index.
-                let (line, static_ref) = entry(base.checked_add(input.integer(3)?))?.line();
+                let (line, static_ref) =
+                    self.entries[entry(base.checked_add(input.integer(3)?))?].line();
                 let line = FieldLine {
                     name: line.name,
                     value: text(input.string(8)?, &mut self.value)?,
@@ -268,7 +304,13 @@ impl Decoder {
                 };
                 (line, static_ref)
             };
-            on_field(line, static_ref);
+            let checked = indexed.is_some_and(|i| self.entries[i].checked);
+            if on_field(line, static_ref, checked)
+                && !checked
+                && let Some(i) = indexed
+            {
+                self.entries[i].checked = true;
+            }
         }
         Ok(required)
     }
@@ -452,6 +494,7 @@ impl Entry {
             name_len,
             len,
             static_name,
+            checked: false,
         })
     }
 
@@ -462,6 +505,7 @@ impl Entry {
             name_len: self.name_len,
             len: self.len,
             static_name: self.static_name,
+            checked: self.checked,
         }
     }
 
@@ -1712,5 +1756,90 @@ mod tests {
                 .unwrap();
             assert_eq!(lines, expected);
         }
+    }
+
+    #[test]
+    fn an_indexed_dynamic_line_reports_whether_its_entry_passed_the_callers_checks() {
+        // A 100-byte table holds three of the 33-byte numbered entries.
+        let mut decoder = Decoder::with_max_capacity(100);
+        feed_all(&mut decoder, &capacity(100)).unwrap();
+        numbered_inserts(&mut decoder, 0, 3);
+        // Decodes `block`, reporting every line as passing the checks if `pass`, into each line's
+        // value and whether it was reported as checked.
+        let decode = |decoder: &mut Decoder, block: &str, pass: bool| {
+            let mut lines = Vec::new();
+            decoder
+                .decode_checked_section(0, &hex(block), |line, _, checked| {
+                    lines.push((String::from_utf8(line.value.to_vec()).unwrap(), checked));
+                    pass
+                })
+                .unwrap();
+            lines
+        };
+        let lines = |lines: &[(&str, bool)]| -> Vec<(String, bool)> {
+            lines
+                .iter()
+                .map(|&(value, checked)| (value.to_string(), checked))
+                .collect()
+        };
+        // Required Insert Count 3 (encoded 4) and Base 1: entry 0 by relative index, entry 1 by
+        // post-Base index, a literal value with a post-Base name reference to entry 2, and static
+        // entry 17.
+        let mixed = "0481 80 10 01 01 78 d1";
+        // Base 3: entry 2 by relative index, then a literal value with a name reference to it.
+        let newest = "0400 80 40 01 79";
+
+        assert_eq!(
+            decode(&mut decoder, mixed, true),
+            lines(&[("0", false), ("1", false), ("x", false), ("GET", false)])
+        );
+        // Only the indexed lines of the dynamic table are remembered, and a later failure does not
+        // clear them.
+        assert_eq!(
+            decode(&mut decoder, mixed, false),
+            lines(&[("0", true), ("1", true), ("x", false), ("GET", false)])
+        );
+        assert_eq!(
+            decode(&mut decoder, mixed, true),
+            lines(&[("0", true), ("1", true), ("x", false), ("GET", false)])
+        );
+
+        // Neither a failed line nor one from `decode_section` is remembered. A literal value is
+        // never reported as checked, even with the name of a checked entry.
+        decoder.decode_section(0, &hex(newest), |_, _| {}).unwrap();
+        assert_eq!(
+            decode(&mut decoder, newest, false),
+            lines(&[("2", false), ("y", false)])
+        );
+        assert_eq!(
+            decode(&mut decoder, newest, true),
+            lines(&[("2", false), ("y", false)])
+        );
+        assert_eq!(
+            decode(&mut decoder, newest, true),
+            lines(&[("2", true), ("y", false)])
+        );
+
+        // A Duplicate of checked entry 0 evicts it and is checked too; then an insert evicts entry
+        // 1 and is not. Required Insert Count 5 (encoded 6) and Base 5: entries 4, 3 and 2.
+        feed_all(&mut decoder, &stream(&[EncoderInstruction::Duplicate(2)])).unwrap();
+        numbered_inserts(&mut decoder, 4, 5);
+        assert_eq!(
+            decode(&mut decoder, "0600 80 81 82", true),
+            lines(&[("4", false), ("0", true), ("2", true)])
+        );
+
+        // An insert that takes its name from checked entry 3 is not checked, and entry 3 stays
+        // checked. Required Insert Count 6 (encoded 1) and Base 6: entries 5 and 3.
+        let named_after_3 = EncoderInstruction::InsertWithNameReference {
+            static_table: false,
+            name_index: 1,
+            value: raw(b"z"),
+        };
+        feed_all(&mut decoder, &stream(&[named_after_3])).unwrap();
+        assert_eq!(
+            decode(&mut decoder, "0100 80 82", true),
+            lines(&[("z", false), ("0", true)])
+        );
     }
 }

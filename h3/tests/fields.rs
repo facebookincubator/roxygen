@@ -474,6 +474,36 @@ impl Block {
         self.integer(0, 7, value.len());
         self.0.extend_from_slice(value);
     }
+
+    /// Starts a section that may reference the first dynamic table entry of a decoder from
+    /// [`one_entry_decoder`]: Required Insert Count 1 (encoded 2 under a 4,096-byte maximum) and
+    /// Base 1.
+    fn after_one_insert() -> Self {
+        Self(vec![2, 0])
+    }
+
+    /// Appends an Indexed Field Line for the dynamic table entry just below the Base.
+    fn dynamic(&mut self) {
+        self.0.push(0b1000_0000);
+    }
+}
+
+/// Returns a decoder with a 4,096-byte dynamic table that holds the entry `insert` adds.
+fn one_entry_decoder(insert: EncoderInstruction<'_>) -> Decoder {
+    let mut decoder = Decoder::with_max_capacity(4096);
+    let mut instructions = Vec::new();
+    EncoderInstruction::SetDynamicTableCapacity(4096).encode(&mut instructions);
+    insert.encode(&mut instructions);
+    let fed = decoder.feed_encoder_stream(&instructions);
+    assert_eq!(fed.ok(), Some(instructions.len()));
+    decoder
+}
+
+fn raw(data: &[u8]) -> StringLiteral<'_> {
+    StringLiteral {
+        huffman: false,
+        data,
+    }
 }
 
 /// The outcome of decoding a request head, comparable across builders. The message is compared
@@ -1654,6 +1684,379 @@ fn a_request_head_checks_its_authority_once_and_never_reads_the_host_back() {
     assert_eq!(
         checks, expected,
         "(value checks, authority checks, host read-backs) per head"
+    );
+}
+
+#[test]
+fn every_reference_to_a_dynamic_entry_decodes_as_on_a_fresh_decoder() {
+    #[derive(Debug)]
+    enum Kind {
+        Request,
+        Response,
+        Trailers,
+    }
+
+    let start = Instant::now();
+    let (mut accepted, mut refused) = (0, 0);
+    // An entry with `value` for each name the request builder is tested with, and for each static
+    // name.
+    let inserts = |value: &'static [u8]| {
+        let literal_names =
+            NAMES
+                .iter()
+                .map(move |name| EncoderInstruction::InsertWithLiteralName {
+                    name: raw(name),
+                    value: raw(value),
+                });
+        let static_names = (0..99).map(move |index| EncoderInstruction::InsertWithNameReference {
+            static_table: true,
+            name_index: index,
+            value: raw(value),
+        });
+        literal_names.chain(static_names)
+    };
+    let section = |kind, lines: &dyn Fn(&mut Block)| {
+        let mut block = Block::after_one_insert();
+        lines(&mut block);
+        (kind, block.0)
+    };
+    let get = |block: &mut Block| {
+        block.indexed(17);
+        block.indexed(23);
+        block.name_ref(0, b"example.com");
+        block.name_ref(1, b"/");
+    };
+    let refused_line = |block: &mut Block| block.literal(b"X-Bad", b"v");
+    // Request heads with the entry after the pseudo-header fields of a valid GET, before them, in
+    // place of its `:authority`, and after a line that the builder refuses; response heads with
+    // the entry after `:status`, before it, and after a refused line; and trailer sections with
+    // the entry alone and after a refused line.
+    let sections = [
+        section(Kind::Request, &|block| {
+            get(block);
+            block.dynamic();
+        }),
+        section(Kind::Request, &|block| {
+            block.dynamic();
+            get(block);
+        }),
+        section(Kind::Request, &|block| {
+            block.indexed(17);
+            block.indexed(23);
+            block.dynamic();
+            block.name_ref(1, b"/");
+        }),
+        section(Kind::Request, &|block| {
+            refused_line(block);
+            block.dynamic();
+        }),
+        section(Kind::Response, &|block| {
+            block.indexed(25);
+            block.dynamic();
+        }),
+        section(Kind::Response, &|block| {
+            block.dynamic();
+            block.indexed(25);
+        }),
+        section(Kind::Response, &|block| {
+            refused_line(block);
+            block.dynamic();
+        }),
+        section(Kind::Trailers, &|block| block.dynamic()),
+        section(Kind::Trailers, &|block| {
+            refused_line(block);
+            block.dynamic();
+        }),
+    ];
+    // Whether a section is accepted, and its outcome in a comparable form.
+    let decode = |decoder: &mut Decoder, (kind, block): &(Kind, Vec<u8>)| match kind {
+        Kind::Request => {
+            let result = outcome(decode_request(
+                decoder,
+                0,
+                block,
+                u64::MAX,
+                start,
+                ConnectForms::default(),
+            ));
+            (
+                matches!(result, Outcome::Accepted { .. }),
+                format!("{result:?}"),
+            )
+        }
+        Kind::Response => {
+            let result = decode_response(decoder, 0, block, u64::MAX, start);
+            (result.is_ok(), format!("{result:?}"))
+        }
+        Kind::Trailers => {
+            let result = decode_trailers(decoder, 0, block, u64::MAX);
+            (result.is_ok(), format!("{result:?}"))
+        }
+    };
+    for value in VALUES {
+        for insert in inserts(value) {
+            let entry = format!("{insert:?}");
+            let fresh: Vec<_> = sections
+                .iter()
+                .map(|section| decode(&mut one_entry_decoder(insert), section))
+                .collect();
+            // On a decoder that decoded any one section, each section in turn decodes as on a
+            // fresh decoder.
+            for first in &sections {
+                let mut decoder = one_entry_decoder(insert);
+                decode(&mut decoder, first);
+                for (section, expected) in sections.iter().zip(&fresh) {
+                    assert_eq!(
+                        &decode(&mut decoder, section),
+                        expected,
+                        "{entry}: {section:?} after {first:?} and the sections listed before it"
+                    );
+                }
+            }
+            for (ok, _) in &fresh {
+                if *ok {
+                    accepted += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+    }
+    // Both acceptance and refusal are well represented.
+    assert!(
+        accepted > 4000 && refused > 4000,
+        "{accepted} accepted, {refused} refused"
+    );
+}
+
+#[test]
+fn a_dynamic_entry_is_checked_on_its_first_reference_only() {
+    // A GET whose only line outside the static table and the pseudo-header fields is the entry.
+    let mut block = Block::after_one_insert();
+    block.indexed(17);
+    block.indexed(23);
+    block.name_ref(0, b"example.com");
+    block.name_ref(1, b"/");
+    block.dynamic();
+    // Whether two heads on one connection are accepted, and the name and value checks of each.
+    let checks = |insert| {
+        let mut decoder = one_entry_decoder(insert);
+        [(); 2].map(|()| {
+            NAME_CHECKS.set(0);
+            VALUE_CHECKS.set(0);
+            let head = decode_request(
+                &mut decoder,
+                0,
+                &block.0,
+                u64::MAX,
+                Instant::now(),
+                ConnectForms::default(),
+            );
+            (head.is_ok(), NAME_CHECKS.get(), VALUE_CHECKS.get())
+        })
+    };
+    let literal = |name, value| EncoderInstruction::InsertWithLiteralName {
+        name: raw(name),
+        value: raw(value),
+    };
+    assert_eq!(
+        checks(literal(b"x-custom", b"value")),
+        [(true, 1, 1), (true, 0, 0)],
+        "a literal name"
+    );
+    let user_agent = EncoderInstruction::InsertWithNameReference {
+        static_table: true,
+        name_index: 95,
+        value: raw(b"h2load nghttp2/1.69.0"),
+    };
+    assert_eq!(
+        checks(user_agent),
+        [(true, 0, 1), (true, 0, 0)],
+        "a static name"
+    );
+    // A malformed entry is checked, and refused, on every reference.
+    assert_eq!(
+        checks(literal(b"x-custom", b"trail ")),
+        [(false, 1, 1), (false, 1, 1)],
+        "a value that ends with a space"
+    );
+    assert_eq!(
+        checks(literal(b"X-Custom", b"value")),
+        [(false, 1, 0), (false, 1, 0)],
+        "an uppercase name"
+    );
+}
+
+#[test]
+fn a_dynamic_trailer_entry_is_checked_on_its_first_reference_only() {
+    let mut block = Block::after_one_insert();
+    block.dynamic();
+    let mut decoder = one_entry_decoder(EncoderInstruction::InsertWithLiteralName {
+        name: raw(b"x-checksum"),
+        value: raw(b"abc"),
+    });
+    let checks = [(); 2].map(|()| {
+        VALUE_CHECKS.set(0);
+        let trailers = decode_trailers(&mut decoder, 0, &block.0, u64::MAX);
+        (trailers.is_ok(), VALUE_CHECKS.get())
+    });
+    assert_eq!(
+        checks,
+        [(true, 1), (true, 0)],
+        "(accepted, value checks) per section"
+    );
+}
+
+#[test]
+fn a_dynamic_response_entry_is_checked_on_its_first_reference_only() {
+    let mut block = Block::after_one_insert();
+    block.indexed(25);
+    block.dynamic();
+    let mut decoder = one_entry_decoder(EncoderInstruction::InsertWithNameReference {
+        static_table: true,
+        name_index: 92,
+        value: raw(b"roxygen"),
+    });
+    let checks = [(); 2].map(|()| {
+        VALUE_CHECKS.set(0);
+        let head = decode_response(&mut decoder, 0, &block.0, u64::MAX, Instant::now());
+        (head.is_ok(), VALUE_CHECKS.get())
+    });
+    assert_eq!(
+        checks,
+        [(true, 1), (true, 0)],
+        "(accepted, value checks) per head"
+    );
+}
+
+#[test]
+fn a_checked_dynamic_entry_still_counts_toward_the_size_limit() {
+    let entry = EncoderInstruction::InsertWithLiteralName {
+        name: raw(b"x-custom"),
+        value: raw(b"value"),
+    };
+    // A request head, a response head and a trailer section that each end with the entry, and
+    // their sizes, with 32 bytes of overhead per line.
+    let entry_size = 8 + 5 + 32;
+    let mut request = Block::after_one_insert();
+    request.indexed(17);
+    request.indexed(23);
+    request.name_ref(0, b"example.com");
+    request.name_ref(1, b"/");
+    request.dynamic();
+    let request_size = (7 + 3 + 32) + (7 + 5 + 32) + (10 + 11 + 32) + (5 + 1 + 32) + entry_size;
+    let mut response = Block::after_one_insert();
+    response.indexed(25);
+    response.dynamic();
+    let response_size = (7 + 3 + 32) + entry_size;
+    let mut trailers = Block::after_one_insert();
+    trailers.dynamic();
+    // On one decoder, the section under a limit of its size, which checks the entry, then of one
+    // byte less, then of its size again: the error and the value checks of each.
+    let under_limits = |size: u64, decode: &dyn Fn(&mut Decoder, u64) -> Option<FieldError>| {
+        let mut decoder = one_entry_decoder(entry);
+        [size, size - 1, size].map(|max_size| {
+            VALUE_CHECKS.set(0);
+            (decode(&mut decoder, max_size), VALUE_CHECKS.get())
+        })
+    };
+    let expected = [(None, 1), (Some(FieldError::Malformed), 0), (None, 0)];
+    assert_eq!(
+        under_limits(request_size, &|decoder, max_size| {
+            decode_request(
+                decoder,
+                0,
+                &request.0,
+                max_size,
+                Instant::now(),
+                ConnectForms::default(),
+            )
+            .err()
+        }),
+        expected,
+        "a request head"
+    );
+    assert_eq!(
+        under_limits(response_size, &|decoder, max_size| {
+            decode_response(decoder, 0, &response.0, max_size, Instant::now()).err()
+        }),
+        expected,
+        "a response head"
+    );
+    assert_eq!(
+        under_limits(entry_size, &|decoder, max_size| {
+            decode_trailers(decoder, 0, &trailers.0, max_size).err()
+        }),
+        expected,
+        "a trailer section"
+    );
+}
+
+#[test]
+fn a_dynamic_entry_past_the_size_limit_is_checked_on_its_next_reference() {
+    // A malformed entry: its value holds CR LF.
+    let entry = EncoderInstruction::InsertWithLiteralName {
+        name: raw(b"x-custom"),
+        value: raw(b"a\r\nb"),
+    };
+    // A request head, a response head and a trailer section that each end with the entry, and
+    // their sizes, with 32 bytes of overhead per line.
+    let entry_size = 8 + 4 + 32;
+    let mut request = Block::after_one_insert();
+    request.indexed(17);
+    request.indexed(23);
+    request.name_ref(0, b"example.com");
+    request.name_ref(1, b"/");
+    request.dynamic();
+    let request_size = (7 + 3 + 32) + (7 + 5 + 32) + (10 + 11 + 32) + (5 + 1 + 32) + entry_size;
+    let mut response = Block::after_one_insert();
+    response.indexed(25);
+    response.dynamic();
+    let response_size = (7 + 3 + 32) + entry_size;
+    let mut trailers = Block::after_one_insert();
+    trailers.dynamic();
+    // On a fresh decoder, the section under a limit of one byte below its size, where the entry
+    // crosses the limit before its checks run, then of its size: the error and the value checks
+    // of each.
+    let past_then_within = |size: u64, decode: &dyn Fn(&mut Decoder, u64) -> Option<FieldError>| {
+        let mut decoder = one_entry_decoder(entry);
+        [size - 1, size].map(|max_size| {
+            VALUE_CHECKS.set(0);
+            (decode(&mut decoder, max_size), VALUE_CHECKS.get())
+        })
+    };
+    let expected = [
+        (Some(FieldError::Malformed), 0),
+        (Some(FieldError::Malformed), 1),
+    ];
+    assert_eq!(
+        past_then_within(request_size, &|decoder, max_size| {
+            decode_request(
+                decoder,
+                0,
+                &request.0,
+                max_size,
+                Instant::now(),
+                ConnectForms::default(),
+            )
+            .err()
+        }),
+        expected,
+        "a request head"
+    );
+    assert_eq!(
+        past_then_within(response_size, &|decoder, max_size| {
+            decode_response(decoder, 0, &response.0, max_size, Instant::now()).err()
+        }),
+        expected,
+        "a response head"
+    );
+    assert_eq!(
+        past_then_within(entry_size, &|decoder, max_size| {
+            decode_trailers(decoder, 0, &trailers.0, max_size).err()
+        }),
+        expected,
+        "a trailer section"
     );
 }
 

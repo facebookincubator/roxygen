@@ -220,8 +220,8 @@ pub(crate) fn decode_request(
 ) -> Result<RequestHead, FieldError> {
     let mut builder = RequestBuilder::new(max_size, start_time, connect);
     decoder
-        .decode_section(stream_id, block, |line, static_ref| {
-            builder.field(line, static_ref)
+        .decode_checked_section(stream_id, block, |line, static_ref, checked| {
+            builder.field(line, static_ref, checked)
         })
         .map_err(FieldError::Qpack)?;
     builder.finish(block.len())
@@ -239,16 +239,18 @@ pub(crate) fn decode_trailers(
     let mut size = 0u64;
     let mut malformed = false;
     decoder
-        .decode_section(stream_id, block, |line, _| {
+        .decode_checked_section(stream_id, block, |line, _, checked| {
             size = size.saturating_add(line_size(&line));
-            malformed |= size > max_size
-                || line.name.starts_with(b":")
-                || !valid_name(line.name)
-                || !valid_value(line.value)
-                || connection_specific(HttpCommonHeaders::hash(line.name));
+            let passed = size <= max_size
+                && (checked
+                    || (!line.name.starts_with(b":")
+                        && valid_name(line.name)
+                        && valid_value(line.value)));
+            malformed |= !passed || connection_specific(HttpCommonHeaders::hash(line.name));
             if !malformed {
                 add_field(&mut trailers, line.name, line.value);
             }
+            passed
         })
         .map_err(FieldError::Qpack)?;
     if malformed {
@@ -268,8 +270,8 @@ pub(crate) fn decode_response(
 ) -> Result<Box<HttpMessage>, FieldError> {
     let mut builder = ResponseBuilder::new(max_size, start_time);
     decoder
-        .decode_section(stream_id, block, |line, static_ref| {
-            builder.field(line, static_ref)
+        .decode_checked_section(stream_id, block, |line, static_ref, checked| {
+            builder.field(line, static_ref, checked)
         })
         .map_err(FieldError::Qpack)?;
     builder.finish(block.len())
@@ -807,6 +809,13 @@ fn valid_name(name: &[u8]) -> bool {
         })
 }
 
+/// Returns whether a line passes the checks of a regular field once its name, if a literal, has
+/// passed its own and has the header code `code`: the name is not a pseudo-header field's, and the
+/// value is valid, or passed before when `checked`.
+fn regular_value(code: HttpHeaderCode, value: &[u8], checked: bool) -> bool {
+    !is_pseudo(code) && (checked || valid_value(value))
+}
+
 /// A byte that field content may hold (RFC 9110): HTAB, or 0x20 and above except 0x7f.
 const FIELD_CONTENT: u8 = 1 << 0;
 /// A byte that an origin-form `:path` may hold: above 0x20, not 0x7f and not `#`.
@@ -949,14 +958,17 @@ impl RequestBuilder {
         }
     }
 
-    /// Applies one field line, given the static table entry of its name or of its name and value.
-    /// After the first error the rest are only decoded, so that QPACK errors still surface.
-    fn field(&mut self, line: FieldLine<'_>, static_ref: StaticRef) {
+    /// Applies one field line, given the static table entry of its name or of its name and value,
+    /// and whether the line already passed the checks of a regular field. Returns whether it
+    /// passed them. After the first error the rest are only decoded, so that QPACK errors still
+    /// surface.
+    fn field(&mut self, line: FieldLine<'_>, static_ref: StaticRef, checked: bool) -> bool {
         if self.malformed {
-            return;
+            return false;
         }
         self.size = self.size.saturating_add(line_size(&line));
         let (name, value) = (line.name, line.value);
+        let mut passed = false;
         let ok = self.size <= self.max_size
             && match static_ref {
                 // The static table's names are lowercase tokens and its values are valid.
@@ -965,15 +977,23 @@ impl RequestBuilder {
                 // field values.
                 StaticRef::Name(index) => {
                     let code = STATIC_CODES[usize::from(index)];
-                    (is_pseudo(code) || valid_value(value)) && self.coded(code, name, value)
+                    passed = regular_value(code, value, checked);
+                    (is_pseudo(code) || passed) && self.coded(code, name, value)
                 }
                 StaticRef::Unresolved | StaticRef::Unlisted => {
-                    literal_code(name).is_some_and(|code| {
-                        (is_pseudo(code) || valid_value(value)) && self.coded(code, name, value)
+                    let code = if checked {
+                        Some(HttpCommonHeaders::hash(name))
+                    } else {
+                        literal_code(name)
+                    };
+                    code.is_some_and(|code| {
+                        passed = regular_value(code, value, checked);
+                        (is_pseudo(code) || passed) && self.coded(code, name, value)
                     })
                 }
             };
         self.malformed = !ok;
+        passed
     }
 
     /// Applies the static table entry at `index`. A `:method` or `:scheme` entry sets the method or
@@ -1230,14 +1250,17 @@ impl ResponseBuilder {
         }
     }
 
-    /// Applies one field line, given the static table entry of its name or of its name and value.
-    /// After the first error the rest are only decoded, so that QPACK errors still surface.
-    fn field(&mut self, line: FieldLine<'_>, static_ref: StaticRef) {
+    /// Applies one field line, given the static table entry of its name or of its name and value,
+    /// and whether the line already passed the checks of a regular field. Returns whether it
+    /// passed them. After the first error the rest are only decoded, so that QPACK errors still
+    /// surface.
+    fn field(&mut self, line: FieldLine<'_>, static_ref: StaticRef, checked: bool) -> bool {
         if self.malformed {
-            return;
+            return false;
         }
         self.size = self.size.saturating_add(line_size(&line));
         let (name, value) = (line.name, line.value);
+        let mut passed = false;
         let ok = self.size <= self.max_size
             && match static_ref {
                 // The static table's names are lowercase tokens and its values are valid.
@@ -1246,21 +1269,25 @@ impl ResponseBuilder {
                 }
                 StaticRef::Name(index) => {
                     let code = STATIC_CODES[usize::from(index)];
-                    (is_pseudo(code) || valid_value(value)) && self.coded(code, name, value)
+                    passed = regular_value(code, value, checked);
+                    (is_pseudo(code) || passed) && self.coded(code, name, value)
                 }
                 StaticRef::Unresolved | StaticRef::Unlisted => {
                     let code = match name {
+                        _ if checked => Some(HttpCommonHeaders::hash(name)),
                         b":status" => Some(HttpHeaderCode::ColonStatus),
                         [b':', ..] => None,
                         _ if valid_name(name) => Some(HttpCommonHeaders::hash(name)),
                         _ => None,
                     };
                     code.is_some_and(|code| {
-                        (is_pseudo(code) || valid_value(value)) && self.coded(code, name, value)
+                        passed = regular_value(code, value, checked);
+                        (is_pseudo(code) || passed) && self.coded(code, name, value)
                     })
                 }
             };
         self.malformed = !ok;
+        passed
     }
 
     /// Applies a line whose name has the header code `code`.
