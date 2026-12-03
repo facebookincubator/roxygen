@@ -1705,6 +1705,7 @@ thread_local! {
     static SERIALIZE_PROBES: Cell<usize> = const { Cell::new(0) };
     static REQUEST_SOURCES: Cell<usize> = const { Cell::new(0) };
     static SHARED_SIGNALS: Cell<usize> = const { Cell::new(0) };
+    static INITIAL_WINDOW_PASSES: Cell<usize> = const { Cell::new(0) };
     static BYTE_EVENT_OBSERVERS: Cell<usize> = const { Cell::new(0) };
     static CONN_BLOCKED_PEAK: Cell<usize> = const { Cell::new(0) };
     static RUN_FAULT: Cell<bool> = const { Cell::new(false) };
@@ -1786,6 +1787,13 @@ pub(crate) fn request_sources() -> usize {
 #[cfg(test)]
 pub(crate) fn shared_signals() -> usize {
     SHARED_SIGNALS.with(Cell::get)
+}
+
+/// How many passes over their streams the owned H2 drivers on this thread have made to apply a
+/// peer's initial stream window.
+#[cfg(test)]
+pub(crate) fn initial_window_passes() -> usize {
+    INITIAL_WINDOW_PASSES.with(Cell::get)
 }
 
 /// How many byte-event observers the owned H2 drivers on this thread have built.
@@ -4318,6 +4326,93 @@ where
         }
     }
 
+    #[cold]
+    fn fail_initial_window(&mut self) {
+        self.fail(Failure::new(
+            StreamId::UNSPECIFIED,
+            failure(
+                HttpErrorCode::FLOW_CONTROL_ERROR,
+                b"peer initial stream window is not representable",
+            ),
+        ));
+    }
+
+    /// Applies the initial stream windows of a SETTINGS frame that carries more than one in a
+    /// single pass over the streams, and returns whether it did. The streams end as applying the
+    /// entries in order leaves them, with stalled streams queued in the same order: by the first
+    /// entry that makes the window positive, then by id. An entry that fails for some window fails
+    /// the connection, as it does on the per-entry path that a frame with one entry takes.
+    fn fold_initial_windows(&mut self, settings: &[CodecSetting]) -> bool {
+        let windows = || {
+            settings
+                .iter()
+                .filter_map(|setting| match PeerSetting::from(*setting) {
+                    PeerSetting::InitialWindowSize(capacity) => Some(capacity),
+                    _ => None,
+                })
+        };
+        let (entries, largest, last) = windows()
+            .fold((0, 0, 0), |(entries, largest, _), capacity| {
+                (entries + 1, largest.max(capacity), capacity)
+            });
+        if entries < 2 {
+            return false;
+        }
+        #[cfg(test)]
+        INITIAL_WINDOW_PASSES.with(|passes| passes.set(passes.get() + 1));
+        // Setting a window's capacity fails exactly when the capacity, or the capacity less the
+        // window's outstanding bytes, exceeds i32::MAX, so if any entry fails, the largest does.
+        // The failure resets every stream, so the windows already set are not observed.
+        let mut representable = largest <= i32::MAX as u32;
+        let mut stalled = Vec::new();
+        for (id, stream) in self
+            .streams
+            .iter_mut()
+            .filter(|(_, stream)| stream.protocol_active())
+        {
+            let mut window = stream.send_window;
+            if !window.set_capacity(largest) {
+                representable = false;
+                break;
+            }
+            let applied = stream.send_window.set_capacity(last);
+            debug_assert!(
+                applied,
+                "a window that takes the largest entry takes the last"
+            );
+            if stream.stalled {
+                let outstanding = i64::from(last) - i64::from(stream.send_window.size());
+                stalled.push((outstanding, usize::MAX, *id, stream));
+            }
+        }
+        if !representable {
+            self.fail_initial_window();
+            return true;
+        }
+        self.state.peer_initial_window = last;
+        stalled.sort_unstable_by_key(|(outstanding, ..)| *outstanding);
+        let mut reopened = 0;
+        for (entry, capacity) in windows().enumerate() {
+            let capacity = i64::from(capacity);
+            while stalled
+                .get(reopened)
+                .is_some_and(|(outstanding, ..)| capacity > *outstanding)
+            {
+                stalled[reopened].1 = entry;
+                reopened += 1;
+            }
+        }
+        stalled.truncate(reopened);
+        stalled.sort_unstable_by_key(|(_, entry, id, _)| (*entry, *id));
+        for (_, _, id, stream) in stalled {
+            stream.stalled = false;
+            if stream.pending.is_some() {
+                self.state.scheduler.enqueue(id, &mut stream.scheduling);
+            }
+        }
+        true
+    }
+
     /// Counts one `kind` event against the downstream flood limits and returns whether it
     /// breached them.
     #[inline(always)]
@@ -4941,6 +5036,7 @@ where
                         self.state.draining,
                     );
                 }
+                let folded = self.fold_initial_windows(&settings);
                 for setting in settings.iter() {
                     match PeerSetting::from(*setting) {
                         PeerSetting::MaxConcurrentStreams(maximum) => {
@@ -4950,7 +5046,10 @@ where
                             }
                         }
                         PeerSetting::EnablePush(enabled) => self.state.peer_push_enabled = enabled,
+                        PeerSetting::InitialWindowSize(_) if folded => {}
                         PeerSetting::InitialWindowSize(capacity) => {
+                            #[cfg(test)]
+                            INITIAL_WINDOW_PASSES.with(|passes| passes.set(passes.get() + 1));
                             let mut windows: Vec<_> = self
                                 .streams
                                 .iter_mut()
@@ -4964,13 +5063,7 @@ where
                                     .iter_mut()
                                     .map(|(_, stream)| &mut stream.send_window),
                             ) {
-                                self.fail(Failure::new(
-                                    StreamId::UNSPECIFIED,
-                                    failure(
-                                        HttpErrorCode::FLOW_CONTROL_ERROR,
-                                        b"peer initial stream window is not representable",
-                                    ),
-                                ));
+                                self.fail_initial_window();
                             } else {
                                 for (id, stream) in windows {
                                     if stream.stalled && stream.send_window.non_negative_size() != 0

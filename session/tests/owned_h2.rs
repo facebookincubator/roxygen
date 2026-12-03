@@ -53,6 +53,7 @@ use crate::owned_h2::STREAM_REMOVALS;
 use crate::owned_h2::TURN_BUDGET;
 use crate::owned_h2::byte_event_observers;
 use crate::owned_h2::fault_next_run_poll;
+use crate::owned_h2::initial_window_passes;
 use crate::owned_h2::owner_polls;
 use crate::owned_h2::request_sources;
 use crate::owned_h2::serialize_probes;
@@ -1592,9 +1593,14 @@ fn early_response_and_producer_eom_do_not_retire_an_unconsumed_raw_read() {
     }
 }
 
-#[test]
-fn closed_protocol_updates_preserve_terminal_write_ownership_and_sibling_progress() {
-    run_on_worker(|context| {
+/// A GET whose empty response completes while its write is held, so its stream stays in the table
+/// after the protocol closes it, with one byte of extra credit from a WINDOW_UPDATE. Then, in one
+/// read, a WINDOW_UPDATE of 2^31-1 on that stream, a SETTINGS frame of the initial windows
+/// `entries` ending in 2^31-1, which would overflow that stream's window, a PING and a second GET.
+/// Both frames leave the closed stream's window alone, so the connection stays up and both GETs
+/// are answered once the write completes.
+fn closed_protocol_updates_case(entries: &'static [u64]) {
+    run_on_worker(move |context| {
         Box::pin(async move {
             let mut peer = Http2Codec::new(TransportDirection::Upstream);
             let mut preface = BufQueue::new(4096);
@@ -1622,13 +1628,17 @@ fn closed_protocol_updates_preserve_terminal_write_ownership_and_sibling_progres
                     amount: i32::MAX as u32,
                 },
             );
+            let settings: Vec<_> = entries
+                .iter()
+                .map(|value| CodecSetting {
+                    identifier: SettingsId::InitialWindowSize.as_u16(),
+                    value: *value,
+                })
+                .collect();
             closed_updates.extend(eligibility_frame(
                 &mut peer,
                 EgressFrame::Settings {
-                    settings: &[CodecSetting {
-                        identifier: SettingsId::InitialWindowSize.as_u16(),
-                        value: i32::MAX as u64,
-                    }],
+                    settings: &settings,
                 },
             ));
             closed_updates.extend(eligibility_frame(
@@ -1699,6 +1709,18 @@ fn closed_protocol_updates_preserve_terminal_write_ownership_and_sibling_progres
             .await;
         })
     });
+}
+
+#[test]
+fn closed_protocol_updates_preserve_terminal_write_ownership_and_sibling_progress() {
+    closed_protocol_updates_case(&[i32::MAX as u64]);
+}
+
+/// A SETTINGS frame with two initial windows, which one pass over the streams applies, also
+/// leaves alone the window of a stream that the protocol closed.
+#[test]
+fn repeated_initial_windows_leave_a_closed_stream_with_a_held_write_alone() {
+    closed_protocol_updates_case(&[1, i32::MAX as u64]);
 }
 
 #[test]
@@ -15398,12 +15420,16 @@ fn a_failure_that_falls_into_abort_sorts_stream_ids_once() {
 }
 
 /// Four GETs under a peer initial stream window of 0, so their 128-byte
-/// responses wait on stream credit; then `update` (peer bytes); then, unless
-/// the update fails the connection, a GOAWAY and EOF.
+/// responses wait on stream credit; then, with `overflow`, a WINDOW_UPDATE of
+/// that many bytes on stream 5 that the next frame overflows, and one SETTINGS
+/// frame of the initial windows `entries`; then, unless that fails the
+/// connection, a GOAWAY and EOF. Also returns the passes over the streams made
+/// from that read on.
 async fn initial_window_case(
     context: WorkerContext,
-    overflow: bool,
-) -> (WireTranscript, Result<(), HttpErrorCode>) {
+    overflow: Option<u32>,
+    entries: &'static [u64],
+) -> (WireTranscript, Result<(), HttpErrorCode>, usize) {
     let initial = |value| CodecSetting {
         identifier: SettingsId::InitialWindowSize.as_u16(),
         value,
@@ -15411,19 +15437,20 @@ async fn initial_window_case(
     let mut peer = Http2Codec::new(TransportDirection::Upstream);
     let requests = order_requests(&mut peer, &[initial(0)], 4, true);
     let mut update = Vec::new();
-    if overflow {
+    if let Some(amount) = overflow {
         update.extend(eligibility_frame(
             &mut peer,
             EgressFrame::WindowUpdate {
                 stream: StreamId::new(5),
-                amount: i32::MAX as u32,
+                amount,
             },
         ));
     }
+    let settings: Vec<_> = entries.iter().map(|value| initial(*value)).collect();
     update.extend(eligibility_frame(
         &mut peer,
         EgressFrame::Settings {
-            settings: &[initial(if overflow { 1 } else { TRANSCRIPT_BODY as u64 })],
+            settings: &settings,
         },
     ));
     let goaway = eligibility_frame(
@@ -15446,6 +15473,7 @@ async fn initial_window_case(
     assert_seed_reorders(&[1, 3, 5, 7]);
     let (session, _handle) = OwnedH2Session::new(application, options(context, transport)).unwrap();
     let session = session.with_stream_seed(ORDER_SEED);
+    let passes_before = Cell::new(0);
     let script = async {
         wait_for_written(&state, |wire| wire.count(FrameType::HEADERS, 0) == 4).await;
         for _ in 0..8 {
@@ -15456,8 +15484,9 @@ async fn initial_window_case(
             0,
             "every response waits on stream credit"
         );
+        passes_before.set(initial_window_passes());
         update_gate.notify_one();
-        if overflow {
+        if overflow.is_some() {
             return;
         }
         wait_for_written(&state, |wire| wire.count(FrameType::DATA, END_STREAM) == 4).await;
@@ -15471,31 +15500,398 @@ async fn initial_window_case(
     (
         written_transcript(&state),
         run.map(drop).map_err(|error| error.code()),
+        initial_window_passes() - passes_before.get(),
     )
 }
 
-#[test]
-fn initial_window_change_reaches_every_stream() {
-    let (written, run) = run_on_worker(|context| Box::pin(initial_window_case(context, false)));
-    let data: Vec<_> = written
+/// The DATA frames of `written` as (stream, length, END_STREAM flag).
+fn data_frames(written: &WireTranscript) -> Vec<(u32, u32, u8)> {
+    written
         .frames
         .iter()
         .filter(|frame| frame.frame_type == FrameType::DATA.as_u8())
         .map(|frame| (frame.stream, frame.length, frame.flags & END_STREAM))
-        .collect();
+        .collect()
+}
+
+#[test]
+fn initial_window_change_reaches_every_stream() {
+    let (written, run, _) = run_on_worker(|context| {
+        Box::pin(initial_window_case(
+            context,
+            None,
+            &[TRANSCRIPT_BODY as u64],
+        ))
+    });
     assert_eq!(
-        data,
+        data_frames(&written),
         [1, 3, 5, 7].map(|stream| (stream, TRANSCRIPT_BODY as u32, END_STREAM)),
         "the new initial window reaches every stream"
     );
     assert_eq!(run, Ok(()));
-    let (written, run) = run_on_worker(|context| Box::pin(initial_window_case(context, true)));
+    let (written, run, _) = run_on_worker(|context| {
+        Box::pin(initial_window_case(context, Some(i32::MAX as u32), &[1]))
+    });
     assert_eq!(
         written.digest(),
         (8, 8_117_510_642_420_668_309),
         "the overflow transcript is unchanged; written: {written:#?}"
     );
     assert_eq!(run, Err(HttpErrorCode::FLOW_CONTROL_ERROR));
+}
+
+/// A middle entry of a SETTINGS frame that overflows a stream window fails the connection as a
+/// frame of that entry alone does, although the frame's last entry would not overflow. One pass
+/// over the streams finds the overflow.
+#[test]
+fn an_overflowing_middle_initial_window_entry_fails_the_connection() {
+    let (written, run, passes) = run_on_worker(|context| {
+        Box::pin(initial_window_case(
+            context,
+            Some(i32::MAX as u32),
+            &[0, 1, 0],
+        ))
+    });
+    assert_eq!(
+        written.digest(),
+        (8, 8_117_510_642_420_668_309),
+        "the transcript matches the single-entry overflow; written: {written:#?}"
+    );
+    assert_eq!(run, Err(HttpErrorCode::FLOW_CONTROL_ERROR));
+    assert_eq!(passes, 1, "one pass over the streams fails the frame");
+}
+
+/// The first entry, 32, gives every stream a positive window, and the second overflows stream 5's,
+/// which a WINDOW_UPDATE brought to 64 bytes below the window limit. The connection fails before
+/// the streams send any DATA, so the transcript matches the single-entry overflow.
+#[test]
+fn streams_that_an_initial_window_reopens_send_nothing_when_a_later_one_fails_the_connection() {
+    let (written, run, _) = run_on_worker(|context| {
+        Box::pin(initial_window_case(
+            context,
+            Some(i32::MAX as u32 - 64),
+            &[32, 128],
+        ))
+    });
+    assert_eq!(
+        written.digest(),
+        (8, 8_117_510_642_420_668_309),
+        "the transcript matches the single-entry overflow; written: {written:#?}"
+    );
+    assert_eq!(run, Err(HttpErrorCode::FLOW_CONTROL_ERROR));
+}
+
+/// Two incremental responses whose stream windows ran out at initial windows of 100 (stream 1)
+/// and 50 (stream 3), then one read of a SETTINGS frame with the initial windows `entries` and the
+/// WINDOW_UPDATE frames `updates` (stream, amount), then a SETTINGS frame of the 256-byte body
+/// length. Returns the DATA frames.
+fn incremental_reopen_case(
+    entries: &'static [u64],
+    updates: &'static [(u64, u32)],
+) -> Vec<(u32, u32, u8)> {
+    const BODY: usize = 256;
+    let (written, run) = run_on_worker(move |context| {
+        Box::pin(async move {
+            let initial = |value| CodecSetting {
+                identifier: SettingsId::InitialWindowSize.as_u16(),
+                value,
+            };
+            let mut peer = Http2Codec::new(TransportDirection::Upstream);
+            let first = order_requests(&mut peer, &[initial(100)], 1, true);
+            let mut settings = |values: &[u64]| {
+                let settings: Vec<_> = values.iter().map(|value| initial(*value)).collect();
+                eligibility_frame(
+                    &mut peer,
+                    EgressFrame::Settings {
+                        settings: &settings,
+                    },
+                )
+            };
+            let mut second = settings(&[50]);
+            let mut reopen = settings(entries);
+            let finish = settings(&[BODY as u64]);
+            second.extend(order_followups(&mut peer, 1, true));
+            for &(stream, amount) in updates {
+                reopen.extend(eligibility_frame(
+                    &mut peer,
+                    EgressFrame::WindowUpdate {
+                        stream: StreamId::new(stream),
+                        amount,
+                    },
+                ));
+            }
+            let goaway = eligibility_frame(
+                &mut peer,
+                EgressFrame::Goaway {
+                    last_stream: StreamId::new(0),
+                    code: H2ErrorCode::NO_ERROR,
+                    debug_data: None,
+                },
+            );
+            let gates: [_; 4] = std::array::from_fn(|_| Arc::new(tokio::sync::Notify::new()));
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::Data(first),
+                FixtureRead::WaitData(Arc::clone(&gates[0]), second),
+                FixtureRead::WaitData(Arc::clone(&gates[1]), reopen),
+                FixtureRead::WaitData(Arc::clone(&gates[2]), finish),
+                FixtureRead::WaitDataEof(Arc::clone(&gates[3]), goaway),
+            ]);
+            let (mut application, _probes) = Application::new(vec![Reply::Body(BODY); 2]);
+            application.response_priorities =
+                vec![Some(HttpPriority::from_urgency_and_incremental(3, true)); 2];
+            let (session, _handle) =
+                OwnedH2Session::new(application, options(context, transport)).unwrap();
+            let script = async {
+                wait_for_written(&state, |wire| wire.count(FrameType::DATA, 0) == 1).await;
+                for (gate, frames) in gates[..3].iter().zip([2, 4, 6]) {
+                    gate.notify_one();
+                    wait_for_written(&state, |wire| wire.count(FrameType::DATA, 0) == frames).await;
+                }
+                gates[3].notify_one();
+            };
+            let (run, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(session.run(), script)
+            })
+            .await
+            .expect("the initial-window fixture finishes");
+            (written_transcript(&state), run.map(drop))
+        })
+    });
+    assert!(run.is_ok(), "{run:?}");
+    data_frames(&written)
+}
+
+/// The initial windows 75 and 150 reopen stream 3's window and then stream 1's, so stream 3
+/// rejoins the round robin first and sends first, as when the entries arrive in separate frames.
+#[test]
+fn initial_windows_of_one_settings_frame_queue_streams_in_the_order_they_reopen_them() {
+    assert_eq!(
+        incremental_reopen_case(&[75, 150], &[]),
+        [
+            (1, 100, 0),
+            (3, 50, 0),
+            (3, 100, 0),
+            (1, 50, 0),
+            (1, 106, END_STREAM),
+            (3, 106, END_STREAM),
+        ],
+        "stream 3, which the first entry reopens, sends ahead of stream 1"
+    );
+}
+
+/// The initial windows 75 and 40 reopen stream 3's window and then close it again, and stream 1's
+/// stays closed. Stream 3 stays in the round robin, so after WINDOW_UPDATE frames for stream 1 and
+/// then stream 3 in the same read, stream 3 still sends first.
+#[test]
+fn a_later_initial_window_that_closes_a_reopened_window_keeps_the_stream_queued() {
+    assert_eq!(
+        incremental_reopen_case(&[75, 40], &[(1, 100), (3, 100)]),
+        [
+            (1, 100, 0),
+            (3, 50, 0),
+            (3, 90, 0),
+            (1, 40, 0),
+            (1, 116, END_STREAM),
+            (3, 116, END_STREAM),
+        ],
+        "stream 3, which the first entry reopens, sends ahead of stream 1"
+    );
+}
+
+/// The initial window 50 leaves stream 3's window at 0, so only the next entry, 150, reopens it,
+/// together with stream 1's, and the two streams rejoin the round robin in id order.
+#[test]
+fn an_initial_window_equal_to_the_bytes_in_flight_leaves_the_stream_stalled() {
+    assert_eq!(
+        incremental_reopen_case(&[50, 150], &[]),
+        [
+            (1, 100, 0),
+            (3, 50, 0),
+            (1, 50, 0),
+            (3, 100, 0),
+            (1, 106, END_STREAM),
+            (3, 106, END_STREAM),
+        ],
+        "the second entry reopens both streams"
+    );
+}
+
+/// Four GETs whose 128-byte responses wait on a peer initial stream window of 0, and two POSTs
+/// whose responses wait on their bodies, the second with 64 bytes of stream credit. Then one
+/// SETTINGS frame with eight initial windows ending in 96: one pass over the streams applies the
+/// frame, and each stream sends as when the entries arrive in separate frames. Each GET sends 96
+/// bytes. Once the POST bodies arrive, the first POST sends 96 bytes and the second its whole
+/// response. A GET that follows the frame also gets a window of 96. A last SETTINGS frame of 128
+/// sends the rest.
+#[test]
+fn repeated_initial_windows_in_one_settings_frame_take_one_stream_pass() {
+    const ENTRIES: [u64; 8] = [16, 4096, 0, 48, 1 << 20, 200, 8, 96];
+    let (written, run, passes) = run_on_worker(|context| {
+        Box::pin(async move {
+            let initial = |value| CodecSetting {
+                identifier: SettingsId::InitialWindowSize.as_u16(),
+                value,
+            };
+            let mut peer = Http2Codec::new(TransportDirection::Upstream);
+            let mut requests = order_requests(&mut peer, &[initial(0)], 4, true);
+            requests.extend(order_followups(&mut peer, 2, false));
+            requests.extend(eligibility_frame(
+                &mut peer,
+                EgressFrame::WindowUpdate {
+                    stream: StreamId::new(11),
+                    amount: 64,
+                },
+            ));
+            let mut opened: Vec<_> = [9, 11]
+                .into_iter()
+                .flat_map(|stream| {
+                    eligibility_frame(
+                        &mut peer,
+                        EgressFrame::Body {
+                            stream: StreamId::new(stream),
+                            body: queue(b"post"),
+                            padding: None,
+                            end_stream: true,
+                        },
+                    )
+                })
+                .collect();
+            let mut settings = |values: &[u64]| {
+                let settings: Vec<_> = values.iter().map(|value| initial(*value)).collect();
+                eligibility_frame(
+                    &mut peer,
+                    EgressFrame::Settings {
+                        settings: &settings,
+                    },
+                )
+            };
+            let repeated = settings(&ENTRIES);
+            let finish = settings(&[TRANSCRIPT_BODY as u64]);
+            opened.extend(order_followups(&mut peer, 1, true));
+            let goaway = eligibility_frame(
+                &mut peer,
+                EgressFrame::Goaway {
+                    last_stream: StreamId::new(0),
+                    code: H2ErrorCode::NO_ERROR,
+                    debug_data: None,
+                },
+            );
+            let gates: [_; 4] = std::array::from_fn(|_| Arc::new(tokio::sync::Notify::new()));
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::Data(requests),
+                FixtureRead::WaitData(Arc::clone(&gates[0]), repeated),
+                FixtureRead::WaitData(Arc::clone(&gates[1]), opened),
+                FixtureRead::WaitData(Arc::clone(&gates[2]), finish),
+                FixtureRead::WaitDataEof(Arc::clone(&gates[3]), goaway),
+            ]);
+            let (application, _probes) = Application::new(vec![Reply::Body(TRANSCRIPT_BODY); 7]);
+            assert_seed_reorders(&[1, 3, 5, 7, 9, 11]);
+            let (session, _handle) =
+                OwnedH2Session::new(application, options(context, transport)).unwrap();
+            let session = session.with_stream_seed(ORDER_SEED);
+            let passes = Cell::new(0);
+            let script = async {
+                wait_for_written(&state, |wire| wire.count(FrameType::HEADERS, 0) == 4).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                let before = initial_window_passes();
+                gates[0].notify_one();
+                wait_for_written(&state, |wire| wire.count(FrameType::DATA, 0) == 4).await;
+                passes.set(initial_window_passes() - before);
+                gates[1].notify_one();
+                wait_for_written(&state, |wire| wire.count(FrameType::DATA, 0) == 7).await;
+                gates[2].notify_one();
+                wait_for_written(&state, |wire| wire.count(FrameType::DATA, END_STREAM) == 7).await;
+                gates[3].notify_one();
+            };
+            let (run, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(session.run(), script)
+            })
+            .await
+            .expect("the initial-window fixture finishes");
+            (written_transcript(&state), run.map(drop), passes.get())
+        })
+    });
+    let windows = [1, 3, 5, 7].map(|stream| (stream, 96, 0));
+    let opened = [
+        (9, 96, 0),
+        (11, TRANSCRIPT_BODY as u32, END_STREAM),
+        (13, 96, 0),
+    ];
+    let rest = [1, 3, 5, 7, 9, 13].map(|stream| (stream, TRANSCRIPT_BODY as u32 - 96, END_STREAM));
+    assert_eq!(
+        data_frames(&written),
+        [&windows[..], &opened, &rest].concat(),
+        "every open stream, and one opened after the frame, gets the last entry's window"
+    );
+    assert!(run.is_ok(), "{run:?}");
+    assert_eq!(passes, 1, "one pass over the streams applies the frame");
+}
+
+/// A server SETTINGS frame with a MAX_CONCURRENT_STREAMS of 2 between two initial windows, which
+/// one pass over the streams applies: the client acknowledges the frame and admits two streams.
+#[test]
+fn a_stream_limit_between_repeated_initial_windows_still_limits_admission() {
+    let (written, available, run) = run_on_worker(|context| {
+        Box::pin(async move {
+            let setting = |identifier: SettingsId, value| CodecSetting {
+                identifier: identifier.as_u16(),
+                value,
+            };
+            let mut peer = Http2Codec::new(TransportDirection::Downstream);
+            let settings = eligibility_frame(
+                &mut peer,
+                EgressFrame::Settings {
+                    settings: &[
+                        setting(SettingsId::InitialWindowSize, 16),
+                        setting(SettingsId::MaxConcurrentStreams, 2),
+                        setting(SettingsId::InitialWindowSize, 96),
+                    ],
+                },
+            );
+            let goaway = eligibility_frame(
+                &mut peer,
+                EgressFrame::Goaway {
+                    last_stream: StreamId::new(0),
+                    code: H2ErrorCode::NO_ERROR,
+                    debug_data: None,
+                },
+            );
+            let goaway_gate = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::Data(settings),
+                FixtureRead::WaitDataEof(Arc::clone(&goaway_gate), goaway),
+            ]);
+            let mut config = options(context, transport);
+            config.io.drain_request_body_on_drop = false;
+            config.http2.settings = vec![setting(SettingsId::EnablePush, 0)];
+            let (session, handle) = OwnedH2UpstreamSession::new(config).unwrap();
+            let available = Cell::new(None);
+            let script = async {
+                wait_for_written(&state, |wire| wire.count(FrameType::SETTINGS, ACK) == 1).await;
+                available.set(Some(handle.available_capacity()));
+                goaway_gate.notify_one();
+            };
+            let (run, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(session.run(), script)
+            })
+            .await
+            .expect("the settings fixture finishes at EOF");
+            (
+                written_transcript(&state),
+                available.get(),
+                run.map(drop).map_err(|error| error.code()),
+            )
+        })
+    });
+    assert_eq!(written.count(FrameType::SETTINGS, ACK), 1);
+    assert_eq!(
+        available,
+        Some(2),
+        "the stream limit between the initial windows takes effect"
+    );
+    assert_eq!(run, Ok(()));
 }
 
 thread_local! {
