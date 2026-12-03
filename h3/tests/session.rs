@@ -4581,8 +4581,8 @@ fn allocations_of_a_fixed_response_from_accept_to_retire() {
         Some(allocations) => {
             eprintln!("{allocations} allocations from accept to retire");
             // The wake path also makes the stream waker it fires and the waker the driver polls
-            // with: 28 allocations.
-            assert_eq!(allocations, 26);
+            // with: 27 allocations.
+            assert_eq!(allocations, 25);
         }
         None => eprintln!("the allocation count needs a statically linked std"),
     }
@@ -4936,7 +4936,7 @@ fn a_request_complete_at_its_headers_builds_no_ingress_body() {
         assert!(body.source().is_none(), "the body holds no source");
     }
     // An ingress body would add 3: its credit cell, its signals and its source state.
-    assert_allocations(allocations, 11, "a GET with its FIN");
+    assert_allocations(allocations, 10, "a GET with its FIN");
 
     h.pull_all(id, 1 << 20);
     assert_eq!(body_of(&h.response(id)), b"hello");
@@ -4962,7 +4962,7 @@ fn an_application_that_takes_the_completion_keeps_the_eager_body() {
     }
     // The ingress body's credit cell, signals and source state, and the completion's handle, are
     // among these.
-    assert_allocations(allocations, 15, "a GET with its FIN, completion taken");
+    assert_allocations(allocations, 14, "a GET with its FIN, completion taken");
 
     h.pull_all(id, 1 << 20);
     assert_eq!(body_of(&h.response(id)), b"hello");
@@ -5018,7 +5018,7 @@ fn a_connect_builds_its_body_eagerly_at_the_head() {
     let mut h = Harness::skipping(Plan::default());
     let allocations = allocations_at_open(&mut h, id, &headers_frame(CONNECT));
     assert_eq!(h.log(), [Ev::New(1), Ev::Request { id: 1, eom: true }]);
-    assert_allocations(allocations, 14, "a CONNECT with its FIN");
+    assert_allocations(allocations, 13, "a CONNECT with its FIN");
 }
 
 #[test]
@@ -6085,9 +6085,9 @@ fn a_cached_head_allocates_nothing_on_a_hit() {
             // its buffer and the recorder's copies of its 4 lines, and 1 more when the recorder's
             // list grows, at its 5th, 9th and 17th lines.
             let expected = if cfg!(debug_assertions) {
-                [29, 22, 21, 20, 21, 20, 20, 20]
+                [28, 21, 20, 19, 20, 19, 19, 19]
             } else {
-                [29, 12, 11, 11, 11, 11, 11, 11]
+                [28, 11, 10, 10, 10, 10, 10, 10]
             };
             assert_eq!(counts, expected);
         }

@@ -1068,10 +1068,10 @@ impl HttpMessage {
 
     pub fn set_advanced_protocol_string(&mut self, protocol: impl AsRef<[u8]>) {
         let protocol = protocol.as_ref();
-        self.advanced_protocol = Some(if protocol == b"h2" {
-            Cow::Borrowed(b"h2".as_slice())
-        } else {
-            Cow::Owned(protocol.to_vec())
+        self.advanced_protocol = Some(match protocol {
+            b"h2" => Cow::Borrowed(b"h2".as_slice()),
+            b"h3" => Cow::Borrowed(b"h3".as_slice()),
+            _ => Cow::Owned(protocol.to_vec()),
         });
     }
 

@@ -1711,8 +1711,8 @@ fn a_checked_target_is_stored_with_one_allocation() {
 }
 
 /// `decode_request` of a request head copies its target once: the request message, its header
-/// entries, the stored target and the `h3` protocol string allocate, and a target of 22 bytes or
-/// fewer, such as h2load's, is stored inline.
+/// entries and the stored target allocate, and a target of 22 bytes or fewer, such as h2load's, is
+/// stored inline.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_request_target_is_copied_once() {
@@ -1770,7 +1770,7 @@ fn a_request_target_is_copied_once() {
     match counts {
         Some(counts) => {
             eprintln!("allocations of the 18-byte and the 23-byte target's heads: {counts:?}");
-            assert_eq!(counts, [3, 4]);
+            assert_eq!(counts, [2, 3]);
         }
         None => eprintln!("the allocation count needs a statically linked std"),
     }

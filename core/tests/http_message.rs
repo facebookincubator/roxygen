@@ -1255,6 +1255,28 @@ fn httpmessage_test_protocol_string_advanced_protocol() {
 }
 
 #[test]
+fn h2_and_h3_advanced_protocols_are_stored_and_cloned_without_allocating() {
+    let observable = std_allocations_observable();
+    for protocol in [b"h2", b"h3"] {
+        let mut message = HttpMessage::new();
+        let ((), stored) = count_allocations(|| message.set_advanced_protocol_string(protocol));
+        let (cloned, clone_allocations) = count_allocations(|| message.clone());
+        assert_eq!(message.protocol_string(), protocol);
+        assert_eq!(cloned.advanced_protocol_string(), Some(protocol.as_slice()));
+        if observable {
+            assert_eq!(
+                (stored, clone_allocations),
+                (0, 0),
+                "storing {0} and cloning a message with {0}",
+                String::from_utf8_lossy(protocol),
+            );
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
+    }
+}
+
+#[test]
 fn advanced_protocol_storage_preserves_input_and_setter_order() {
     use std::cell::Cell;
     use std::panic::AssertUnwindSafe;
