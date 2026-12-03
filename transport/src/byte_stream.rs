@@ -787,7 +787,7 @@ enum QueuedReceipt {
     Done(QueuedWriteCompletion),
 }
 
-/// The native write queue of an [`OwnedByteStream`] over plaintext TCP
+/// The native write queue of an [`OwnedByteStream`] over plaintext TCP or TLS
 /// ([`ByteStreamTransport::write_queue`]).
 ///
 /// It is a bounded writer with ordered completion receipts, which the owned
@@ -796,12 +796,15 @@ enum QueuedReceipt {
 /// most `WRITE_QUEUE_RECEIPTS` unconsumed receipts. A submission is attempted
 /// at entry, with no waker. A write finished by that attempt is never
 /// registered with the transport or held by its backend. A write left
-/// unfinished, because the socket took only part of it or would block, is
-/// registered with the transport. The rest of its bytes are written as
-/// [`OwnedWriteQueue::poll_complete`] polls it, with the transport's
-/// single-write semantics except for timing. The write does not allocate, and
-/// its completion does not wake a task. Either way the submission holds the
-/// queue's capacity until a poll observes its completion.
+/// unfinished, because the socket took only part of it or would block, or
+/// because TLS ciphertext staging is full, is registered with the transport.
+/// The rest of its bytes are written as [`OwnedWriteQueue::poll_complete`]
+/// polls it, with the transport's single-write semantics except for timing.
+/// The write builds no future, and its completion does not wake the task that
+/// polls it. Over TCP it does not allocate; TLS encryption allocates as it does
+/// for a single write. Either way the submission holds the queue's capacity
+/// until a poll observes its completion. So does a submission that the
+/// transport refuses at entry, until a poll observes its failure receipt.
 ///
 /// A queue acquired for a zero write timeout is untimed: its writes have no
 /// deadline. A timed queue ([`OwnedWriteQueue::is_timed`]) gives a registered
@@ -847,6 +850,9 @@ enum Held {
     /// The submission's first attempt finished it at entry, so its receipt is
     /// done.
     WrittenThrough,
+    /// The transport refused the submission at entry, so its failure receipt
+    /// is done.
+    Refused,
 }
 
 impl OwnedWriteQueue {
@@ -855,9 +861,9 @@ impl OwnedWriteQueue {
     ///
     /// An outstanding write progresses only while `poll_complete` is polled,
     /// so capacity is withheld until a poll observes the submission's
-    /// completion, as it is for a write finished at entry. Returning `false`
-    /// here is what arms the owned HTTP/2 writer for every write the queue
-    /// holds (`UniplexWriteQueue::can_write`).
+    /// completion, as it is for a write finished or refused at entry.
+    /// Returning `false` here is what arms the owned HTTP/2 writer for every
+    /// write the queue holds (`UniplexWriteQueue::can_write`).
     pub fn can_write(&self, _bytes: usize) -> bool {
         self.held == Held::Free
             && usize::from(self.first_receipt.is_some()) + self.later_receipts.len()
@@ -866,8 +872,9 @@ impl OwnedWriteQueue {
 
     /// Submits `data`. The queue must have capacity and `data` must fit the
     /// maximum write size. Otherwise this returns an error and does not leave
-    /// a receipt. A submission that the transport rejects at entry, or an empty
-    /// one, gets its receipt and returns its capacity immediately.
+    /// a receipt. An empty submission gets its receipt and returns its capacity
+    /// immediately. A submission that the transport rejects at entry gets its
+    /// failure receipt at once and holds the capacity until a poll observes it.
     pub fn start_write(&mut self, data: BufQueue) -> Result<(), HttpError> {
         let requested_bytes = data.chain_length();
         if requested_bytes > self.maximum_write_size {
@@ -917,6 +924,9 @@ impl OwnedWriteQueue {
                 }));
             }
             WriteStart::Finished(result) => {
+                if result.is_err() {
+                    self.held = Held::Refused;
+                }
                 self.push_receipt(QueuedReceipt::Done(QueuedWriteCompletion {
                     requested_bytes,
                     result,
@@ -972,7 +982,7 @@ impl OwnedWriteQueue {
                     }
                 }
             },
-            Held::WrittenThrough => self.held = Held::Free,
+            Held::WrittenThrough | Held::Refused => self.held = Held::Free,
             Held::Free => {}
         }
         if !matches!(self.first_receipt, Some(QueuedReceipt::Done(_))) {
@@ -1007,8 +1017,8 @@ impl OwnedWriteQueue {
     /// Whether bytes submitted now would wait behind bytes the transport has
     /// not yet accepted. That is the case while a write is outstanding, or once
     /// the write side is shut down or the transport is closing. A write
-    /// finished at entry counts as outstanding until a poll observes its
-    /// completion, because it withholds capacity until then.
+    /// finished or refused at entry counts as outstanding until a poll observes
+    /// its receipt, because it withholds capacity until then.
     pub fn is_saturated(&self) -> bool {
         let state = self.operation.state.borrow();
         self.held != Held::Free || state.write_shutdown || state.close_state != CloseState::Open

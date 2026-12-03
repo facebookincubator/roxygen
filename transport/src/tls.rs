@@ -98,6 +98,7 @@ use crate::byte_stream::ByteStreamTransport;
 use crate::byte_stream::LocalTransportFuture;
 use crate::byte_stream::OwnedByteStream;
 use crate::byte_stream::OwnedReader;
+use crate::byte_stream::OwnedWriteQueue;
 use crate::byte_stream::PeerIdentity;
 use crate::byte_stream::TransportRead;
 use crate::byte_stream::TransportRetirement;
@@ -1684,6 +1685,8 @@ impl<T> TokioByteStream for OwnedTlsStream<T>
 where
     T: TlsStreamAccess,
 {
+    const WRITE_QUEUE: bool = true;
+
     fn prepare_reset(&self) {
         if let Some(tls) = &self.tls {
             tls.transport().prepare_reset();
@@ -3255,6 +3258,17 @@ impl ByteStreamTransport for TlsTransport {
         registration: HttpByteEventRegistration,
     ) -> Result<(), ByteEventRegistrationError> {
         self.stream.register_byte_event(context, registration)
+    }
+
+    fn write_queue(
+        &self,
+        context: &WorkerContext,
+        maximum_write_size: usize,
+        timeout: Duration,
+        cancellation: CancellationToken,
+    ) -> Result<Option<OwnedWriteQueue>, HttpError> {
+        self.stream
+            .write_queue(context, maximum_write_size, timeout, cancellation)
     }
 
     fn reader(

@@ -10488,8 +10488,8 @@ mod tcp_tls {
                                     )
                                     .unwrap()
                                     .is_none(),
-                                "only TCP streams drive queued writes; others keep the \
-                                 single-write API",
+                                "only TCP and TLS streams drive queued writes; others keep \
+                                 the single-write API",
                             );
                             transport.close_with_reset(&context).unwrap();
                         })
@@ -10632,6 +10632,324 @@ mod tcp_tls {
             });
         }
 
+        /// Untimed TLS writes, issued as the owned drivers issue them (through the transport's
+        /// write queue when it offers one, otherwise through the single-write API), keep their I/O
+        /// state in the backend: three writes build no I/O write future and share the queue's one
+        /// write operation and progress cell.
+        #[test]
+        fn queued_tls_writes_build_no_io_write_future() {
+            with_accepted_tls(limits(), |context, transport, mut peer, _| async move {
+                let counts = || {
+                    (
+                        io_write_futures_for_test(),
+                        write_operations_for_test(),
+                        write_progress_cells_for_test(),
+                    )
+                };
+                let chunks = [&b"one "[..], b"two ", b"six "];
+                let before = counts();
+                match transport
+                    .write_queue(&context, 1024, Duration::ZERO, CancellationToken::never())
+                    .unwrap()
+                {
+                    Some(mut writer) => {
+                        for chunk in chunks {
+                            writer.start_write(queue(&[chunk])).unwrap();
+                            let receipt = poll_fn(|context| writer.poll_complete(context)).await;
+                            assert_eq!(receipt.result.unwrap().bytes_written, 4);
+                        }
+                    }
+                    None => {
+                        for chunk in chunks {
+                            let written = transport
+                                .write(
+                                    &context,
+                                    queue(&[chunk]),
+                                    Duration::ZERO,
+                                    CancellationToken::never(),
+                                )
+                                .await
+                                .unwrap();
+                            assert_eq!(written.bytes_written, 4);
+                        }
+                    }
+                }
+                let after = counts();
+                assert_eq!(
+                    (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+                    (0, 1, 1),
+                    "untimed TLS writes go through the native queue, which builds no I/O write \
+                     future and reuses its one operation slot and progress cell",
+                );
+                // Control: the single-write API builds one of each per write.
+                transport
+                    .write(
+                        &context,
+                        queue(&[b"ten "]),
+                        Duration::ZERO,
+                        CancellationToken::never(),
+                    )
+                    .await
+                    .unwrap();
+                let control = counts();
+                assert_eq!(
+                    (
+                        control.0 - after.0,
+                        control.1 - after.1,
+                        control.2 - after.2
+                    ),
+                    (1, 1, 1),
+                );
+                let mut received = [0; 16];
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, b"one two six ten ");
+                transport.close(&context).unwrap();
+            });
+        }
+
+        #[test]
+        fn a_tls_transport_offers_its_write_queue_only_for_untimed_writes() {
+            with_accepted_tls(limits(), |context, transport, _peer, _| async move {
+                let queue = transport
+                    .write_queue(&context, 1024, Duration::ZERO, CancellationToken::never())
+                    .unwrap()
+                    .expect("an untimed TLS transport offers its native write queue");
+                assert!(queue.is_idle() && !queue.is_saturated() && queue.can_write(1024));
+                assert!(
+                    transport
+                        .write_queue(
+                            &context,
+                            1024,
+                            Duration::from_secs(5),
+                            CancellationToken::never(),
+                        )
+                        .unwrap()
+                        .is_none(),
+                    "a write timeout keeps the single-write API, which times each write",
+                );
+                drop(queue);
+                transport.close(&context).unwrap();
+            });
+        }
+
+        /// A queue acquired for a larger maximum than the TLS transport's write bound gets a
+        /// submission over that bound refused at entry. Like a write finished at entry, the
+        /// refused submission holds the queue's capacity until a poll consumes its receipt, so a
+        /// writer that waits for capacity observes the failure. The refusal writes nothing and
+        /// leaves the transport writable.
+        #[test]
+        fn a_tls_submission_refused_at_entry_holds_capacity_until_its_receipt_is_consumed() {
+            with_accepted_tls(limits(), |context, transport, mut peer, _| async move {
+                let mut writer = transport
+                    .write_queue(&context, 2048, Duration::ZERO, CancellationToken::never())
+                    .unwrap()
+                    .expect("an untimed TLS transport offers its native write queue");
+                writer.start_write(queue(&[&pattern(1025, 3)])).unwrap();
+                assert!(
+                    !writer.is_idle() && !writer.can_write(1),
+                    "the refused submission holds its receipt and the queue's capacity"
+                );
+                let Poll::Ready(receipt) = poll_once(&mut writer).await else {
+                    panic!("a submission refused at entry has its receipt at once");
+                };
+                assert_eq!(receipt.requested_bytes, 1025);
+                let error = receipt.result.unwrap_err();
+                assert_eq!(error.code(), HttpErrorCode::TRANSPORT_WRITE_ERROR);
+                assert_eq!(error.bytes_written(), 0);
+                assert!(
+                    writer.is_idle() && writer.can_write(4) && !writer.is_saturated(),
+                    "consuming the receipt returns the capacity of an open transport"
+                );
+                writer.start_write(queue(&[b"next"])).unwrap();
+                let receipt = poll_fn(|context| writer.poll_complete(context)).await;
+                assert_eq!(receipt.result.unwrap().bytes_written, 4);
+                let mut received = [0; 4];
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, b"next");
+                transport.close(&context).unwrap();
+            });
+        }
+
+        /// Many times what the TLS ciphertext staging and a `with_accepted_tls` connection hold
+        /// while the peer does not read.
+        const TLS_STALLING_WRITE: usize = 1 << 20;
+
+        fn tls_stalling_limits() -> ByteStreamLimits {
+            ByteStreamLimits::new(64, TLS_STALLING_WRITE, 8).unwrap()
+        }
+
+        /// A TLS write that fills the ciphertext staging is held: its first attempt, made with no
+        /// waker, leaves it outstanding, and the queue's next poll registers the poller's waker
+        /// for staging room. That waker is woken as the peer reads, every time the write waits
+        /// again, and the write completes with its bytes in order. The completing poll does not
+        /// wake it.
+        #[test]
+        fn a_tls_write_held_by_full_staging_completes_as_the_peer_reads() {
+            with_accepted_tls(
+                tls_stalling_limits(),
+                |context, transport, mut peer, _| async move {
+                    let mut writer = transport
+                        .write_queue(
+                            &context,
+                            TLS_STALLING_WRITE,
+                            Duration::ZERO,
+                            CancellationToken::never(),
+                        )
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its native write queue");
+                    let held = held_queued_writes_for_test();
+                    let payload = pattern(TLS_STALLING_WRITE, 41);
+                    writer.start_write(queue(&[&payload])).unwrap();
+                    assert_eq!(
+                        held_queued_writes_for_test(),
+                        held + 1,
+                        "the write's first attempt fills the staging and leaves it held"
+                    );
+                    let signal = Arc::new(WakeSignal::default());
+                    let waker = Waker::from(Arc::clone(&signal));
+                    assert!(
+                        writer
+                            .poll_complete(&mut Context::from_waker(&waker))
+                            .is_pending()
+                    );
+                    let drive = async {
+                        loop {
+                            time::timeout(Duration::from_secs(5), signal.wait())
+                                .await
+                                .expect("the peer's reads wake the held write's poller");
+                            if let Poll::Ready(receipt) =
+                                writer.poll_complete(&mut Context::from_waker(&waker))
+                            {
+                                assert!(
+                                    !signal.take(),
+                                    "the poll that completes the write does not wake its waker"
+                                );
+                                break receipt;
+                            }
+                        }
+                    };
+                    let reader = async {
+                        let mut received = vec![0; TLS_STALLING_WRITE];
+                        peer.read_exact(&mut received).await.unwrap();
+                        received
+                    };
+                    let (receipt, received) = tokio::join!(drive, reader);
+                    assert_eq!(receipt.result.unwrap().bytes_written, TLS_STALLING_WRITE);
+                    assert!(
+                        received == payload,
+                        "the peer receives the payload in order"
+                    );
+                    transport.close(&context).unwrap();
+                },
+            );
+        }
+
+        /// Cancelling a held TLS write fails it at the queue's next poll and resets the
+        /// transport, which poisons the TLS stream, as a cancelled single write does.
+        #[test]
+        fn a_cancellation_fails_a_held_tls_write_and_resets_the_transport() {
+            with_accepted_tls(
+                tls_stalling_limits(),
+                |context, transport, mut peer, _| async move {
+                    let cancellation = CancellationSource::new();
+                    let mut writer = transport
+                        .write_queue(
+                            &context,
+                            TLS_STALLING_WRITE,
+                            Duration::ZERO,
+                            cancellation.token(),
+                        )
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its native write queue");
+                    writer
+                        .start_write(queue(&[&pattern(TLS_STALLING_WRITE, 43)]))
+                        .unwrap();
+                    assert!(poll_once(&mut writer).await.is_pending());
+                    cancellation.request_cancellation();
+                    let receipt = poll_fn(|context| writer.poll_complete(context)).await;
+                    let error = receipt.result.unwrap_err();
+                    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+                    assert!(
+                        error.bytes_written() > 0 && error.bytes_written() < TLS_STALLING_WRITE,
+                        "the receipt reports the plaintext staged before the cancellation: {}",
+                        error.bytes_written(),
+                    );
+                    assert!(
+                        writer.is_saturated(),
+                        "the cancelled write reset the transport"
+                    );
+                    drop(writer);
+                    let late = transport
+                        .write(
+                            &context,
+                            queue(&[b"x"]),
+                            Duration::ZERO,
+                            CancellationToken::never(),
+                        )
+                        .await
+                        .unwrap_err();
+                    assert_eq!(late.code(), HttpErrorCode::TRANSPORT_WRITE_ERROR);
+                    let mut drained = Vec::new();
+                    assert_eq!(
+                        peer.read_to_end(&mut drained).await.unwrap_err().kind(),
+                        io::ErrorKind::ConnectionReset,
+                    );
+                },
+            );
+        }
+
+        /// Shutting the write side down, or closing the transport, while the queue holds a TLS
+        /// write lets the write finish first: the peer reads all of it, then close_notify.
+        fn ending_a_held_tls_write(close: bool) {
+            with_accepted_tls(
+                tls_stalling_limits(),
+                move |context, transport, mut peer, _| async move {
+                    let mut writer = transport
+                        .write_queue(
+                            &context,
+                            TLS_STALLING_WRITE,
+                            Duration::ZERO,
+                            CancellationToken::never(),
+                        )
+                        .unwrap()
+                        .expect("an untimed TLS transport offers its native write queue");
+                    let payload = pattern(TLS_STALLING_WRITE, 47);
+                    writer.start_write(queue(&[&payload])).unwrap();
+                    assert!(poll_once(&mut writer).await.is_pending());
+                    if close {
+                        transport.close(&context).unwrap();
+                    } else {
+                        transport.shutdown_write(&context).unwrap();
+                    }
+                    let reader = async {
+                        let mut received = Vec::new();
+                        peer.read_to_end(&mut received).await.unwrap();
+                        received
+                    };
+                    let (receipt, received) =
+                        tokio::join!(poll_fn(|context| writer.poll_complete(context)), reader);
+                    assert_eq!(receipt.result.unwrap().bytes_written, TLS_STALLING_WRITE);
+                    assert!(
+                        received == payload,
+                        "the peer reads the whole write, then close_notify"
+                    );
+                    if !close {
+                        transport.close(&context).unwrap();
+                    }
+                },
+            );
+        }
+
+        #[test]
+        fn a_write_shutdown_finishes_a_held_tls_write_before_close_notify() {
+            ending_a_held_tls_write(false);
+        }
+
+        #[test]
+        fn a_graceful_close_finishes_a_held_tls_write_before_close_notify() {
+            ending_a_held_tls_write(true);
+        }
+
         #[test]
         fn queued_writes_reuse_the_queues_operation_slot() {
             with_accepted_tcp(limits(), |context, transport, mut peer| async move {
@@ -10717,8 +11035,9 @@ mod tcp_tls {
                 cancellation.request_cancellation();
                 writer.start_write(queue(&[b"late"])).unwrap();
                 assert!(
-                    !writer.is_idle() && writer.can_write(1),
-                    "the refused submission holds its receipt but no write"
+                    !writer.is_idle() && !writer.can_write(1),
+                    "the refused submission holds its receipt and the queue's capacity, but no \
+                     write"
                 );
                 let receipt = poll_once(&mut writer).await;
                 let Poll::Ready(receipt) = receipt else {

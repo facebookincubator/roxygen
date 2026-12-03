@@ -243,7 +243,8 @@ pub trait UniplexWriteQueue: 'static {
     /// capacity while a write is outstanding. Owned HTTP/2 arms its writer for a submission
     /// only while it waits for the completion, and a `false` here counts as such a wait
     /// (`write_completion_needed`). An unarmed write on such a queue would stall until an
-    /// unrelated wake polled the session.
+    /// unrelated wake polled the session. For the same reason, a submission that the transport
+    /// refused should also withhold capacity until a poll consumes its failure receipt.
     fn can_write(&self, bytes: usize) -> bool;
     /// Consumes one capacity-admitted submission. An error means interface misuse.
     /// Transport rejection and cancellation are delivered by `poll_complete`.
@@ -263,9 +264,9 @@ pub trait UniplexWriteQueue: 'static {
     }
 }
 
-/// The native TCP byte stream's queue (`ByteStreamTransport::write_queue`), which implements
-/// `is_saturated`. A timed queue always answers saturated, so every stream keeps its write fence
-/// under a nonzero write timeout.
+/// The native write queue of a TCP or TLS byte stream (`ByteStreamTransport::write_queue`), which
+/// implements `is_saturated`. A timed queue always answers saturated, so every stream keeps its
+/// write fence under a nonzero write timeout.
 impl UniplexWriteQueue for OwnedWriteQueue {
     fn can_write(&self, bytes: usize) -> bool {
         OwnedWriteQueue::can_write(self, bytes)
@@ -375,8 +376,8 @@ pub trait UniplexTransport: 'static {
     /// API, including its timeout behavior.
     ///
     /// A queue may observe `cancellation` only when polled, as the native TCP
-    /// queue does. A cancellation requested from another task then wakes the
-    /// task that last polled the outstanding write.
+    /// and TLS queue does. A cancellation requested from another task then
+    /// wakes the task that last polled the outstanding write.
     fn try_write_queue(
         &self,
         _context: &WorkerContext,

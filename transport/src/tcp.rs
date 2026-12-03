@@ -808,7 +808,7 @@ pub(crate) fn close_drain_activations_for_test() -> usize {
 
 pub(crate) trait TokioByteStream: AsyncRead + AsyncWrite + Unpin + 'static {
     /// Whether the transport offers a [`crate::byte_stream::OwnedWriteQueue`] over this
-    /// stream. Only plaintext TCP does.
+    /// stream. Plaintext TCP and TLS do.
     const WRITE_QUEUE: bool = false;
 
     /// Whether that queue is also offered for a nonzero write timeout. A timed queue times its
