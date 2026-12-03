@@ -131,4 +131,12 @@ pub trait HttpSource: 'static {
     fn resident_body_read(&mut self, _maximum: u32) -> Option<ResidentRead> {
         None
     }
+
+    /// The header read counterpart of [`Self::resident_body_read`]. The holder
+    /// asks when a header read starts, after [`Self::polls_header_events`]
+    /// returned `false`. Defaults to `None`.
+    #[doc(hidden)]
+    fn resident_header_read(&mut self) -> Option<ResidentRead> {
+        None
+    }
 }

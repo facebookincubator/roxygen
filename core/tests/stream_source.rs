@@ -5401,6 +5401,104 @@ mod stream_source {
         }
     }
 
+    /// Counts the allocations of a holder read of a 200 head queued on `owner`'s
+    /// source.
+    fn queued_head_read_allocations(owner: HttpStreamSourceOwner) -> usize {
+        let producer = owner.source().unwrap().producer();
+        assert!(producer.headers(response(200, None), false));
+        let mut holder = owner.into_source_holder();
+        let (polled, allocations) =
+            count_allocations(|| poll_once(Pin::new(&mut holder.read_header_event_unboxed())));
+        let Poll::Ready(Ok(mut event)) = polled else {
+            panic!("the queued head is read");
+        };
+        assert_eq!(event.headers_mut().status_code(), Ok(200));
+        assert!(!event.eom());
+        allocations
+    }
+
+    /// A holder read of the response head of a source that an owned driver
+    /// built, as an owned client reads its response, keeps the read's state in
+    /// the source and does not allocate.
+    #[test]
+    fn a_holder_reads_a_queued_owned_driver_head_without_allocating() {
+        let owner = shared_source(true, Rc::new(IgnoredEvents), 65_535, Host::tokio()).unwrap();
+        let allocations = queued_head_read_allocations(owner);
+        if std_allocations_observable() {
+            assert_eq!(allocations, 0);
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
+    }
+
+    /// A holder read of the head of a response source that an owned driver did
+    /// not build boxes the source's read future.
+    #[test]
+    fn a_holder_head_read_of_another_response_source_boxes_its_read_future() {
+        let owner = HttpResponseSource::new(StreamId::new(7), None, 65_535, Host::tokio())
+            .unwrap()
+            .into_source_owner();
+        let allocations = queued_head_read_allocations(owner);
+        if std_allocations_observable() {
+            assert_eq!(allocations, 1);
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
+    }
+
+    /// Counts the allocations of a holder read of `owner`'s response head that
+    /// starts before the source's deferred read timeout is armed and still waits
+    /// after it is armed, through the read's second poll.
+    fn retimed_head_read_allocations(owner: HttpStreamSourceOwner) -> usize {
+        let producer = owner.source().unwrap().producer();
+        assert!(
+            producer.defer_read_timeout(DeferredReadTimeout::DeferUpdates(Duration::from_secs(5)))
+        );
+        let mut holder = owner.into_source_holder();
+        let (mut read, allocations) = count_allocations(|| {
+            let mut read = holder.read_header_event_unboxed();
+            assert!(poll_once(Pin::new(&mut read)).is_pending());
+            assert!(producer.arm_read_timeout());
+            assert!(poll_once(Pin::new(&mut read)).is_pending());
+            read
+        });
+        assert!(producer.headers(response(200, None), false));
+        let Poll::Ready(Ok(mut event)) = poll_once(Pin::new(&mut read)) else {
+            panic!("the head completes the waiting read");
+        };
+        assert_eq!(event.headers_mut().status_code(), Ok(200));
+        allocations
+    }
+
+    /// A read timeout armed while a holder head read of an owned driver's
+    /// response waits, as when an owned client's upload ends after it started
+    /// reading the response, allocates no more than the boxed read of another
+    /// response source: the box of the timed wait is the one the source keeps
+    /// for its later waits.
+    #[test]
+    fn a_timeout_armed_while_an_owned_driver_head_read_waits_allocates_one_wait_box() {
+        run_paused(async {
+            let resident = retimed_head_read_allocations(
+                shared_source(true, Rc::new(IgnoredEvents), 65_535, Host::tokio()).unwrap(),
+            );
+            let boxed = retimed_head_read_allocations(
+                HttpResponseSource::new(StreamId::new(7), None, 65_535, Host::tokio())
+                    .unwrap()
+                    .into_source_owner(),
+            );
+            println!("retimed head read: {resident} allocations, boxed read: {boxed}");
+            if std_allocations_observable() {
+                assert_eq!(
+                    [resident, boxed],
+                    [3, 3],
+                    "the wait box or read future, the event baton and the timeout's sleep"
+                );
+            } else {
+                eprintln!("allocation counts need a statically linked std");
+            }
+        });
+    }
+
     /// The request that the server's handler adapter gives a handler on the
     /// owned drivers: a holder of a hybrid source that supplies the head before
     /// the body of the request source the driver built, which has its own holder.

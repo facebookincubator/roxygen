@@ -705,7 +705,9 @@ impl HttpSourceHolder {
     /// future owns its read state and does not retain this mutable borrow. If the
     /// source's [`HttpSource::polls_header_events`] is `true`, the source is not
     /// read here. Each poll of the returned future polls it in place instead, as
-    /// [`Self::read_body_event_unboxed`] does for a polling source.
+    /// [`Self::read_body_event_unboxed`] does for a polling source. A read of a
+    /// source that a `new_shared` constructor built keeps its state in the source,
+    /// as a body read does.
     pub fn read_header_event_unboxed(&mut self) -> HolderHeaderRead {
         let mut guard = SourceCallGuard {
             state: &self.state,
@@ -727,6 +729,8 @@ impl HttpSourceHolder {
                     poll: poll_source_header,
                     maximum: 0,
                 }
+            } else if let Some(read) = entry.source.resident_header_read() {
+                ReadInner::Resident(read)
             } else {
                 ReadInner::Future(entry.source.read_header_event())
             };

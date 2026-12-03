@@ -50,8 +50,10 @@ use crate::source::LocalSourceFuture;
 use crate::source_holder::HolderBodyRead;
 use crate::source_holder::HttpSourceHolder;
 use crate::source_holder::SourceReleaseError;
+use crate::stream_source::DeferredReadTimeout;
 use crate::stream_source::FlowControlState;
 use crate::stream_source::HttpIngressBody;
+use crate::stream_source::HttpResponseSource;
 use crate::stream_source::HttpStreamSourceProducer;
 use crate::stream_source::HttpStreamSourceSharedCallback;
 
@@ -2617,5 +2619,230 @@ fn a_waker_panic_while_an_owned_request_read_waits_releases_the_wait() {
                 assert!(!producer.is_live(), "{chain:?}, {read_timeout:?}");
             }
         }
+    });
+}
+
+/// The response source that an owned client builds, read through a holder.
+struct OwnedResponse {
+    holder: HttpSourceHolder,
+    producer: HttpStreamSourceProducer,
+    completions: Rc<Completions>,
+    sleeps: Rc<Cell<usize>>,
+}
+
+/// An owned response whose source has a read timeout of `read_timeout`, unless
+/// it is zero.
+fn owned_response(read_timeout: Duration) -> OwnedResponse {
+    let completions = Rc::new(Completions::default());
+    let sleeps = Rc::new(Cell::new(0));
+    let source = HttpResponseSource::new_shared(
+        StreamId::new(1),
+        Rc::clone(&completions) as Rc<dyn HttpStreamSourceSharedCallback>,
+        65_535,
+        Host::new(Rc::new(SleepCountingHost {
+            sleeps: Rc::clone(&sleeps),
+            fires: true,
+        })),
+    )
+    .expect("a valid receive window");
+    let producer = source.producer();
+    if !read_timeout.is_zero() {
+        assert!(producer.set_read_timeout(read_timeout));
+    }
+    OwnedResponse {
+        holder: source.into_source_owner().into_source_holder(),
+        producer,
+        completions,
+        sleeps,
+    }
+}
+
+fn ok_response() -> HttpMessage {
+    let mut head = HttpMessage::new();
+    head.set_status_code(200).expect("a valid status");
+    head
+}
+
+/// A consumer that clears its owned response while a head read waits leaves
+/// the read to observe the stop, with or without a read timeout. The read keeps
+/// the source state and its timer, and defers the source's completion, until
+/// its next poll returns the stop's error.
+#[test]
+fn a_head_read_waiting_on_a_cleared_owned_response_observes_the_stop() {
+    run_paused(async {
+        for read_timeout in [READ_TIMEOUT, Duration::ZERO] {
+            let OwnedResponse {
+                mut holder,
+                producer,
+                completions,
+                sleeps,
+            } = owned_response(read_timeout);
+            let timers = usize::from(!read_timeout.is_zero());
+            let wake = Arc::new(CountingWake::default());
+            let waker = Waker::from(Arc::clone(&wake));
+            let mut context = Context::from_waker(&waker);
+            let mut read = holder.read_header_event_unboxed();
+            assert!(
+                Pin::new(&mut read).poll(&mut context).is_pending(),
+                "{read_timeout:?}"
+            );
+            assert_eq!(sleeps.get(), timers, "{read_timeout:?}");
+
+            holder.clear(Some(HttpErrorCode::CANCEL));
+            assert!(
+                completions.errors.borrow().is_empty(),
+                "{read_timeout:?}: the waiting read defers the completion"
+            );
+            assert_eq!(sleeps.get(), timers, "{read_timeout:?}");
+            assert!(
+                producer.is_live(),
+                "{read_timeout:?}: the read keeps the source state"
+            );
+            assert_eq!(
+                wake.wakes(),
+                1,
+                "{read_timeout:?}: the stop woke the read once"
+            );
+
+            let Poll::Ready(Err(error)) = Pin::new(&mut read).poll(&mut context) else {
+                panic!("{read_timeout:?}: the woken read fails");
+            };
+            assert_eq!(error.code(), HttpErrorCode::CANCEL, "{read_timeout:?}");
+            assert_eq!(
+                *completions.errors.borrow(),
+                [Some(HttpErrorCode::CANCEL)],
+                "{read_timeout:?}"
+            );
+            assert_eq!(sleeps.get(), 0, "{read_timeout:?}");
+            assert!(
+                !producer.is_live(),
+                "{read_timeout:?}: the read released the source state"
+            );
+        }
+    });
+}
+
+/// Dropping a waiting head read of an owned response ends the source's read at
+/// once, with or without a read timeout: the read timer is disarmed, and a head
+/// read of the source released from the holder waits until the head wakes it.
+#[test]
+fn a_head_read_after_a_dropped_owned_response_head_read_is_woken_by_the_head() {
+    run_paused(async {
+        for read_timeout in [READ_TIMEOUT, Duration::ZERO] {
+            let OwnedResponse {
+                mut holder,
+                producer,
+                completions,
+                sleeps,
+            } = owned_response(read_timeout);
+            let mut read = holder.read_header_event_unboxed();
+            assert!(poll(&mut read).is_pending(), "{read_timeout:?}");
+            drop(read);
+            assert_eq!(
+                sleeps.get(),
+                0,
+                "{read_timeout:?}: dropping the read disarmed its timer"
+            );
+            assert!(completions.errors.borrow().is_empty(), "{read_timeout:?}");
+
+            let mut source = holder
+                .release()
+                .expect("no read is active")
+                .expect("the holder held the source");
+            let wake = Arc::new(CountingWake::default());
+            let waker = Waker::from(Arc::clone(&wake));
+            let mut context = Context::from_waker(&waker);
+            let mut read = source.read_header_event();
+            assert!(
+                read.as_mut().poll(&mut context).is_pending(),
+                "{read_timeout:?}: the read is admitted and waits"
+            );
+            assert!(producer.headers(ok_response(), false));
+            assert_eq!(wake.wakes(), 1, "{read_timeout:?}: the head woke the read");
+            let Poll::Ready(Ok(mut event)) = read.as_mut().poll(&mut context) else {
+                panic!("{read_timeout:?}: the woken read returns the head");
+            };
+            assert_eq!(
+                event.headers_mut().status_code(),
+                Ok(200),
+                "{read_timeout:?}"
+            );
+        }
+    });
+}
+
+/// A head read of an owned response that returns a terminal head completes the
+/// source once and empties the holder. Dropping the holder afterwards does not
+/// stop the source again.
+#[test]
+fn a_terminal_owned_response_head_read_completes_the_source_once() {
+    run_paused(async {
+        let OwnedResponse {
+            mut holder,
+            producer,
+            completions,
+            sleeps,
+        } = owned_response(READ_TIMEOUT);
+        assert!(producer.headers(ok_response(), true));
+        let Poll::Ready(Ok(event)) = poll(&mut holder.read_header_event_unboxed()) else {
+            panic!("the queued head is read");
+        };
+        assert!(event.eom());
+        assert_eq!(*completions.errors.borrow(), [None]);
+        assert!(
+            !holder.readable(),
+            "the terminal head consumed the response"
+        );
+        assert!(!producer.is_live(), "the holder dropped the source");
+
+        drop(holder);
+        assert_eq!(
+            *completions.errors.borrow(),
+            [None],
+            "the source was not stopped again"
+        );
+        assert_eq!(sleeps.get(), 0);
+    });
+}
+
+/// A read timeout armed while a head read of an owned response waits, as an
+/// owned client arms it when its request ends, wakes the read once, and the
+/// read then times out after the timeout.
+#[test]
+fn a_timeout_armed_while_an_owned_response_head_read_waits_times_it_out() {
+    run_paused(async {
+        let OwnedResponse {
+            mut holder,
+            producer,
+            completions,
+            sleeps,
+        } = owned_response(Duration::ZERO);
+        assert!(producer.defer_read_timeout(DeferredReadTimeout::DeferUpdates(READ_TIMEOUT)));
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut context = Context::from_waker(&waker);
+        let mut read = holder.read_header_event_unboxed();
+        assert!(Pin::new(&mut read).poll(&mut context).is_pending());
+        assert_eq!(sleeps.get(), 0, "the untimed read arms no timer");
+
+        let start = tokio::time::Instant::now();
+        assert!(producer.arm_read_timeout());
+        assert_eq!(wake.wakes(), 1, "arming the timeout woke the read");
+        assert!(Pin::new(&mut read).poll(&mut context).is_pending());
+        assert_eq!(sleeps.get(), 1, "the woken read armed its timer");
+
+        let Err(error) = read.await else {
+            panic!("the read times out");
+        };
+        assert!(start.elapsed() >= READ_TIMEOUT);
+        assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+        assert_eq!(error.message(), b"Read timeout after 1000");
+        assert_eq!(
+            *completions.errors.borrow(),
+            [Some(HttpErrorCode::READ_TIMEOUT)]
+        );
+        assert_eq!(sleeps.get(), 0);
+        assert!(!holder.readable(), "the error ended the response");
+        assert!(!producer.is_live(), "the holder dropped the source");
     });
 }

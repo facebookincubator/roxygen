@@ -306,8 +306,10 @@ struct StreamShared {
     direct_wait: RefCell<Option<DirectWait>>,
     /// The `TimedWait` that took over that read's wait when a read timeout was
     /// set during it, until the read next polls. It is boxed because few
-    /// sources set a read timeout during a wait.
-    retimed_wait: RefCell<Option<Box<TimedWait>>>,
+    /// sources set a read timeout during a wait. It reuses the box in
+    /// `resident_wait` if there is one, and a resident read that adopts the wait
+    /// moves the box back there for its later waits.
+    retimed_wait: RefCell<Option<Box<Option<TimedWait>>>>,
     /// The `TimedWait` of a waiting resident read between its polls. The box is
     /// allocated by the source's first such wait and kept for later ones.
     resident_wait: Cell<Option<Box<Option<TimedWait>>>>,
@@ -364,8 +366,8 @@ struct CallbackSlot {
     )]
     pending: Option<Box<VecDeque<CallbackEvent>>>,
     dispatching: bool,
-    /// Holder body reads of the source are resident reads. Only the
-    /// `new_shared` constructors set it.
+    /// Holder reads of the source are resident reads. Only the `new_shared`
+    /// constructors set it.
     resident_reads: bool,
 }
 
@@ -468,7 +470,13 @@ impl StreamShared {
         let mut wait = event.wait(CancellationToken::never());
         let registered = Pin::new(&mut wait).poll(&mut Context::from_waker(&waker));
         debug_assert!(registered.is_pending(), "an unsignalled wait registers");
-        *self.retimed_wait.borrow_mut() = Some(Box::new(wait));
+        let mut slot = self.resident_wait.take().unwrap_or_default();
+        debug_assert!(
+            slot.is_none(),
+            "no resident wait is stored during a direct wait"
+        );
+        *slot = Some(wait);
+        *self.retimed_wait.borrow_mut() = Some(slot);
         event.set_timeout(Some(timeout));
     }
 
@@ -1567,7 +1575,7 @@ impl HttpStreamSource {
     }
 
     /// [`Self::new`] with a shared callback and no read timeout, for the
-    /// `new_shared` constructors. Holder body reads of the source are resident
+    /// `new_shared` constructors. Holder reads of the source are resident
     /// reads.
     fn new_resident(
         id: StreamId,
@@ -1585,6 +1593,16 @@ impl HttpStreamSource {
         )?;
         source.shared.callback.borrow_mut().resident_reads = true;
         Ok(source)
+    }
+
+    /// A resident read, if a `new_shared` constructor built the source.
+    fn resident_read(&self, kind: ReadKind, maximum: u32) -> Option<ResidentRead> {
+        let resident = self
+            .shared
+            .callback
+            .try_borrow()
+            .is_ok_and(|slot| slot.resident_reads);
+        resident.then(|| ResidentRead::new(Rc::clone(&self.shared), kind, maximum))
     }
 
     pub fn producer(&self) -> HttpStreamSourceProducer {
@@ -1825,12 +1843,11 @@ impl HttpSource for HttpStreamSource {
     }
 
     fn resident_body_read(&mut self, maximum: u32) -> Option<ResidentRead> {
-        let resident = self
-            .shared
-            .callback
-            .try_borrow()
-            .is_ok_and(|slot| slot.resident_reads);
-        resident.then(|| ResidentRead::new(Rc::clone(&self.shared), ReadKind::Body, maximum))
+        self.resident_read(ReadKind::Body, maximum)
+    }
+
+    fn resident_header_read(&mut self) -> Option<ResidentRead> {
+        self.resident_read(ReadKind::Header, u32::MAX)
     }
 }
 
@@ -2714,8 +2731,8 @@ impl<T: From<TimedWait>> ExclusiveWait<T> {
     #[cold]
     #[inline(never)]
     fn adopt_retimed_wait(&mut self, shared: &StreamShared) {
-        if let Some(wait) = shared.retimed_wait.take() {
-            *self = Self::Timed(T::from(*wait));
+        if let Some(wait) = shared.retimed_wait.take().and_then(|mut slot| slot.take()) {
+            *self = Self::Timed(T::from(wait));
         }
     }
 }
@@ -2917,7 +2934,7 @@ impl ResidentRead {
                 }
                 ExclusiveWait::Idle
             }
-            ResidentPhase::Direct => ExclusiveWait::Direct,
+            ResidentPhase::Direct => resident_direct_wait(shared),
             ResidentPhase::Timed => ExclusiveWait::Timed(take_resident_wait(shared)),
         };
         let mut guard = ResidentPollGuard {
@@ -3053,6 +3070,17 @@ fn take_resident_wait(shared: &StreamShared) -> TimedWait {
         .expect("a timed resident read keeps its wait");
     shared.resident_wait.set(slot);
     wait
+}
+
+/// A resident read's direct wait, or the `TimedWait` that a read timeout set
+/// during it moved the wait to. That wait's box stays for the next wait.
+fn resident_direct_wait(shared: &StreamShared) -> ExclusiveWait {
+    let Some(mut slot) = shared.retimed_wait.take() else {
+        return ExclusiveWait::Direct;
+    };
+    let wait = slot.take().expect("a retimed wait is stored");
+    shared.resident_wait.set(Some(slot));
+    ExclusiveWait::Timed(wait)
 }
 
 fn store_resident_wait(shared: &StreamShared, wait: TimedWait) {
