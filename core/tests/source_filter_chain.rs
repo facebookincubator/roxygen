@@ -17,12 +17,15 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+use crate::alloc_count::count_allocations;
+use crate::alloc_count::std_allocations_observable;
 use crate::buf_queue::BufQueue;
 use crate::error::HttpError;
 use crate::error::HttpErrorCode;
 use crate::events::HttpBodyEvent;
 use crate::events::HttpHeaderEvent;
 use crate::filter_chain::FilterChain;
+use crate::fixed_source::HttpFixedSource;
 use crate::ids::StreamId;
 use crate::message::HttpMessage;
 use crate::source::HttpSource;
@@ -782,6 +785,102 @@ mod filter_chain {
         let effects = Rc::new(RefCell::new(Vec::new()));
         let filter = name_filter("effect", effects);
         assert_eq!(filter.filter_name(), "TestName");
+    }
+
+    struct DefaultHooks;
+
+    impl HttpSourceFilterHooks for DefaultHooks {
+        fn filter_name(&self) -> &'static str {
+            "Default"
+        }
+    }
+
+    #[test]
+    fn a_body_read_through_a_filter_allocates_only_the_read_futures() {
+        let observable = std_allocations_observable();
+        let body = BufQueue::from_bytes(Bytes::from_static(b"body"), 4).unwrap();
+        let source = HttpFixedSource::make_fixed_body(body);
+        let mut filter = HttpSourceFilter::with_source(DefaultHooks, Box::new(source));
+
+        let (event, allocations) = count_allocations(|| ready(filter.read_body_event(u32::MAX)));
+        assert!(event.unwrap().eom());
+        assert!(!filter.readable());
+        if observable {
+            assert_eq!(allocations, 2, "the source's and the filter's read futures");
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
+    }
+
+    /// A read that outlives a stop finishes against the source and read
+    /// that replaced it, which must stay owned and active.
+    #[test]
+    fn a_stale_terminal_read_keeps_the_replacement_source_and_its_read() {
+        let first = Rc::new(RefCell::new(SourceObservations::default()));
+        let second = Rc::new(RefCell::new(SourceObservations::default()));
+        let (stale_completion, stale_pending) = manual_future();
+        let (completion, pending) = manual_future();
+        let mut filter = HttpSourceFilter::with_source(
+            DefaultHooks,
+            Box::new(ScriptedSource::new(Rc::clone(&first)).with_header_future(stale_pending)),
+        );
+        let mut stale = filter.read_header_event();
+        assert!(poll_once(&mut stale).is_pending());
+        filter.stop_reading(None);
+        let replacement = ScriptedSource::new(Rc::clone(&second)).with_header_future(pending);
+        assert!(filter.set_source(Box::new(replacement)).is_ok());
+        let mut read = filter.read_header_event();
+        assert!(poll_once(&mut read).is_pending());
+
+        stale_completion.complete(Ok(header(request(b"/stale"), true)));
+        assert!(matches!(poll_once(&mut stale), Poll::Ready(Ok(_))));
+        let another = ScriptedSource::new(Rc::new(RefCell::new(SourceObservations::default())));
+        assert_eq!(
+            filter
+                .set_source(Box::new(another))
+                .err()
+                .map(|rejection| rejection.reason()),
+            Some(FilterMutationError::ReadInProgress)
+        );
+        assert_eq!(second.borrow().drops, 0);
+
+        completion.complete(Ok(header(request(b"/replacement"), true)));
+        let Poll::Ready(Ok(mut event)) = poll_once(&mut read) else {
+            panic!("the replacement read completes with its header");
+        };
+        assert_eq!(event.headers_mut().path().unwrap(), b"/replacement");
+        assert!(!filter.readable());
+        assert_eq!(first.borrow().stops, 1);
+        assert_eq!(second.borrow().stops, 0);
+        assert_eq!(second.borrow().drops, 1);
+    }
+
+    #[test]
+    fn dropping_a_stale_read_keeps_the_replacement_read_active() {
+        let observations = Rc::new(RefCell::new(SourceObservations::default()));
+        let (_stale_completion, stale_pending) = manual_future();
+        let (_completion, pending) = manual_future();
+        let mut filter = HttpSourceFilter::with_source(
+            DefaultHooks,
+            Box::new(
+                ScriptedSource::new(Rc::clone(&observations)).with_header_future(stale_pending),
+            ),
+        );
+        let mut stale = filter.read_header_event();
+        assert!(poll_once(&mut stale).is_pending());
+        filter.stop_reading(None);
+        let replacement = ScriptedSource::new(Rc::clone(&observations)).with_header_future(pending);
+        assert!(filter.set_source(Box::new(replacement)).is_ok());
+        let mut read = filter.read_header_event();
+        assert!(poll_once(&mut read).is_pending());
+
+        drop(stale);
+        assert!(matches!(
+            filter.release(),
+            Err(FilterMutationError::ReadInProgress)
+        ));
+        drop(read);
+        assert!(filter.release().unwrap().is_some());
     }
 }
 

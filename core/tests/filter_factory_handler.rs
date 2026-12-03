@@ -17,6 +17,8 @@ mod filter_factory {
 
     use roxygen_runtime::keep_alive::KeepAliveOwner;
 
+    use crate::alloc_count::count_allocations;
+    use crate::alloc_count::std_allocations_observable;
     use crate::error::HttpError;
     use crate::error::HttpErrorCode;
     use crate::events::HttpBodyEvent;
@@ -173,17 +175,27 @@ mod filter_factory {
         handler: &HttpChainHandler,
         request: HttpSourceHolder,
     ) -> Result<HttpSourceHolder, HttpError> {
+        invoke_counting_allocations(handler, request).0
+    }
+
+    /// Also returns the allocations made by the invocation, from
+    /// `handle_request` until its future is dropped.
+    fn invoke_counting_allocations(
+        handler: &HttpChainHandler,
+        request: HttpSourceHolder,
+    ) -> (Result<HttpSourceHolder, HttpError>, usize) {
         let mut owner = KeepAliveOwner::new(());
         let context = HandlerSessionContext::acquire(&owner).expect("the owner is accepting work");
-        let mut invocation = handler.handle_request(context, request);
-        let result = ready_handler(&mut invocation);
-        drop(invocation);
+        let (result, allocations) = count_allocations(|| {
+            let mut invocation = handler.handle_request(context, request);
+            ready_handler(&mut invocation)
+        });
 
         let mut finalize = Box::pin(owner.finalize());
         assert!(poll_future(finalize.as_mut()).is_ready());
         drop(finalize);
         drop(owner);
-        result
+        (result, allocations)
     }
 
     fn ready_handler(future: &mut HandlerFuture) -> Result<HttpSourceHolder, HttpError> {
@@ -261,6 +273,37 @@ mod filter_factory {
             b"resFilterC,resFilterA,"
         );
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_warm_request_allocates_no_factory_list_or_filter_identities() {
+        let observable = std_allocations_observable();
+        let calls = Rc::new(Cell::new(0));
+        let next: HttpHandlerRef = Rc::new(RecordingHandler {
+            expected_request_filter: b"reqFilterA,",
+            outcome: HandlerOutcome::Response,
+            calls: Rc::clone(&calls),
+        });
+        let handler = configured_handler(
+            [append_factory(Some(b"reqFilterA,"), Some(b"resFilterA,"))],
+            next,
+        );
+        invoke(&handler, fixed_request()).expect("the warm-up request succeeds");
+
+        let request = fixed_request();
+        let (result, allocations) = invoke_counting_allocations(&handler, request);
+        let mut response = result.expect("handler succeeds");
+        let message = response_message(&mut response);
+        assert_eq!(
+            message.headers().get_single_or_empty(b"res-filter"),
+            b"resFilterA,"
+        );
+        assert_eq!(calls.get(), 2);
+        if observable {
+            assert_eq!(allocations, 27);
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
     }
 
     #[test]
@@ -485,5 +528,86 @@ mod filter_factory {
         drop(handler);
         assert_eq!(request_drops.get(), 1);
         assert_eq!(response_drops.get(), 1);
+    }
+
+    struct DropFlagFactory {
+        dropped: Rc<Cell<bool>>,
+    }
+
+    impl FilterFactory for DropFlagFactory {
+        fn make_filters(&self) -> FilterPair {
+            (None, None)
+        }
+    }
+
+    impl Drop for DropFlagFactory {
+        fn drop(&mut self) {
+            self.dropped.set(true);
+        }
+    }
+
+    /// Suspends until `released` is set, then returns a 200 response.
+    struct SuspendingHandler {
+        released: Rc<Cell<bool>>,
+    }
+
+    impl HttpHandler for SuspendingHandler {
+        fn handle_request(
+            &self,
+            context: HandlerSessionContext,
+            request_source: HttpSourceHolder,
+        ) -> LocalHandlerFuture {
+            let released = Rc::clone(&self.released);
+            Box::pin(async move {
+                let _context = context;
+                drop(request_source);
+                std::future::poll_fn(|_| {
+                    if released.get() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                Ok(HttpSourceHolder::new(Box::new(
+                    HttpFixedSource::make_fixed_response(200, None)
+                        .expect("the fixed 200 response is valid"),
+                )))
+            })
+        }
+    }
+
+    #[test]
+    fn a_suspended_request_does_not_keep_a_dropped_handlers_factories() {
+        let dropped = Rc::new(Cell::new(false));
+        let released = Rc::new(Cell::new(false));
+        let factory: Rc<dyn FilterFactory> = Rc::new(DropFlagFactory {
+            dropped: Rc::clone(&dropped),
+        });
+        let next: HttpHandlerRef = Rc::new(SuspendingHandler {
+            released: Rc::clone(&released),
+        });
+        let handler = configured_handler([factory], next);
+        let mut owner = KeepAliveOwner::new(());
+        let context = HandlerSessionContext::acquire(&owner).expect("the owner is accepting work");
+
+        let mut invocation = handler.handle_request(context, fixed_request());
+        assert!(poll_future(Pin::new(&mut invocation)).is_pending());
+        drop(handler);
+        assert!(
+            dropped.get(),
+            "the factory outlived its handler while the successor was suspended"
+        );
+
+        released.set(true);
+        let mut response = match poll_future(Pin::new(&mut invocation)) {
+            Poll::Ready(result) => result.expect("handler succeeds"),
+            Poll::Pending => panic!("the released successor is still suspended"),
+        };
+        assert_eq!(response_message(&mut response).status_code(), Ok(200));
+        drop(invocation);
+
+        let mut finalize = Box::pin(owner.finalize());
+        assert!(poll_future(finalize.as_mut()).is_ready());
     }
 }

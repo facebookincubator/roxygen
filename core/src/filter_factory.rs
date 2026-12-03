@@ -5,6 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::iter;
 use std::rc::Rc;
 
 use crate::error::HttpError;
@@ -32,7 +33,7 @@ pub trait FilterFactory: 'static {
 /// Builds per-request source-filter chains around a successor handler.
 #[derive(Default)]
 pub struct HttpFilterFactoryHandler {
-    filter_factories: Vec<Rc<dyn FilterFactory>>,
+    filter_factories: Rc<[Rc<dyn FilterFactory>]>,
 }
 
 impl HttpFilterFactoryHandler {
@@ -43,7 +44,12 @@ impl HttpFilterFactoryHandler {
     /// Appends a factory. `None` is ignored.
     pub fn add_filter_factory(&mut self, factory: Option<Rc<dyn FilterFactory>>) -> &mut Self {
         if let Some(factory) = factory {
-            self.filter_factories.push(factory);
+            self.filter_factories = self
+                .filter_factories
+                .iter()
+                .cloned()
+                .chain(iter::once(factory))
+                .collect();
         }
         self
     }
@@ -60,7 +66,7 @@ impl HttpChainHandlerHooks for HttpFilterFactoryHandler {
         context: HandlerSessionContext,
         request_source: HttpSourceHolder,
     ) -> LocalHandlerFuture {
-        let filter_factories = self.filter_factories.clone();
+        let filter_factories = Rc::clone(&self.filter_factories);
         Box::pin(async move {
             let Some(next_handler) = next_handler else {
                 return Err(internal_error(
@@ -72,7 +78,7 @@ impl HttpChainHandlerHooks for HttpFilterFactoryHandler {
             let mut response_chain = FilterChain::new();
             transfer_holder_to_chain(request_source, &mut request_chain)?;
 
-            for factory in filter_factories {
+            for factory in filter_factories.iter() {
                 let (request_filter, response_filter) = factory.make_filters();
                 if let Some(request_filter) = request_filter {
                     request_chain
@@ -85,6 +91,8 @@ impl HttpChainHandlerHooks for HttpFilterFactoryHandler {
                         .map_err(|error| internal_error(error.to_string()))?;
                 }
             }
+            // Dropping the handler mid-request must also drop its factories.
+            drop(filter_factories);
 
             let filtered_request = release_chain(&mut request_chain)?;
             let handler_result = next_handler.handle_request(context, filtered_request).await;

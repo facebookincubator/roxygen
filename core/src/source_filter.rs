@@ -81,13 +81,13 @@ pub trait HttpSourceFilterHooks: 'static {
 }
 
 struct SourceEntry {
-    identity: Rc<()>,
+    identity: u64,
     source: Box<dyn HttpSource>,
 }
 
 struct ActiveRead {
-    source_identity: Rc<()>,
-    read_identity: Rc<()>,
+    source_identity: u64,
+    read_identity: u64,
 }
 
 struct StopRequest(Option<HttpErrorCode>);
@@ -95,9 +95,26 @@ struct StopRequest(Option<HttpErrorCode>);
 #[derive(Default)]
 struct FilterSourceState {
     source: Option<SourceEntry>,
-    dispatching: Option<Rc<()>>,
+    dispatching: Option<u64>,
     active_read: Option<ActiveRead>,
     pending_stop: Option<StopRequest>,
+    next_identity: u64,
+}
+
+impl FilterSourceState {
+    /// Returns a source or read identity that this slot has not used before.
+    /// Identities are only compared within one slot.
+    fn new_identity(&mut self) -> u64 {
+        self.next_identity += 1;
+        self.next_identity
+    }
+
+    fn new_source_entry(&mut self, source: Box<dyn HttpSource>) -> SourceEntry {
+        SourceEntry {
+            identity: self.new_identity(),
+            source,
+        }
+    }
 }
 
 trait TerminalEvent {
@@ -121,8 +138,8 @@ where
     T: TerminalEvent,
 {
     state: Rc<RefCell<FilterSourceState>>,
-    source_identity: Rc<()>,
-    read_identity: Rc<()>,
+    source_identity: u64,
+    read_identity: u64,
     inner: LocalSourceFuture<Result<T, HttpError>>,
     completed: bool,
 }
@@ -141,8 +158,8 @@ where
         let terminal = result.as_ref().map_or(true, TerminalEvent::is_terminal);
         let retired = finish_read(
             &self.state,
-            &self.source_identity,
-            &self.read_identity,
+            self.source_identity,
+            self.read_identity,
             terminal,
         );
         drop(retired);
@@ -156,7 +173,7 @@ where
 {
     fn drop(&mut self) {
         if !self.completed {
-            release_read(&self.state, &self.source_identity, &self.read_identity);
+            release_read(&self.state, self.source_identity, self.read_identity);
         }
     }
 }
@@ -173,9 +190,11 @@ impl FilterSourceSlot {
     }
 
     fn new(source: Box<dyn HttpSource>) -> Self {
-        let slot = Self::empty();
-        slot.state.borrow_mut().source = Some(new_source_entry(source));
-        slot
+        let mut state = FilterSourceState::default();
+        state.source = Some(state.new_source_entry(source));
+        Self {
+            state: Rc::new(RefCell::new(state)),
+        }
     }
 
     fn readable(&self) -> bool {
@@ -209,7 +228,8 @@ impl FilterSourceSlot {
                     source,
                 ));
             }
-            state.source.replace(new_source_entry(source))
+            let entry = state.new_source_entry(source);
+            state.source.replace(entry)
         };
         stop_source(previous, None);
         Ok(())
@@ -329,7 +349,7 @@ impl FilterSourceSlot {
         }
     }
 
-    fn begin_read(&self) -> Result<(SourceEntry, Rc<()>, Rc<()>), HttpError> {
+    fn begin_read(&self) -> Result<(SourceEntry, u64, u64), HttpError> {
         let mut state = self.state.borrow_mut();
         if state.active_read.is_some() || state.dispatching.is_some() {
             return Err(concurrent_read_error());
@@ -337,12 +357,12 @@ impl FilterSourceSlot {
         let Some(source) = state.source.take() else {
             return Err(unavailable_error());
         };
-        let source_identity = Rc::clone(&source.identity);
-        let read_identity = Rc::new(());
-        state.dispatching = Some(Rc::clone(&source_identity));
+        let source_identity = source.identity;
+        let read_identity = state.new_identity();
+        state.dispatching = Some(source_identity);
         state.active_read = Some(ActiveRead {
-            source_identity: Rc::clone(&source_identity),
-            read_identity: Rc::clone(&read_identity),
+            source_identity,
+            read_identity,
         });
         Ok((source, source_identity, read_identity))
     }
@@ -353,7 +373,7 @@ impl FilterSourceSlot {
             return None;
         }
         let source = state.source.take()?;
-        state.dispatching = Some(Rc::clone(&source.identity));
+        state.dispatching = Some(source.identity);
         Some(source)
     }
 }
@@ -673,27 +693,11 @@ impl HttpSource for MutateFilter {
     }
 }
 
-fn new_source_entry(source: Box<dyn HttpSource>) -> SourceEntry {
-    SourceEntry {
-        identity: Rc::new(()),
-        source,
-    }
+fn active_read_matches(active_read: &ActiveRead, source_identity: u64, read_identity: u64) -> bool {
+    active_read.source_identity == source_identity && active_read.read_identity == read_identity
 }
 
-fn active_read_matches(
-    active_read: &ActiveRead,
-    source_identity: &Rc<()>,
-    read_identity: &Rc<()>,
-) -> bool {
-    Rc::ptr_eq(&active_read.source_identity, source_identity)
-        && Rc::ptr_eq(&active_read.read_identity, read_identity)
-}
-
-fn release_read(
-    state: &Rc<RefCell<FilterSourceState>>,
-    source_identity: &Rc<()>,
-    read_identity: &Rc<()>,
-) {
+fn release_read(state: &Rc<RefCell<FilterSourceState>>, source_identity: u64, read_identity: u64) {
     let mut state = state.borrow_mut();
     if state
         .active_read
@@ -706,8 +710,8 @@ fn release_read(
 
 fn finish_read(
     state: &Rc<RefCell<FilterSourceState>>,
-    source_identity: &Rc<()>,
-    read_identity: &Rc<()>,
+    source_identity: u64,
+    read_identity: u64,
     terminal: bool,
 ) -> Option<SourceEntry> {
     let mut state = state.borrow_mut();
@@ -722,7 +726,7 @@ fn finish_read(
         && state
             .source
             .as_ref()
-            .is_some_and(|entry| Rc::ptr_eq(&entry.identity, source_identity))
+            .is_some_and(|entry| entry.identity == source_identity)
     {
         return state.source.take();
     }
@@ -735,12 +739,7 @@ fn restore_after_dispatch(
     retain_active_read: bool,
 ) -> Option<(SourceEntry, StopRequest)> {
     let mut state = state.borrow_mut();
-    debug_assert!(
-        state
-            .dispatching
-            .as_ref()
-            .is_some_and(|identity| Rc::ptr_eq(identity, &source.identity))
-    );
+    debug_assert_eq!(state.dispatching, Some(source.identity));
     state.dispatching = None;
     if !retain_active_read {
         state.active_read = None;
