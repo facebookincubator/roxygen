@@ -56,6 +56,7 @@ use crate::owned_h2::fault_next_run_poll;
 use crate::owned_h2::owner_polls;
 use crate::owned_h2::request_sources;
 use crate::owned_h2::serialize_probes;
+use crate::owned_h2::shared_signals;
 use crate::owned_h2::stream_seed_order;
 use crate::owned_h2::take_conn_blocked_peak;
 use crate::owned_h2::take_discarded_streams;
@@ -21131,9 +21132,16 @@ struct ReceiptRun {
     request_eoms: Vec<bool>,
 }
 
+/// How many request sources and shared ingress signals a `ReceiptCase` built, and how many owner
+/// polls it ran.
+struct ReceiptCounts {
+    sources: usize,
+    shared_signals: usize,
+    polls: usize,
+}
+
 /// Runs `case` with exchanges that take their ingress receipts or, with `skip_receipt`, do not.
-/// Returns what it produced, how many request sources it built and how many owner polls it ran.
-fn receipt_run(case: ReceiptCase, skip_receipt: bool) -> (ReceiptRun, usize, usize) {
+fn receipt_run(case: ReceiptCase, skip_receipt: bool) -> (ReceiptRun, ReceiptCounts) {
     run_on_worker(move |context| {
         Box::pin(async move {
             let (transport, state) = FixtureTransport::new([FixtureRead::DataEof((case.input)())]);
@@ -21156,11 +21164,15 @@ fn receipt_run(case: ReceiptCase, skip_receipt: bool) -> (ReceiptRun, usize, usi
                     events: Rc::clone(&events),
                 }))
                 .unwrap();
-            let (sources, polls) = (request_sources(), owner_polls());
+            let (sources, signals, polls) = (request_sources(), shared_signals(), owner_polls());
             let outcome = tokio::time::timeout(Duration::from_secs(5), session.run())
                 .await
                 .expect("the connection finishes");
-            let (sources, polls) = (request_sources() - sources, owner_polls() - polls);
+            let counts = ReceiptCounts {
+                sources: request_sources() - sources,
+                shared_signals: shared_signals() - signals,
+                polls: owner_polls() - polls,
+            };
             let run = ReceiptRun {
                 wire: state.borrow().writes.concat(),
                 events: events.take(),
@@ -21172,7 +21184,7 @@ fn receipt_run(case: ReceiptCase, skip_receipt: bool) -> (ReceiptRun, usize, usi
                     .map(|probe| probe.request_eom.get())
                     .collect(),
             };
-            (run, sources, polls)
+            (run, counts)
         })
     })
 }
@@ -21351,24 +21363,59 @@ fn header_only_request_without_a_receipt_builds_no_source() {
         ),
     ];
     for (case, receiptless_sources, saved_polls) in cases {
-        let (receipt, sources, receipt_polls) = receipt_run(case, false);
+        let (receipt, receipt_counts) = receipt_run(case, false);
         assert_eq!(
-            sources,
+            receipt_counts.sources,
             receipt.exchanges.len(),
             "{}: one source per exchange",
             case.name
         );
-        let (receiptless, sources, polls) = receipt_run(case, true);
+        let (receiptless, counts) = receipt_run(case, true);
         assert_eq!(
-            sources, receiptless_sources,
+            counts.sources, receiptless_sources,
             "{}: sources without receipts",
             case.name
         );
         assert_eq!(receiptless, receipt, "{}", case.name);
         assert_eq!(
-            receipt_polls - polls,
+            receipt_counts.polls - counts.polls,
             saved_polls,
             "{}: owner polls saved",
+            case.name
+        );
+    }
+}
+
+/// Header-only requests whose exchanges do not take their ingress receipts keep their ingress
+/// signals in their streams. A request that can carry a body, and an exchange that takes its
+/// receipt, share the signals with the request source.
+#[test]
+fn header_only_requests_without_receipts_share_no_ingress_signals() {
+    const REQUESTS: usize = 3;
+    let case = |name, input, requests| ReceiptCase {
+        name,
+        input,
+        requests,
+        configure: no_configuration,
+        cancel_at: None,
+    };
+    let gets = case("GETs", || ready_owner_requests(REQUESTS).1, REQUESTS);
+    let post = case(
+        "POST",
+        || peer_request_bytes(HttpMethod::Post, b"hello", None, PeerControl::None),
+        1,
+    );
+    for (case, skip_receipt, shared) in [
+        (gets, true, 0),
+        (gets, false, REQUESTS),
+        (post, true, 1),
+        (post, false, 1),
+    ] {
+        let (run, counts) = receipt_run(case, skip_receipt);
+        assert_eq!(run.exchanges.len(), case.requests, "{}", case.name);
+        assert_eq!(
+            counts.shared_signals, shared,
+            "{}, skip_receipt {skip_receipt}: shared ingress signals",
             case.name
         );
     }

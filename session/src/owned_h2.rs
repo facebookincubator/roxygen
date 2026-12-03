@@ -620,6 +620,44 @@ impl HttpStreamSourceSharedCallback for IngressSignals {
     }
 }
 
+/// A stream's ingress signals. A downstream stream keeps them inline until it builds a request
+/// source, which shares them. An upstream stream shares them with its response source.
+enum Signals {
+    Inline(IngressSignals),
+    Shared(Rc<IngressSignals>),
+    /// Held only while `share` moves the inline signals into an `Rc`.
+    Promoting,
+}
+
+impl Signals {
+    /// Returns the shared signals, moving inline signals into an `Rc` first.
+    fn share(&mut self) -> &Rc<IngressSignals> {
+        if let Self::Inline(_) = self
+            && let Self::Inline(signals) = std::mem::replace(self, Self::Promoting)
+        {
+            #[cfg(test)]
+            SHARED_SIGNALS.with(|shared| shared.set(shared.get() + 1));
+            *self = Self::Shared(Rc::new(signals));
+        }
+        let Self::Shared(signals) = self else {
+            unreachable!("promoted ingress signals are shared");
+        };
+        signals
+    }
+}
+
+impl Deref for Signals {
+    type Target = IngressSignals;
+
+    fn deref(&self) -> &IngressSignals {
+        match self {
+            Self::Inline(signals) => signals,
+            Self::Shared(signals) => signals,
+            Self::Promoting => unreachable!("ingress signals read during their promotion"),
+        }
+    }
+}
+
 struct Control {
     drain: Cell<bool>,
     cancel: Cell<bool>,
@@ -1068,7 +1106,7 @@ where
 {
     application: Option<E::Stored>,
     wake: Arc<StreamWake>,
-    signals: Rc<IngressSignals>,
+    signals: Signals,
     source: Option<IngressSource>,
     producer: HttpStreamSourceProducer,
     drain: Option<HttpStreamSourceDrain>,
@@ -1666,6 +1704,7 @@ thread_local! {
     static OWNER_POLLS: Cell<usize> = const { Cell::new(0) };
     static SERIALIZE_PROBES: Cell<usize> = const { Cell::new(0) };
     static REQUEST_SOURCES: Cell<usize> = const { Cell::new(0) };
+    static SHARED_SIGNALS: Cell<usize> = const { Cell::new(0) };
     static BYTE_EVENT_OBSERVERS: Cell<usize> = const { Cell::new(0) };
     static CONN_BLOCKED_PEAK: Cell<usize> = const { Cell::new(0) };
     static RUN_FAULT: Cell<bool> = const { Cell::new(false) };
@@ -1741,6 +1780,12 @@ pub(crate) fn serialize_probes() -> usize {
 #[cfg(test)]
 pub(crate) fn request_sources() -> usize {
     REQUEST_SOURCES.with(Cell::get)
+}
+
+/// How many shared ingress signals the downstream owned H2 drivers on this thread have built.
+#[cfg(test)]
+pub(crate) fn shared_signals() -> usize {
+    SHARED_SIGNALS.with(Cell::get)
 }
 
 /// How many byte-event observers the owned H2 drivers on this thread have built.
@@ -4337,7 +4382,7 @@ where
             headers_poll_ready: AtomicBool::new(true),
             live: AtomicBool::new(true),
         });
-        let signals = Rc::new(IngressSignals {
+        let mut signals = Signals::Inline(IngressSignals {
             control: Rc::clone(&self.state.control),
             active: Cell::new(true),
             source_complete: Cell::new(false),
@@ -4356,7 +4401,7 @@ where
         let application = self.application.new_exchange_with(id, || {
             let source = request_source(
                 id,
-                &signals,
+                signals.share(),
                 self.receive_window,
                 self.context.host(),
                 &self.state.config,
@@ -4592,7 +4637,7 @@ where
                     }
                     let (source, producer, drain) = request_source(
                         stream,
-                        &owner.signals,
+                        owner.signals.share(),
                         self.receive_window,
                         self.context.host(),
                         &self.state.config,

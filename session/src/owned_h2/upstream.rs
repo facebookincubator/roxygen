@@ -1634,7 +1634,7 @@ where
                     },
                 )),
                 wake: Arc::clone(&wake),
-                signals,
+                signals: Signals::Shared(signals),
                 source: Some(IngressSource::Response(source)),
                 producer,
                 drain: None,
