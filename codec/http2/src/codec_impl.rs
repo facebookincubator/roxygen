@@ -348,6 +348,8 @@ pub struct Http2Codec {
     decoder_memo: Option<DecoderMemo>,
     /// The header count of the last head decoded without the memo.
     last_head_header_count: usize,
+    /// The live spill bytes of the last head decoded without the memo.
+    last_head_spill_bytes: usize,
     /// The start time that the header blocks completed in one `on_ingress` call share.
     ingress_clock: Option<Instant>,
     #[cfg(test)]
@@ -397,6 +399,7 @@ impl Http2Codec {
             user_agent: Box::default(),
             decoder_memo: None,
             last_head_header_count: 0,
+            last_head_spill_bytes: 0,
             ingress_clock: None,
             #[cfg(test)]
             decoder_template_copies: 0,
@@ -1462,7 +1465,7 @@ impl Http2Codec {
         };
         let cached =
             memo_before.and_then(|state| self.reuse_decoded_header(bytes, request, state, started));
-        let mut decoded_head_count = None;
+        let mut decoded_head = None;
         let mut message = if let Some(message) = cached {
             message
         } else {
@@ -1477,6 +1480,12 @@ impl Http2Codec {
             decode.set_options(self.field_options);
             decode.set_missing_end_stream(!end_stream);
             let head = !trailers && matches!(kind, HeaderBlockKind::Headers { .. });
+            if head {
+                decode
+                    .message
+                    .headers_mut()
+                    .set_spill_hint(self.last_head_spill_bytes);
+            }
             let mut presizing = PresizingDecode {
                 decode: &mut decode,
                 pending: if head {
@@ -1505,6 +1514,7 @@ impl Http2Codec {
                 decode.parsing_error = Some("HTTP/2 header list is too large".to_owned());
                 self.decoder_memo = None;
             }
+            let spilled = decode.message.headers_mut().shrink_spill();
             if decode.parsing_error.is_some() || decode.decode_error.is_some() {
                 self.finish_malformed_header_block(
                     kind,
@@ -1519,7 +1529,7 @@ impl Http2Codec {
                 return Ok(());
             }
             if head {
-                decoded_head_count = Some(decode.message.headers().len());
+                decoded_head = Some((decode.message.headers().len(), spilled));
             }
             self.remember_decoded_header(bytes, request, memo_before, &mut decode.message);
             decode.message
@@ -1530,8 +1540,9 @@ impl Http2Codec {
         {
             trailers = true;
         }
-        if let Some(count) = decoded_head_count.filter(|_| !trailers) {
+        if let Some((count, spilled)) = decoded_head.filter(|_| !trailers) {
             self.last_head_header_count = count;
+            self.last_head_spill_bytes = spilled;
         }
         let message_stream = match kind {
             HeaderBlockKind::Headers { stream, .. } => stream,

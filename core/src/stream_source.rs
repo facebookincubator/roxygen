@@ -127,25 +127,34 @@ struct QueuedHeader {
     eom: bool,
 }
 
-enum QueuedBodyKind {
-    Body(BufQueue),
-    PushPromise(HttpPushEvent),
+/// A queued body event. Trailers always end the message, so they carry no EOM flag.
+enum QueuedBody {
+    Body { body: BufQueue, eom: bool },
+    PushPromise { push: HttpPushEvent, eom: bool },
     Trailers(HttpHeaders),
-    Padding(u16),
+    Padding { bytes: u16, eom: bool },
 }
 
-struct QueuedBody {
-    kind: QueuedBodyKind,
-    eom: bool,
-}
+// Every stream source's shared state holds one queued event inline; keep it at the size of a
+// body and its EOM flag.
+const _: () = assert!(size_of::<QueuedBody>() <= 80);
 
 impl QueuedBody {
+    fn set_eom(&mut self) {
+        match self {
+            Self::Body { eom, .. } | Self::PushPromise { eom, .. } | Self::Padding { eom, .. } => {
+                *eom = true;
+            }
+            Self::Trailers(_) => {}
+        }
+    }
+
     fn into_event(self) -> HttpBodyEvent {
-        match self.kind {
-            QueuedBodyKind::Body(body) => HttpBodyEvent::body(body, self.eom),
-            QueuedBodyKind::PushPromise(push) => HttpBodyEvent::from_push_event(push, self.eom),
-            QueuedBodyKind::Trailers(trailers) => HttpBodyEvent::trailers(trailers),
-            QueuedBodyKind::Padding(bytes) => HttpBodyEvent::padding(bytes, self.eom),
+        match self {
+            Self::Body { body, eom } => HttpBodyEvent::body(body, eom),
+            Self::PushPromise { push, eom } => HttpBodyEvent::from_push_event(push, eom),
+            Self::Trailers(trailers) => HttpBodyEvent::trailers(trailers),
+            Self::Padding { bytes, eom } => HttpBodyEvent::padding(bytes, eom),
         }
     }
 }
@@ -1963,8 +1972,8 @@ impl HttpStreamSourceProducer {
         let sink_mode = state.sink_mode;
         if !sink_mode {
             let segment_hint = state.body_segment_hint;
-            if let Some(QueuedBody {
-                kind: QueuedBodyKind::Body(previous),
+            if let Some(QueuedBody::Body {
+                body: previous,
                 eom: previous_eom,
             }) = state.body_queue.back_mut()
             {
@@ -1980,10 +1989,7 @@ impl HttpStreamSourceProducer {
                     .expect("the combined limit covers both bodies");
                 *previous_eom = eom;
             } else {
-                state.body_queue.push_back(QueuedBody {
-                    kind: QueuedBodyKind::Body(body),
-                    eom,
-                });
+                state.body_queue.push_back(QueuedBody::Body { body, eom });
             }
         }
         drop(state);
@@ -2025,10 +2031,14 @@ impl HttpStreamSourceProducer {
             push_source.stop_reading(None);
             return false;
         }
-        shared.state.borrow_mut().body_queue.push_back(QueuedBody {
-            kind: QueuedBodyKind::PushPromise(HttpPushEvent::new(promise, Some(push_source))),
-            eom,
-        });
+        shared
+            .state
+            .borrow_mut()
+            .body_queue
+            .push_back(QueuedBody::PushPromise {
+                push: HttpPushEvent::new(promise, Some(push_source)),
+                eom,
+            });
         if eom {
             record_ingress_eom(&shared);
         }
@@ -2050,10 +2060,7 @@ impl HttpStreamSourceProducer {
             if state.sink_mode {
                 false
             } else {
-                state.body_queue.push_back(QueuedBody {
-                    kind: QueuedBodyKind::Trailers(trailers),
-                    eom: true,
-                });
+                state.body_queue.push_back(QueuedBody::Trailers(trailers));
                 true
             }
         };
@@ -2077,10 +2084,9 @@ impl HttpStreamSourceProducer {
             if state.sink_mode {
                 false
             } else {
-                state.body_queue.push_back(QueuedBody {
-                    kind: QueuedBodyKind::Padding(bytes),
-                    eom: false,
-                });
+                state
+                    .body_queue
+                    .push_back(QueuedBody::Padding { bytes, eom: false });
                 true
             }
         };
@@ -2120,12 +2126,12 @@ impl HttpStreamSourceProducer {
                 return true;
             }
             if let Some(body) = state.body_queue.back_mut() {
-                body.eom = true;
+                body.set_eom();
             } else if let Some(header) = state.header_queue.back_mut() {
                 header.eom = true;
             } else {
-                state.body_queue.push_back(QueuedBody {
-                    kind: QueuedBodyKind::Body(BufQueue::new(0)),
+                state.body_queue.push_back(QueuedBody::Body {
+                    body: BufQueue::new(0),
                     eom: true,
                 });
                 signal = true;
@@ -3511,15 +3517,14 @@ fn take_ready_event(
             }
             ReadKind::Body => {
                 let mut queued = state.body_queue.pop_front()?;
-                if let QueuedBodyKind::Body(body) = &mut queued.kind {
+                if let QueuedBody::Body { body, eom } = &mut queued {
                     let length = body.chain_length();
                     if length > maximum as usize {
                         let prefix = body.split_at_most(maximum as usize);
                         let remainder = std::mem::replace(body, prefix);
-                        let original_eom = queued.eom;
-                        queued.eom = false;
-                        state.body_queue.push_front(QueuedBody {
-                            kind: QueuedBodyKind::Body(remainder),
+                        let original_eom = std::mem::replace(eom, false);
+                        state.body_queue.push_front(QueuedBody::Body {
+                            body: remainder,
                             eom: original_eom,
                         });
                         flow_length = maximum as usize;
@@ -3560,10 +3565,7 @@ fn take_terminal_empty_body(shared: &Rc<StreamShared>) -> bool {
             return false;
         };
         match slot {
-            Some(QueuedBody {
-                kind: QueuedBodyKind::Body(body),
-                eom: true,
-            }) if body.is_empty() => {
+            Some(QueuedBody::Body { body, eom: true }) if body.is_empty() => {
                 state.body_segment_hint = state.body_segment_hint.max(body.segment_growth_hint());
             }
             _ => return false,
@@ -3912,7 +3914,7 @@ fn enable_sink_mode(shared: &Rc<StreamShared>) {
         let Some(event) = shared.state.borrow_mut().body_queue.pop_front() else {
             break;
         };
-        if let QueuedBodyKind::Body(body) = &event.kind
+        if let QueuedBody::Body { body, .. } = &event
             && !body.is_empty()
         {
             update_flow_control(shared, body.chain_length());

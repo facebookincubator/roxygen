@@ -631,101 +631,52 @@ impl<'a> From<&'a Box<[u8]>> for HttpHeaderName<'a> {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 enum HeaderEntry {
     CommonInline {
         code: HttpHeaderCode,
         len: u8,
         bytes: [u8; HeaderEntry::INLINE],
     },
-    CommonHeap {
+    /// The value is at `start..start + len` in the spill.
+    CommonSpilled {
         code: HttpHeaderCode,
-        value: Box<[u8]>,
+        start: usize,
+        len: usize,
     },
     OtherInline {
         name_len: u8,
         len: u8,
         bytes: [u8; HeaderEntry::INLINE],
     },
-    OtherHeap {
+    /// The name and then the value are at `start..start + len` in the spill.
+    OtherSpilled {
         name_len: usize,
-        bytes: Box<[u8]>,
+        start: usize,
+        len: usize,
     },
 }
 
 const _: () = assert!(size_of::<HeaderEntry>() == 32);
 
 impl HeaderEntry {
-    /// The 32-byte size of `OtherHeap`, less the tag and the two length bytes.
-    /// An IMF-fixdate is exactly this long.
+    /// The 32-byte entry size, less the tag and the two length bytes. An
+    /// IMF-fixdate is exactly this long.
     const INLINE: usize = 29;
-
-    fn new(name: ResolvedHeaderName<'_>, value: &[u8]) -> Self {
-        match name {
-            ResolvedHeaderName::Code(code) => {
-                if value.len() <= Self::INLINE {
-                    let mut bytes = [0; Self::INLINE];
-                    bytes[..value.len()].copy_from_slice(value);
-                    Self::CommonInline {
-                        code,
-                        len: value.len() as u8,
-                        bytes,
-                    }
-                } else {
-                    Self::CommonHeap {
-                        code,
-                        value: value.to_vec().into_boxed_slice(),
-                    }
-                }
-            }
-            ResolvedHeaderName::Other(name) => {
-                let len = name
-                    .len()
-                    .checked_add(value.len())
-                    .expect("HTTP header name and value length overflow");
-                if len <= Self::INLINE {
-                    let mut bytes = [0; Self::INLINE];
-                    bytes[..name.len()].copy_from_slice(name);
-                    bytes[name.len()..len].copy_from_slice(value);
-                    Self::OtherInline {
-                        name_len: name.len() as u8,
-                        len: len as u8,
-                        bytes,
-                    }
-                } else {
-                    let mut bytes = Vec::with_capacity(len);
-                    bytes.extend_from_slice(name);
-                    bytes.extend_from_slice(value);
-                    Self::OtherHeap {
-                        name_len: name.len(),
-                        bytes: bytes.into_boxed_slice(),
-                    }
-                }
-            }
-        }
-    }
-
-    /// A common entry that keeps `value`'s allocation unless the value fits inline.
-    fn from_boxed(code: HttpHeaderCode, value: Box<[u8]>) -> Self {
-        if value.len() <= Self::INLINE {
-            Self::new(ResolvedHeaderName::Code(code), &value)
-        } else {
-            Self::CommonHeap { code, value }
-        }
-    }
 
     #[inline]
     fn code(&self) -> HttpHeaderCode {
         match self {
-            Self::CommonInline { code, .. } | Self::CommonHeap { code, .. } => *code,
-            Self::OtherInline { .. } | Self::OtherHeap { .. } => HttpHeaderCode::Other,
+            Self::CommonInline { code, .. } | Self::CommonSpilled { code, .. } => *code,
+            Self::OtherInline { .. } | Self::OtherSpilled { .. } => HttpHeaderCode::Other,
         }
     }
 
+    /// The name, reading a spilled one from `spill`.
     #[inline]
-    fn name(&self) -> &[u8] {
+    fn name<'a>(&'a self, spill: &'a [u8]) -> &'a [u8] {
         match self {
-            Self::CommonInline { code, .. } | Self::CommonHeap { code, .. } => match code {
+            Self::CommonInline { code, .. } | Self::CommonSpilled { code, .. } => match code {
                 HttpHeaderCode::None | HttpHeaderCode::Other => b"",
                 code => {
                     // Entry names are not references into the public pointer-identity tables.
@@ -736,21 +687,160 @@ impl HeaderEntry {
             Self::OtherInline {
                 name_len, bytes, ..
             } => &bytes[..usize::from(*name_len)],
-            Self::OtherHeap { name_len, bytes } => &bytes[..*name_len],
+            Self::OtherSpilled {
+                name_len, start, ..
+            } => &spill[*start..*start + *name_len],
         }
     }
 
+    /// The value, reading a spilled one from `spill`.
     #[inline]
-    fn value(&self) -> &[u8] {
+    fn value<'a>(&'a self, spill: &'a [u8]) -> &'a [u8] {
         match self {
             Self::CommonInline { len, bytes, .. } => &bytes[..usize::from(*len)],
-            Self::CommonHeap { value, .. } => value,
+            Self::CommonSpilled { start, len, .. } => &spill[*start..*start + *len],
             Self::OtherInline {
                 name_len,
                 len,
                 bytes,
             } => &bytes[usize::from(*name_len)..usize::from(*len)],
-            Self::OtherHeap { name_len, bytes } => &bytes[*name_len..],
+            Self::OtherSpilled {
+                name_len,
+                start,
+                len,
+            } => &spill[*start + *name_len..*start + *len],
+        }
+    }
+
+    /// The number of spill bytes the entry refers to.
+    #[inline]
+    fn spilled_len(&self) -> usize {
+        match self {
+            Self::CommonSpilled { len, .. } | Self::OtherSpilled { len, .. } => *len,
+            Self::CommonInline { .. } | Self::OtherInline { .. } => 0,
+        }
+    }
+}
+
+/// Spill bytes that removals may leave dead, and spill capacity that
+/// `HttpHeaders::shrink_spill` and removals keep, however few bytes are live.
+const SPILL_SLACK: usize = 256;
+
+/// The most spill capacity that a hint asks for and that `HttpHeaders::clear`
+/// keeps.
+const MAX_SPILL_HINT: usize = 4096;
+
+/// Header entries and the spill that holds the bytes of their long values.
+#[derive(Clone, Default)]
+struct HeaderTable {
+    entries: Vec<HeaderEntry>,
+    /// Values too long to keep inside an entry, each uncommon one after its
+    /// name. Removed entries leave dead bytes behind until a compaction.
+    spill: Vec<u8>,
+}
+
+impl HeaderTable {
+    /// The spill bytes that entries refer to.
+    fn live_spill(&self) -> usize {
+        self.entries.iter().map(HeaderEntry::spilled_len).sum()
+    }
+
+    /// Appends `name` and then `value` to the spill and returns where they
+    /// start, growing the spill at most once. When the spill is unallocated,
+    /// its allocation holds at least `hint` bytes, which spends the hint.
+    fn spill(&mut self, name: &[u8], value: &[u8], hint: &mut u32) -> usize {
+        let needed = name.len() + value.len();
+        if self.spill.capacity() == 0 {
+            let hint = std::mem::take(hint) as usize;
+            self.spill.reserve_exact(needed.max(hint));
+        } else {
+            self.spill.reserve(needed);
+        }
+        let start = self.spill.len();
+        self.spill.extend_from_slice(name);
+        self.spill.extend_from_slice(value);
+        start
+    }
+
+    /// Appends a copy of `entry`, whose spilled bytes are in `spill`.
+    fn push_copy(&mut self, entry: &HeaderEntry, spill: &[u8], hint: &mut u32) {
+        let copy = match *entry {
+            HeaderEntry::CommonSpilled { code, start, len } => HeaderEntry::CommonSpilled {
+                code,
+                start: self.spill(b"", &spill[start..start + len], hint),
+                len,
+            },
+            HeaderEntry::OtherSpilled {
+                name_len,
+                start,
+                len,
+            } => HeaderEntry::OtherSpilled {
+                name_len,
+                start: self.spill(&spill[start..start + len], b"", hint),
+                len,
+            },
+            inline => inline,
+        };
+        self.entries.push(copy);
+    }
+
+    /// Reclaims the bytes of removed entries, given the `live` bytes that the
+    /// remaining entries refer to. The spill is emptied when none are live,
+    /// keeping its capacity only up to `SPILL_SLACK`, and compacted when more
+    /// than `SPILL_SLACK` bytes are dead and they outnumber the live ones.
+    fn reclaim(&mut self, live: usize) {
+        let dead = self.spill.len() - live;
+        if live == 0 {
+            if self.spill.capacity() > SPILL_SLACK {
+                self.spill = Vec::new();
+            } else {
+                self.spill.clear();
+            }
+        } else if dead > SPILL_SLACK && dead > live {
+            self.compact(live);
+        }
+    }
+
+    /// Copies the `live` spill bytes, in entry order, into an allocation of
+    /// exactly their size.
+    fn compact(&mut self, live: usize) {
+        let mut spill = Vec::with_capacity(live);
+        for entry in &mut self.entries {
+            if let HeaderEntry::CommonSpilled { start, len, .. }
+            | HeaderEntry::OtherSpilled { start, len, .. } = entry
+            {
+                spill.extend_from_slice(&self.spill[*start..*start + *len]);
+                *start = spill.len() - *len;
+            }
+        }
+        self.spill = spill;
+    }
+
+    /// Empties the spill, keeping up to `MAX_SPILL_HINT` bytes of capacity.
+    fn clear_spill(&mut self) {
+        if self.spill.capacity() > MAX_SPILL_HINT {
+            self.spill = Vec::new();
+        } else {
+            self.spill.clear();
+        }
+    }
+}
+
+/// A pass that removes entries from a table. When dropped, including by a
+/// panic part way through, it reclaims the spill bytes of the removed entries.
+struct Removal<'a> {
+    table: &'a mut HeaderTable,
+    original_len: usize,
+    /// The spill bytes that the remaining entries refer to, once the pass has
+    /// visited every entry.
+    live: Option<usize>,
+}
+
+impl Drop for Removal<'_> {
+    fn drop(&mut self) {
+        if self.table.entries.len() != self.original_len {
+            let live = self.live.unwrap_or_else(|| self.table.live_spill());
+            self.table.reclaim(live);
         }
     }
 }
@@ -771,55 +861,73 @@ impl<'a> SingleHeaderValue<'a> {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone)]
 enum HeaderEntries {
-    Owned(Vec<HeaderEntry>),
-    Shared(Arc<Vec<HeaderEntry>>),
+    Owned(HeaderTable),
+    Shared(Arc<HeaderTable>),
 }
 
 impl HeaderEntries {
-    fn make_mut(&mut self) -> &mut Vec<HeaderEntry> {
+    fn make_mut(&mut self) -> &mut HeaderTable {
         if matches!(self, Self::Shared(_)) {
-            let Self::Shared(entries) = std::mem::replace(self, Self::Owned(Vec::new())) else {
+            let Self::Shared(table) = std::mem::replace(self, Self::Owned(HeaderTable::default()))
+            else {
                 unreachable!("shared entries were selected");
             };
-            *self = Self::Owned(Arc::try_unwrap(entries).unwrap_or_else(|entries| {
-                let mut owned = Vec::with_capacity(entries.capacity());
-                owned.extend(entries.iter().cloned());
-                owned
+            *self = Self::Owned(Arc::try_unwrap(table).unwrap_or_else(|table| {
+                let mut entries = Vec::with_capacity(table.entries.capacity());
+                entries.extend_from_slice(&table.entries);
+                HeaderTable {
+                    entries,
+                    spill: table.spill.clone(),
+                }
             }));
         }
-        let Self::Owned(entries) = self else {
+        let Self::Owned(table) = self else {
             unreachable!("shared entries were detached");
         };
-        entries
+        table
+    }
+
+    /// The owned table for an insert, with the initial entry capacity
+    /// allocated when it has none.
+    fn for_push(&mut self) -> &mut HeaderTable {
+        let table = self.make_mut();
+        if table.entries.capacity() == 0 {
+            table.entries.reserve_exact(HttpHeaders::INITIAL_CAPACITY);
+        }
+        table
     }
 }
 
 impl Deref for HeaderEntries {
-    type Target = Vec<HeaderEntry>;
+    type Target = HeaderTable;
 
     fn deref(&self) -> &Self::Target {
         match self {
-            Self::Owned(entries) => entries,
-            Self::Shared(entries) => entries,
+            Self::Owned(table) => table,
+            Self::Shared(table) => table,
         }
     }
 }
 
 /// An owned, insertion-ordered collection of HTTP header name/value pairs.
-#[derive(Clone, Eq)]
+#[derive(Clone)]
 pub struct HttpHeaders {
     entries: HeaderEntries,
+    /// The least size of the spill's next allocation (see `set_spill_hint`).
+    spill_hint: u32,
     // Removals may leave false positives; a clear bit always proves absence.
     present_codes: [u64; HttpCommonHeaders::NUM_CODES.div_ceil(u64::BITS as usize)],
 }
 
 impl PartialEq for HttpHeaders {
     fn eq(&self, other: &Self) -> bool {
-        *self.entries == *other.entries
+        self.len() == other.len() && self.iter().eq(other.iter())
     }
 }
+
+impl Eq for HttpHeaders {}
 
 impl HttpHeaders {
     /// Separator used when combining duplicate header values.
@@ -830,7 +938,11 @@ impl HttpHeaders {
     /// Creates an empty collection with room for 16 headers.
     pub fn new() -> Self {
         Self {
-            entries: HeaderEntries::Owned(Vec::with_capacity(Self::INITIAL_CAPACITY)),
+            entries: HeaderEntries::Owned(HeaderTable {
+                entries: Vec::with_capacity(Self::INITIAL_CAPACITY),
+                ..HeaderTable::default()
+            }),
+            spill_hint: 0,
             present_codes: [0; HttpCommonHeaders::NUM_CODES.div_ceil(u64::BITS as usize)],
         }
     }
@@ -839,7 +951,8 @@ impl HttpHeaders {
     /// first insert.
     pub(crate) fn unallocated() -> Self {
         Self {
-            entries: HeaderEntries::Owned(Vec::new()),
+            entries: HeaderEntries::Owned(HeaderTable::default()),
+            spill_hint: 0,
             present_codes: [0; HttpCommonHeaders::NUM_CODES.div_ceil(u64::BITS as usize)],
         }
     }
@@ -854,12 +967,59 @@ impl HttpHeaders {
     /// have stopped sharing its entries.
     #[doc(hidden)]
     pub fn reserve(&mut self, additional: usize) {
-        let target = Self::INITIAL_CAPACITY.max(self.entries.len().saturating_add(additional));
-        if self.entries.capacity() >= target {
+        let target =
+            Self::INITIAL_CAPACITY.max(self.entries.entries.len().saturating_add(additional));
+        if self.entries.entries.capacity() >= target {
             return;
         }
-        let entries = self.entries.make_mut();
+        let entries = &mut self.entries.make_mut().entries;
         let _ = entries.try_reserve(target - entries.len());
+    }
+
+    /// Sizes the next allocation of the spill, the buffer that holds the
+    /// values too long to keep inside the entries, to at least `bytes`, up to
+    /// 4 KiB.
+    ///
+    /// This is a performance hint with no observable effect. A codec passes
+    /// what [`Self::shrink_spill`] returned for its previous head. The hint
+    /// lasts until that allocation or the next `shrink_spill`.
+    #[doc(hidden)]
+    pub fn set_spill_hint(&mut self, bytes: usize) {
+        self.spill_hint = bytes.min(MAX_SPILL_HINT) as u32;
+    }
+
+    /// Returns the live spill bytes, after shrinking a spill of more than 256
+    /// bytes to fit them when its capacity is more than twice their number.
+    ///
+    /// A codec calls this when a head is complete, so a head keeps at most
+    /// twice its own long values however large the head that its hint came
+    /// from. It drops an unspent hint, has no observable effect, and leaves
+    /// shared entries as they are.
+    #[doc(hidden)]
+    pub fn shrink_spill(&mut self) -> usize {
+        self.spill_hint = 0;
+        if self.entries.spill.capacity() == 0 {
+            return 0;
+        }
+        let live = self.entries.live_spill();
+        if let HeaderEntries::Owned(table) = &mut self.entries
+            && table.spill.capacity() > SPILL_SLACK.max(2 * live)
+        {
+            if live == table.spill.len() {
+                table.spill.shrink_to_fit();
+            } else {
+                table.compact(live);
+            }
+        }
+        live
+    }
+
+    /// Returns the capacity of the spill, the buffer that holds the values too
+    /// long to keep inside the entries, with the uncommon names of those
+    /// values.
+    #[doc(hidden)]
+    pub fn spill_capacity(&self) -> usize {
+        self.entries.spill.capacity()
     }
 
     /// Makes subsequent clones share immutable entries until either collection is mutated.
@@ -867,8 +1027,8 @@ impl HttpHeaders {
     /// Promotion keeps the current vector and its capacity and allocates one shared block.
     /// Construction and appends otherwise use directly owned entries.
     pub fn share_entries(&mut self) {
-        if let HeaderEntries::Owned(entries) = &mut self.entries {
-            self.entries = HeaderEntries::Shared(Arc::new(std::mem::take(entries)));
+        if let HeaderEntries::Owned(table) = &mut self.entries {
+            self.entries = HeaderEntries::Shared(Arc::new(std::mem::take(table)));
         }
     }
 
@@ -904,10 +1064,7 @@ impl HttpHeaders {
     /// Existing values with the same name remain in their insertion positions.
     pub fn add<'a>(&mut self, name: impl Into<HttpHeaderName<'a>>, value: impl AsRef<[u8]>) {
         let name = Self::resolve_name(name.into());
-        let value = trim_ascii_whitespace(value.as_ref());
-        let entry = HeaderEntry::new(name, value);
-        self.remember_code(entry.code());
-        self.entries_for_push().push(entry);
+        self.push(name, trim_ascii_whitespace(value.as_ref()));
     }
 
     /// Adds a header whose name the caller has already classified as uncommon
@@ -922,12 +1079,10 @@ impl HttpHeaders {
             HttpHeaderCode::Other,
             "add_uncommon requires a name without a common code"
         );
-        let entry = HeaderEntry::new(
+        self.push(
             ResolvedHeaderName::Other(name),
             trim_ascii_whitespace(value),
         );
-        self.remember_code(entry.code());
-        self.entries_for_push().push(entry);
     }
 
     /// Adds a header without trimming whitespace around its value, as h2 and hyper keep an
@@ -940,9 +1095,7 @@ impl HttpHeaders {
         value: impl AsRef<[u8]>,
     ) {
         let name = Self::resolve_name(name.into());
-        let entry = HeaderEntry::new(name, value.as_ref());
-        self.remember_code(entry.code());
-        self.entries_for_push().push(entry);
+        self.push(name, value.as_ref());
     }
 
     /// Like `add_uncommon`, but keeps the value exactly as given, like `add_verbatim`.
@@ -954,9 +1107,7 @@ impl HttpHeaders {
             HttpHeaderCode::Other,
             "add_uncommon_verbatim requires a name without a common code"
         );
-        let entry = HeaderEntry::new(ResolvedHeaderName::Other(name), value);
-        self.remember_code(entry.code());
-        self.entries_for_push().push(entry);
+        self.push(ResolvedHeaderName::Other(name), value);
     }
 
     /// Adds every header from `headers`, in order.
@@ -978,7 +1129,8 @@ impl HttpHeaders {
     }
 
     /// Like `set` with a code, but stores `value` without copying it when the value is too
-    /// long to keep inline and has no surrounding whitespace to trim.
+    /// long to keep inline, has no surrounding whitespace to trim, and is the only value
+    /// stored outside the entries.
     #[doc(hidden)]
     pub fn set_boxed(&mut self, code: HttpHeaderCode, value: Box<[u8]>) {
         let trimmed = trim_ascii_whitespace(&value);
@@ -993,9 +1145,109 @@ impl HttpHeaders {
     #[doc(hidden)]
     pub fn set_boxed_verbatim(&mut self, code: HttpHeaderCode, value: Box<[u8]>) {
         self.remove(code);
-        let entry = HeaderEntry::from_boxed(code, value);
+        if value.len() <= HeaderEntry::INLINE {
+            self.push(ResolvedHeaderName::Code(code), &value);
+            return;
+        }
         self.remember_code(code);
-        self.entries_for_push().push(entry);
+        let len = value.len();
+        let table = self.entries.for_push();
+        let start = if table.spill.is_empty() {
+            table.spill = Vec::from(value);
+            0
+        } else {
+            table.spill(b"", &value, &mut self.spill_hint)
+        };
+        table
+            .entries
+            .push(HeaderEntry::CommonSpilled { code, start, len });
+    }
+
+    /// Replaces the values with `code` by their combination at the end, as
+    /// `set_boxed(code, combine(code, separator))` does, or `set_boxed_verbatim`
+    /// when `verbatim`. Values that combine to an empty value stay as they are.
+    /// When other values are too long to keep inside the entries, a
+    /// combination too long to keep inside its entry is written after them,
+    /// not into an allocation of its own.
+    #[doc(hidden)]
+    pub fn set_combined(&mut self, code: HttpHeaderCode, separator: &[u8], verbatim: bool) {
+        assert_ne!(
+            code,
+            HttpHeaderCode::Other,
+            "set_combined requires a common code"
+        );
+        if !self.may_contain(ResolvedHeaderName::Code(code)) {
+            return;
+        }
+        let table = &*self.entries;
+        let (mut len, mut others) = (0, 0);
+        for entry in &table.entries {
+            if entry.code() != code {
+                others += entry.spilled_len();
+                continue;
+            }
+            let value = entry.value(&table.spill).len();
+            len = match len {
+                0 => value,
+                len => len + separator.len() + value,
+            };
+        }
+        if len == 0 {
+            return;
+        }
+        if others == 0 || len <= HeaderEntry::INLINE {
+            let combined = self.combine(code, separator);
+            if verbatim {
+                self.set_boxed_verbatim(code, combined);
+            } else {
+                self.set_boxed(code, combined);
+            }
+            return;
+        }
+
+        let table = self.entries.make_mut();
+        let start = table.spill.len();
+        table.spill.reserve(len);
+        for entry in table.entries.iter().filter(|entry| entry.code() == code) {
+            if table.spill.len() > start {
+                table.spill.extend_from_slice(separator);
+            }
+            match *entry {
+                HeaderEntry::CommonSpilled {
+                    start: from,
+                    len: spilled,
+                    ..
+                } => table.spill.extend_from_within(from..from + spilled),
+                inline => table.spill.extend_from_slice(inline.value(&[])),
+            }
+        }
+        let combined = &table.spill[start..];
+        let value = if verbatim {
+            combined
+        } else {
+            trim_ascii_whitespace(combined)
+        };
+        let value_start = start + (value.as_ptr().addr() - combined.as_ptr().addr());
+        let value_len = value.len();
+        let entry = if value_len <= HeaderEntry::INLINE {
+            let mut bytes = [0; HeaderEntry::INLINE];
+            bytes[..value_len].copy_from_slice(&table.spill[value_start..value_start + value_len]);
+            table.spill.truncate(start);
+            HeaderEntry::CommonInline {
+                code,
+                len: value_len as u8,
+                bytes,
+            }
+        } else {
+            HeaderEntry::CommonSpilled {
+                code,
+                start: value_start,
+                len: value_len,
+            }
+        };
+        table.entries.retain(|entry| entry.code() != code);
+        table.entries.push(entry);
+        table.reclaim(others + entry.spilled_len());
     }
 
     /// Moves the header with `code` to the end, keeping its value storage, when it is the
@@ -1007,6 +1259,7 @@ impl HttpHeaders {
         }
         let mut matching = self
             .entries
+            .entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.code() == code)
@@ -1014,8 +1267,8 @@ impl HttpHeaders {
         let (Some(index), None) = (matching.next(), matching.next()) else {
             return false;
         };
-        if index + 1 < self.entries.len() {
-            self.entries.make_mut()[index..].rotate_left(1);
+        if index + 1 < self.entries.entries.len() {
+            self.entries.make_mut().entries[index..].rotate_left(1);
         }
         true
     }
@@ -1038,9 +1291,11 @@ impl HttpHeaders {
         if !self.may_contain(name) {
             return false;
         }
-        self.entries
+        let table = &*self.entries;
+        table
+            .entries
             .iter()
-            .any(|entry| Self::entry_matches(entry, name))
+            .any(|entry| Self::entry_matches(entry, &table.spill, name))
     }
 
     /// Combines matching values in insertion order.
@@ -1049,21 +1304,24 @@ impl HttpHeaders {
         if !self.may_contain(name) {
             return Box::default();
         }
+        let table = &*self.entries;
         let matching = || {
-            self.entries
+            table
+                .entries
                 .iter()
-                .filter(move |entry| Self::entry_matches(entry, name))
+                .filter(move |entry| Self::entry_matches(entry, &table.spill, name))
+                .map(|entry| entry.value(&table.spill))
         };
-        let len = matching().fold(0, |len, entry| match len {
-            0 => entry.value().len(),
-            len => len + separator.len() + entry.value().len(),
+        let len = matching().fold(0, |len, value| match len {
+            0 => value.len(),
+            len => len + separator.len() + value.len(),
         });
         let mut combined = Vec::with_capacity(len);
-        for entry in matching() {
+        for value in matching() {
             if !combined.is_empty() {
                 combined.extend_from_slice(separator);
             }
-            combined.extend_from_slice(entry.value());
+            combined.extend_from_slice(value);
         }
         combined.into_boxed_slice()
     }
@@ -1075,15 +1333,15 @@ impl HttpHeaders {
 
     /// Visits every header in insertion order.
     pub fn for_each(&self, mut visitor: impl FnMut(&[u8], &[u8])) {
-        for entry in self.entries.iter() {
-            visitor(entry.name(), entry.value());
+        for (_, name, value) in self.iter() {
+            visitor(name, value);
         }
     }
 
     /// Visits every header and its generated code in insertion order.
     pub fn for_each_with_code(&self, mut visitor: impl FnMut(HttpHeaderCode, &[u8], &[u8])) {
-        for entry in self.entries.iter() {
-            visitor(entry.code(), entry.name(), entry.value());
+        for (code, name, value) in self.iter() {
+            visitor(code, name, value);
         }
     }
 
@@ -1092,11 +1350,9 @@ impl HttpHeaders {
         &mut self,
         mut predicate: impl FnMut(HttpHeaderCode, &[u8], &[u8]) -> bool,
     ) -> bool {
-        let original_len = self.entries.len();
-        self.entries
-            .make_mut()
-            .retain(|entry| !predicate(entry.code(), entry.name(), entry.value()));
-        self.entries.len() != original_len
+        self.remove_where(|entry, spill| {
+            predicate(entry.code(), entry.name(spill), entry.value(spill))
+        })
     }
 
     /// Returns the unique-value result for a name or code.
@@ -1111,10 +1367,11 @@ impl HttpHeaders {
                 exists: false,
             };
         }
-        let mut matching = self
+        let table = &*self.entries;
+        let mut matching = table
             .entries
             .iter()
-            .filter(|entry| Self::entry_matches(entry, name));
+            .filter(|entry| Self::entry_matches(entry, &table.spill, name));
         let Some(first) = matching.next() else {
             return SingleHeaderValue {
                 value: None,
@@ -1128,7 +1385,7 @@ impl HttpHeaders {
             }
         } else {
             SingleHeaderValue {
-                value: Some(first.value()),
+                value: Some(first.value(&table.spill)),
                 exists: true,
             }
         }
@@ -1153,9 +1410,11 @@ impl HttpHeaders {
         if !self.may_contain(name) {
             return 0;
         }
-        self.entries
+        let table = &*self.entries;
+        table
+            .entries
             .iter()
-            .filter(|entry| Self::entry_matches(entry, name))
+            .filter(|entry| Self::entry_matches(entry, &table.spill, name))
             .count()
     }
 
@@ -1172,8 +1431,10 @@ impl HttpHeaders {
         if !self.may_contain(name) {
             return false;
         }
-        for entry in self.entries.iter() {
-            if Self::entry_matches(entry, name) && visitor(entry.value()) {
+        let table = &*self.entries;
+        for entry in &table.entries {
+            if Self::entry_matches(entry, &table.spill, name) && visitor(entry.value(&table.spill))
+            {
                 return true;
             }
         }
@@ -1186,33 +1447,33 @@ impl HttpHeaders {
         if !self.may_contain(name) {
             return false;
         }
-        let original_len = self.entries.len();
-        self.entries
-            .make_mut()
-            .retain(|entry| !Self::entry_matches(entry, name));
-        self.entries.len() != original_len
+        self.remove_where(|entry, spill| Self::entry_matches(entry, spill, name))
     }
 
     /// Removes the common code plus uncommon names that differ only by `-`/`_`.
     pub fn remove_all_versions(&mut self, code: HttpHeaderCode, name: &[u8]) -> bool {
-        let original_len = self.entries.len();
-        self.entries.make_mut().retain(|entry| {
+        self.remove_where(|entry, spill| {
             let common_match = code != HttpHeaderCode::Other && entry.code() == code;
             let uncommon_match = entry.code() == HttpHeaderCode::Other
-                && case_underscore_insensitive_equal(name, entry.name());
-            !(common_match || uncommon_match)
-        });
-        self.entries.len() != original_len
+                && case_underscore_insensitive_equal(name, entry.name(spill));
+            common_match || uncommon_match
+        })
     }
 
-    /// Removes every header while retaining allocated collection capacity.
+    /// Removes every header, keeping the allocated entry capacity and up to
+    /// 4 KiB of the capacity that holds long values.
     pub fn clear(&mut self) {
-        if let HeaderEntries::Shared(entries) = &self.entries
-            && Arc::strong_count(entries) != 1
+        if let HeaderEntries::Shared(table) = &self.entries
+            && Arc::strong_count(table) != 1
         {
-            self.entries = HeaderEntries::Owned(Vec::with_capacity(entries.capacity()));
+            self.entries = HeaderEntries::Owned(HeaderTable {
+                entries: Vec::with_capacity(table.entries.capacity()),
+                ..HeaderTable::default()
+            });
         } else {
-            self.entries.make_mut().clear();
+            let table = self.entries.make_mut();
+            table.entries.clear();
+            table.clear_spill();
         }
         self.present_codes.fill(0);
     }
@@ -1239,10 +1500,11 @@ impl HttpHeaders {
         let mut connection_index = 0;
         while let Some(value) = self
             .entries
+            .entries
             .iter()
             .filter(|entry| entry.code() == HttpHeaderCode::Connection)
             .nth(connection_index)
-            .map(|entry| OwnedBytes::new(entry.value()))
+            .map(|entry| OwnedBytes::new(entry.value(&self.entries.spill)))
         {
             for name in connection_header_tokens(value.bytes()) {
                 self.transfer_header_if_present(name, stripped);
@@ -1253,10 +1515,10 @@ impl HttpHeaders {
             connection_index += 1;
         }
 
-        self.transfer_matching(stripped, |entry| {
+        self.transfer_matching(stripped, |entry, spill| {
             let code = entry.code();
             if code == HttpHeaderCode::Other {
-                custom_per_hop_headers.is_some_and(|headers| headers.exists(entry.name()))
+                custom_per_hop_headers.is_some_and(|headers| headers.exists(entry.name(spill)))
             } else {
                 is_standard_per_hop(code)
                     || (strip_priority && code == HttpHeaderCode::Priority)
@@ -1267,7 +1529,7 @@ impl HttpHeaders {
 
     /// Returns the total number of name/value pairs, including duplicates.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.entries.len()
     }
 
     /// Returns the total number of name/value pairs, including duplicates.
@@ -1277,7 +1539,7 @@ impl HttpHeaders {
 
     /// Returns true when the collection contains no headers.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.entries.is_empty()
     }
 
     /// Appends copies of every header to `destination` in insertion order.
@@ -1286,9 +1548,14 @@ impl HttpHeaders {
             *destination |= source;
         }
         destination.reserve(self.len());
-        destination
-            .entries_for_push()
-            .extend(self.entries.iter().cloned());
+        let source = &*self.entries;
+        let table = destination.entries.for_push();
+        if !source.spill.is_empty() {
+            table.spill.reserve(source.live_spill());
+        }
+        for entry in &source.entries {
+            table.push_copy(entry, &source.spill, &mut destination.spill_hint);
+        }
     }
 
     /// Moves all headers out while leaving this collection reusable and empty.
@@ -1309,9 +1576,14 @@ impl HttpHeaders {
     /// Iterates over code, name, and value in insertion order.
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (HttpHeaderCode, &[u8], &[u8])> {
-        self.entries
-            .iter()
-            .map(|entry| (entry.code(), entry.name(), entry.value()))
+        let table = &*self.entries;
+        table.entries.iter().map(move |entry| {
+            (
+                entry.code(),
+                entry.name(&table.spill),
+                entry.value(&table.spill),
+            )
+        })
     }
 
     fn resolve_name(name: HttpHeaderName<'_>) -> ResolvedHeaderName<'_> {
@@ -1343,24 +1615,84 @@ impl HttpHeaders {
         }
     }
 
-    /// The owned entries for an insert, with the initial capacity allocated when
-    /// they have none.
-    fn entries_for_push(&mut self) -> &mut Vec<HeaderEntry> {
-        let entries = self.entries.make_mut();
-        if entries.capacity() == 0 {
-            entries.reserve_exact(Self::INITIAL_CAPACITY);
-        }
-        entries
+    /// Appends a header. A value, with an uncommon name, of up to
+    /// `HeaderEntry::INLINE` bytes is kept inside its entry, and a longer one
+    /// in the spill.
+    fn push(&mut self, name: ResolvedHeaderName<'_>, value: &[u8]) {
+        let (code, name) = match name {
+            ResolvedHeaderName::Code(code) => (Some(code), b"".as_slice()),
+            ResolvedHeaderName::Other(name) => (None, name),
+        };
+        let len = name
+            .len()
+            .checked_add(value.len())
+            .expect("HTTP header name and value length overflow");
+        self.remember_code(code.unwrap_or(HttpHeaderCode::Other));
+        let table = self.entries.for_push();
+        let entry = if len > HeaderEntry::INLINE {
+            let start = table.spill(name, value, &mut self.spill_hint);
+            match code {
+                Some(code) => HeaderEntry::CommonSpilled { code, start, len },
+                None => HeaderEntry::OtherSpilled {
+                    name_len: name.len(),
+                    start,
+                    len,
+                },
+            }
+        } else {
+            let mut bytes = [0; HeaderEntry::INLINE];
+            bytes[..name.len()].copy_from_slice(name);
+            bytes[name.len()..len].copy_from_slice(value);
+            match code {
+                Some(code) => HeaderEntry::CommonInline {
+                    code,
+                    len: len as u8,
+                    bytes,
+                },
+                None => HeaderEntry::OtherInline {
+                    name_len: name.len() as u8,
+                    len: len as u8,
+                    bytes,
+                },
+            }
+        };
+        table.entries.push(entry);
+    }
+
+    /// Removes the entries that `remove` selects, given the spill that their
+    /// long bytes are in, keeping the order of the rest. Returns whether any
+    /// were removed. The spill bytes of removed entries are reclaimed even
+    /// when `remove` panics.
+    fn remove_where(&mut self, mut remove: impl FnMut(&HeaderEntry, &[u8]) -> bool) -> bool {
+        let table = self.entries.make_mut();
+        let original_len = table.entries.len();
+        let mut removal = Removal {
+            table,
+            original_len,
+            live: None,
+        };
+        let HeaderTable { entries, spill } = &mut *removal.table;
+        let spill: &[u8] = spill;
+        let mut live = 0;
+        entries.retain(|entry| {
+            let removed = remove(entry, spill);
+            if !removed {
+                live += entry.spilled_len();
+            }
+            !removed
+        });
+        removal.live = Some(live);
+        removal.table.entries.len() != original_len
     }
 
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
-        self.entries.capacity()
+        self.entries.entries.capacity()
     }
 
     #[cfg(test)]
     pub(crate) fn entries_address(&self) -> usize {
-        self.entries.as_ptr().addr()
+        self.entries.entries.as_ptr().addr()
     }
 
     fn remember_code(&mut self, code: HttpHeaderCode) {
@@ -1378,39 +1710,56 @@ impl HttpHeaders {
     }
 
     #[inline]
-    fn entry_matches(entry: &HeaderEntry, name: ResolvedHeaderName<'_>) -> bool {
+    fn entry_matches(entry: &HeaderEntry, spill: &[u8], name: ResolvedHeaderName<'_>) -> bool {
         match name {
             ResolvedHeaderName::Code(code) => entry.code() == code,
-            ResolvedHeaderName::Other(name) => Self::entry_name_matches(entry, name),
+            ResolvedHeaderName::Other(name) => Self::entry_name_matches(entry, spill, name),
         }
     }
 
     #[inline(never)]
-    fn entry_name_matches(entry: &HeaderEntry, name: &[u8]) -> bool {
-        entry.code() == HttpHeaderCode::Other && entry.name().eq_ignore_ascii_case(name)
+    fn entry_name_matches(entry: &HeaderEntry, spill: &[u8], name: &[u8]) -> bool {
+        entry.code() == HttpHeaderCode::Other && entry.name(spill).eq_ignore_ascii_case(name)
     }
 
     fn transfer_header_if_present(&mut self, name: &[u8], destination: &mut Self) {
         let name = Self::resolve_query_name(HttpHeaderName::Name(name));
         if self.may_contain(name) {
-            self.transfer_matching(destination, |entry| Self::entry_matches(entry, name));
+            self.transfer_matching(destination, |entry, spill| {
+                Self::entry_matches(entry, spill, name)
+            });
         }
     }
 
     /// Moves the matching entries to the end of `destination`, keeping the
-    /// relative order of both the moved and the remaining entries.
+    /// relative order of both the moved and the remaining entries. A moved
+    /// long value is copied into the destination's spill.
     fn transfer_matching(
         &mut self,
         destination: &mut Self,
-        mut matches: impl FnMut(&HeaderEntry) -> bool,
+        mut matches: impl FnMut(&HeaderEntry, &[u8]) -> bool,
     ) {
-        for entry in self
-            .entries
-            .make_mut()
-            .extract_if(.., |entry| matches(entry))
-        {
+        let source = self.entries.make_mut();
+        let spill = &source.spill;
+        let mut live = 0;
+        let mut moved = false;
+        let extracted = source.entries.extract_if(.., |entry| {
+            let matched = matches(entry, spill);
+            if !matched {
+                live += entry.spilled_len();
+            }
+            matched
+        });
+        for entry in extracted {
+            moved = true;
             destination.remember_code(entry.code());
-            destination.entries_for_push().push(entry);
+            destination
+                .entries
+                .for_push()
+                .push_copy(&entry, spill, &mut destination.spill_hint);
+        }
+        if moved {
+            source.reclaim(live);
         }
     }
 }
@@ -1425,11 +1774,7 @@ impl fmt::Debug for HttpHeaders {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_list()
-            .entries(
-                self.entries
-                    .iter()
-                    .map(|entry| (entry.name(), entry.value())),
-            )
+            .entries(self.iter().map(|(_, name, value)| (name, value)))
             .finish()
     }
 }
@@ -1568,13 +1913,16 @@ mod shared_entries_tests {
         headers.add(b"X-Dup", b"one");
         headers.add(b"x-dup", b"two");
         headers.add(b"x_version", b"old");
-        assert!(matches!(headers.entries[1], HeaderEntry::CommonHeap { .. }));
+        assert!(matches!(
+            headers.entries.entries[1],
+            HeaderEntry::CommonSpilled { .. }
+        ));
         headers
     }
 
     fn backing(headers: &HttpHeaders) -> (*const HeaderEntry, *const u8) {
         (
-            headers.entries.as_ptr(),
+            headers.entries.entries.as_ptr(),
             headers.get_single_or_empty(HttpHeaderCode::Date).as_ptr(),
         )
     }
@@ -1586,7 +1934,10 @@ mod shared_entries_tests {
         assert_send_sync::<HttpMessage>();
         let mut headers = sample();
         assert!(matches!(headers.entries, HeaderEntries::Owned(_)));
-        assert_eq!(headers.entries.capacity(), HttpHeaders::INITIAL_CAPACITY);
+        assert_eq!(
+            headers.entries.entries.capacity(),
+            HttpHeaders::INITIAL_CAPACITY
+        );
         let original = backing(&headers);
         let owned_clone = headers.clone();
         assert_ne!(backing(&owned_clone).0, original.0);
@@ -1595,10 +1946,16 @@ mod shared_entries_tests {
         headers.share_entries();
         headers.share_entries();
         assert_eq!(backing(&headers), original);
-        assert_eq!(headers.entries.capacity(), HttpHeaders::INITIAL_CAPACITY);
+        assert_eq!(
+            headers.entries.entries.capacity(),
+            HttpHeaders::INITIAL_CAPACITY
+        );
         let clone = headers.clone();
         assert_eq!(backing(&clone), original);
-        assert_eq!(clone.entries.capacity(), headers.entries.capacity());
+        assert_eq!(
+            clone.entries.entries.capacity(),
+            headers.entries.entries.capacity()
+        );
         assert_eq!(clone, owned_clone);
         assert_eq!(clone.combine_default(b"X-DUP").as_ref(), b"one, two");
         let HeaderEntries::Shared(entries) = &headers.entries else {
@@ -1635,7 +1992,7 @@ mod shared_entries_tests {
             let mut template = sample();
             template.share_entries();
             let retained = backing(&template);
-            let capacity = template.entries.capacity();
+            let capacity = template.entries.entries.capacity();
             let mut actual = template.clone();
             mutate(&mut expected);
             mutate(&mut actual);
@@ -1643,7 +2000,7 @@ mod shared_entries_tests {
             assert_eq!(template, original);
             assert_eq!(backing(&template), retained);
             assert!(matches!(actual.entries, HeaderEntries::Owned(_)));
-            assert_eq!(actual.entries.capacity(), capacity);
+            assert_eq!(actual.entries.entries.capacity(), capacity);
             for &code in HttpHeaderCode::ALL {
                 assert_eq!(actual.exists(code), expected.exists(code));
                 assert_eq!(
@@ -1651,9 +2008,9 @@ mod shared_entries_tests {
                     expected.number_of_values(code)
                 );
             }
-            let detached = actual.entries.as_ptr();
+            let detached = actual.entries.entries.as_ptr();
             actual.add(HttpHeaderCode::ContentLength, b"0");
-            assert_eq!(actual.entries.as_ptr(), detached);
+            assert_eq!(actual.entries.entries.as_ptr(), detached);
         }
     }
 
@@ -1710,24 +2067,27 @@ mod shared_entries_tests {
         assert_eq!(backing(&extracted), original);
         assert!(message.headers().is_empty());
         assert!(matches!(message.headers().entries, HeaderEntries::Owned(_)));
-        assert_eq!(message.headers().entries.capacity(), 0);
+        assert_eq!(message.headers().entries.entries.capacity(), 0);
         let mut moved = HttpHeaders::new();
         moved.move_from(&mut extracted);
         assert_eq!(backing(&moved), original);
         assert_eq!(backing(sibling.headers()), original);
         assert!(extracted.is_empty());
-        assert_eq!(extracted.entries.capacity(), HttpHeaders::INITIAL_CAPACITY);
+        assert_eq!(
+            extracted.entries.entries.capacity(),
+            HttpHeaders::INITIAL_CAPACITY
+        );
     }
 
     #[test]
     fn last_shared_owner_recovers_vector_without_copying_entries() {
         let mut headers = sample();
         let original = backing(&headers);
-        let capacity = headers.entries.capacity();
+        let capacity = headers.entries.entries.capacity();
         headers.share_entries();
         headers.add(HttpHeaderCode::Server, b"new");
         assert!(matches!(headers.entries, HeaderEntries::Owned(_)));
         assert_eq!(backing(&headers), original);
-        assert_eq!(headers.entries.capacity(), capacity);
+        assert_eq!(headers.entries.entries.capacity(), capacity);
     }
 }

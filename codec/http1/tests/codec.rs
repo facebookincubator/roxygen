@@ -9229,6 +9229,129 @@ fn one_head_allocation_per_request() {
     }
 }
 
+/// Header values too long to keep inside a head's header entries share one allocation, which the
+/// previous head's long values size.
+#[test]
+fn long_header_values_share_one_allocation() {
+    const REQUEST: &[u8] = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\
+        User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101\r\n\
+        Accept: text/html,application/xhtml+xml,application/xml;q=0.9\r\n\
+        Accept-Language: en-US,en;q=0.9,fr;q=0.8,de;q=0.7\r\n\
+        Cookie: session=0123456789abcdef0123456789abcdef\r\n\r\n";
+    for dispatch in CallbackDispatch::ALL {
+        let mut codec = Http1xCodec::new(TransportDirection::Downstream);
+        let mut heads = HeadAddresses::default();
+        let mut egress = BufQueue::new(QUEUE_LIMIT);
+        let input = ingress_queue(REQUEST);
+        let warm_up = dispatch.ingress(&mut codec, &input, &mut heads, &mut egress);
+        assert_eq!(warm_up.consumed, REQUEST.len(), "{dispatch:?}");
+        let (consumed, allocations) = count_allocations(|| {
+            dispatch
+                .ingress(&mut codec, &input, &mut heads, &mut egress)
+                .consumed
+        });
+        assert_eq!(consumed, REQUEST.len(), "{dispatch:?}");
+        if std_allocations_observable() {
+            assert_eq!(
+                allocations, 3,
+                "{dispatch:?}: the head's box, its header entries and one buffer for its 4 long \
+                 values"
+            );
+        } else {
+            eprintln!("{dispatch:?}: allocation counts need a static std, as in optimized builds");
+        }
+    }
+}
+
+/// A head's long values size the next head's first long-value allocation, but a head keeps at
+/// most twice its own long values, however large the head before it.
+#[test]
+fn a_large_head_leaves_the_next_head_at_most_twice_its_long_values() {
+    let large = [
+        b"GET / HTTP/1.1\r\nHost: example.com\r\nCookie: ".as_slice(),
+        &[b'c'; 4_096],
+        b"\r\n\r\n",
+    ]
+    .concat();
+    let user_agent: &[u8] = b"Mozilla/5.0 (X11; Linux x86_64)";
+    let small = [
+        b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: ".as_slice(),
+        user_agent,
+        b"\r\n\r\n",
+    ]
+    .concat();
+    for dispatch in CallbackDispatch::ALL {
+        let mut codec = Http1xCodec::new(TransportDirection::Downstream);
+        let mut recorder = Recorder::default();
+        let mut egress = BufQueue::new(QUEUE_LIMIT);
+        for head in [&large, &small] {
+            let parsed =
+                dispatch.ingress(&mut codec, &ingress_queue(head), &mut recorder, &mut egress);
+            assert_eq!(parsed.consumed, head.len(), "{dispatch:?}");
+        }
+        let [large_head, small_head] = recorder.messages.as_slice() else {
+            panic!("{dispatch:?}: two heads, got {:?}", recorder.events);
+        };
+        assert_eq!(
+            large_head
+                .headers()
+                .get_single_or_empty(HttpHeaderCode::Cookie)
+                .len(),
+            4_096
+        );
+        assert_eq!(
+            small_head
+                .headers()
+                .get_single_or_empty(HttpHeaderCode::UserAgent),
+            user_agent
+        );
+        let capacity = small_head.headers().spill_capacity();
+        assert!(
+            capacity <= 256.max(2 * user_agent.len()),
+            "{dispatch:?}: the small head's spill holds {capacity} bytes for {} live ones",
+            user_agent.len()
+        );
+    }
+}
+
+/// An absolute-form target replaces a long Host value, and the head keeps no long-value buffer
+/// sized by the large head before it.
+#[test]
+fn a_long_host_that_the_target_replaces_leaves_no_long_value_buffer() {
+    let large = [
+        b"GET / HTTP/1.1\r\nHost: example.com\r\nCookie: ".as_slice(),
+        &[b'c'; 4_096],
+        b"\r\n\r\n",
+    ]
+    .concat();
+    let small = b"GET http://a/ HTTP/1.1\r\nHost: a-rather-long-host-name.example.com\r\n\r\n";
+    for dispatch in CallbackDispatch::ALL {
+        let mut codec = Http1xCodec::new(TransportDirection::Downstream);
+        let mut recorder = Recorder::default();
+        let mut egress = BufQueue::new(QUEUE_LIMIT);
+        for head in [large.as_slice(), small] {
+            let parsed =
+                dispatch.ingress(&mut codec, &ingress_queue(head), &mut recorder, &mut egress);
+            assert_eq!(parsed.consumed, head.len(), "{dispatch:?}");
+        }
+        let [_, small_head] = recorder.messages.as_slice() else {
+            panic!("{dispatch:?}: two heads, got {:?}", recorder.events);
+        };
+        assert_eq!(
+            small_head
+                .headers()
+                .get_single_or_empty(HttpHeaderCode::Host),
+            b"a",
+            "{dispatch:?}"
+        );
+        let capacity = small_head.headers().spill_capacity();
+        assert!(
+            capacity <= 256,
+            "{dispatch:?}: a head with no long values keeps a {capacity}-byte buffer for them"
+        );
+    }
+}
+
 fn generate_post_head(unframed: bool, end_stream: bool, content_length: Option<&[u8]>) -> Vec<u8> {
     let mut codec = Http1xCodec::new(TransportDirection::Upstream);
     codec.set_unframed_bodiless_requests(unframed);

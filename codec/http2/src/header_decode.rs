@@ -611,15 +611,7 @@ impl HeaderDecodeInfo {
             }
             return;
         }
-        let cookie = headers.combine(HttpHeaderCode::Cookie, b"; ");
-        if cookie.is_empty() {
-            return;
-        }
-        if self.options.verbatim_values {
-            headers.set_boxed_verbatim(HttpHeaderCode::Cookie, cookie);
-        } else {
-            headers.set_boxed(HttpHeaderCode::Cookie, cookie);
-        }
+        headers.set_combined(HttpHeaderCode::Cookie, b"; ", self.options.verbatim_values);
     }
 
     fn fail(&mut self, error: impl Into<String>) -> bool {

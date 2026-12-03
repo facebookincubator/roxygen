@@ -220,12 +220,12 @@ impl<C: IngressDelivery + ?Sized> Execution<'_, C> {
                     self.codec.trailers = None;
                     self.codec
                         .begin_message(self.callback, self.callback_egress, self.result);
-                    if self.codec.header_reserve_hint != 0
-                        && let Some(message) = self.codec.current_message.as_mut()
-                    {
-                        message
-                            .headers_mut()
-                            .reserve(self.codec.header_reserve_hint);
+                    if let Some(message) = self.codec.current_message.as_mut() {
+                        let headers = message.headers_mut();
+                        if self.codec.header_reserve_hint != 0 {
+                            headers.reserve(usize::from(self.codec.header_reserve_hint));
+                        }
+                        headers.set_spill_hint(usize::from(self.codec.header_spill_hint));
                     }
                 }
                 ParserEvent::Protocol => {
@@ -280,8 +280,10 @@ impl<C: IngressDelivery + ?Sized> Execution<'_, C> {
                     }
                 }
                 ParserEvent::HeadersComplete => {
-                    let message = self.codec.finish_headers(parser)?;
-                    self.codec.header_reserve_hint = message.headers().len().min(64);
+                    let mut message = self.codec.finish_headers(parser)?;
+                    self.codec.header_reserve_hint = message.headers().len().min(64) as u16;
+                    self.codec.header_spill_hint =
+                        u16::try_from(message.headers_mut().shrink_spill()).unwrap_or(u16::MAX);
                     self.codec.phase = IngressPhase::Body;
                     self.codec.dispatch(
                         self.callback,

@@ -2364,9 +2364,37 @@ fn cookie_crumbs_combine_into_one_exact_buffer() {
 }
 
 #[test]
+fn cookie_crumbs_combine_into_the_buffer_of_the_other_long_values() {
+    let observable = std_allocations_observable();
+    let fields: [(&[u8], &[u8]); 3] = [
+        (b"cookie", b"a=1"),
+        (b"user-agent", b"Mozilla/5.0 (X11; Linux x86_64; rv:120.0)"),
+        (b"cookie", b"session=0123456789abcdef0123456789"),
+    ];
+    for mode in COOKIE_MODES {
+        let (message, allocations) = decode_request_fields(&fields, mode, |_| {});
+        assert_eq!(
+            message.headers().get_single_or_empty(b"cookie"),
+            b"a=1; session=0123456789abcdef0123456789",
+            "{mode:?}"
+        );
+        if observable {
+            assert_eq!(
+                allocations, 1,
+                "{mode:?}: the combined value grows the buffer that holds the user agent, and \
+                 takes no allocation of its own"
+            );
+        }
+    }
+    if !observable {
+        eprintln!("allocation counts need a statically linked std");
+    }
+}
+
+#[test]
 fn cookie_crumbs_combine_like_combine_then_set() {
     let long: &[u8] = b"session=0123456789abcdef0123456789";
-    let sections: [&[(&[u8], &[u8])]; 12] = [
+    let sections: [&[(&[u8], &[u8])]; 16] = [
         &[(b"x-a", b"v")],
         &[(b"cookie", b"a=1"), (b"x-a", b"v")],
         &[(b"cookie", long), (b"x-a", b"v"), (b"user-agent", b"ua")],
@@ -2396,6 +2424,31 @@ fn cookie_crumbs_combine_like_combine_then_set() {
             (b"cookie", b"a=12345678901"),
             (b"cookie", b"b=1234567890123"),
         ],
+        // Crumbs next to other fields too long to keep inline.
+        &[
+            (b"cookie", b"a=1"),
+            (b"user-agent", long),
+            (b"cookie", long),
+        ],
+        &[
+            (b"x-long", long),
+            (b"cookie", long),
+            (b"x-a", b"v"),
+            (b"cookie", b""),
+            (b"user-agent", long),
+            (b"cookie", long),
+        ],
+        &[
+            (b"cookie", b" a=1 "),
+            (b"user-agent", long),
+            (b"cookie", b" b=2 "),
+        ],
+        // A 30-byte combined value that trims to 29 bytes.
+        &[
+            (b"cookie", b"a=12345678901234567890123456"),
+            (b"user-agent", long),
+            (b"cookie", b""),
+        ],
     ];
     for fields in sections {
         for mode @ (_, verbatim) in COOKIE_MODES {
@@ -2420,6 +2473,161 @@ fn cookie_crumbs_combine_like_combine_then_set() {
             assert_eq!(message.headers(), &expected, "{fields:?} {mode:?}");
         }
     }
+}
+
+/// Counts the heads that a codec delivers, without allocating.
+#[derive(Default)]
+struct HeadCount(usize);
+
+impl HttpCodecCallback for HeadCount {
+    fn on_event(&mut self, event: CodecEvent<'_>) {
+        if let CodecEvent::HeadersComplete { .. } = event {
+            self.0 += 1;
+        }
+    }
+}
+
+/// Decodes two request blocks from one HPACK encoder, on streams 1 and 3, and returns the
+/// allocations that decoding each one made. Each block has 4 values too long to keep inside the
+/// header entries, one of which differs per block so that each block is decoded in full, and then
+/// a `cookie` field per crumb in `cookies`.
+fn long_request_head_allocations(cookies: &[&[u8]]) -> Vec<usize> {
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    open(&mut codec, &mut Trace::default());
+    let mut encoder = HpackCodec::new();
+    let mut heads = HeadCount::default();
+    let mut egress = BufQueue::new(64 * 1024);
+    let mut allocations = Vec::new();
+    for stream in [1, 3] {
+        let request_id = format!("request-{stream:032}");
+        let mut fields = request_fields(b"/index.html");
+        fields.extend([
+            HpackHeader::new(
+                b"user-agent",
+                b"Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101",
+            ),
+            HpackHeader::new(
+                b"accept",
+                b"text/html,application/xhtml+xml,application/xml;q=0.9",
+            ),
+            HpackHeader::new(b"accept-language", b"en-US,en;q=0.9,fr;q=0.8,de;q=0.7"),
+            HpackHeader::new(b"x-request-id", request_id.as_bytes()),
+        ]);
+        fields.extend(
+            cookies
+                .iter()
+                .map(|crumb| HpackHeader::new(b"cookie", crumb)),
+        );
+        let mut wire = BufQueue::new(16 * 1024);
+        frame::write_headers(
+            &mut wire,
+            queue(&encoder.encode(&fields)),
+            stream,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        let wire = queue(&bytes(&wire));
+        let (result, counted) =
+            count_allocations(|| codec.on_ingress(&wire, &mut heads, &mut egress));
+        assert_eq!(result.consumed, wire.chain_length());
+        allocations.push(counted);
+    }
+    assert_eq!(heads.0, 2);
+    allocations
+}
+
+/// Request header values too long to keep inside the header entries share one allocation, which
+/// the previous head's long values size.
+#[test]
+fn long_header_values_share_one_allocation() {
+    let observable = std_allocations_observable();
+    let allocations = long_request_head_allocations(&[]);
+    if observable {
+        assert_eq!(
+            allocations[1], 5,
+            "the second head: its 4 long values share one buffer"
+        );
+    } else {
+        eprintln!("allocation counts need a statically linked std; counted {allocations:?}");
+    }
+}
+
+/// A request's cookie crumbs combine into the buffer that holds its other long values.
+#[test]
+fn cookie_crumbs_combine_into_the_long_value_buffer_of_a_head() {
+    let observable = std_allocations_observable();
+    let allocations = long_request_head_allocations(&[
+        b"session=0123456789abcdef0123456789abcdef",
+        b"theme=dark",
+        b"lang=en",
+    ]);
+    if observable {
+        assert_eq!(
+            allocations[1], 6,
+            "the second head: its 4 long values, its long crumb and their combined value share \
+             one buffer, which grows once while the crumb is still in it"
+        );
+    } else {
+        eprintln!("allocation counts need a statically linked std; counted {allocations:?}");
+    }
+}
+
+/// A malformed head that follows a large one holds at most twice its own long values when a
+/// callback first sees it.
+#[test]
+fn a_large_head_leaves_a_malformed_head_at_most_twice_its_long_values() {
+    #[derive(Default)]
+    struct BeginSpill {
+        capacities: Vec<usize>,
+        capture: MessageCapture,
+    }
+
+    impl HttpCodecCallback for BeginSpill {
+        fn on_event(&mut self, event: CodecEvent<'_>) {
+            if let CodecEvent::MessageBegin { message, .. } = &event {
+                self.capacities.push(message.headers().spill_capacity());
+            }
+            self.capture.on_event(event);
+        }
+    }
+
+    let mut codec = Http2Codec::new(TransportDirection::Downstream);
+    open(&mut codec, &mut Trace::default());
+    let mut encoder = HpackCodec::new();
+    let mut large = request_fields(b"/large");
+    large.push(HpackHeader::new(b"user-agent", [b'u'; 4_096]));
+    let user_agent = [b'v'; 40];
+    let mut malformed = request_fields(b"/malformed");
+    malformed.push(HpackHeader::new(b"user-agent", user_agent));
+    malformed.push(HpackHeader::new(b"connection", b"close"));
+    let mut callback = BeginSpill::default();
+    for (stream, fields) in [(1, &large), (3, &malformed)] {
+        let mut wire = BufQueue::new(16 * 1024);
+        frame::write_headers(
+            &mut wire,
+            queue(&encoder.encode(fields)),
+            stream,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        let wire = queue(&bytes(&wire));
+        let result = codec.on_ingress(&wire, &mut callback, &mut BufQueue::new(1024));
+        assert_eq!(result.consumed, wire.chain_length());
+    }
+    assert_eq!(
+        callback.capture.events,
+        ["begin", "headers", "complete", "begin", "error"]
+    );
+    let capacity = callback.capacities[1];
+    assert!(
+        capacity <= 256.max(2 * user_agent.len()),
+        "the malformed head's spill holds {capacity} bytes for {} live ones",
+        user_agent.len()
+    );
 }
 
 /// A field section `decoded_outcome` decodes. A request's fields follow `:method POST`,

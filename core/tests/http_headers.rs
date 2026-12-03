@@ -1909,7 +1909,8 @@ fn combine_allocates_its_exact_length() {
 }
 
 #[test]
-fn set_boxed_keeps_the_value_allocation() {
+fn set_boxed_adopts_the_box_only_without_another_long_value() {
+    let observable = std_allocations_observable();
     for value in [
         b"".as_slice(),
         b"a=1",
@@ -1919,71 +1920,93 @@ fn set_boxed_keeps_the_value_allocation() {
         b" session=0123456789abcdef0123456789 ",
         b"\tshort\t",
     ] {
-        let mut start = HttpHeaders::new();
-        start.add_verbatim(HttpHeaderCode::Cookie, "a=1");
-        start.add("x-between", "v");
-        start.add_verbatim(HttpHeaderCode::Cookie, " b=2 ");
-        start.add("x-after", "w");
-        let context = value.escape_ascii().to_string();
+        for other_long in [false, true] {
+            let mut start = HttpHeaders::new();
+            start.add_verbatim(HttpHeaderCode::Cookie, "a=1");
+            start.add("x-between", "v");
+            start.add_verbatim(HttpHeaderCode::Cookie, " b=2 ");
+            if other_long {
+                start.add(HttpHeaderCode::UserAgent, [b'u'; 40]);
+            }
+            start.add("x-after", "w");
+            let context = format!("{} other_long={other_long}", value.escape_ascii());
+            let needs_no_trim = value.trim_ascii().len() == value.len();
 
-        let mut expected = start.clone();
-        expected.set(HttpHeaderCode::Cookie, value);
-        let mut boxed = start.clone();
-        let stored = Box::<[u8]>::from(value);
-        let address = stored.as_ptr();
-        boxed.set_boxed(HttpHeaderCode::Cookie, stored);
-        assert_eq!(boxed, expected, "{context}");
-        let needs_no_trim = value.trim_ascii().len() == value.len();
-        assert_eq!(
-            boxed.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr() == address,
-            value.len() > 29 && needs_no_trim,
-            "{context}"
-        );
+            let mut expected = start.clone();
+            expected.set(HttpHeaderCode::Cookie, value);
+            let mut boxed = start.clone();
+            let stored = Box::<[u8]>::from(value);
+            let address = stored.as_ptr();
+            let ((), allocations) =
+                count_allocations(|| boxed.set_boxed(HttpHeaderCode::Cookie, stored));
+            assert_eq!(boxed, expected, "{context}");
+            assert_eq!(
+                boxed.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr() == address,
+                value.len() > 29 && needs_no_trim && !other_long,
+                "{context}"
+            );
+            if observable && !other_long && (value.len() <= 29 || needs_no_trim) {
+                assert_eq!(allocations, 0, "{context}");
+            }
 
-        let mut expected = start.clone();
-        expected.remove(HttpHeaderCode::Cookie);
-        expected.add_verbatim(HttpHeaderCode::Cookie, value);
-        let mut boxed = start;
-        let stored = Box::<[u8]>::from(value);
-        let address = stored.as_ptr();
-        boxed.set_boxed_verbatim(HttpHeaderCode::Cookie, stored);
-        assert_eq!(boxed, expected, "verbatim {context}");
-        assert_eq!(
-            boxed.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr() == address,
-            value.len() > 29,
-            "verbatim {context}"
-        );
-        assert_eq!(
-            boxed
-                .iter()
-                .last()
-                .map(|(code, _, value)| (code, value.to_vec())),
-            Some((HttpHeaderCode::Cookie, value.to_vec())),
-            "verbatim {context}"
-        );
+            let mut expected = start.clone();
+            expected.remove(HttpHeaderCode::Cookie);
+            expected.add_verbatim(HttpHeaderCode::Cookie, value);
+            let mut boxed = start;
+            let stored = Box::<[u8]>::from(value);
+            let address = stored.as_ptr();
+            let ((), allocations) =
+                count_allocations(|| boxed.set_boxed_verbatim(HttpHeaderCode::Cookie, stored));
+            assert_eq!(boxed, expected, "verbatim {context}");
+            assert_eq!(
+                boxed.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr() == address,
+                value.len() > 29 && !other_long,
+                "verbatim {context}"
+            );
+            if observable && !other_long {
+                assert_eq!(allocations, 0, "verbatim {context}");
+            }
+            assert_eq!(
+                boxed
+                    .iter()
+                    .last()
+                    .map(|(code, _, value)| (code, value.to_vec())),
+                Some((HttpHeaderCode::Cookie, value.to_vec())),
+                "verbatim {context}"
+            );
+        }
+    }
+    if !observable {
+        eprintln!("allocation counts need a statically linked std");
     }
 }
 
 #[test]
-fn move_to_end_keeps_the_value_allocation() {
+fn move_to_end_keeps_the_value_in_place() {
+    let observable = std_allocations_observable();
     let long = b"session=0123456789abcdef0123456789";
     for value in [long.as_slice(), b"a=1"] {
         let mut headers = HttpHeaders::new();
         headers.add("x-before", "v");
         headers.add(HttpHeaderCode::Cookie, value);
-        headers.add(HttpHeaderCode::Host, "h");
+        headers.add(HttpHeaderCode::UserAgent, [b'u'; 40]);
         headers.add("x-after", "w");
         let mut expected = headers.clone();
         expected.set(HttpHeaderCode::Cookie, value);
         let address = headers.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr();
 
-        assert!(headers.move_to_end(HttpHeaderCode::Cookie));
+        let (moved, allocations) =
+            count_allocations(|| headers.move_to_end(HttpHeaderCode::Cookie));
+        assert!(moved);
         assert_eq!(headers, expected);
         if value.len() > 29 {
             assert_eq!(
                 headers.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr(),
                 address
             );
+        }
+        if observable {
+            assert_eq!(allocations, 0);
         }
         assert!(headers.move_to_end(HttpHeaderCode::Cookie));
         assert_eq!(headers, expected, "an entry already last stays last");
@@ -2008,5 +2031,394 @@ fn move_to_end_keeps_the_value_allocation() {
         last.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr(),
         sibling.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr(),
         "shared entries whose match is already last stay shared"
+    );
+    if !observable {
+        eprintln!("allocation counts need a statically linked std");
+    }
+}
+
+#[test]
+fn stripping_long_values_matches_a_rebuild() {
+    let long = |byte| vec![byte; 40];
+    let mut headers = HttpHeaders::new();
+    headers.add(HttpHeaderCode::UserAgent, long(b'u'));
+    headers.add(HttpHeaderCode::Connection, "x-long-hop, upgrade");
+    headers.add("x-long-hop", long(b'h'));
+    headers.add(HttpHeaderCode::Upgrade, long(b'w'));
+    headers.add("x-kept", long(b'k'));
+    headers.add(HttpHeaderCode::Host, "example.test");
+    headers.add("x-long-hop", "short");
+    let mut stripped = HttpHeaders::new();
+    stripped.add("x-earlier", long(b'e'));
+    let (expected_retained, newly_stripped) =
+        strip_by_rebuilding(owned_entries(&headers), false, None);
+    let mut expected_stripped = owned_entries(&stripped);
+    expected_stripped.extend(newly_stripped);
+
+    headers.strip_per_hop_headers(&mut stripped, false, None);
+
+    assert_eq!(owned_entries(&headers), expected_retained);
+    assert_eq!(owned_entries(&stripped), expected_stripped);
+    let rebuilt = |entries: &[OwnedEntry]| {
+        let mut rebuilt = HttpHeaders::new();
+        for (_, name, value) in entries {
+            rebuilt.add(name.as_slice(), value);
+        }
+        rebuilt
+    };
+    assert_eq!(headers, rebuilt(&expected_retained));
+    assert_eq!(stripped, rebuilt(&expected_stripped));
+    assert_eq!(stripped.number_of_values("x-long-hop"), 2);
+    assert_eq!(
+        stripped.get_single_or_empty(HttpHeaderCode::Upgrade),
+        long(b'w')
+    );
+    assert_eq!(headers.get_single_or_empty("x-kept"), long(b'k'));
+}
+
+#[test]
+fn copying_headers_copies_their_long_values_in_one_allocation() {
+    let observable = std_allocations_observable();
+    let long_headers = || {
+        let mut headers = HttpHeaders::new();
+        headers.add(HttpHeaderCode::UserAgent, [b'u'; 40]);
+        headers.add(HttpHeaderCode::Host, "example.com");
+        headers.add(HttpHeaderCode::Accept, [b'a'; 30]);
+        headers.add("x-trace-context", [b't'; 60]);
+        headers.add(HttpHeaderCode::Cookie, [b'c'; 200]);
+        headers
+    };
+    let headers = long_headers();
+    let (cloned, cloning) = count_allocations(|| headers.clone());
+    assert_eq!(cloned, headers);
+
+    // The shared copy keeps the 16-entry capacity, so the change itself does not grow it.
+    let mut shared = long_headers();
+    shared.share_entries();
+    let sibling = shared.clone();
+    let ((), detaching) = count_allocations(|| shared.add(HttpHeaderCode::Server, "s"));
+    assert_eq!(sibling, headers);
+    assert_eq!(shared.len(), headers.len() + 1);
+
+    if observable {
+        assert_eq!(
+            (cloning, detaching),
+            (2, 2),
+            "(clone, first change of a shared copy): the entries and one buffer for the 4 long \
+             values"
+        );
+    } else {
+        eprintln!("allocation counts need a statically linked std");
+    }
+}
+
+#[test]
+fn replacing_and_removing_long_values_keeps_the_spill_bounded() {
+    let mut headers = HttpHeaders::new();
+    headers.add(HttpHeaderCode::Host, "example.com");
+    headers.add(HttpHeaderCode::UserAgent, [b'u'; 40]);
+    let mut largest = 0;
+    for round in 0..1_000_u32 {
+        let value = vec![b'a' + (round % 26) as u8; 100];
+        headers.set(HttpHeaderCode::Cookie, &value);
+        assert_eq!(headers.get_single_or_empty(HttpHeaderCode::Cookie), value);
+        largest = largest.max(headers.spill_capacity());
+    }
+    assert_eq!(
+        headers.get_single_or_empty(HttpHeaderCode::UserAgent),
+        [b'u'; 40]
+    );
+    assert!(
+        largest <= 1_024,
+        "1000 replacements of a 100-byte value next to a 40-byte one grew the spill to {largest}"
+    );
+
+    let mut headers = HttpHeaders::new();
+    for index in 0..8 {
+        headers.add(format!("x-{index}").as_str(), [b'a' + index; 1_000]);
+    }
+    for index in 0..7 {
+        assert!(headers.remove(format!("x-{index}").as_str()));
+    }
+    assert_eq!(headers.get_single_or_empty("x-7"), [b'h'; 1_000]);
+    let live = "x-7".len() + 1_000;
+    assert!(
+        headers.spill_capacity() <= 2 * live,
+        "removing 7 of 8 long values left a spill of {}",
+        headers.spill_capacity()
+    );
+}
+
+#[test]
+fn clear_keeps_spill_capacity_only_up_to_four_kib() {
+    let mut small = HttpHeaders::new();
+    small.add(HttpHeaderCode::UserAgent, [b'u'; 1_000]);
+    let capacity = small.spill_capacity();
+    assert!(capacity >= 1_000);
+    small.clear();
+    assert!(small.is_empty());
+    assert_eq!(small.spill_capacity(), capacity);
+
+    let mut large = HttpHeaders::new();
+    large.add(HttpHeaderCode::Cookie, vec![b'c'; 8_192]);
+    large.clear();
+    assert!(large.is_empty());
+    assert_eq!(large.spill_capacity(), 0);
+}
+
+#[test]
+fn a_spill_hint_sizes_the_first_long_value_allocation() {
+    let observable = std_allocations_observable();
+    let mut headers = HttpHeaders::new();
+    headers.set_spill_hint(500);
+    headers.add(HttpHeaderCode::Host, "example.com");
+    assert_eq!(
+        headers.spill_capacity(),
+        0,
+        "short values leave the spill unallocated"
+    );
+    headers.add(HttpHeaderCode::UserAgent, [b'u'; 40]);
+    assert_eq!(headers.spill_capacity(), 500);
+    let ((), allocations) = count_allocations(|| {
+        headers.add(HttpHeaderCode::Accept, [b'a'; 100]);
+        headers.add("x-trace-context", [b't'; 200]);
+    });
+    assert_eq!(headers.spill_capacity(), 500);
+    assert_eq!(headers.get_single_or_empty("x-trace-context"), [b't'; 200]);
+
+    let mut longer = HttpHeaders::new();
+    longer.set_spill_hint(50);
+    longer.add(HttpHeaderCode::UserAgent, [b'u'; 100]);
+    assert_eq!(longer.spill_capacity(), 100);
+
+    let mut capped = HttpHeaders::new();
+    capped.set_spill_hint(1 << 20);
+    capped.add(HttpHeaderCode::UserAgent, [b'u'; 40]);
+    assert_eq!(capped.spill_capacity(), 4_096);
+
+    if observable {
+        assert_eq!(allocations, 0, "the hint left room for both values");
+    } else {
+        eprintln!("allocation counts need a statically linked std");
+    }
+}
+
+#[test]
+fn each_long_value_grows_the_spill_at_most_once() {
+    let observable = std_allocations_observable();
+    let mut headers = HttpHeaders::new();
+    let ((), allocations) = count_allocations(|| {
+        headers.add(HttpHeaderCode::UserAgent, [b'u'; 30]);
+        headers.add("x-request-context", [b'r'; 40]);
+    });
+    assert_eq!(headers.get_single_or_empty("x-request-context"), [b'r'; 40]);
+    if observable {
+        assert_eq!(
+            allocations, 2,
+            "the first long value allocates the spill, and an uncommon name and its value grow it \
+             once"
+        );
+    } else {
+        eprintln!("allocation counts need a statically linked std");
+    }
+}
+
+#[test]
+fn combining_into_an_inline_value_leaves_the_spill_as_it_was() {
+    for verbatim in [false, true] {
+        let mut headers = HttpHeaders::new();
+        headers.add(HttpHeaderCode::UserAgent, [b'u'; 4_096]);
+        headers.add(HttpHeaderCode::Cookie, "a=1");
+        headers.add(HttpHeaderCode::Cookie, "b=2");
+        let capacity = headers.spill_capacity();
+        headers.set_combined(HttpHeaderCode::Cookie, b"; ", verbatim);
+        assert_eq!(
+            headers.get_single_or_empty(HttpHeaderCode::Cookie),
+            b"a=1; b=2"
+        );
+        assert_eq!(
+            headers.spill_capacity(),
+            capacity,
+            "verbatim={verbatim}: a combined value kept inside its entry grew the spill"
+        );
+    }
+}
+
+#[test]
+fn shrinking_the_spill_releases_capacity_beyond_twice_its_live_bytes() {
+    let mut inflated = HttpHeaders::new();
+    inflated.set_spill_hint(4_096);
+    inflated.add(HttpHeaderCode::UserAgent, [b'u'; 40]);
+    assert_eq!(inflated.spill_capacity(), 4_096);
+    assert_eq!(inflated.shrink_spill(), 40, "the live long-value bytes");
+    assert_eq!(inflated.spill_capacity(), 40);
+    assert_eq!(
+        inflated.get_single_or_empty(HttpHeaderCode::UserAgent),
+        [b'u'; 40]
+    );
+
+    let mut small = HttpHeaders::new();
+    small.set_spill_hint(256);
+    small.add(HttpHeaderCode::UserAgent, [b'u'; 40]);
+    assert_eq!(small.shrink_spill(), 40);
+    assert_eq!(
+        small.spill_capacity(),
+        256,
+        "a spill of up to 256 bytes is kept"
+    );
+
+    let mut dense = HttpHeaders::new();
+    dense.set_spill_hint(1_000);
+    dense.add("x-a", [b'a'; 600]);
+    assert_eq!(dense.shrink_spill(), 603);
+    assert_eq!(dense.spill_capacity(), 1_000, "within twice the live bytes");
+
+    let mut replaced = HttpHeaders::new();
+    replaced.set_spill_hint(4_096);
+    replaced.add(HttpHeaderCode::UserAgent, [b'u'; 40]);
+    replaced.add(HttpHeaderCode::Cookie, [b'c'; 200]);
+    replaced.set(HttpHeaderCode::Cookie, [b'd'; 100]);
+    assert_eq!(replaced.shrink_spill(), 140, "removed values are not live");
+    assert!(replaced.spill_capacity() <= 280);
+    assert_eq!(
+        replaced.get_single_or_empty(HttpHeaderCode::Cookie),
+        [b'd'; 100]
+    );
+    assert_eq!(
+        replaced.get_single_or_empty(HttpHeaderCode::UserAgent),
+        [b'u'; 40]
+    );
+
+    let mut unused = HttpHeaders::new();
+    unused.set_spill_hint(4_096);
+    unused.add(HttpHeaderCode::Host, "example.com");
+    assert_eq!(unused.shrink_spill(), 0);
+    unused.add(HttpHeaderCode::UserAgent, [b'u'; 40]);
+    assert_eq!(
+        unused.spill_capacity(),
+        40,
+        "a hint does not outlive the shrink that ends its head"
+    );
+}
+
+#[test]
+fn shrinking_a_spill_with_no_live_bytes_releases_it() {
+    let mut emptied = HttpHeaders::new();
+    emptied.set_spill_hint(4_096);
+    emptied.add(HttpHeaderCode::Host, [b'h'; 40]);
+    emptied.clear();
+    emptied.add(HttpHeaderCode::Host, "a");
+    assert_eq!(emptied.spill_capacity(), 4_096);
+    assert_eq!(emptied.shrink_spill(), 0);
+    assert_eq!(emptied.spill_capacity(), 0);
+    assert_eq!(emptied.get_single_or_empty(HttpHeaderCode::Host), b"a");
+
+    let mut small = HttpHeaders::new();
+    small.add(HttpHeaderCode::Host, [b'h'; 40]);
+    small.set(HttpHeaderCode::Host, "a");
+    assert_eq!(small.shrink_spill(), 0);
+    assert_eq!(
+        small.spill_capacity(),
+        40,
+        "a spill of up to 256 bytes is kept"
+    );
+}
+
+#[test]
+fn removing_the_last_long_value_releases_a_spill_over_256_bytes() {
+    let mut replaced = HttpHeaders::new();
+    replaced.add(HttpHeaderCode::Host, "example.com");
+    replaced.add(HttpHeaderCode::UserAgent, [b'u'; 4_096]);
+    replaced.set(HttpHeaderCode::UserAgent, "short");
+    assert_eq!(
+        replaced.spill_capacity(),
+        0,
+        "an inline value replaced the only long one"
+    );
+    assert_eq!(
+        replaced.get_single_or_empty(HttpHeaderCode::UserAgent),
+        b"short"
+    );
+
+    let mut removed = HttpHeaders::new();
+    removed.add("x-long", [b'a'; 1_000]);
+    assert!(removed.remove("x-long"));
+    assert_eq!(
+        removed.spill_capacity(),
+        0,
+        "the only long value was removed"
+    );
+
+    let mut small = HttpHeaders::new();
+    small.add(HttpHeaderCode::Host, [b'h'; 40]);
+    assert!(small.remove(HttpHeaderCode::Host));
+    assert_eq!(
+        small.spill_capacity(),
+        40,
+        "a spill of up to 256 bytes is kept"
+    );
+}
+
+#[test]
+fn a_removal_predicate_that_panics_still_releases_the_removed_values() {
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
+
+    let mut headers = HttpHeaders::new();
+    headers.add("x-first", [b'a'; 40]);
+    headers.add("x-second", [b'b'; 40]);
+    let removal = catch_unwind(AssertUnwindSafe(|| {
+        headers.remove_by_predicate(|_, name, _| {
+            assert_ne!(name, b"x-second", "predicate panic");
+            true
+        })
+    }));
+    assert!(removal.is_err());
+    assert_eq!(
+        owned_entries(&headers),
+        [(HttpHeaderCode::Other, b"x-second".to_vec(), vec![b'b'; 40])]
+    );
+
+    // Removing the last long value empties the spill, so `set_boxed` keeps its box.
+    assert!(headers.remove("x-second"));
+    let value = Box::<[u8]>::from([b'c'; 40].as_slice());
+    let address = value.as_ptr();
+    headers.set_boxed(HttpHeaderCode::Cookie, value);
+    assert_eq!(
+        headers.get_single_or_empty(HttpHeaderCode::Cookie).as_ptr(),
+        address
+    );
+}
+
+#[test]
+fn removal_predicates_that_panic_leave_the_spill_bounded() {
+    use std::panic::AssertUnwindSafe;
+    use std::panic::catch_unwind;
+
+    let mut headers = HttpHeaders::new();
+    headers.add(HttpHeaderCode::UserAgent, [b'u'; 40]);
+    for round in 0..10 {
+        headers.add("x-long", [b'a'; 1_000]);
+        headers.add("x-short", "v");
+        let mut removed = false;
+        let removal = catch_unwind(AssertUnwindSafe(|| {
+            headers.remove_by_predicate(|_, name, _| {
+                assert!(!removed, "predicate panic");
+                removed = name == b"x-long";
+                removed
+            })
+        }));
+        assert!(removal.is_err());
+        assert!(!headers.exists("x-long"));
+        assert!(
+            headers.spill_capacity() <= 256,
+            "round {round}: a 40-byte value keeps a {}-byte spill",
+            headers.spill_capacity()
+        );
+    }
+    assert_eq!(headers.number_of_values("x-short"), 10);
+    assert_eq!(
+        headers.get_single_or_empty(HttpHeaderCode::UserAgent),
+        [b'u'; 40]
     );
 }
