@@ -109,6 +109,7 @@ use crate::fake::FakeConn;
 use crate::fake::FakeSink;
 use crate::fields;
 use crate::fields::RequestHead;
+use crate::session::read_slices;
 
 // ---------------------------------------------------------------------------------------------
 // The test server.
@@ -1411,6 +1412,108 @@ fn response_credit_is_returned_only_as_the_reader_drains() {
         h.poll_session();
         assert_eq!(h.conn.get(id).consumed, 47);
     });
+}
+
+/// Returns a connected harness whose response window is 16 bytes.
+fn with_16_byte_window() -> Harness {
+    let transport = TransportConfig::builder()
+        .max_streams_bidi(0)
+        .max_stream_data_bidi_local(16)
+        .build()
+        .unwrap();
+    let settings = H3ClientSettings::builder()
+        .transport(transport)
+        .build()
+        .unwrap();
+    Harness::connected_with(settings)
+}
+
+/// A FIN that arrives on its own while the body the reader left unread fills the response
+/// window ends the response at once: the reader's first read carries the end.
+#[test]
+fn a_lone_fin_ends_a_response_that_fills_its_window() {
+    in_each_edge_mode(|edges| {
+        let mut h = with_16_byte_window();
+        h.conn.data_edges = edges;
+        let (id, response) = h.commit(get("/"));
+        let mut bytes = headers_frame(OK);
+        bytes.extend(data_frame(&[1; 16]));
+        h.receive(id, &bytes, false);
+        h.receive(id, &[], true);
+        let mut reader = Reader::new(response);
+        assert_eq!(reader.status(), 200);
+        assert_eq!(reader.chunk(100), (vec![1; 16], true));
+    });
+}
+
+/// A FIN that arrives on its own while a body short of its content-length fills the response
+/// window resets the stream at once, before the reader reads.
+#[test]
+fn a_lone_fin_resets_a_full_response_short_of_its_content_length() {
+    in_each_edge_mode(|edges| {
+        let mut h = with_16_byte_window();
+        h.conn.data_edges = edges;
+        let (id, response) = h.commit(get("/"));
+        let mut bytes = headers_frame(&[(":status", "200"), ("content-length", "20")]);
+        bytes.extend(data_frame(&[1; 16]));
+        h.receive(id, &bytes, false);
+        let mut reader = Reader::new(response);
+        assert_eq!(reader.status(), 200);
+        h.receive(id, &[], true);
+        assert_reset_after_fin(&mut h, id, H3ErrorCode::MESSAGE_ERROR);
+        let error = reader.body_failure().expect("the response fails");
+        assert_eq!(error.code(), HttpErrorCode::CONTENT_LENGTH_MISMATCH);
+    });
+}
+
+/// A FIN that arrives on its own inside a DATA frame whose first bytes fill the response window
+/// closes the connection at once, before the reader reads.
+#[test]
+fn a_lone_fin_inside_a_frame_that_fills_the_window_closes_the_connection() {
+    in_each_edge_mode(|edges| {
+        let mut h = with_16_byte_window();
+        h.conn.data_edges = edges;
+        let (id, response) = h.commit(get("/"));
+        let mut bytes = headers_frame(OK);
+        // A DATA frame header for 20 bytes, then only 16 of them.
+        bytes.extend_from_slice(&[0x00, 0x14]);
+        bytes.extend_from_slice(&[1; 16]);
+        h.receive(id, &bytes, false);
+        h.receive(id, &[], true);
+        assert_eq!(h.closed(), Some(H3ErrorCode::FRAME_ERROR.as_u64()));
+        assert!(Reader::new(response).failed(), "the response fails");
+    });
+}
+
+/// While the body the reader left unread fills the response window, the session does not slice
+/// what arrives on the stream: with every read of the stream walking all the bytes not yet
+/// parsed, M stalled packets would take M(M+1)/2 slices. The last bytes, which come with the FIN,
+/// still end the response once the reader reads.
+#[test]
+fn a_full_response_window_leaves_arrivals_unsliced() {
+    let mut h = with_16_byte_window();
+    let (id, response) = h.commit(get("/"));
+    let mut bytes = headers_frame(OK);
+    bytes.extend(data_frame(&[1; 16]));
+    h.receive(id, &bytes, false);
+    let before = read_slices();
+    for _ in 0..8 {
+        h.receive(id, &data_frame(&[2]), false);
+    }
+    let stalled = read_slices() - before;
+    let before = read_slices();
+    h.receive(id, &data_frame(&[3]), true);
+    assert_eq!(
+        (stalled, read_slices() - before),
+        (0, 0),
+        "slices taken over 8 packets, then over the last bytes and the FIN"
+    );
+
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    assert_eq!(reader.chunk(100), (vec![1; 16], false));
+    h.poll_session();
+    assert_eq!(reader.chunk(100), (vec![2, 2, 2, 2, 2, 2, 2, 2, 3], true));
 }
 
 #[test]

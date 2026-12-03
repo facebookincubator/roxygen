@@ -96,6 +96,7 @@ use crate::fake::FakeConn;
 use crate::fake::FakeDatagramSink;
 use crate::fake::FakeSink;
 use crate::session::Census;
+use crate::session::read_slices;
 use crate::transport::PullSink;
 use crate::transport::StreamSink;
 
@@ -1963,6 +1964,89 @@ fn post_credit_returned_only_on_consume() {
         assert_eq!(body_of(&h.response(id)), b"hello");
         assert_eq!(h.log()[2..], [Ev::ResponseComplete(1), Ev::Complete(1)]);
     });
+}
+
+/// A FIN that arrives on its own while the body the application left unread fills the request
+/// body buffer ends the body at once: the application's first read carries the end.
+#[test]
+fn a_lone_fin_ends_a_body_that_fills_the_buffer() {
+    in_each_edge_mode(|edges| {
+        let mut h =
+            Harness::with(H3ApplicationBuilder::new().request_body_buffer(100)).ready_in(edges);
+        let id = client_bidi(0);
+        h.receive(id, &headers_frame(POST), false);
+        h.receive(id, &data_frame(&[1; 100]), false);
+        h.receive(id, &[], true);
+        assert_eq!(read_chunk(&mut h, id), (vec![1; 100], true));
+    });
+}
+
+/// A FIN that arrives on its own while a body short of its content-length fills the request body
+/// buffer resets the stream at once, before the application reads.
+#[test]
+fn a_lone_fin_resets_a_full_body_short_of_its_content_length() {
+    let message_error = H3ErrorCode::MESSAGE_ERROR.as_u64();
+    in_each_edge_mode(|edges| {
+        let mut h =
+            Harness::with(H3ApplicationBuilder::new().request_body_buffer(100)).ready_in(edges);
+        let id = client_bidi(0);
+        let head = headers_frame(&[POST, &[("content-length", "150")]].concat());
+        h.receive(id, &head, false);
+        h.receive(id, &data_frame(&[1; 100]), false);
+        h.receive(id, &[], true);
+        let stream = h.conn.get(id);
+        // The transport refuses STOP_SENDING once the FIN has arrived.
+        assert_eq!(
+            (stream.reset, stream.stop_sending),
+            (Some(message_error), None)
+        );
+        assert_eq!(
+            h.log(),
+            vec![
+                Ev::New(1),
+                Ev::Request { id: 1, eom: false },
+                Ev::Cancel {
+                    id: 1,
+                    code: HttpErrorCode::MESSAGE_ERROR,
+                    peer: false
+                }
+            ]
+        );
+    });
+}
+
+/// While the body the application left unread fills the request body buffer, the session does
+/// not slice what arrives on the stream: with every read of the stream walking all the bytes not
+/// yet parsed, M stalled packets would take M(M+1)/2 slices. The last bytes, which come with the
+/// FIN, still end the body once the application reads.
+#[test]
+fn a_full_body_buffer_leaves_arrivals_unsliced() {
+    let mut h = Harness::ready_with(
+        H3ApplicationBuilder::new().request_body_buffer(100),
+        Plan::default(),
+    );
+    let id = client_bidi(0);
+    h.receive(id, &headers_frame(POST), false);
+    h.receive(id, &data_frame(&[1; 100]), false);
+    let before = read_slices();
+    for _ in 0..8 {
+        h.receive(id, &data_frame(&[2; 10]), false);
+    }
+    let stalled = read_slices() - before;
+    let before = read_slices();
+    h.receive(id, &data_frame(&[3; 10]), true);
+    assert_eq!(
+        (stalled, read_slices() - before),
+        (0, 0),
+        "slices taken over 8 packets, then over the last bytes and the FIN"
+    );
+
+    assert_eq!(read_chunk(&mut h, id), (vec![1; 100], false));
+    h.poll_session();
+    assert_eq!(
+        read_chunk(&mut h, id),
+        ([vec![2; 80], vec![3; 10]].concat(), true)
+    );
 }
 
 #[test]

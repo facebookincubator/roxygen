@@ -94,6 +94,8 @@ use crate::session::Verdict;
 use crate::session::abort_stream;
 use crate::session::app_code;
 use crate::session::body_maximum;
+#[cfg(test)]
+use crate::session::count_read_slice;
 use crate::session::error_code;
 use crate::session::field_verdict;
 use crate::session::flush;
@@ -1728,6 +1730,16 @@ fn read_frames<T: Transport>(
     let fin = stream.peer_finished();
     let readable = stream.readable();
     let end = exchange.consumed + readable.chain_length() as u64;
+    // While the source is full the bytes cannot be parsed, so they stay unsliced until the reader
+    // reads.
+    if !(closing && fin) && exchange.room(state.response_window) == 0 {
+        drop(stream);
+        settle_credit(t, id, exchange);
+        if fin && exchange.parsed == end {
+            return end_response(exchange);
+        }
+        return Verdict::Continue;
+    }
     let mut skip = (exchange.parsed - exchange.consumed) as usize;
     state.segments.clear();
     for segment in readable.segments() {
@@ -1736,6 +1748,8 @@ fn read_frames<T: Transport>(
             continue;
         }
         state.segments.push(segment.slice(skip..));
+        #[cfg(test)]
+        count_read_slice();
         skip = 0;
     }
     drop(stream);

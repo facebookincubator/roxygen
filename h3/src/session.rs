@@ -26,6 +26,8 @@
 //! entries that it encoded, and stages it again for a head with the same status and the same
 //! shared entries. The logic is written against the transport seam in [`crate::transport`].
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::mem;
@@ -1890,6 +1892,23 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
     (verdict, retyped)
 }
 
+#[cfg(test)]
+thread_local! {
+    static READ_SLICES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts a slice of a received segment that the server's or the client's `read_frames` took.
+#[cfg(test)]
+pub(crate) fn count_read_slice() {
+    READ_SLICES.with(|slices| slices.set(slices.get() + 1));
+}
+
+/// Returns the slices of received segments that `read_frames` took on this thread.
+#[cfg(test)]
+pub(crate) fn read_slices() -> usize {
+    READ_SLICES.with(Cell::get)
+}
+
 /// Parses the request stream's received bytes into the exchange, within the room its ingress
 /// body has, applies the credit its application returned, and ends ingress at the FIN.
 fn read_frames<T: Transport, E: OwnedExchange>(
@@ -1914,6 +1933,17 @@ fn read_frames<T: Transport, E: OwnedExchange>(
     let fin = stream.peer_finished();
     let readable = stream.readable();
     let end = exchange.consumed + readable.chain_length() as u64;
+    let buffer = state.config.request_body_buffer;
+    // While the ingress body is full the bytes cannot be parsed, so they stay unsliced until the
+    // application reads.
+    if exchange.room(buffer) == 0 {
+        drop(stream);
+        settle_credit(t, id, exchange);
+        if fin && exchange.parsed == end {
+            return end_ingress(t.now(), exchange);
+        }
+        return Verdict::Continue;
+    }
     let mut skip = (exchange.parsed - exchange.consumed) as usize;
     state.segments.clear();
     for segment in readable.segments() {
@@ -1922,12 +1952,13 @@ fn read_frames<T: Transport, E: OwnedExchange>(
             continue;
         }
         state.segments.push(segment.slice(skip..));
+        #[cfg(test)]
+        count_read_slice();
         skip = 0;
     }
     drop(stream);
     let now = t.now();
 
-    let buffer = state.config.request_body_buffer;
     // Moved out of the state while the loop runs, since `on_headers` takes the whole state.
     let mut segments = mem::take(&mut state.segments);
     let mut verdict = Verdict::Continue;
