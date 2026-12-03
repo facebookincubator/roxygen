@@ -1776,6 +1776,123 @@ fn a_request_target_is_copied_once() {
     }
 }
 
+/// `decode_request` keeps the value that combining cookie crumbs allocates as the `cookie` header,
+/// without copying it again: the request message, its header entries and the combined cookie
+/// allocate. The headers are those of the reference builder, which combines the crumbs and sets
+/// the result.
+#[cfg(target_os = "linux")]
+#[test]
+fn combined_cookie_crumbs_are_stored_without_a_copy() {
+    // Each crumb fits inline and the combined cookie does not. Every other value fits inline too,
+    // so the count follows only the combined cookie, however longer values are stored.
+    let crumbs: [&[u8]; 2] = [b"session=0123456789abcdef", b"theme=dark"];
+    let mut block = Block::new();
+    block.name_ref(1, H2LOAD_HEAD[0].1);
+    block.indexed(23);
+    block.name_ref(0, H2LOAD_HEAD[2].1);
+    block.indexed(17);
+    block.name_ref(95, H2LOAD_HEAD[4].1);
+    for crumb in crumbs {
+        block.name_ref(5, crumb);
+    }
+    let block = block.0;
+    let mut decoder = Decoder::new();
+    // State built lazily on the thread, such as the shared header-name table, is built by a
+    // first decode outside the count.
+    assert!(
+        decode_request(
+            &mut decoder,
+            0,
+            &block,
+            u64::MAX,
+            Instant::now(),
+            ConnectForms::default()
+        )
+        .is_ok()
+    );
+    let start = Instant::now();
+    let mut decoded = None;
+    let allocations = crate::allocations::count_allocations(|| {
+        decoded = Some(decode_request(
+            &mut decoder,
+            0,
+            &block,
+            u64::MAX,
+            start,
+            ConnectForms::default(),
+        ));
+    });
+    let Some(Ok(head)) = decoded else {
+        panic!("a head with two cookie crumbs is accepted");
+    };
+    assert_eq!(
+        head.message
+            .headers()
+            .get_single_or_empty(HttpHeaderCode::Cookie),
+        b"session=0123456789abcdef; theme=dark"
+    );
+    assert_eq!(
+        outcome(Ok(head)),
+        outcome(reference::decode_request(
+            &mut Decoder::new(),
+            &block,
+            u64::MAX,
+            ConnectForms::default()
+        ))
+    );
+    assert_allocations(allocations, 3, "a head with a combined cookie");
+}
+
+/// An empty last cookie crumb leaves the separator at the end of the combined cookie, and its
+/// space is trimmed as from any other value, whether the cookie fits inline or not.
+#[test]
+fn a_combined_cookie_that_ends_with_an_empty_crumb_is_trimmed() {
+    let cases: [(&[&[u8]], &[u8]); 2] = [
+        (&[b"a=1", b""], b"a=1;"),
+        (
+            &[b"session=0123456789abcdef", b"theme=dark", b""],
+            b"session=0123456789abcdef; theme=dark;",
+        ),
+    ];
+    for (crumbs, cookie) in cases {
+        let mut block = Block::new();
+        block.name_ref(1, H2LOAD_HEAD[0].1);
+        block.indexed(23);
+        block.name_ref(0, H2LOAD_HEAD[2].1);
+        block.indexed(17);
+        for crumb in crumbs {
+            block.name_ref(5, crumb);
+        }
+        let block = block.0;
+        let decoded = decode_request(
+            &mut Decoder::new(),
+            0,
+            &block,
+            u64::MAX,
+            Instant::now(),
+            ConnectForms::default(),
+        );
+        let Ok(head) = decoded else {
+            panic!("a head with an empty last cookie crumb is accepted");
+        };
+        assert_eq!(
+            head.message
+                .headers()
+                .get_single_or_empty(HttpHeaderCode::Cookie),
+            cookie
+        );
+        assert_eq!(
+            outcome(Ok(head)),
+            outcome(reference::decode_request(
+                &mut Decoder::new(),
+                &block,
+                u64::MAX,
+                ConnectForms::default()
+            ))
+        );
+    }
+}
+
 /// The reference response and trailer encoding, which leaves every static table lookup to QPACK.
 mod reference_encoding {
     use bytes::BytesMut;

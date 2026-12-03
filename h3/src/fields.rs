@@ -1187,7 +1187,7 @@ impl RequestBuilder {
         if headers.number_of_values(HttpHeaderCode::Cookie) > 1 {
             // Cookie crumbs reach the application as one value, as RFC 9114 requires.
             let cookie = headers.combine(HttpHeaderCode::Cookie, b"; ");
-            headers.set(HttpHeaderCode::Cookie, cookie);
+            headers.set_boxed(HttpHeaderCode::Cookie, cookie);
         }
         self.message.set_http_version(1, 1);
         self.message.set_advanced_protocol_string(b"h3");
