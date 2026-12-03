@@ -27,11 +27,15 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+use crate::alloc_count::count_allocations;
+use crate::alloc_count::std_allocations_observable;
 use crate::buf_queue::BufQueue;
 use crate::error::HttpError;
 use crate::error::HttpErrorCode;
 use crate::events::HttpBodyEvent;
 use crate::events::HttpHeaderEvent;
+use crate::fixed_source::HttpFixedSource;
+use crate::hybrid_source::HttpHybridSource;
 use crate::message::HttpMessage;
 use crate::source::HttpSource;
 use crate::source::LocalSourceFuture;
@@ -288,6 +292,149 @@ fn in_place_reads_reach_a_polling_source_through_a_holder_used_as_a_source() {
         "the terminal event consumed the inner source"
     );
     assert!(!outer.readable());
+}
+
+/// A hybrid source whose head, a 200 response, comes before `upstream`'s body.
+fn hybrid_over(upstream: HttpSourceHolder) -> HttpHybridSource {
+    let Poll::Ready(Ok(head)) = header(false) else {
+        unreachable!("the scripted head is ready");
+    };
+    HttpHybridSource::from_header_event(head, upstream)
+}
+
+#[test]
+fn a_hybrid_over_a_source_that_does_not_poll_keeps_its_boxed_reads() {
+    let log = Rc::new(Log::default());
+    let upstream = HttpSourceHolder::new(ScriptedSource::new(&log, false, [body(b"only", true)]));
+    let hybrid = hybrid_over(upstream);
+    assert!(!hybrid.polls_body_events());
+    let mut holder = HttpSourceHolder::new(Box::new(hybrid));
+    let mut read = holder.read_body_event_unboxed(7);
+    let Poll::Ready(Ok(event)) = poll(&mut read) else {
+        panic!("the boxed read is ready");
+    };
+    assert_eq!(bytes_of(&event), b"only");
+    assert_eq!(log.reads.get(), 1);
+    assert!(log.polls.borrow().is_empty());
+}
+
+/// A holder polls a hybrid's body in place through its upstream holder when the
+/// upstream source polls, so the read does not allocate.
+#[test]
+fn a_holder_reads_a_hybrid_body_from_a_polling_upstream_without_allocating() {
+    let fixed = HttpFixedSource::make_fixed_body(
+        BufQueue::from_bytes(Bytes::from_static(b"body"), 4).expect("body fits"),
+    );
+    let upstream = HttpSourceHolder::new(Box::new(fixed));
+    let mut holder = HttpSourceHolder::new(Box::new(hybrid_over(upstream)));
+    let (polled, allocations) = count_allocations(|| poll(&mut holder.read_body_event_unboxed(7)));
+    let Poll::Ready(Ok(event)) = polled else {
+        panic!("the body is ready");
+    };
+    assert_eq!(bytes_of(&event), b"body");
+    assert!(event.eom());
+    assert!(!holder.readable(), "the terminal event consumed the hybrid");
+    if std_allocations_observable() {
+        assert_eq!(allocations, 0);
+    } else {
+        eprintln!("allocation counts need a statically linked std");
+    }
+}
+
+#[test]
+fn in_place_reads_reach_a_polling_source_through_a_hybrid_source() {
+    let log = Rc::new(Log::default());
+    let upstream = HttpSourceHolder::new(ScriptedSource::new(
+        &log,
+        true,
+        [Poll::Pending, body(b"through", true)],
+    ));
+    let hybrid = hybrid_over(upstream);
+    assert!(hybrid.polls_body_events());
+    let mut outer = HttpSourceHolder::new(Box::new(hybrid));
+    let mut read = outer.read_body_event_unboxed(7);
+    assert!(poll(&mut read).is_pending());
+    let Poll::Ready(Ok(event)) = poll(&mut read) else {
+        panic!("the upstream source's event arrives");
+    };
+    assert_eq!(bytes_of(&event), b"through");
+    assert_eq!(*log.polls.borrow(), [7, 7]);
+    assert_eq!(log.reads.get(), 0);
+    assert_eq!(
+        log.drops.get(),
+        1,
+        "the terminal event consumed the upstream source"
+    );
+    assert!(!outer.readable());
+}
+
+/// A pending holder read of a hybrid that is dropped keeps no clone of its
+/// task, so stopping the hybrid afterwards wakes nothing.
+#[test]
+fn dropping_a_pending_read_of_a_hybrid_releases_its_task() {
+    let wake = Arc::new(CountingWake::default());
+    let waker = Waker::from(Arc::clone(&wake));
+    let log = Rc::new(Log::default());
+    let upstream = HttpSourceHolder::new(ScriptedSource::new(&log, true, [Poll::Pending]));
+    let mut outer = HttpSourceHolder::new(Box::new(hybrid_over(upstream)));
+    let mut read = outer.read_body_event_unboxed(7);
+    assert!(
+        Pin::new(&mut read)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    drop(read);
+    assert_eq!(Arc::strong_count(&wake), 2, "no task clone was kept");
+    outer.clear(Some(HttpErrorCode::CANCEL));
+    assert_eq!(wake.wakes(), 0, "stopping the hybrid woke nothing");
+    assert_eq!(*log.stops.borrow(), [Some(HttpErrorCode::CANCEL)]);
+    assert_eq!(log.drops.get(), 1);
+}
+
+/// A holder read pending on a hybrid is woken once when the holder clears it,
+/// and its next poll fails without reaching the upstream source.
+#[test]
+fn a_pending_read_of_a_hybrid_is_woken_once_when_its_holder_clears() {
+    let wake = Arc::new(CountingWake::default());
+    let waker = Waker::from(Arc::clone(&wake));
+    let log = Rc::new(Log::default());
+    let upstream = HttpSourceHolder::new(ScriptedSource::new(&log, true, [Poll::Pending]));
+    let mut outer = HttpSourceHolder::new(Box::new(hybrid_over(upstream)));
+    let mut read = outer.read_body_event_unboxed(7);
+    let mut context = Context::from_waker(&waker);
+    assert!(Pin::new(&mut read).poll(&mut context).is_pending());
+    outer.clear(Some(HttpErrorCode::CANCEL));
+    assert_eq!(wake.wakes(), 1);
+    assert_eq!(*log.stops.borrow(), [Some(HttpErrorCode::CANCEL)]);
+    let Poll::Ready(Err(error)) = Pin::new(&mut read).poll(&mut context) else {
+        panic!("the read of a cleared hybrid fails");
+    };
+    assert_eq!(error.code(), HttpErrorCode::DROPPED);
+    assert_eq!(*log.polls.borrow(), [7]);
+}
+
+/// Without an upstream, or over an empty holder, a hybrid does not poll its
+/// body, and a direct body poll fails with a body read's `DROPPED` error.
+#[test]
+fn a_hybrid_without_an_upstream_source_fails_a_body_poll_as_a_read() {
+    for only in [false, true] {
+        let mut hybrid = if only {
+            let Poll::Ready(Ok(head)) = header(true) else {
+                unreachable!("the scripted head is ready");
+            };
+            HttpHybridSource::from_header_event_only(head)
+        } else {
+            hybrid_over(HttpSourceHolder::empty())
+        };
+        assert!(!hybrid.polls_body_events(), "only {only}");
+        let Poll::Ready(Err(error)) =
+            hybrid.poll_body_event(&mut Context::from_waker(Waker::noop()), 7)
+        else {
+            panic!("only {only}: the poll fails at once");
+        };
+        assert_eq!(error.code(), HttpErrorCode::DROPPED, "only {only}");
+        assert_eq!(error.message(), b"HTTP source is no longer readable");
+    }
 }
 
 #[test]

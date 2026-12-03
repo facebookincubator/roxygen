@@ -129,4 +129,21 @@ impl HttpSource for HttpHybridSource {
             )
         }))
     }
+
+    fn polls_body_events(&self) -> bool {
+        self.upstream
+            .as_ref()
+            .is_some_and(HttpSource::polls_body_events)
+    }
+
+    fn poll_body_event(
+        &mut self,
+        context: &mut Context<'_>,
+        maximum: u32,
+    ) -> Poll<Result<HttpBodyEvent, HttpError>> {
+        match &mut self.upstream {
+            Some(upstream) => upstream.poll_body_event_exclusive(context, maximum),
+            None => Poll::Ready(Err(HttpSourceHolder::unavailable_error())),
+        }
+    }
 }
