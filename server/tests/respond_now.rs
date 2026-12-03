@@ -854,18 +854,18 @@ async fn shared_allocations(context: &WorkerContext, now: bool, streams: u32) ->
     .await
 }
 
-/// On the owned HTTP/2 driver, answering through `respond_now` saves seven heap
+/// On the owned HTTP/2 driver, answering through `respond_now` saves six heap
 /// allocations per request over answering from `handle_request` in the
 /// request's holder with a source polled in place: the request's hybrid source
-/// and holder, the handler future, the boxed header reads of the request and
-/// of the response, the response source, and the box of the response head,
-/// whose allocation the fixed response reuses from the request head. The
-/// per-request counts are differenced over two numbers of streams. The saving
-/// follows the regular path's count, so a change to that path's allocations
-/// changes it too. Answering through `respond_now` itself stays within seven
-/// allocations per request.
+/// and holder, the handler future, the boxed header read of the response, the
+/// response source, and the box of the response head, whose allocation the
+/// fixed response reuses from the request head. The per-request counts are
+/// differenced over two numbers of streams. The saving follows the regular
+/// path's count, so a change to that path's allocations changes it too.
+/// Answering through `respond_now` itself stays within seven allocations per
+/// request.
 #[test]
-fn respond_now_saves_seven_allocations_per_request() {
+fn respond_now_saves_six_allocations_per_request() {
     if !COUNTS_EVERY_CRATE {
         return;
     }
@@ -886,7 +886,7 @@ fn respond_now_saves_seven_allocations_per_request() {
     let saved_40 = regular_40 - fixed_40;
     assert_eq!(
         saved_40 - saved_20,
-        7 * 20,
+        6 * 20,
         "{saved_20} allocations saved over 20 requests, {saved_40} over 40 ({counts:?})"
     );
     let fixed = fixed_40 - fixed_20;

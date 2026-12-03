@@ -5,6 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::task::Context;
+use std::task::Poll;
 use std::time::Duration;
 
 use crate::error::HttpError;
@@ -110,5 +112,21 @@ impl HttpSource for HttpHybridSource {
         if let Some(upstream) = &mut self.upstream {
             upstream.set_read_timeout(timeout);
         }
+    }
+
+    fn polls_header_events(&self) -> bool {
+        self.header_event.is_some()
+    }
+
+    fn poll_header_event(
+        &mut self,
+        _context: &mut Context<'_>,
+    ) -> Poll<Result<HttpHeaderEvent, HttpError>> {
+        Poll::Ready(self.header_event.take().ok_or_else(|| {
+            HttpError::with_message(
+                HttpErrorCode::INVALID_STATE_TRANSITION,
+                b"hybrid source header was already consumed",
+            )
+        }))
     }
 }

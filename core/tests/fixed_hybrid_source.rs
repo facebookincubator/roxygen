@@ -450,7 +450,94 @@ mod fixed_source {
 }
 
 mod hybrid_source {
+    use std::pin::Pin;
+
     use super::*;
+    use crate::alloc_count::count_allocations;
+    use crate::alloc_count::std_allocations_observable;
+
+    fn hybrid_holder(only: bool) -> HttpSourceHolder {
+        let head = HttpHeaderEvent::new(request(b"/"), only).unwrap();
+        let hybrid = if only {
+            HttpHybridSource::from_header_event_only(head)
+        } else {
+            let body = HttpFixedSource::make_fixed_body(queue(b"body"));
+            HttpHybridSource::from_header_event(head, HttpSourceHolder::new(Box::new(body)))
+        };
+        HttpSourceHolder::new(Box::new(hybrid))
+    }
+
+    /// A holder polls the hybrid's head in place, so reading it does not
+    /// allocate, with or without an upstream.
+    #[test]
+    fn a_holder_reads_the_head_without_allocating() {
+        let mut context = Context::from_waker(Waker::noop());
+        let counts = [false, true].map(|only| {
+            let mut holder = hybrid_holder(only);
+            let (polled, allocations) = count_allocations(|| {
+                let mut read = holder.read_header_event_unboxed();
+                Pin::new(&mut read).poll(&mut context)
+            });
+            let Poll::Ready(Ok(head)) = polled else {
+                panic!("only {only}: the head is ready");
+            };
+            assert_eq!(head.eom(), only);
+            assert_eq!(holder.readable(), !only);
+            allocations
+        });
+        if std_allocations_observable() {
+            assert_eq!(counts, [0, 0], "with an upstream, then without");
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
+    }
+
+    /// A holder takes the head when its read is first polled, so a read dropped
+    /// unpolled leaves the head for the next read.
+    #[test]
+    fn a_holder_read_dropped_unpolled_leaves_the_head() {
+        for only in [false, true] {
+            let mut holder = hybrid_holder(only);
+            drop(holder.read_header_event());
+            let Ok(head) = ready(holder.read_header_event()) else {
+                panic!("only {only}: the next read returns the head");
+            };
+            assert_eq!(head.eom(), only);
+            assert_eq!(holder.readable(), !only);
+        }
+    }
+
+    /// A holder header read started before a clear fails, because the head is
+    /// taken only when the read is first polled.
+    #[test]
+    fn a_holder_read_started_before_a_clear_fails() {
+        for only in [false, true] {
+            let mut holder = hybrid_holder(only);
+            let read = holder.read_header_event();
+            holder.clear(None);
+            let Err(error) = ready(read) else {
+                panic!("only {only}: the header read fails");
+            };
+            assert_eq!(error.code(), HttpErrorCode::DROPPED, "only {only}");
+        }
+    }
+
+    /// Polling a hybrid takes its head once, and a later poll fails.
+    #[test]
+    fn polls_its_head_once() {
+        let mut hybrid = HttpHybridSource::new(request(b"/"), None).unwrap();
+        assert!(hybrid.polls_header_events());
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(head)) = hybrid.poll_header_event(&mut context) else {
+            panic!("the head poll is ready");
+        };
+        assert!(head.eom());
+        assert!(!hybrid.polls_header_events());
+        let Poll::Ready(Err(error)) = hybrid.poll_header_event(&mut context) else {
+            panic!("a second head poll fails");
+        };
+        assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
+    }
 
     #[test]
     fn preserves_upstream_holder_ownership() {
