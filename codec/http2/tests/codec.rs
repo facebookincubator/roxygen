@@ -58,6 +58,7 @@ use super::frame::Setting;
 use super::frame::parse_frame;
 use super::header_decode::FieldDecodeOptions;
 use super::hpack::CompressionInfoPart;
+use super::hpack::DefaultIndexingStrategy;
 use super::hpack::Header;
 use super::hpack::HeaderCodecStats;
 use super::hpack::HeaderIndexingStrategy;
@@ -7721,6 +7722,110 @@ fn header_indexing_panic_preserves_output_and_retry_state() {
         reference.compression_info().egress
     );
     assert_eq!(stats.0.borrow().as_slice(), &[retried.header_size.unwrap()]);
+}
+
+/// Decides like the default strategy and counts its decisions and snapshots.
+struct CountingStrategy {
+    decisions: Rc<Cell<usize>>,
+    clones: Rc<Cell<usize>>,
+}
+
+impl HeaderIndexingStrategy for CountingStrategy {
+    fn index_header(&self, name: &HeaderName, value: &[u8], exists: bool) -> bool {
+        self.decisions.set(self.decisions.get() + 1);
+        DefaultIndexingStrategy.index_header(name, value, exists)
+    }
+
+    fn clone_box(&self) -> Box<dyn HeaderIndexingStrategy> {
+        self.clones.set(self.clones.get() + 1);
+        Box::new(Self {
+            decisions: self.decisions.clone(),
+            clones: self.clones.clone(),
+        })
+    }
+}
+
+/// Generates a request with 30 `x-seed-NN` fields from a fresh upstream codec, calls `after_warm`,
+/// then generates a request that repeats them and adds a new value for a seed name and a
+/// mixed-case name. Returns the second block's bytes and the allocations that generating it made.
+fn warm_strategy_block(
+    strategy: Option<Rc<dyn HeaderIndexingStrategy>>,
+    after_warm: impl FnOnce(),
+) -> (Vec<u8>, usize) {
+    let mut codec = Http2Codec::new(TransportDirection::Upstream);
+    if let Some(strategy) = strategy {
+        codec.set_header_indexing_strategy(strategy);
+    }
+    let mut trace = Trace {
+        events: Vec::with_capacity(16),
+    };
+    let mut warm = request(b"/");
+    for seed in 0..30 {
+        warm.headers_mut().add(
+            format!("x-seed-{seed:02}").as_bytes(),
+            format!("seed value {seed:02}").as_bytes(),
+        );
+    }
+    let mut counted = warm.clone();
+    counted.headers_mut().add(b"x-seed-00", b"another value");
+    counted.headers_mut().add(b"X-Mixed-Case", b"new");
+    let mut generate = |message: &HttpMessage| {
+        let stream = codec.create_stream();
+        let mut output = BufQueue::new(16 * 1024);
+        let (_, allocations) = count_allocations(|| {
+            codec
+                .generate(
+                    &mut output,
+                    EgressFrame::Headers {
+                        stream,
+                        message,
+                        end_stream: true,
+                        extra_headers: None,
+                    },
+                    &mut trace,
+                )
+                .unwrap()
+        });
+        (bytes(&output), allocations)
+    };
+    generate(&warm);
+    after_warm();
+    generate(&counted)
+}
+
+/// Under an indexing strategy, a header block encodes the borrowed fields into a snapshot of the
+/// encoder. A codec without a strategy makes the same decisions in place, so its bytes are the
+/// reference.
+#[test]
+fn a_header_block_under_an_indexing_strategy_builds_no_owned_fields() {
+    let observable = std_allocations_observable();
+    let (expected, _) = warm_strategy_block(None, || {});
+    let (output, allocations) = warm_strategy_block(Some(Rc::new(DefaultIndexingStrategy)), || {});
+    assert_eq!(output, expected);
+
+    let decisions = Rc::new(Cell::new(0));
+    let clones = Rc::new(Cell::new(0));
+    let warm_calls = Cell::new((0, 0));
+    let (counted, _) = warm_strategy_block(
+        Some(Rc::new(CountingStrategy {
+            decisions: decisions.clone(),
+            clones: clones.clone(),
+        })),
+        || warm_calls.set((decisions.replace(0), clones.replace(0))),
+    );
+    assert_eq!(counted, expected);
+    // The first block decides for `:authority` and the 30 seeds, the second for its two new
+    // fields, and each block snapshots the strategy once.
+    assert_eq!(warm_calls.get(), (31, 1));
+    assert_eq!((decisions.get(), clones.get()), (2, 1));
+    if observable {
+        assert_eq!(
+            allocations, 43,
+            "a warm header block under the default strategy, mostly its encoder snapshot"
+        );
+    } else {
+        eprintln!("allocation counts need a statically linked std; counted {allocations}");
+    }
 }
 
 #[test]

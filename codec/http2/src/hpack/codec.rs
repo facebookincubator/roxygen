@@ -386,36 +386,16 @@ impl HpackEncoder {
         stats: &mut InputStats,
         storage: Vec<u8>,
     ) -> Result<EncodedHeaderBlock, BufQueueError> {
-        if self.indexing_strategy.is_some() {
-            return self.encode_strategy_inputs_block(headers, maximum, headroom, stats, storage);
-        }
-        if self.context.table().capacity() != u32::MAX
+        // A block under a strategy encodes in a snapshot, so that a strategy panic leaves the
+        // encoder unchanged.
+        if self.indexing_strategy.is_none()
+            && self.context.table().capacity() != u32::MAX
             && self.bound_fits_in_place(bound, maximum, headroom)
         {
             return Ok(self.encode_inputs_into(headers, headroom, stats, storage));
         }
         self.encode_block_transaction(maximum, |encoder| {
             encoder.encode_inputs_into(headers, headroom, stats, storage)
-        })
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn encode_strategy_inputs_block(
-        &mut self,
-        headers: &impl HeaderInputs,
-        maximum: usize,
-        headroom: usize,
-        stats: &mut InputStats,
-        storage: Vec<u8>,
-    ) -> Result<EncodedHeaderBlock, BufQueueError> {
-        let mut owned = Vec::new();
-        headers.for_each(|header| {
-            stats.add(&header);
-            owned.push(HpackHeader::from_name(input_name(&header), header.value));
-        });
-        self.encode_block_transaction(maximum, |encoder| {
-            encoder.encode_parts_into(owned.iter().map(HpackHeader::as_parts), headroom, storage)
         })
     }
 
