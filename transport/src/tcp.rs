@@ -1803,7 +1803,7 @@ where
             if shared.close_after_shutdown.get() {
                 let _ = retire_shutdown_result(
                     &shared.stream,
-                    &self.close_drain.graceful_retirement,
+                    Some(&self.close_drain.graceful_retirement),
                     &shared.write_shutdown_result,
                     result,
                 );
@@ -1815,7 +1815,7 @@ where
             if shared.close_after_shutdown.get() {
                 return retire_shutdown_result(
                     &shared.stream,
-                    &self.close_drain.graceful_retirement,
+                    Some(&self.close_drain.graceful_retirement),
                     &shared.write_shutdown_result,
                     result,
                 );
@@ -1826,7 +1826,10 @@ where
             return Ok(());
         }
         let close_shared = Rc::clone(shared);
-        let graceful_retirement = Rc::clone(&self.close_drain.graceful_retirement);
+        // The drain's state stores this future, so the future refers to the state weakly. The
+        // task that polls the future keeps the state alive; a failed upgrade leaves the drain
+        // non-graceful.
+        let close_drain = Rc::downgrade(&self.close_drain);
         let result = start_close_drain(&self.close_drain, async move {
             let result = poll_fn(|context| {
                 if close_shared.write_active.get() {
@@ -1855,9 +1858,10 @@ where
             })
             .await;
             if close_shared.close_after_shutdown.get() {
+                let close_drain = close_drain.upgrade();
                 return retire_shutdown_result(
                     &close_shared.stream,
-                    &graceful_retirement,
+                    close_drain.as_ref().map(|state| &state.graceful_retirement),
                     &close_shared.write_shutdown_result,
                     result,
                 );
@@ -1867,7 +1871,7 @@ where
         if result.is_err() && shared.close_after_shutdown.get() {
             return retire_shutdown_result(
                 &shared.stream,
-                &self.close_drain.graceful_retirement,
+                Some(&self.close_drain.graceful_retirement),
                 &shared.write_shutdown_result,
                 result,
             );
@@ -1886,7 +1890,7 @@ fn dispose_stream<S>(stream: &RefCell<Option<S>>) -> Option<TransportPanic> {
 
 fn retire_shutdown_result<S: TokioByteStream>(
     stream: &RefCell<Option<S>>,
-    graceful_retirement: &Cell<bool>,
+    graceful_retirement: Option<&Cell<bool>>,
     cached_result: &RefCell<Option<Result<(), HttpError>>>,
     result: Result<(), HttpError>,
 ) -> Result<(), HttpError> {
@@ -1913,7 +1917,9 @@ fn retire_shutdown_result<S: TokioByteStream>(
         finish_transport_panic(failure, false);
         unreachable!("a retained cleanup panic was resumed");
     }
-    graceful_retirement.set(result.is_ok());
+    if let Some(graceful_retirement) = graceful_retirement {
+        graceful_retirement.set(result.is_ok());
+    }
     result
 }
 
@@ -2455,7 +2461,7 @@ struct CloseDrainState {
     owner_thread: ThreadId,
     inner: RefCell<CloseDrainInner>,
     controlled: bool,
-    graceful_retirement: Rc<Cell<bool>>,
+    graceful_retirement: Cell<bool>,
 }
 
 struct CloseDrainTask {
@@ -2585,7 +2591,7 @@ fn new_close_drain_state(controlled: bool) -> Rc<CloseDrainState> {
     Rc::new(CloseDrainState {
         owner_thread: current_id(),
         controlled,
-        graceful_retirement: Rc::new(Cell::new(false)),
+        graceful_retirement: Cell::new(false),
         inner: RefCell::new(CloseDrainInner {
             future: None,
             cleanup_registration: None,

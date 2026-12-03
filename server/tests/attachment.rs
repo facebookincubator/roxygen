@@ -62,6 +62,7 @@ use roxygen_transport::byte_stream::PeerIdentity;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
 use roxygen_transport::established::adopt_local_with_completion;
+use roxygen_transport::tcp::TcpTransport;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::io::ReadBuf;
@@ -69,6 +70,7 @@ use tokio::sync::oneshot;
 
 use crate::acceptor::AcceptedConnectionObserver;
 use crate::acceptor::ConnectionInfo;
+use crate::allocation_count::COUNTS_EVERY_CRATE;
 use crate::allocation_count::start_counting;
 use crate::allocation_count::stop_counting;
 use crate::connection::CompletionPauseForTest;
@@ -1907,6 +1909,30 @@ fn an_owned_run_allocates_one_box() {
             assert_eq!(accepted.run_allocations, 1, "{kind:?}");
         });
     }
+}
+
+/// Adopting an accepted TCP socket on its worker makes 14 allocations, the same for every
+/// connection after the first one has warmed the worker. The transport crate makes most of them,
+/// so the count is asserted only where every crate's allocations are counted.
+#[test]
+fn adopting_an_accepted_tcp_socket_makes_fourteen_allocations() {
+    on_worker(|context, _runtime| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
+        let address = listener.local_addr().expect("listener address");
+        let mut counts = [0; 6];
+        for count in &mut counts {
+            let _client = std::net::TcpStream::connect(address).expect("client connects");
+            let (socket, peer) = listener.accept().expect("socket accepted");
+            socket.set_nonblocking(true).expect("nonblocking socket");
+            start_counting();
+            let transport = TcpTransport::from_accepted_parts(&context, socket, peer, limits());
+            *count = stop_counting();
+            drop(transport.expect("transport adopted"));
+        }
+        if COUNTS_EVERY_CRATE {
+            assert_eq!(counts[1..], [14; 5], "allocations per adopted socket");
+        }
+    });
 }
 
 /// An owned run of either protocol that unwinds out of a poll fails only its connection: the run
