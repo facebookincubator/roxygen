@@ -28,6 +28,8 @@ impl SettingId {
     pub const MAX_FIELD_SECTION_SIZE: Self = Self(0x06);
     /// How many streams the QPACK decoder lets block (RFC 9204). Defaults to 0.
     pub const QPACK_BLOCKED_STREAMS: Self = Self(0x07);
+    /// Whether the sender accepts Extended CONNECT requests (RFC 9220). Defaults to 0.
+    pub const ENABLE_CONNECT_PROTOCOL: Self = Self(0x08);
 
     /// Returns whether this is one of the HTTP/2 settings that HTTP/3 reserves: ENABLE_PUSH,
     /// MAX_CONCURRENT_STREAMS, INITIAL_WINDOW_SIZE or MAX_FRAME_SIZE.
@@ -93,6 +95,11 @@ impl Settings {
     /// Returns the value of [`SettingId::QPACK_BLOCKED_STREAMS`], or its default.
     pub fn qpack_blocked_streams(&self) -> u64 {
         self.get(SettingId::QPACK_BLOCKED_STREAMS).unwrap_or(0)
+    }
+
+    /// Returns whether [`SettingId::ENABLE_CONNECT_PROTOCOL`] is 1.
+    pub fn enable_connect_protocol(&self) -> bool {
+        self.get(SettingId::ENABLE_CONNECT_PROTOCOL) == Some(1)
     }
 
     pub fn len(&self) -> usize {

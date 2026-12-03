@@ -478,6 +478,7 @@ impl Harness {
             &block,
             u64::MAX,
             Instant::now(),
+            fields::ConnectForms::default(),
         )
         .expect("the server accepts the request head")
     }
@@ -493,6 +494,7 @@ impl Harness {
             &block,
             u64::MAX,
             Instant::now(),
+            fields::ConnectForms::default(),
         )
         .expect("the server accepts the request head")
     }

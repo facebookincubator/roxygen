@@ -187,6 +187,17 @@ pub(crate) enum FieldError {
     Malformed,
 }
 
+/// The CONNECT forms that a server accepts besides the one of RFC 9114, which names only an
+/// authority with a host and port.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ConnectForms {
+    /// Extended CONNECT (RFC 9220), whose `:protocol` becomes the message's upgrade protocol.
+    pub(crate) extended: bool,
+    /// A CONNECT without `:protocol` that also carries an http or https `:scheme` and an
+    /// origin-form `:path`. It still names the authority to connect to.
+    pub(crate) scheme_and_path: bool,
+}
+
 /// A validated request head.
 pub(crate) struct RequestHead {
     pub(crate) message: Box<HttpMessage>,
@@ -198,15 +209,16 @@ pub(crate) struct RequestHead {
 }
 
 /// Decodes and validates the request head in `block`, sent on the request stream with QUIC stream
-/// ID `stream_id`. The head starts at `start_time`.
+/// ID `stream_id`, accepting the CONNECT forms in `connect`. The head starts at `start_time`.
 pub(crate) fn decode_request(
     decoder: &mut Decoder,
     stream_id: u64,
     block: &[u8],
     max_size: u64,
     start_time: Instant,
+    connect: ConnectForms,
 ) -> Result<RequestHead, FieldError> {
-    let mut builder = RequestBuilder::new(max_size, start_time);
+    let mut builder = RequestBuilder::new(max_size, start_time, connect);
     decoder
         .decode_section(stream_id, block, |line, static_ref| {
             builder.field(line, static_ref)
@@ -767,6 +779,7 @@ fn literal_code(name: &[u8]) -> Option<HttpHeaderCode> {
         b":scheme" => HttpHeaderCode::ColonScheme,
         b":authority" => HttpHeaderCode::ColonAuthority,
         b":path" => HttpHeaderCode::ColonPath,
+        b":protocol" => HttpHeaderCode::ColonProtocol,
         [b':', ..] => return None,
         _ if valid_name(name) => HttpCommonHeaders::hash(name),
         _ => return None,
@@ -910,10 +923,13 @@ struct RequestBuilder {
     regular: bool,
     content_length: Option<u64>,
     malformed: bool,
+    connect: ConnectForms,
+    /// Whether a `:protocol` arrived.
+    protocol: bool,
 }
 
 impl RequestBuilder {
-    fn new(max_size: u64, start_time: Instant) -> Self {
+    fn new(max_size: u64, start_time: Instant, connect: ConnectForms) -> Self {
         Self {
             message: Box::new(HttpMessage::with_start_time(start_time)),
             max_size,
@@ -928,6 +944,8 @@ impl RequestBuilder {
             regular: false,
             content_length: None,
             malformed: false,
+            connect,
+            protocol: false,
         }
     }
 
@@ -1036,7 +1054,15 @@ impl RequestBuilder {
                     }
                 }
             }
-            // Duplicates, `:status`, `:protocol` (extended CONNECT is not offered) and
+            HttpHeaderCode::ColonProtocol if self.connect.extended && !self.protocol => {
+                if !valid_token(value) {
+                    return false;
+                }
+                self.message.set_upgrade_protocol(value);
+                self.protocol = true;
+                true
+            }
+            // Duplicates, `:status`, `:protocol` when Extended CONNECT is not offered, and
             // undefined pseudo-header fields.
             _ => false,
         }
@@ -1127,11 +1153,24 @@ impl RequestBuilder {
         // have a host and to omit userinfo.
         let named = authority.host && !authority.userinfo;
         let complete = match (self.method, self.scheme, self.path) {
-            // CONNECT names only an authority, with the host and port (RFC 9114).
-            (Some(Method::Connect), None, None) => {
-                self.authority == Some(false) && named && authority.port
+            // Extended CONNECT names a target URI, whose authority need not carry a port
+            // (RFC 9220).
+            (Some(Method::Connect), Some(Scheme::Http), Some(Path::Origin)) if self.protocol => {
+                self.authority == Some(false) && named
             }
-            (Some(method), Some(scheme), Some(path)) if method != Method::Connect => {
+            // CONNECT names only an authority, with the host and port (RFC 9114). The lenient
+            // form adds an http or https scheme and an origin-form path to that authority.
+            (Some(Method::Connect), scheme, path) if !self.protocol => {
+                let form = match (scheme, path) {
+                    (None, None) => true,
+                    (Some(Scheme::Http), Some(Path::Origin)) => self.connect.scheme_and_path,
+                    _ => false,
+                };
+                form && self.authority == Some(false) && named && authority.port
+            }
+            (Some(method), Some(scheme), Some(path))
+                if method != Method::Connect && !self.protocol =>
+            {
                 let target = match path {
                     Path::Origin => true,
                     Path::Asterisk => method == Method::Options,
@@ -1410,6 +1449,14 @@ fn uri_chars(value: &[u8], extra: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// Returns whether `value` is a token (RFC 9110): one or more `tchar` bytes.
+fn valid_token(value: &[u8]) -> bool {
+    !value.is_empty()
+        && value
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
 }
 
 /// Returns whether `value` is a URI scheme (RFC 3986): a letter, then letters, digits, `+`, `-`

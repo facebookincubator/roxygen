@@ -69,6 +69,7 @@ fn settings_report_defaults_values_and_unknown_identifiers() {
     assert_eq!(defaults.max_field_section_size(), None);
     assert_eq!(defaults.qpack_max_table_capacity(), 0);
     assert_eq!(defaults.qpack_blocked_streams(), 0);
+    assert!(!defaults.enable_connect_protocol());
     assert!(defaults.is_empty());
 
     // Unknown and reserved identifiers are kept but do not change the defined values.
@@ -93,6 +94,20 @@ fn settings_report_defaults_values_and_unknown_identifiers() {
         ]
     );
     assert_eq!(settings.len(), 5);
+
+    // SETTINGS_ENABLE_CONNECT_PROTOCOL enables Extended CONNECT only at 1.
+    for (payload, enabled) in [
+        (b"\x08\x01", true),
+        (b"\x08\x00", false),
+        (b"\x08\x02", false),
+    ] {
+        let settings = Settings::decode(payload).unwrap();
+        assert_eq!(
+            settings.enable_connect_protocol(),
+            enabled,
+            "{payload:02x?}"
+        );
+    }
 }
 
 #[test]

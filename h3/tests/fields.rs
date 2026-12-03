@@ -57,6 +57,7 @@ mod reference {
     use roxygen_qpack::Decoder;
     use roxygen_qpack::FieldLine;
 
+    use super::super::ConnectForms;
     use super::super::FieldError;
     use super::super::Method;
     use super::super::Path;
@@ -67,6 +68,7 @@ mod reference {
     use super::super::parse_content_length;
     use super::super::valid_name;
     use super::super::valid_scheme;
+    use super::super::valid_token;
 
     /// Returns whether `value` follows the field-content rule of RFC 9110: it does not contain a
     /// control character other than HTAB, or start or end with SP or HTAB.
@@ -177,8 +179,9 @@ mod reference {
         decoder: &mut Decoder,
         block: &[u8],
         max_size: u64,
+        connect: ConnectForms,
     ) -> Result<RequestHead, FieldError> {
-        let mut builder = RequestBuilder::new(max_size);
+        let mut builder = RequestBuilder::new(max_size, connect);
         decoder
             .decode_field_section(block, |line| builder.field(line))
             .map_err(FieldError::Qpack)?;
@@ -199,10 +202,12 @@ mod reference {
         regular: bool,
         content_length: Option<u64>,
         malformed: bool,
+        connect: ConnectForms,
+        protocol: bool,
     }
 
     impl RequestBuilder {
-        fn new(max_size: u64) -> Self {
+        fn new(max_size: u64, connect: ConnectForms) -> Self {
             Self {
                 message: Box::new(HttpMessage::new()),
                 max_size,
@@ -215,6 +220,8 @@ mod reference {
                 regular: false,
                 content_length: None,
                 malformed: false,
+                connect,
+                protocol: false,
             }
         }
 
@@ -295,7 +302,15 @@ mod reference {
                     self.path = Some(path);
                     path == Path::Empty || self.message.set_url(value, false).is_ok()
                 }
-                // Duplicates, `:status`, `:protocol` (extended CONNECT is not offered) and
+                b":protocol" if self.connect.extended && !self.protocol => {
+                    if !valid_token(value) {
+                        return false;
+                    }
+                    self.message.set_upgrade_protocol(value);
+                    self.protocol = true;
+                    true
+                }
+                // Duplicates, `:status`, `:protocol` when Extended CONNECT is not offered, and
                 // undefined pseudo-header fields.
                 _ => false,
             }
@@ -361,11 +376,25 @@ mod reference {
             // to have a host and to omit userinfo.
             let named = authority.host && !authority.userinfo;
             let complete = match (self.method, self.scheme, self.path) {
+                // Extended CONNECT names a target URI, whose authority need not carry a port
+                // (RFC 9220).
+                (Some(Method::Connect), Some(Scheme::Http), Some(Path::Origin))
+                    if self.protocol =>
+                {
+                    self.authority == Some(false) && named
+                }
                 // CONNECT names only an authority, with the host and port (RFC 9114).
-                (Some(Method::Connect), None, None) => {
+                (Some(Method::Connect), None, None) if !self.protocol => {
                     self.authority == Some(false) && named && authority.port
                 }
-                (Some(method), Some(scheme), Some(path)) if method != Method::Connect => {
+                (Some(Method::Connect), Some(Scheme::Http), Some(Path::Origin))
+                    if self.connect.scheme_and_path && !self.protocol =>
+                {
+                    self.authority == Some(false) && named && authority.port
+                }
+                (Some(method), Some(scheme), Some(path))
+                    if method != Method::Connect && !self.protocol =>
+                {
                     let target = match path {
                         Path::Origin => true,
                         Path::Asterisk => method == Method::Options,
@@ -634,10 +663,16 @@ const NAMES: &[&[u8]] = &[
 /// Decodes `block` with both builders and checks that they agree. Returns whether it was
 /// accepted.
 fn compare(block: &[u8], max_size: u64) -> bool {
+    compare_with(block, max_size, ConnectForms::default())
+}
+
+/// [`compare`], with the CONNECT forms in `connect` accepted.
+fn compare_with(block: &[u8], max_size: u64, connect: ConnectForms) -> bool {
     let expected = outcome(reference::decode_request(
         &mut Decoder::new(),
         block,
         max_size,
+        connect,
     ));
     let actual = outcome(decode_request(
         &mut Decoder::new(),
@@ -645,9 +680,282 @@ fn compare(block: &[u8], max_size: u64) -> bool {
         block,
         max_size,
         Instant::now(),
+        connect,
     ));
-    assert_eq!(actual, expected, "{block:02x?} under {max_size}");
+    assert_eq!(
+        actual, expected,
+        "{block:02x?} under {max_size} with {connect:?}"
+    );
     matches!(actual, Outcome::Accepted { .. })
+}
+
+const STRICT: ConnectForms = ConnectForms {
+    extended: false,
+    scheme_and_path: false,
+};
+const EXTENDED: ConnectForms = ConnectForms {
+    extended: true,
+    scheme_and_path: false,
+};
+const LENIENT: ConnectForms = ConnectForms {
+    extended: false,
+    scheme_and_path: true,
+};
+const EXTENDED_AND_LENIENT: ConnectForms = ConnectForms {
+    extended: true,
+    scheme_and_path: true,
+};
+
+/// The pseudo-header fields of a request head. A field that is `None` is left out.
+#[derive(Clone, Copy)]
+struct Pseudo<'a> {
+    method: &'a [u8],
+    scheme: Option<&'a [u8]>,
+    authority: Option<&'a [u8]>,
+    path: Option<&'a [u8]>,
+    protocol: Option<&'a [u8]>,
+}
+
+impl Pseudo<'_> {
+    /// Encodes the fields, each under its static name, and `:protocol`, which the static table
+    /// lacks, under a literal name.
+    fn block(&self) -> Block {
+        let mut block = Block::new();
+        block.name_ref(15, self.method);
+        for (index, value) in [(22, self.scheme), (0, self.authority), (1, self.path)] {
+            if let Some(value) = value {
+                block.name_ref(index, value);
+            }
+        }
+        if let Some(protocol) = self.protocol {
+            block.literal(b":protocol", protocol);
+        }
+        block
+    }
+
+    /// Decodes the fields with the builder under test, accepting the CONNECT forms in `connect`.
+    fn decode(&self, connect: ConnectForms) -> Result<RequestHead, FieldError> {
+        let block = self.block();
+        decode_request(
+            &mut Decoder::new(),
+            0,
+            &block.0,
+            u64::MAX,
+            Instant::now(),
+            connect,
+        )
+    }
+
+    /// Returns whether both builders accept the fields under `connect`.
+    fn accepted(&self, connect: ConnectForms) -> bool {
+        compare_with(&self.block().0, u64::MAX, connect)
+    }
+
+    /// Returns these fields as changed by `edit`.
+    fn with(mut self, edit: impl FnOnce(&mut Self)) -> Self {
+        edit(&mut self);
+        self
+    }
+}
+
+/// A CONNECT that names only an authority with a host and port, as RFC 9114 requires.
+const CONNECT: Pseudo<'static> = Pseudo {
+    method: b"CONNECT",
+    scheme: None,
+    authority: Some(b"example.com:443"),
+    path: None,
+    protocol: None,
+};
+
+/// A CONNECT that also carries a scheme and an origin-form path, as clients built on the `h3`
+/// crate send it.
+const CONNECT_WITH_SCHEME_AND_PATH: Pseudo<'static> = Pseudo {
+    scheme: Some(b"https"),
+    path: Some(b"/"),
+    ..CONNECT
+};
+
+/// An Extended CONNECT, whose authority does not carry a port.
+const CONNECT_UDP: Pseudo<'static> = Pseudo {
+    method: b"CONNECT",
+    scheme: Some(b"https"),
+    authority: Some(b"example.com"),
+    path: Some(b"/.well-known/masque/udp/192.0.2.6/443/"),
+    protocol: Some(b"connect-udp"),
+};
+
+#[test]
+fn a_connect_with_a_scheme_or_path_is_malformed_by_default() {
+    assert_eq!(ConnectForms::default(), STRICT);
+    assert!(CONNECT.accepted(STRICT));
+    let scheme_only = CONNECT_WITH_SCHEME_AND_PATH.with(|p| p.path = None);
+    let path_only = CONNECT_WITH_SCHEME_AND_PATH.with(|p| p.scheme = None);
+    for request in [CONNECT_WITH_SCHEME_AND_PATH, scheme_only, path_only] {
+        // Offering Extended CONNECT does not loosen the form of a CONNECT without `:protocol`.
+        for connect in [STRICT, EXTENDED] {
+            assert!(
+                !request.accepted(connect),
+                "scheme {:?}, path {:?} under {connect:?}",
+                request.scheme,
+                request.path
+            );
+        }
+    }
+}
+
+#[test]
+fn the_lenient_connect_form_names_an_authority_with_a_port() {
+    for connect in [LENIENT, EXTENDED_AND_LENIENT] {
+        assert!(
+            CONNECT_WITH_SCHEME_AND_PATH.accepted(connect),
+            "{connect:?}"
+        );
+        assert!(
+            CONNECT.accepted(connect),
+            "the RFC 9114 form under {connect:?}"
+        );
+    }
+    let http = Pseudo {
+        scheme: Some(b"http"),
+        path: Some(b"/a?b"),
+        ..CONNECT_WITH_SCHEME_AND_PATH
+    };
+    assert!(http.accepted(LENIENT), "http and a query");
+    let Ok(head) = CONNECT_WITH_SCHEME_AND_PATH.decode(LENIENT) else {
+        panic!("the lenient form is accepted");
+    };
+    assert!(head.connect);
+    assert_eq!(head.message.upgrade_protocol(), None);
+    assert_eq!(
+        head.message
+            .headers()
+            .get_single_or_empty(HttpHeaderCode::Host),
+        b"example.com:443"
+    );
+
+    let refused: &[(&str, fn(&mut Pseudo<'_>))] = &[
+        ("an authority without a port", |p| {
+            p.authority = Some(b"example.com")
+        }),
+        ("an empty authority", |p| p.authority = Some(b"")),
+        ("no authority", |p| p.authority = None),
+        ("an authority with userinfo", |p| {
+            p.authority = Some(b"u@example.com:443")
+        }),
+        ("an empty path", |p| p.path = Some(b"")),
+        ("an asterisk path", |p| p.path = Some(b"*")),
+        ("a scheme without a path", |p| p.path = None),
+        ("a path without a scheme", |p| p.scheme = None),
+        ("an ftp scheme", |p| p.scheme = Some(b"ftp")),
+        ("a :protocol without Extended CONNECT", |p| {
+            p.protocol = Some(b"connect-udp")
+        }),
+    ];
+    for &(case, edit) in refused {
+        let request = CONNECT_WITH_SCHEME_AND_PATH.with(edit);
+        assert!(!request.accepted(LENIENT), "{case}");
+    }
+}
+
+#[test]
+fn extended_connect_names_a_target_uri_and_a_token_protocol() {
+    for connect in [EXTENDED, EXTENDED_AND_LENIENT] {
+        assert!(CONNECT_UDP.accepted(connect), "{connect:?}");
+    }
+    let Ok(head) = CONNECT_UDP.decode(EXTENDED) else {
+        panic!("an Extended CONNECT is accepted when offered");
+    };
+    assert!(head.connect);
+    assert_eq!(head.message.upgrade_protocol(), Some(&b"connect-udp"[..]));
+    let websocket = Pseudo {
+        scheme: Some(b"http"),
+        authority: Some(b"example.com:8080"),
+        path: Some(b"/chat?room=1"),
+        protocol: Some(b"websocket"),
+        ..CONNECT_UDP
+    };
+    assert!(websocket.accepted(EXTENDED), "http, a port and a query");
+
+    // `:protocol` is a malformed pseudo-header field unless Extended CONNECT is offered.
+    for connect in [STRICT, LENIENT] {
+        assert!(!CONNECT_UDP.accepted(connect), "not offered: {connect:?}");
+    }
+
+    let refused: &[(&str, fn(&mut Pseudo<'_>))] = &[
+        ("an empty path", |p| p.path = Some(b"")),
+        ("an asterisk path", |p| p.path = Some(b"*")),
+        ("no path", |p| p.path = None),
+        ("no scheme", |p| p.scheme = None),
+        ("an ftp scheme", |p| p.scheme = Some(b"ftp")),
+        ("no authority", |p| p.authority = None),
+        ("an empty authority", |p| p.authority = Some(b"")),
+        ("an authority with userinfo", |p| {
+            p.authority = Some(b"u@example.com")
+        }),
+        ("a :protocol that is not a token", |p| {
+            p.protocol = Some(b"connect udp")
+        }),
+        ("an empty :protocol", |p| p.protocol = Some(b"")),
+        ("a :protocol on a GET", |p| p.method = b"GET"),
+    ];
+    for &(case, edit) in refused {
+        let request = CONNECT_UDP.with(edit);
+        assert!(!request.accepted(EXTENDED_AND_LENIENT), "{case}");
+    }
+    let authority_alone = Pseudo {
+        protocol: CONNECT_UDP.protocol,
+        ..CONNECT
+    };
+    assert!(
+        !authority_alone.accepted(EXTENDED_AND_LENIENT),
+        "an authority alone"
+    );
+    let mut duplicate = CONNECT_UDP.block();
+    duplicate.literal(b":protocol", b"websocket");
+    assert!(
+        !compare_with(&duplicate.0, u64::MAX, EXTENDED),
+        "a duplicate :protocol"
+    );
+}
+
+#[test]
+fn connect_forms_agree_with_the_reference_builder() {
+    let mut accepted = [0usize; 4];
+    let forms = [STRICT, EXTENDED, LENIENT, EXTENDED_AND_LENIENT];
+    for (count, connect) in accepted.iter_mut().zip(forms) {
+        for method in [&b"CONNECT"[..], b"GET", b"OPTIONS"] {
+            for scheme in [None, Some(&b"https"[..]), Some(b"http"), Some(b"ftp")] {
+                for authority in [
+                    None,
+                    Some(&b"example.com:443"[..]),
+                    Some(b"example.com"),
+                    Some(b""),
+                    Some(b"u@example.com:443"),
+                ] {
+                    for path in [None, Some(&b""[..]), Some(b"/"), Some(b"*"), Some(b"/a?b")] {
+                        for protocol in [None, Some(&b"connect-udp"[..]), Some(b"a b")] {
+                            let request = Pseudo {
+                                method,
+                                scheme,
+                                authority,
+                                path,
+                                protocol,
+                            };
+                            *count += usize::from(request.accepted(connect));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let [strict, extended, lenient, both] = accepted;
+    assert!(
+        strict < extended && strict < lenient,
+        "{strict} strict, {extended} extended, {lenient} lenient"
+    );
+    // Extended CONNECT adds only heads with `:protocol`, and the lenient form only heads
+    // without one.
+    assert_eq!(both + strict, extended + lenient);
 }
 
 /// Appends a random line in a random representation.
@@ -739,8 +1047,14 @@ fn the_request_builder_accepts_and_rejects_what_it_did_before() {
     options.name_ref(0, b"example.com");
     options.name_ref(1, b"*");
     assert!(compare(&options.0, u64::MAX), "OPTIONS * is accepted");
-    let Ok(mut head) = decode_request(&mut Decoder::new(), 0, &options.0, u64::MAX, Instant::now())
-    else {
+    let Ok(mut head) = decode_request(
+        &mut Decoder::new(),
+        0,
+        &options.0,
+        u64::MAX,
+        Instant::now(),
+        ConnectForms::default(),
+    ) else {
         panic!("OPTIONS * is accepted");
     };
     assert_eq!(head.message.url().unwrap(), b"*");
@@ -929,7 +1243,14 @@ fn a_static_name_is_not_checked_again_nor_a_static_value() {
         ] {
             NAME_CHECKS.set(0);
             VALUE_CHECKS.set(0);
-            let _ = decode_request(&mut Decoder::new(), 0, &block.0, u64::MAX, Instant::now());
+            let _ = decode_request(
+                &mut Decoder::new(),
+                0,
+                &block.0,
+                u64::MAX,
+                Instant::now(),
+                ConnectForms::default(),
+            );
             assert_eq!(
                 (NAME_CHECKS.get(), VALUE_CHECKS.get()),
                 checks,
@@ -949,7 +1270,14 @@ fn decode_request_stamps_the_reading_it_is_given() {
     block.indexed(23);
     block.name_ref(0, b"example.com");
     block.name_ref(1, b"/index.html");
-    let Ok(head) = decode_request(&mut Decoder::new(), 0, &block.0, u64::MAX, reading) else {
+    let Ok(head) = decode_request(
+        &mut Decoder::new(),
+        0,
+        &block.0,
+        u64::MAX,
+        reading,
+        ConnectForms::default(),
+    ) else {
         panic!("a GET with its four pseudo-header fields is valid");
     };
     assert_eq!(head.message.start_time(), reading);
@@ -1117,13 +1445,14 @@ fn the_path_reg_name_and_digit_classes_match_their_rules() {
 
 #[test]
 fn each_pseudo_header_grammar_implies_a_valid_field_value() {
-    let grammars: [(&str, fn(&[u8]) -> bool); 4] = [
+    let grammars: [(&str, fn(&[u8]) -> bool); 5] = [
         (":method", |value| {
             MethodToken::from_exact_token(value).is_some()
         }),
         (":scheme", valid_scheme),
         (":authority", |value| check_authority(value).is_some()),
         (":path", |value| check_path(value).is_some()),
+        (":protocol", valid_token),
     ];
     // Every value of up to 2 bytes, then random values.
     let mut values = vec![Vec::new()];
@@ -1236,7 +1565,14 @@ fn head_checks(decoder: &mut Decoder, block: &[u8]) -> (usize, usize, usize) {
     VALUE_CHECKS.set(0);
     AUTHORITY_CHECKS.set(0);
     HOST_READ_BACKS.set(0);
-    let head = decode_request(decoder, 0, block, u64::MAX, Instant::now());
+    let head = decode_request(
+        decoder,
+        0,
+        block,
+        u64::MAX,
+        Instant::now(),
+        ConnectForms::default(),
+    );
     assert!(head.is_ok(), "{block:02x?}");
     (
         VALUE_CHECKS.get(),
@@ -1393,7 +1729,17 @@ fn a_request_target_is_copied_once() {
     let h2load = head(H2LOAD_HEAD[0].1);
     // State built lazily on the thread, such as the shared header-name table, is built by a
     // first decode outside the count.
-    assert!(decode_request(&mut decoder, 0, &h2load, u64::MAX, Instant::now()).is_ok());
+    assert!(
+        decode_request(
+            &mut decoder,
+            0,
+            &h2load,
+            u64::MAX,
+            Instant::now(),
+            ConnectForms::default()
+        )
+        .is_ok()
+    );
     let long_path: &[u8] = b"/baseline2?a=1&b=1&c=12";
     let long = head(long_path);
     let counts: Option<Vec<usize>> = [(H2LOAD_HEAD[0].1, &h2load), (long_path, &long)]
@@ -1402,7 +1748,14 @@ fn a_request_target_is_copied_once() {
             let start = Instant::now();
             let mut decoded = None;
             let allocations = crate::allocations::count_allocations(|| {
-                decoded = Some(decode_request(&mut decoder, 0, block, u64::MAX, start));
+                decoded = Some(decode_request(
+                    &mut decoder,
+                    0,
+                    block,
+                    u64::MAX,
+                    start,
+                    ConnectForms::default(),
+                ));
             });
             let Some(Ok(mut head)) = decoded else {
                 panic!(
@@ -1890,8 +2243,15 @@ fn the_server_decodes_each_request_head_the_client_encodes() {
         let mut block = BytesMut::new();
         let size = encode_request(&Encoder::new(), &message, &mut Vec::new(), &mut block)
             .unwrap_or_else(|| panic!("{message:?} encodes"));
-        let mut head = decode_request(&mut Decoder::new(), 0, &block, u64::MAX, Instant::now())
-            .unwrap_or_else(|error| panic!("{message:?} decodes: {error:?}"));
+        let mut head = decode_request(
+            &mut Decoder::new(),
+            0,
+            &block,
+            u64::MAX,
+            Instant::now(),
+            ConnectForms::default(),
+        )
+        .unwrap_or_else(|error| panic!("{message:?} decodes: {error:?}"));
         let decoded = &mut head.message;
         assert_eq!(
             decoded.request_method(),

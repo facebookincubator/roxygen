@@ -100,6 +100,7 @@ use crate::credit::CreditCell;
 use crate::credit::IngressSignals;
 use crate::credit::WorkQueue;
 use crate::fields;
+use crate::fields::ConnectForms;
 use crate::fields::FieldError;
 use crate::transport::PullSink;
 use crate::transport::StreamSink;
@@ -183,6 +184,7 @@ struct Config {
     qpack_max_table_capacity: u64,
     max_concurrent_exchanges: usize,
     request_body_buffer: u32,
+    connect: ConnectForms,
     transport: Arc<TransportConfig>,
 }
 
@@ -193,6 +195,7 @@ pub struct H3ApplicationBuilder {
     qpack_max_table_capacity: u64,
     max_concurrent_exchanges: usize,
     request_body_buffer: u32,
+    connect: ConnectForms,
     transport: Option<Arc<TransportConfig>>,
 }
 
@@ -203,6 +206,7 @@ impl Default for H3ApplicationBuilder {
             qpack_max_table_capacity: 4096,
             max_concurrent_exchanges: 100,
             request_body_buffer: 64 << 10,
+            connect: ConnectForms::default(),
             transport: None,
         }
     }
@@ -243,6 +247,25 @@ impl H3ApplicationBuilder {
     /// them, and the default stream credit of request streams. 64 KiB by default.
     pub fn request_body_buffer(mut self, bytes: u32) -> Self {
         self.request_body_buffer = bytes;
+        self
+    }
+
+    /// Offers Extended CONNECT (RFC 9220): the session advertises
+    /// SETTINGS_ENABLE_CONNECT_PROTOCOL and accepts a CONNECT request with `:protocol`, whose
+    /// value [`HttpMessage::upgrade_protocol`] returns, as on HTTP/2. Such a request carries a
+    /// token `:protocol`, an `http` or `https` `:scheme`, an origin-form `:path` and an
+    /// `:authority`. Off by default, and a request with `:protocol` is then malformed.
+    pub fn enable_extended_connect(mut self, enable: bool) -> Self {
+        self.connect.extended = enable;
+        self
+    }
+
+    /// Accepts a CONNECT request without `:protocol` that also carries an `http` or `https`
+    /// `:scheme` and an origin-form `:path`, as clients built on the `h3` crate send it. The
+    /// request still connects to its `:authority`, which must carry a host and port. Off by
+    /// default, since RFC 9114 makes such a request malformed.
+    pub fn allow_connect_with_scheme_and_path(mut self, allow: bool) -> Self {
+        self.connect.scheme_and_path = allow;
         self
     }
 
@@ -330,6 +353,7 @@ impl H3ApplicationBuilder {
             qpack_max_table_capacity: self.qpack_max_table_capacity,
             max_concurrent_exchanges: self.max_concurrent_exchanges,
             request_body_buffer: self.request_body_buffer,
+            connect: self.connect,
             transport,
         })
     }
@@ -1431,7 +1455,12 @@ impl State {
             // A reserved setting, which the peer must ignore (RFC 9114).
             (SettingId::grease(random % 64), (random >> 32) & 0xff),
         ];
-        for (id, value) in entries {
+        let extended_connect = self
+            .config
+            .connect
+            .extended
+            .then_some((SettingId::ENABLE_CONNECT_PROTOCOL, 1));
+        for (id, value) in entries.into_iter().chain(extended_connect) {
             settings
                 .set(id, value)
                 .expect("the settings are defined and their values fit");
@@ -1612,9 +1641,19 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
                             verdict = Verdict::Connection(H3ErrorCode::ID_ERROR);
                             break 'segments;
                         }
-                        // The decoder validated SETTINGS, and the client's settings do not
+                        // The decoder validated the frame. SETTINGS_ENABLE_CONNECT_PROTOCOL may
+                        // only be 0 or 1 (RFC 9220), and the client's settings otherwise do not
                         // change what this server sends.
-                        Ok(Some(Frame::Settings(_))) => state.peer_settings = true,
+                        Ok(Some(Frame::Settings(settings))) => {
+                            if settings
+                                .get(SettingId::ENABLE_CONNECT_PROTOCOL)
+                                .is_some_and(|value| value > 1)
+                            {
+                                verdict = Verdict::Connection(H3ErrorCode::SETTINGS_ERROR);
+                                break 'segments;
+                            }
+                            state.peer_settings = true;
+                        }
                         // A client's GOAWAY limits pushes, and MAX_PUSH_ID permits them; the
                         // server never pushes.
                         Ok(Some(_)) => {}
@@ -1792,7 +1831,14 @@ fn on_headers<E>(
     let decoder = &mut state.qpack_decoder;
     match exchange.ingress {
         Ingress::Head => {
-            match fields::decode_request(decoder, id.into_inner(), block, max_size, now) {
+            match fields::decode_request(
+                decoder,
+                id.into_inner(),
+                block,
+                max_size,
+                now,
+                state.config.connect,
+            ) {
                 Ok(head) => {
                     let mut message = head.message;
                     // A request that is complete at its head carries no body event, so its body is

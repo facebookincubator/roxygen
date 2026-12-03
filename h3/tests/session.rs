@@ -921,6 +921,46 @@ fn settings_advertise_a_4096_byte_table_and_no_blocked_streams() {
 }
 
 #[test]
+fn enable_connect_protocol_is_advertised_only_with_extended_connect() {
+    for builder in [
+        H3ApplicationBuilder::new(),
+        H3ApplicationBuilder::new().enable_extended_connect(false),
+        H3ApplicationBuilder::new().allow_connect_with_scheme_and_path(true),
+    ] {
+        let (_, settings) = sent_settings(builder);
+        assert_eq!(settings.get(SettingId::ENABLE_CONNECT_PROTOCOL), None);
+        assert_eq!(settings.len(), 4);
+    }
+    let (_, settings) = sent_settings(H3ApplicationBuilder::new().enable_extended_connect(true));
+    assert_eq!(settings.get(SettingId::ENABLE_CONNECT_PROTOCOL), Some(1));
+    assert_eq!(settings.len(), 5);
+}
+
+#[test]
+fn a_peer_enable_connect_protocol_above_one_is_a_settings_error() {
+    // SETTINGS_ENABLE_CONNECT_PROTOCOL is 0 or 1 (RFC 9220), whether or not the server offers
+    // Extended CONNECT.
+    in_each_edge_mode(|edges| {
+        for extended in [false, true] {
+            for (value, closed) in [
+                (0, None),
+                (1, None),
+                (2, Some(H3ErrorCode::SETTINGS_ERROR.as_u64())),
+            ] {
+                let builder = H3ApplicationBuilder::new().enable_extended_connect(extended);
+                let mut h = Harness::with(builder);
+                h.conn.data_edges = edges;
+                h.event(ConnEvent::Connected);
+                let mut peer = Settings::new();
+                peer.set(SettingId::ENABLE_CONNECT_PROTOCOL, value).unwrap();
+                h.receive(client_uni(0), &control_stream(&peer), false);
+                assert_eq!(h.closed(), closed, "{value}, extended CONNECT {extended}");
+            }
+        }
+    });
+}
+
+#[test]
 fn critical_stream_errors() {
     fn encoded(frame: Frame) -> Vec<u8> {
         let mut out = BytesMut::new();
@@ -2393,7 +2433,13 @@ fn field_values_with_surrounding_whitespace_are_malformed() {
 
 /// Returns whether a request head with `fields` is reset as malformed before delivery.
 fn rejected(fields: &[(&str, &str)]) -> bool {
-    let mut h = Harness::ready();
+    rejected_by(H3ApplicationBuilder::new(), fields)
+}
+
+/// Returns whether a session built with `builder` resets a request head with `fields` as
+/// malformed before delivery.
+fn rejected_by(builder: H3ApplicationBuilder, fields: &[(&str, &str)]) -> bool {
+    let mut h = Harness::ready_with(builder, Plan::default());
     let id = client_bidi(0);
     h.receive(id, &headers_frame(fields), true);
     let reset = h.conn.get(id).reset == Some(H3ErrorCode::MESSAGE_ERROR.as_u64());
@@ -2587,6 +2633,112 @@ fn connect_authority_names_host_and_port() {
 }
 
 const CONNECT: &[(&str, &str)] = &[(":method", "CONNECT"), (":authority", "a.example:443")];
+
+/// A CONNECT as clients built on the `h3` crate send it, with `:scheme` and `:path`.
+const CONNECT_WITH_SCHEME_AND_PATH: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":scheme", "https"),
+    (":authority", "a.example:443"),
+    (":path", "/"),
+];
+
+const CONNECT_UDP: &[(&str, &str)] = &[
+    (":method", "CONNECT"),
+    (":protocol", "connect-udp"),
+    (":scheme", "https"),
+    (":authority", "a.example"),
+    (":path", "/.well-known/masque/udp/192.0.2.6/443/"),
+];
+
+fn extended_connect() -> H3ApplicationBuilder {
+    H3ApplicationBuilder::new().enable_extended_connect(true)
+}
+
+fn lenient_connect() -> H3ApplicationBuilder {
+    H3ApplicationBuilder::new().allow_connect_with_scheme_and_path(true)
+}
+
+#[test]
+fn extended_connect_is_malformed_unless_offered() {
+    for builder in [H3ApplicationBuilder::new(), lenient_connect()] {
+        assert!(rejected_by(builder, CONNECT_UDP));
+    }
+    assert!(!rejected_by(extended_connect(), CONNECT_UDP));
+    // RFC 9114 forbids an empty `:path` for an https URI.
+    let empty_path = [
+        (":method", "CONNECT"),
+        (":protocol", "connect-udp"),
+        (":scheme", "https"),
+        (":authority", "a.example"),
+        (":path", ""),
+    ];
+    assert!(rejected_by(extended_connect(), &empty_path));
+}
+
+#[test]
+fn an_offered_extended_connect_is_delivered_with_its_protocol() {
+    let mut h = Harness::ready_with(extended_connect(), Plan::default());
+    let id = client_bidi(0);
+    let request = [headers_frame(CONNECT_UDP), data_frame(b"capsule")].concat();
+    h.receive(id, &request, false);
+    assert_eq!(h.conn.get(id).reset, None);
+    assert_eq!(h.log(), vec![Ev::New(1), Ev::Request { id: 1, eom: false }]);
+    let (method, url, fields) = received_head(&h, id);
+    assert_eq!(
+        (method.as_str(), url.as_str()),
+        ("CONNECT", "/.well-known/masque/udp/192.0.2.6/443/")
+    );
+    assert_eq!(
+        field(&fields, "Host").or(field(&fields, "host")),
+        Some("a.example")
+    );
+    assert_eq!(
+        h.app.0.borrow().requests[&http_id(id)]
+            .head
+            .upgrade_protocol(),
+        Some(&b"connect-udp"[..])
+    );
+    // Like any CONNECT, its stream carries only DATA after the head.
+    assert_eq!(read_chunk(&mut h, id), (b"capsule".to_vec(), false));
+    h.receive(id, &headers_frame(&[("x-trailer", "1")]), false);
+    assert_eq!(h.closed(), Some(H3ErrorCode::FRAME_UNEXPECTED.as_u64()));
+}
+
+#[test]
+fn a_connect_with_a_scheme_and_path_is_served_only_when_allowed() {
+    for builder in [H3ApplicationBuilder::new(), extended_connect()] {
+        assert!(rejected_by(builder, CONNECT_WITH_SCHEME_AND_PATH));
+    }
+    assert!(!rejected_by(
+        lenient_connect(),
+        CONNECT_WITH_SCHEME_AND_PATH
+    ));
+    // The authority is still the one to connect to, so it carries a port.
+    let without_port = [
+        (":method", "CONNECT"),
+        (":scheme", "https"),
+        (":authority", "a.example"),
+        (":path", "/"),
+    ];
+    assert!(rejected_by(lenient_connect(), &without_port));
+
+    let mut h = Harness::ready_with(lenient_connect(), Plan::default());
+    let id = client_bidi(0);
+    h.receive(id, &headers_frame(CONNECT_WITH_SCHEME_AND_PATH), false);
+    assert_eq!(h.log(), vec![Ev::New(1), Ev::Request { id: 1, eom: false }]);
+    let (method, _, fields) = received_head(&h, id);
+    assert_eq!(method, "CONNECT");
+    assert_eq!(
+        field(&fields, "Host").or(field(&fields, "host")),
+        Some("a.example:443")
+    );
+    assert_eq!(
+        h.app.0.borrow().requests[&http_id(id)]
+            .head
+            .upgrade_protocol(),
+        None
+    );
+}
 
 #[test]
 fn connect_stream_carries_only_data_after_the_head() {
