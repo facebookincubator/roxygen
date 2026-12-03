@@ -19,9 +19,10 @@
 //! The framing frames (body, chunk header and terminator, trailers, and EOM)
 //! keep the recorded traces and the chunk-size prefixes of a `format!`
 //! reference. The only byte buffer they allocate is an exact-size chunk prefix,
-//! and only for a chunk of at least 0x1000 bytes. A body frame moves its body
-//! into the output with one append, and fails whole when the output lacks room
-//! or the frame's length overflows.
+//! and only for a chunk of at least 0x1000 bytes that is not a multiple of
+//! 0x1000 up to 0x100000. A body frame moves its body into the output with one
+//! append, and fails whole when the output lacks room or the frame's length
+//! overflows.
 
 use std::fmt::Write as _;
 
@@ -1960,6 +1961,7 @@ fn chunk_size_prefixes_match_format_hex() {
     let mut codec = chunked_response_codec();
     let stream = StreamId::new(1);
     for length in (1..=4_096)
+        .chain((0x2000..=0x10_1000).step_by(0x1000))
         .chain(hex_boundaries(1..=15))
         .chain([usize::MAX])
     {
@@ -2336,9 +2338,10 @@ fn framing_work(
     )
 }
 
-/// A chunk shorter than 0x1000 opens with a static line, so it does not
-/// allocate a byte buffer. A longer one allocates its exact-size line. A body
-/// frame moves its body into the output with one append and no staging queue.
+/// A chunk shorter than 0x1000, or a multiple of 0x1000 up to 0x100000, opens
+/// with a static line, so it does not allocate a byte buffer. Any other chunk
+/// allocates its exact-size line. A body frame moves its body into the output
+/// with one append and no staging queue.
 #[test]
 fn framing_frames_allocate_at_most_their_chunk_prefix() {
     let stream = StreamId::new(1);
@@ -2348,7 +2351,8 @@ fn framing_frames_allocate_at_most_their_chunk_prefix() {
         (128, false, (Some(0), 0, 0, 1)),
         (128, true, (Some(0), 0, 0, 1)),
         (0xfff, false, (Some(0), 0, 0, 1)),
-        (0x1000, false, (Some(b"1000\r\n".len()), 1, 0, 1)),
+        (0x1000, false, (Some(0), 0, 0, 1)),
+        (0x1001, false, (Some(b"1001\r\n".len()), 1, 0, 1)),
     ] {
         let mut codec = chunked_response_codec();
         let label = format!("Body {length:#x} end_stream={end_stream}");
@@ -2370,8 +2374,11 @@ fn framing_frames_allocate_at_most_their_chunk_prefix() {
     for (length, work) in [
         (4, (Some(0), 0, 0, 0)),
         (0xfff, (Some(0), 0, 0, 0)),
-        (0x1000, (Some(b"1000\r\n".len()), 1, 0, 0)),
+        (0x1000, (Some(0), 0, 0, 0)),
+        (0x1001, (Some(b"1001\r\n".len()), 1, 0, 0)),
+        (0x4000, (Some(0), 0, 0, 0)),
         (0xf_ffff, (Some(b"fffff\r\n".len()), 1, 0, 0)),
+        (0x10_0000, (Some(0), 0, 0, 0)),
     ] {
         let label = format!("ChunkHeader {length:#x}");
         let header = framing_work(&mut codec, EgressFrame::ChunkHeader { stream, length });

@@ -1946,6 +1946,29 @@ static CHUNK_LINES: [u8; STATIC_CHUNK_LINES * CHUNK_LINE_WIDTH] = {
     lines
 };
 
+/// The number of [`ROUND_CHUNK_LINES`] entries, one for each multiple of
+/// [`STATIC_CHUNK_LINES`] up to 0x100000.
+const ROUND_CHUNK_LINE_COUNT: usize = 0x100;
+
+/// The width of a [`ROUND_CHUNK_LINES`] entry: six hex digits, then CRLF.
+const ROUND_CHUNK_LINE_WIDTH: usize = 8;
+
+/// The line that opens each chunk of `n * STATIC_CHUNK_LINES` bytes, right
+/// aligned in entry `n - 1`, so that queueing it does not allocate.
+static ROUND_CHUNK_LINES: [u8; ROUND_CHUNK_LINE_COUNT * ROUND_CHUNK_LINE_WIDTH] = {
+    let mut lines = [0; ROUND_CHUNK_LINE_COUNT * ROUND_CHUNK_LINE_WIDTH];
+    let mut entry = 1;
+    while entry <= ROUND_CHUNK_LINE_COUNT {
+        write_chunk_line(
+            &mut lines,
+            entry * ROUND_CHUNK_LINE_WIDTH,
+            entry * STATIC_CHUNK_LINES,
+        );
+        entry += 1;
+    }
+    lines
+};
+
 /// Writes `length` as lowercase hex followed by CRLF so that the line ends at
 /// `end` in `line`, and returns where it starts. Like [`push_decimal`], it does
 /// not go through `core::fmt`.
@@ -1965,13 +1988,19 @@ const fn write_chunk_line(line: &mut [u8], end: usize, mut length: usize) -> usi
 }
 
 /// Returns the line that opens a chunk of `length` bytes. A chunk shorter than
-/// [`STATIC_CHUNK_LINES`] borrows a line from [`CHUNK_LINES`]. Other chunks get
-/// a buffer of exactly the line's length.
+/// [`STATIC_CHUNK_LINES`] borrows a line from [`CHUNK_LINES`], and a multiple of
+/// it up to 0x100000 borrows one from [`ROUND_CHUNK_LINES`]. Other chunks get a
+/// buffer of exactly the line's length.
 fn chunk_prefix(length: usize) -> Cow<'static, [u8]> {
+    let digits = (usize::BITS - (length | 1).leading_zeros()).div_ceil(4) as usize;
     if length < STATIC_CHUNK_LINES {
-        let digits = (usize::BITS - (length | 1).leading_zeros()).div_ceil(4) as usize;
         let end = (length + 1) * CHUNK_LINE_WIDTH;
         return Cow::Borrowed(&CHUNK_LINES[end - 2 - digits..end]);
+    }
+    let entry = length / STATIC_CHUNK_LINES;
+    if length.is_multiple_of(STATIC_CHUNK_LINES) && entry <= ROUND_CHUNK_LINE_COUNT {
+        let end = entry * ROUND_CHUNK_LINE_WIDTH;
+        return Cow::Borrowed(&ROUND_CHUNK_LINES[end - 2 - digits..end]);
     }
     let mut line = [0_u8; usize::BITS as usize / 4 + 2];
     let end = line.len();
