@@ -222,7 +222,7 @@ impl CreditCell {
 
 /// The ingress body's callbacks for one exchange, which add consumed bytes to its credit cell.
 pub(crate) struct IngressSignals {
-    pub(crate) cell: Arc<CreditCell>,
+    pub(crate) cell: CreditCell,
 }
 
 impl HttpStreamSourceSharedCallback for IngressSignals {

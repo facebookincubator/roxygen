@@ -704,8 +704,8 @@ impl<E> Exchange<E> {
 /// The session's side of a request's ingress body, built with the body and kept until the exchange
 /// goes.
 struct IngressFeed {
-    /// The cell the body's consumer returns credit through.
-    cell: Arc<CreditCell>,
+    /// The body's callbacks, whose cell the body's consumer returns credit through.
+    signals: Rc<IngressSignals>,
     producer: HttpStreamSourceProducer,
     /// The owner that keeps a body the application dropped draining, with its credit, until the
     /// request ends.
@@ -714,19 +714,18 @@ struct IngressFeed {
 
 /// Builds the ingress body of request stream `id` and the session's side of it.
 fn ingress_body(state: &State, id: StreamId) -> (HttpIngressBody, IngressFeed) {
-    let cell = Arc::new(CreditCell::new(id, Arc::clone(&state.work)));
     let signals = Rc::new(IngressSignals {
-        cell: Arc::clone(&cell),
+        cell: CreditCell::new(id, Arc::clone(&state.work)),
     });
     let body = HttpIngressBody::new_shared(
         http_stream_id(id),
-        signals,
+        signals.clone(),
         state.config.request_body_buffer,
         state.host.clone(),
     )
     .expect("the builder bounds the request body buffer to the body's window range");
     let feed = IngressFeed {
-        cell,
+        signals,
         producer: body.producer(),
         _drain: body.drain_on_drop(),
     };
@@ -1897,7 +1896,8 @@ fn read_frames<T: Transport, E: OwnedExchange>(
     exchange: &mut Exchange<E>,
 ) -> Verdict {
     if let Some(feed) = &exchange.feed {
-        exchange.app_consumed = (exchange.app_consumed + feed.cell.take()).min(exchange.handed);
+        exchange.app_consumed =
+            (exchange.app_consumed + feed.signals.cell.take()).min(exchange.handed);
     }
     if !exchange.ingress.open() {
         settle_credit(t, id, exchange);

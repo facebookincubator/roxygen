@@ -4581,8 +4581,8 @@ fn allocations_of_a_fixed_response_from_accept_to_retire() {
         Some(allocations) => {
             eprintln!("{allocations} allocations from accept to retire");
             // The wake path also makes the stream waker it fires and the waker the driver polls
-            // with: 27 allocations.
-            assert_eq!(allocations, 25);
+            // with: 26 allocations.
+            assert_eq!(allocations, 24);
         }
         None => eprintln!("the allocation count needs a statically linked std"),
     }
@@ -4935,7 +4935,7 @@ fn a_request_complete_at_its_headers_builds_no_ingress_body() {
         let body = state.requests[&http_id(id)].body.as_ref().unwrap();
         assert!(body.source().is_none(), "the body holds no source");
     }
-    // An ingress body would add 3: its credit cell, its signals and its source state.
+    // An ingress body would add 2: its signals, which hold its credit cell, and its source state.
     assert_allocations(allocations, 10, "a GET with its FIN");
 
     h.pull_all(id, 1 << 20);
@@ -4960,9 +4960,8 @@ fn an_application_that_takes_the_completion_keeps_the_eager_body() {
             "the completion resolves with the phase reading of the FIN"
         );
     }
-    // The ingress body's credit cell, signals and source state, and the completion's handle, are
-    // among these.
-    assert_allocations(allocations, 14, "a GET with its FIN, completion taken");
+    // The ingress body's signals and source state, and the completion's handle, are among these.
+    assert_allocations(allocations, 13, "a GET with its FIN, completion taken");
 
     h.pull_all(id, 1 << 20);
     assert_eq!(body_of(&h.response(id)), b"hello");
@@ -5013,12 +5012,12 @@ fn a_connect_builds_its_body_eagerly_at_the_head() {
     h.receive(id, &data_frame(b"!"), true);
     assert_eq!(read_chunk(&mut h, id), (b"!".to_vec(), true));
 
-    // A CONNECT whose FIN came with its head builds its body all the same: the body's credit
-    // cell, signals and source state are among these.
+    // A CONNECT whose FIN came with its head builds its body all the same: the body's signals and
+    // source state are among these.
     let mut h = Harness::skipping(Plan::default());
     let allocations = allocations_at_open(&mut h, id, &headers_frame(CONNECT));
     assert_eq!(h.log(), [Ev::New(1), Ev::Request { id: 1, eom: true }]);
-    assert_allocations(allocations, 13, "a CONNECT with its FIN");
+    assert_allocations(allocations, 12, "a CONNECT with its FIN");
 }
 
 #[test]
@@ -6085,9 +6084,9 @@ fn a_cached_head_allocates_nothing_on_a_hit() {
             // its buffer and the recorder's copies of its 4 lines, and 1 more when the recorder's
             // list grows, at its 5th, 9th and 17th lines.
             let expected = if cfg!(debug_assertions) {
-                [28, 21, 20, 19, 20, 19, 19, 19]
+                [27, 20, 19, 18, 19, 18, 18, 18]
             } else {
-                [28, 11, 10, 10, 10, 10, 10, 10]
+                [27, 10, 9, 9, 9, 9, 9, 9]
             };
             assert_eq!(counts, expected);
         }
