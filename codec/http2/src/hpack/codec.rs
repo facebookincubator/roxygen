@@ -293,6 +293,14 @@ impl HpackEncoder {
                 output.encode_integer(u64::from(index), INDEX_REF);
                 return;
             }
+            // A name hit refers to a dynamic entry whose name is this field's name, lowercased.
+            if name_index != 0
+                && let Some(entry) = self.context.get_header(name_index)
+            {
+                let name = entry.name.clone();
+                self.encode_literal_header(Cow::Owned(name), header.value, name_index, &mut output);
+                return;
+            }
             let name = input_name(&header);
             if name.code() == HttpHeaderCode::Other {
                 self.encode_literal_header(Cow::Owned(name), header.value, name_index, &mut output);
@@ -812,10 +820,11 @@ impl HpackDecoder {
         let name = if byte & mask != 0 {
             let index = u32::try_from(input.decode_integer(prefix)?)
                 .map_err(|_| HpackError::InvalidIndex)?;
-            self.context
+            let header = self
+                .context
                 .get_header(index)
-                .map(|header| header.name.clone())
-                .ok_or(HpackError::InvalidIndex)?
+                .ok_or(HpackError::InvalidIndex)?;
+            Cow::Borrowed(&header.name)
         } else {
             input.read_byte()?;
             let literal = input.decode_literal_with_scratch(&mut self.scratch, &mut heap)?;
@@ -828,16 +837,19 @@ impl HpackDecoder {
                 && self.name_buffer.capacity() == NAME_BUFFER_CAPACITY
             {
                 buffered = true;
-                HeaderName::new_in_buffer(&literal, &mut self.name_buffer)
+                Cow::Owned(HeaderName::new_in_buffer(&literal, &mut self.name_buffer))
             } else {
-                HeaderName::new(literal)
+                Cow::Owned(HeaderName::new(literal))
             }
         };
         let literal = input.decode_literal_with_scratch(&mut self.scratch, &mut heap)?;
         if !indexing {
             let size = HpackHeader::real_bytes_for(name.len(), literal.len());
             callback.on_header(&name, &literal);
-            if buffered && let Some(buffer) = name.into_name_buffer() {
+            if buffered
+                && let Cow::Owned(name) = name
+                && let Some(buffer) = name.into_name_buffer()
+            {
                 self.name_buffer = buffer;
             }
             return Ok(size);
@@ -846,7 +858,10 @@ impl HpackDecoder {
             Cow::Borrowed(value) => Box::from(value),
             Cow::Owned(value) => value.into_boxed_slice(),
         };
-        let header = HpackHeader { name, value };
+        let header = HpackHeader {
+            name: name.into_owned(),
+            value,
+        };
         let size = header.real_bytes();
         callback.on_header(&header.name, &header.value);
         self.context.table_mut().add(header);

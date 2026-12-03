@@ -63,10 +63,14 @@ use super::hpack::HeaderCodecStats;
 use super::hpack::HeaderIndexingStrategy;
 use super::hpack::HeaderName;
 use super::hpack::HpackCodec;
+use super::hpack::HpackDecoder;
 use super::hpack::HpackEncodeBuffer;
 use super::hpack::HpackEncoder;
+use super::hpack::HpackError;
 use super::hpack::HpackHeader;
 use super::hpack::NoPathIndexingStrategy;
+use super::hpack::StaticHeaderTable;
+use super::hpack::StreamingCallback;
 use super::settings::SettingsId;
 use super::util::ControlEscapeMode;
 use super::util::is_modern_header;
@@ -2546,7 +2550,7 @@ fn long_header_values_share_one_allocation() {
     let allocations = long_request_head_allocations(&[]);
     if observable {
         assert_eq!(
-            allocations[1], 5,
+            allocations[1], 4,
             "the second head: its 4 long values share one buffer"
         );
     } else {
@@ -2565,7 +2569,7 @@ fn cookie_crumbs_combine_into_the_long_value_buffer_of_a_head() {
     ]);
     if observable {
         assert_eq!(
-            allocations[1], 6,
+            allocations[1], 5,
             "the second head: its 4 long values, its long crumb and their combined value share \
              one buffer, which grows once while the crumb is still in it"
         );
@@ -2628,6 +2632,196 @@ fn a_large_head_leaves_a_malformed_head_at_most_twice_its_long_values() {
         "the malformed head's spill holds {capacity} bytes for {} live ones",
         user_agent.len()
     );
+}
+
+/// Each field that an HPACK decoder delivers, as name and value bytes.
+#[derive(Default)]
+struct DecodedFields(Vec<(Vec<u8>, Vec<u8>)>);
+
+impl StreamingCallback for DecodedFields {
+    fn on_header(&mut self, name: &HeaderName, value: &[u8]) {
+        self.0.push((name.as_bytes().to_vec(), value.to_vec()));
+    }
+
+    fn on_headers_complete(&mut self, _decoded_size: HttpHeaderSize, _acknowledge: bool) {}
+
+    fn on_decode_error(&mut self, _error: HpackError) {}
+}
+
+/// A field that refers to an uncommon name in the decoder's table, with or without indexing,
+/// takes the table's name without building a copy.
+#[test]
+fn decoded_references_share_an_uncommon_table_name() {
+    // Keeps the one-time static table build out of the counts.
+    assert!(StaticHeaderTable::get_header(1).is_some());
+    let mut decoder = HpackDecoder::new();
+    // `x-request-id: a`, a literal with incremental indexing and a new name.
+    let first = [&[0x40, 12][..], b"x-request-id", &[1, b'a']].concat();
+    decoder
+        .decode_streaming(&first, &mut DecodedFields::default())
+        .expect("the block decodes");
+    // `x-request-id: b` with incremental indexing, then `x-request-id: c` without indexing, each
+    // naming the newest entry, 62.
+    let references: [(&[u8], &[u8]); 2] =
+        [(&[0x7e, 1, b'b'], b"b"), (&[0x0f, 0x2f, 1, b'c'], b"c")];
+    let buffers = references.map(|(block, value)| {
+        let mut fields = DecodedFields::default();
+        HeaderName::take_name_buffers();
+        decoder
+            .decode_streaming(block, &mut fields)
+            .expect("the block decodes");
+        let buffers = HeaderName::take_name_buffers();
+        assert_eq!(fields.0, [(b"x-request-id".to_vec(), value.to_vec())]);
+        buffers
+    });
+    assert_eq!(
+        buffers,
+        [0, 0],
+        "name buffers for the reference with indexing and the one without"
+    );
+    let table = decoder.context().table();
+    let [newest, oldest] = [1, 2].map(|index| {
+        table
+            .get_header(index)
+            .expect("both indexed fields were added")
+    });
+    assert_eq!((&*newest.value, &*oldest.value), (&b"b"[..], &b"a"[..]));
+    assert_eq!(
+        newest.name.as_bytes().as_ptr(),
+        oldest.name.as_bytes().as_ptr(),
+        "both entries hold the name's one allocation"
+    );
+}
+
+/// A field whose uncommon name is already in the encoder's table enters the table without a
+/// copy of that name: an `HpackHeader` field's entry shares the field's name, and a message
+/// field's entry shares the table's.
+#[test]
+fn encoded_fields_share_an_uncommon_table_name() {
+    // Keeps the one-time static table build out of the counts.
+    assert!(StaticHeaderTable::get_header(1).is_some());
+    let mut encoder = HpackCodec::new();
+    let [first, second] = [b"a", b"b"].map(|id| [HpackHeader::new(b"x-request-id", id)]);
+    encoder.encode(&first);
+    HeaderName::take_name_buffers();
+    encoder.encode(&second);
+    let listed = HeaderName::take_name_buffers();
+    let table = encoder.encoder().context().table();
+    let entries: Vec<_> = [1, 2]
+        .map(|index| table.get_header(index).expect("both fields were indexed"))
+        .map(|header| (header.name.as_bytes(), header.name.code(), &*header.value))
+        .to_vec();
+    assert_eq!(
+        entries,
+        [
+            (&b"x-request-id"[..], HttpHeaderCode::Other, &b"b"[..]),
+            (&b"x-request-id"[..], HttpHeaderCode::Other, &b"a"[..]),
+        ]
+    );
+
+    let mut codec = Http2Codec::new(TransportDirection::Upstream);
+    let mut output = BufQueue::new(64 * 1024);
+    let message_buffers =
+        [(&b"x-request-id"[..], b"a"), (b"X-Request-Id", b"b")].map(|(name, id)| {
+            let mut message = request(b"/");
+            message.headers_mut().add(name, id);
+            let stream = codec.create_stream();
+            HeaderName::take_name_buffers();
+            codec
+                .generate(
+                    &mut output,
+                    EgressFrame::Headers {
+                        stream,
+                        message: &message,
+                        end_stream: true,
+                        extra_headers: None,
+                    },
+                    &mut Trace::default(),
+                )
+                .unwrap();
+            HeaderName::take_name_buffers()
+        });
+    assert_eq!(
+        (listed, message_buffers),
+        (0, [1, 0]),
+        "name buffers for the second `HpackHeader` field, and for each message's field: the \
+         first one adds the name to the table"
+    );
+}
+
+/// Keeps each head that a codec delivers. Up to the capacity it starts with, keeping a head does
+/// not allocate.
+struct Heads(Vec<HttpMessage>);
+
+impl HttpCodecCallback for Heads {
+    fn on_event(&mut self, event: CodecEvent<'_>) {
+        if let CodecEvent::HeadersComplete { message, .. } = event {
+            self.0.push(*message);
+        }
+    }
+}
+
+/// Sends a request with `x-request-id: a` and then one with `x-request-id: b` from an upstream
+/// codec to a downstream one. The second request's field refers to the name that the first one
+/// added to both HPACK tables, so generating and ingesting it builds no name.
+#[test]
+fn a_reference_to_an_uncommon_table_name_allocates_no_name() {
+    let observable = std_allocations_observable();
+    let mut client = Http2Codec::new(TransportDirection::Upstream);
+    let mut server = Http2Codec::new(TransportDirection::Downstream);
+    open(&mut server, &mut Trace::default());
+    let mut trace = Trace {
+        events: Vec::with_capacity(16),
+    };
+    let mut heads = Heads(Vec::with_capacity(3));
+    let mut egress = BufQueue::new(64 * 1024);
+    let mut send = |id: Option<&[u8]>| {
+        let mut message = request(b"/");
+        if let Some(id) = id {
+            message.headers_mut().add(b"x-request-id", id);
+        }
+        let stream = client.create_stream();
+        let mut output = BufQueue::new(16 * 1024);
+        let (_, generated) = count_allocations(|| {
+            client
+                .generate(
+                    &mut output,
+                    EgressFrame::Headers {
+                        stream,
+                        message: &message,
+                        end_stream: true,
+                        extra_headers: None,
+                    },
+                    &mut trace,
+                )
+                .unwrap()
+        });
+        let wire = queue(&bytes(&output));
+        let (result, ingested) =
+            count_allocations(|| server.on_ingress(&wire, &mut heads, &mut egress));
+        assert_eq!(result.consumed, wire.chain_length());
+        (generated, ingested)
+    };
+    // The first request keeps the static table build and each codec's first-stream allocations
+    // out of the counts.
+    send(None);
+    let allocations = [send(Some(b"a")), send(Some(b"b"))];
+    let ids: Vec<&[u8]> = heads
+        .0
+        .iter()
+        .map(|message| message.headers().get_single_or_empty(b"x-request-id"))
+        .collect();
+    assert_eq!(ids, [&b""[..], b"a", b"b"]);
+    if observable {
+        assert_eq!(
+            allocations,
+            [(4, 4), (2, 3)],
+            "(generate, ingest) allocations for the request that adds the name and for the one \
+             that refers to it"
+        );
+    } else {
+        eprintln!("allocation counts need a statically linked std; counted {allocations:?}");
+    }
 }
 
 /// A field section `decoded_outcome` decodes. A request's fields follow `:method POST`,

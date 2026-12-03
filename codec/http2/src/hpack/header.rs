@@ -8,7 +8,11 @@
 use std::borrow::Cow;
 #[cfg(test)]
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::sync::Arc;
 
 use roxygen_core::headers::HttpCommonHeaders;
 use roxygen_core::headers::HttpHeaderCode;
@@ -20,23 +24,78 @@ thread_local! {
     static COMMON_NAME_HASHES: Cell<usize> = const { Cell::new(0) };
 }
 
-#[derive(Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct HeaderName {
-    bytes: Cow<'static, [u8]>,
-    code: HttpHeaderCode,
+/// The bytes of a `HeaderName`. Every form compares, hashes and prints as its bytes.
+enum NameBytes {
+    /// A common name's lowercase spelling from the generated table.
+    Static(&'static [u8]),
+    /// An uncommon name. Its clones share its one allocation, so a table entry takes the name of
+    /// a field or of another entry without a copy.
+    Shared(Arc<[u8]>),
+    /// An uncommon name lowercased into the buffer given to `HeaderName::new_in_buffer`.
+    Buffer(Vec<u8>),
 }
 
-impl Clone for HeaderName {
-    fn clone(&self) -> Self {
-        #[cfg(test)]
-        if matches!(self.bytes, Cow::Owned(_)) {
-            Self::record_name_buffer();
-        }
-        Self {
-            bytes: self.bytes.clone(),
-            code: self.code,
+impl NameBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+            Self::Buffer(bytes) => bytes,
         }
     }
+}
+
+impl Clone for NameBytes {
+    /// A buffer's clone is shared, so only `HeaderName::new_in_buffer` makes a `Buffer`.
+    fn clone(&self) -> Self {
+        match self {
+            Self::Static(bytes) => Self::Static(bytes),
+            Self::Shared(bytes) => Self::Shared(Arc::clone(bytes)),
+            Self::Buffer(bytes) => {
+                #[cfg(test)]
+                HeaderName::record_name_buffer();
+                Self::Shared(Arc::from(bytes.as_slice()))
+            }
+        }
+    }
+}
+
+impl PartialEq for NameBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for NameBytes {}
+
+impl PartialOrd for NameBytes {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NameBytes {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl Hash for NameBytes {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl fmt::Debug for NameBytes {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), formatter)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct HeaderName {
+    bytes: NameBytes,
+    code: HttpHeaderCode,
 }
 
 impl HeaderName {
@@ -58,7 +117,7 @@ impl HeaderName {
         #[cfg(test)]
         Self::record_name_buffer();
         Self {
-            bytes: Cow::Owned(name.iter().map(u8::to_ascii_lowercase).collect()),
+            bytes: NameBytes::Shared(name.iter().map(u8::to_ascii_lowercase).collect()),
             code: HttpHeaderCode::Other,
         }
     }
@@ -78,7 +137,7 @@ impl HeaderName {
         bytes.extend_from_slice(name);
         make_ascii_lowercase_wide(&mut bytes);
         Self {
-            bytes: Cow::Owned(bytes),
+            bytes: NameBytes::Buffer(bytes),
             code: HttpHeaderCode::Other,
         }
     }
@@ -86,8 +145,8 @@ impl HeaderName {
     /// Gives back the buffer of a name built by `new_in_buffer`, or `None` for a common name.
     pub(crate) fn into_name_buffer(self) -> Option<Vec<u8>> {
         match self.bytes {
-            Cow::Owned(bytes) => Some(bytes),
-            Cow::Borrowed(_) => None,
+            NameBytes::Buffer(bytes) => Some(bytes),
+            NameBytes::Static(_) | NameBytes::Shared(_) => None,
         }
     }
 
@@ -97,7 +156,7 @@ impl HeaderName {
             "HPACK header codes must identify a generated common name"
         );
         Self {
-            bytes: Cow::Borrowed(HttpCommonHeaders::name(
+            bytes: NameBytes::Static(HttpCommonHeaders::name(
                 code,
                 roxygen_core::headers::HttpCommonHeaderTable::Lowercase,
             )),
@@ -106,7 +165,7 @@ impl HeaderName {
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_slice()
     }
 
     pub fn code(&self) -> HttpHeaderCode {
@@ -118,11 +177,11 @@ impl HeaderName {
     }
 
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.as_bytes().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.as_bytes().is_empty()
     }
 
     /// Counts one heap buffer allocated to hold header-name bytes.
@@ -176,7 +235,7 @@ fn make_ascii_lowercase_wide(bytes: &mut [u8]) {
 
 impl fmt::Display for HeaderName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", String::from_utf8_lossy(&self.bytes))
+        write!(formatter, "{}", String::from_utf8_lossy(self.as_bytes()))
     }
 }
 
