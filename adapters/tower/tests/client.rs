@@ -78,7 +78,7 @@ pub(crate) type Io = Pin<Box<dyn TestIo>>;
 
 const H2_TRACE_RECORDS: usize = 256;
 const H2_TRACE_CONNECTIONS: usize = 2;
-const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub(crate) const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WireEndpoint {
@@ -2325,6 +2325,14 @@ fn peer_saw_forced_close(error: &hyper::Error) -> bool {
                 io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
             )
         })
+}
+
+/// A peer write failed with EPIPE: the client's RST arrived after its FIN, so the
+/// client closed normally. An RST without a FIN is ConnectionReset instead.
+pub(crate) fn peer_wrote_after_client_fin(error: &hyper::Error) -> bool {
+    std::error::Error::source(error)
+        .and_then(|cause| cause.downcast_ref::<io::Error>())
+        .is_some_and(|cause| cause.kind() == io::ErrorKind::BrokenPipe)
 }
 
 pub(crate) async fn producer_reaped(probe: &crate::client::owner::TestApplicationJoin) {

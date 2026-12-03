@@ -5,9 +5,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -19,8 +21,11 @@ use http::Request;
 use http::Response;
 use http_body_util::BodyExt;
 use http_body_util::Full;
+use hyper::service::service_fn;
 use hyper_util::client::legacy::connect::Connection;
 use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::TokioIo;
 use roxygen_client::pool::PoolError;
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::connection::TransportSecurity;
@@ -31,6 +36,7 @@ use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
+use tokio::io::ReadBuf;
 use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 
@@ -44,6 +50,7 @@ use crate::client::connector::HyperConnector;
 use crate::client::owner::TestApplicationJoin;
 use crate::client::owner::TestLatch;
 use crate::client_tests::Gate;
+use crate::client_tests::H2_PREFACE;
 use crate::client_tests::Handler;
 use crate::client_tests::Io;
 use crate::client_tests::OriginalError;
@@ -53,6 +60,7 @@ use crate::client_tests::body_bytes;
 use crate::client_tests::case;
 use crate::client_tests::full;
 use crate::client_tests::options;
+use crate::client_tests::peer_wrote_after_client_fin;
 use crate::client_tests::probe_connector;
 use crate::client_tests::producer_reaped;
 use crate::client_tests::route;
@@ -163,6 +171,10 @@ fn hyper_tls_timeout_stack_adopts_with_real_h1_h2_alpn() {
     }
     case(|fixture| {
         Box::pin(async move {
+            // The client sends GOAWAY, close_notify and FIN, then closes the socket
+            // without reading. The h2 peer replies with a GOAWAY, which draws an RST,
+            // and then a close_notify, whose write can fail with EPIPE.
+            fixture.expected_peer_error = Some(peer_wrote_after_client_fin);
             let provider = Arc::new(builtin_crypto_provider());
             for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
                 let generated =
@@ -211,7 +223,12 @@ fn hyper_tls_timeout_stack_adopts_with_real_h1_h2_alpn() {
                 let stream = tokio::select! { stream = tokio_rustls::TlsAcceptor::from(Arc::new(server)).accept(accepted.0) => stream.unwrap(), _ = stop.wait() => return };
                 assert_eq!(stream.get_ref().1.alpn_protocol(), Some(alpn.as_slice())); observed.open();
                 let handler: Handler = Arc::new(|_| Box::pin(async { Response::new(full("verified TLS")) }));
-                serve_peer(stream, protocol, handler, executor).await;
+                let read = Arc::new(Mutex::new(Vec::new()));
+                let io = RecordReads { io: stream, read: Arc::clone(&read) };
+                serve_peer(io, protocol, handler, executor).await;
+                // Some h2 versions return a later EPIPE in place of the client's error GOAWAY.
+                let clean = protocol == CodecProtocol::Http11 || goaways_carry_no_error(&read.lock().unwrap());
+                assert!(clean, "the client sent an error GOAWAY");
             });
                 let connector =
                     HyperConnector::new(connector, ConnectorPolicy::Direct, tls_metadata::<_>);
@@ -253,6 +270,185 @@ fn hyper_tls_timeout_stack_adopts_with_real_h1_h2_alpn() {
             }
         })
     });
+}
+
+/// A peer stream that keeps a copy of every byte the peer reads.
+struct RecordReads<IoType> {
+    io: IoType,
+    read: Arc<Mutex<Vec<u8>>>,
+}
+
+impl<IoType: AsyncRead + Unpin> AsyncRead for RecordReads<IoType> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let start = buffer.filled().len();
+        let result = Pin::new(&mut self.io).poll_read(context, buffer);
+        self.read
+            .lock()
+            .unwrap()
+            .extend_from_slice(&buffer.filled()[start..]);
+        result
+    }
+}
+
+impl<IoType: AsyncWrite + Unpin> AsyncWrite for RecordReads<IoType> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(context, bytes)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffers: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(context, buffers)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(context)
+    }
+}
+
+/// Whether every complete GOAWAY frame in `read`, the bytes a client sent on an
+/// HTTP/2 connection, carries NO_ERROR.
+fn goaways_carry_no_error(read: &[u8]) -> bool {
+    let mut frames = read.get(H2_PREFACE.len()..).unwrap_or_default();
+    while let Some(header) = frames.get(..9) {
+        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        let Some(payload) = frames.get(9..9 + length) else {
+            break;
+        };
+        if header[3] == 7 && payload.get(4..8) != Some(&NO_ERROR.to_be_bytes()[..]) {
+            return false;
+        }
+        frames = &frames[9 + length..];
+    }
+    true
+}
+
+/// An HTTP/2 client that sends the preface, an empty SETTINGS frame and a GOAWAY
+/// carrying `goaway_error`, then nothing more. The peer answers the GOAWAY and
+/// shuts down, and the shutdown fails with `shutdown_error`, as when the client
+/// has already closed its socket.
+struct ScriptedClient {
+    bytes: Bytes,
+    shutdown_error: std::io::ErrorKind,
+}
+
+impl ScriptedClient {
+    fn new(goaway_error: u32, shutdown_error: std::io::ErrorKind) -> Self {
+        let mut bytes = H2_PREFACE.to_vec();
+        bytes.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&goaway_error.to_be_bytes());
+        Self {
+            bytes: bytes.into(),
+            shutdown_error,
+        }
+    }
+}
+
+impl AsyncRead for ScriptedClient {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.bytes.is_empty() {
+            return Poll::Pending;
+        }
+        let count = buffer.remaining().min(self.bytes.len());
+        buffer.put_slice(&self.bytes.split_to(count));
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for ScriptedClient {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Err(self.shutdown_error.into()))
+    }
+}
+
+const NO_ERROR: u32 = 0;
+const PROTOCOL_ERROR: u32 = 1;
+
+fn scripted_peer_error<IoType>(client: IoType) -> hyper::Error
+where
+    IoType: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let service = service_fn(|_| async { Ok::<_, Infallible>(Response::new(full(""))) });
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(client), service),
+        )
+        .expect_err("the failed shutdown fails the peer connection")
+}
+
+#[test]
+fn peer_wrote_after_client_fin_rejects_connection_reset() {
+    let broken_pipe = scripted_peer_error(ScriptedClient::new(
+        NO_ERROR,
+        std::io::ErrorKind::BrokenPipe,
+    ));
+    assert!(peer_wrote_after_client_fin(&broken_pipe), "{broken_pipe:?}");
+    let reset = scripted_peer_error(ScriptedClient::new(
+        NO_ERROR,
+        std::io::ErrorKind::ConnectionReset,
+    ));
+    assert!(!peer_wrote_after_client_fin(&reset), "{reset:?}");
+}
+
+#[test]
+fn tls_peer_check_rejects_epipe_after_client_error_goaway() {
+    for (goaway_error, accepted) in [(NO_ERROR, true), (PROTOCOL_ERROR, false)] {
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let client = ScriptedClient::new(goaway_error, std::io::ErrorKind::BrokenPipe);
+        let error = scripted_peer_error(RecordReads {
+            io: client,
+            read: Arc::clone(&read),
+        });
+        assert_eq!(
+            goaways_carry_no_error(&read.lock().unwrap()),
+            accepted,
+            "GOAWAY error {goaway_error}, peer result {error:?}"
+        );
+    }
 }
 
 fn error_in_chain<'error, Error: std::error::Error + 'static>(
