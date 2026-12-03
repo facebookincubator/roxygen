@@ -144,6 +144,7 @@ mod tcp_tls {
     use crate::tcp::TcpSocketOptionValue;
     use crate::tcp::TcpTransport;
     use crate::tcp::TokioByteStream;
+    use crate::tcp::accepted_stream_prepares_for_test;
     use crate::tcp::await_connect_with_deadline;
     use crate::tcp::close_drain_activations_for_test;
     #[cfg(unix)]
@@ -5717,6 +5718,199 @@ mod tcp_tls {
                 driver_task.await.unwrap();
             }));
         drop(client);
+    }
+
+    /// A TLS accept of a stream with its peer's address reports that address as given, and does
+    /// not set the socket's mode or read its peer address. `TlsTransport::accept` does both.
+    #[test]
+    fn tls_accept_parts_reports_the_given_peer() {
+        let given_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 4_242);
+        assert_eq!(
+            accept_tls_once(Some(given_peer)),
+            (SocketAddress::new("192.0.2.7", 4_242), 0),
+            "the reported peer and the accepted-stream preparations",
+        );
+        let (peer, prepares) = accept_tls_once(None);
+        assert_eq!(peer.host(), b"127.0.0.1");
+        assert_eq!(prepares, 1);
+    }
+
+    /// Accepts one loopback TLS connection with `TlsTransport::accept_parts` and `peer`, or with
+    /// `TlsTransport::accept` when `peer` is `None`. Returns the peer address that the accepted
+    /// transport reports and the accepted-stream preparations that the accept made.
+    fn accept_tls_once(peer: Option<SocketAddr>) -> (SocketAddress, usize) {
+        let (certificate, server_config) = tls_fixture();
+        let options = TlsServerOptions::from_rustls_config(Arc::unwrap_or_clone(server_config));
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(certificate)).unwrap();
+        let client_config =
+            ClientConfig::builder_with_provider(Arc::new(builtin_crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(LocalSet::new().run_until(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let stream = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (accepted, _) = listener.accept().await.unwrap();
+                let accepted = accepted.into_std().unwrap();
+                let client = tokio::task::spawn_local(async move {
+                    let mut tls = TlsConnector::from(Arc::new(client_config))
+                        .connect(ServerName::try_from("localhost").unwrap(), stream)
+                        .await
+                        .unwrap();
+                    let _ = tls.read_to_end(&mut Vec::new()).await;
+                });
+                let (worker, driver) = WorkerDriver::new(8).unwrap();
+                let call = worker
+                    .call_local(move |context| async move {
+                        let before = accepted_stream_prepares_for_test();
+                        let accept = match peer {
+                            Some(peer) => TlsTransport::accept_parts(
+                                &context,
+                                accepted,
+                                peer,
+                                options,
+                                limits(),
+                                Duration::from_secs(5),
+                                CancellationToken::never(),
+                            ),
+                            None => TlsTransport::accept(
+                                &context,
+                                accepted,
+                                options,
+                                limits(),
+                                Duration::from_secs(5),
+                                CancellationToken::never(),
+                            ),
+                        };
+                        let transport = accept.await.unwrap();
+                        let prepares = accepted_stream_prepares_for_test() - before;
+                        let peer = transport.peer_address(&context).unwrap();
+                        transport.close(&context).unwrap();
+                        (peer, prepares)
+                    })
+                    .unwrap();
+                let driver_task = tokio::task::spawn_local(driver);
+                let accepted = time::timeout(Duration::from_secs(5), call)
+                    .await
+                    .expect("the TLS accept completes")
+                    .unwrap();
+                time::timeout(Duration::from_secs(5), client)
+                    .await
+                    .expect("the TLS client reads to the close")
+                    .unwrap();
+                worker.begin_shutdown();
+                driver_task.await.unwrap();
+                accepted
+            }))
+    }
+
+    /// A TLS accept with its peer's address, of a stream that the client reset after the accept,
+    /// fails in the handshake's first read with the reset, as a reset during the handshake does.
+    /// `TlsTransport::accept` fails before the handshake, reading the reset socket's peer address.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tls_accept_parts_of_a_reset_stream_fails_in_its_handshake_read() {
+        let given_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 4_242);
+        assert_eq!(
+            accept_reset_tls_once(Some(given_peer)),
+            (
+                HttpErrorCode::TRANSPORT_READ_ERROR,
+                io::ErrorKind::ConnectionReset,
+                TlsHandshakeFailureKind::Io,
+            ),
+            "the error code, its I/O cause and the failure kind",
+        );
+        assert_eq!(
+            accept_reset_tls_once(None),
+            (
+                HttpErrorCode::CONNECT_ERROR,
+                io::ErrorKind::NotConnected,
+                TlsHandshakeFailureKind::Io,
+            ),
+        );
+    }
+
+    /// Accepts one loopback TCP connection, resets it from the client, then runs a TLS accept of
+    /// it with `TlsTransport::accept_parts` and `peer`, or with `TlsTransport::accept` when `peer`
+    /// is `None`. Returns the failed accept's error code, the kind of its I/O cause and its
+    /// handshake failure kind.
+    #[cfg(target_os = "linux")]
+    fn accept_reset_tls_once(
+        peer: Option<SocketAddr>,
+    ) -> (HttpErrorCode, io::ErrorKind, TlsHandshakeFailureKind) {
+        let (_, server_config) = tls_fixture();
+        let options = TlsServerOptions::from_rustls_config(Arc::unwrap_or_clone(server_config));
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(LocalSet::new().run_until(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let client = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (accepted, _) = listener.accept().await.unwrap();
+                let accepted = accepted.into_std().unwrap();
+                let observer = accepted.try_clone().unwrap();
+                #[expect(deprecated, reason = "Tokio's only linger-zero reset setter")]
+                let linger = client.set_linger(Some(Duration::ZERO));
+                linger.unwrap();
+                drop(client);
+                TcpStream::from_std(observer)
+                    .unwrap()
+                    .ready(Interest::ERROR)
+                    .await
+                    .unwrap();
+                let (worker, driver) = WorkerDriver::new(8).unwrap();
+                let call = worker
+                    .call_local(move |context| async move {
+                        let accept = match peer {
+                            Some(peer) => TlsTransport::accept_parts(
+                                &context,
+                                accepted,
+                                peer,
+                                options,
+                                limits(),
+                                Duration::from_secs(5),
+                                CancellationToken::never(),
+                            ),
+                            None => TlsTransport::accept(
+                                &context,
+                                accepted,
+                                options,
+                                limits(),
+                                Duration::from_secs(5),
+                                CancellationToken::never(),
+                            ),
+                        };
+                        let Err(error) = accept.await else {
+                            panic!("the TLS accept of a reset stream succeeded");
+                        };
+                        let cause = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+                        (
+                            error.code(),
+                            cause.kind(),
+                            tls_handshake_failure_kind(&error),
+                        )
+                    })
+                    .unwrap();
+                let driver_task = tokio::task::spawn_local(driver);
+                let failed = time::timeout(Duration::from_secs(5), call)
+                    .await
+                    .expect("the TLS accept of a reset stream completes")
+                    .unwrap();
+                worker.begin_shutdown();
+                driver_task.await.unwrap();
+                failed
+            }))
     }
 
     /// Checks the socket behavior that deferred read errors rely on: Linux

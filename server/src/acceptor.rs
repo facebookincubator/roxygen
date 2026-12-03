@@ -30,7 +30,7 @@ use roxygen_core::handler::HttpHandlerRef;
 use roxygen_core::http::CodecProtocol;
 use roxygen_core::http::TransportDirection;
 use roxygen_core::message::SocketAddress;
-use roxygen_runtime::cancellation::CancellationSource;
+use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_session::OwnedConnectionDeadlines;
 use roxygen_session::http2::Http2SessionConfig;
@@ -844,13 +844,14 @@ pub(crate) async fn accept_session(
     }
     let (transport, protocol, secure) = if let Some(tls) = config.tls.as_ref() {
         let tls = (*tls.load_full()).clone();
-        let result = TlsTransport::accept(
+        let result = TlsTransport::accept_parts(
             context,
             socket,
+            peer,
             tls,
             config.session.byte_stream_limits,
             config.session.tls_handshake_timeout,
-            CancellationSource::new().token(),
+            CancellationToken::never(),
         )
         .await;
         let tls = match result {

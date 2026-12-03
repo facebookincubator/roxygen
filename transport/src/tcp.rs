@@ -389,6 +389,14 @@ std::thread_local! {
     static READ_POLLS: Cell<usize> = const { Cell::new(0) };
     static TCP_QUEUE_CHECKS: Cell<usize> = const { Cell::new(0) };
     static OWNED_READ_COPIES: Cell<usize> = const { Cell::new(0) };
+    static ACCEPTED_STREAM_PREPARES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Accepted streams whose mode and peer address `prepare_accepted_stream` set and read on this
+/// thread.
+#[cfg(test)]
+pub(crate) fn accepted_stream_prepares_for_test() -> usize {
+    ACCEPTED_STREAM_PREPARES.with(Cell::get)
 }
 
 #[cfg(test)]
@@ -2795,6 +2803,8 @@ pub(crate) struct ConnectedTcp {
 pub(crate) fn prepare_accepted_stream(
     stream: std::net::TcpStream,
 ) -> Result<(AcceptedTcpStream, SocketAddress, SocketAddress), HttpError> {
+    #[cfg(test)]
+    ACCEPTED_STREAM_PREPARES.with(|prepares| prepares.set(prepares.get() + 1));
     stream.set_nonblocking(true).map_err(connect_io_error)?;
     let peer = stream.peer_addr().map_err(connect_io_error)?;
     prepare_accepted_parts(stream, peer)
@@ -2802,7 +2812,7 @@ pub(crate) fn prepare_accepted_stream(
 
 /// Registers a nonblocking accepted `stream` from `peer`. The local address is read from the
 /// socket, because a wildcard listener accepts on many local addresses.
-fn prepare_accepted_parts(
+pub(crate) fn prepare_accepted_parts(
     stream: std::net::TcpStream,
     peer: SocketAddr,
 ) -> Result<(AcceptedTcpStream, SocketAddress, SocketAddress), HttpError> {

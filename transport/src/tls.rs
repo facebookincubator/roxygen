@@ -17,6 +17,7 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::io;
 use std::io::IoSlice;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -112,6 +113,7 @@ use crate::tcp::TokioByteStream;
 use crate::tcp::await_with_deadline;
 use crate::tcp::connect_socket_with_options;
 use crate::tcp::owned_from_stream;
+use crate::tcp::prepare_accepted_parts;
 use crate::tcp::prepare_accepted_stream;
 use crate::tcp::set_congestion_flavor_best_effort;
 use crate::tcp::setup_future;
@@ -2985,6 +2987,51 @@ impl TlsTransport {
         timeout: Duration,
         cancellation: CancellationToken,
     ) -> LocalTransportFuture<Result<Self, HttpError>> {
+        Self::accept_stream(
+            context,
+            stream,
+            None,
+            options,
+            limits,
+            timeout,
+            cancellation,
+        )
+    }
+
+    /// Performs a server-side TLS handshake for a newly accepted TCP stream, with the `peer`
+    /// address that the accept returned. The stream must already be in nonblocking mode, as
+    /// `accept4` with `SOCK_NONBLOCK` returns it.
+    pub fn accept_parts(
+        context: &WorkerContext,
+        stream: std::net::TcpStream,
+        peer: SocketAddr,
+        options: TlsServerOptions,
+        limits: ByteStreamLimits,
+        timeout: Duration,
+        cancellation: CancellationToken,
+    ) -> LocalTransportFuture<Result<Self, HttpError>> {
+        Self::accept_stream(
+            context,
+            stream,
+            Some(peer),
+            options,
+            limits,
+            timeout,
+            cancellation,
+        )
+    }
+
+    /// Accepts `stream` from `peer`, or from the peer address read from the socket when `peer` is
+    /// `None`.
+    fn accept_stream(
+        context: &WorkerContext,
+        stream: std::net::TcpStream,
+        peer: Option<SocketAddr>,
+        options: TlsServerOptions,
+        limits: ByteStreamLimits,
+        timeout: Duration,
+        cancellation: CancellationToken,
+    ) -> LocalTransportFuture<Result<Self, HttpError>> {
         if !context.is_owner_thread() {
             return Box::pin(std::future::ready(Err(HttpError::with_message(
                 HttpErrorCode::INVALID_STATE_TRANSITION,
@@ -2996,7 +3043,10 @@ impl TlsTransport {
         }
         let setup_context = context.clone();
         let setup = async move {
-            let (stream, local_address, peer_address) = prepare_accepted_stream(stream)?;
+            let (stream, local_address, peer_address) = match peer {
+                Some(peer) => prepare_accepted_parts(stream, peer)?,
+                None => prepare_accepted_stream(stream)?,
+            };
             let deadline = ConnectDeadline::new(timeout);
             let mut wire = OwnedCiphertextStream::new(stream);
             let close = wire.close_mode();
@@ -3542,8 +3592,8 @@ pub enum TlsHandshakeFailureKind {
     Other,
 }
 
-/// Classifies an error returned by [`TlsTransport::accept`] or
-/// [`TlsTransport::connect`].
+/// Classifies an error returned by [`TlsTransport::accept`],
+/// [`TlsTransport::accept_parts`] or [`TlsTransport::connect`].
 ///
 /// A failed handshake keeps the I/O error rustls or the socket returned as
 /// the error's [`source`](std::error::Error::source), so the kind does not
