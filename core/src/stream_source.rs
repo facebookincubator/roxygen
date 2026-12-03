@@ -308,6 +308,9 @@ struct StreamShared {
     /// set during it, until the read next polls. It is boxed because few
     /// sources set a read timeout during a wait.
     retimed_wait: RefCell<Option<Box<TimedWait>>>,
+    /// The `TimedWait` of a waiting resident read between its polls. The box is
+    /// allocated by the source's first such wait and kept for later ones.
+    resident_wait: Cell<Option<Box<Option<TimedWait>>>>,
     uninitialized_read_timeout: Cell<Duration>,
     deferred_read_timeout: Cell<Option<DeferredReadTimeout>>,
     ingress_completion: IngressCompletionPublisher,
@@ -361,6 +364,9 @@ struct CallbackSlot {
     )]
     pending: Option<Box<VecDeque<CallbackEvent>>>,
     dispatching: bool,
+    /// Holder body reads of the source are resident reads. Only the
+    /// `new_shared` constructors set it.
+    resident_reads: bool,
 }
 
 enum CallbackEvent {
@@ -778,15 +784,7 @@ impl HttpResponseSource {
         receive_window: u32,
         host: Host,
     ) -> Result<Self, StreamSourceCreateError> {
-        HttpStreamSource::new(
-            id,
-            Some(CallbackOwner::Shared(callback)),
-            receive_window,
-            Duration::ZERO,
-            true,
-            host,
-        )
-        .map(|source| Self {
+        HttpStreamSource::new_resident(id, callback, receive_window, host).map(|source| Self {
             owner: HttpStreamSourceOwner::new(source),
         })
     }
@@ -1310,15 +1308,7 @@ impl HttpIngressBody {
         receive_window: u32,
         host: Host,
     ) -> Result<Self, StreamSourceCreateError> {
-        HttpStreamSource::new(
-            id,
-            Some(CallbackOwner::Shared(callback)),
-            receive_window,
-            Duration::ZERO,
-            true,
-            host,
-        )
-        .map(|source| Self {
+        HttpStreamSource::new_resident(id, callback, receive_window, host).map(|source| Self {
             owner: HttpStreamSourceOwner::new(source),
         })
     }
@@ -1562,16 +1552,39 @@ impl HttpStreamSource {
                     callback,
                     pending: None,
                     dispatching: false,
+                    resident_reads: false,
                 }),
                 host,
                 event: OnceCell::new(),
                 direct_wait: RefCell::new(None),
                 retimed_wait: RefCell::new(None),
+                resident_wait: Cell::new(None),
                 uninitialized_read_timeout: Cell::new(read_timeout),
                 deferred_read_timeout: Cell::new(None),
                 ingress_completion: IngressCompletionPublisher::default(),
             }),
         })
+    }
+
+    /// [`Self::new`] with a shared callback and no read timeout, for the
+    /// `new_shared` constructors. Holder body reads of the source are resident
+    /// reads.
+    fn new_resident(
+        id: StreamId,
+        callback: Rc<dyn HttpStreamSourceSharedCallback>,
+        receive_window: u32,
+        host: Host,
+    ) -> Result<Self, StreamSourceCreateError> {
+        let source = Self::new(
+            id,
+            Some(CallbackOwner::Shared(callback)),
+            receive_window,
+            Duration::ZERO,
+            true,
+            host,
+        )?;
+        source.shared.callback.borrow_mut().resident_reads = true;
+        Ok(source)
     }
 
     pub fn producer(&self) -> HttpStreamSourceProducer {
@@ -1809,6 +1822,15 @@ impl HttpSource for HttpStreamSource {
 
     fn set_read_timeout(&mut self, timeout: Duration) {
         self.set_read_timeout_value(timeout);
+    }
+
+    fn resident_body_read(&mut self, maximum: u32) -> Option<ResidentRead> {
+        let resident = self
+            .shared
+            .callback
+            .try_borrow()
+            .is_ok_and(|slot| slot.resident_reads);
+        resident.then(|| ResidentRead::new(Rc::clone(&self.shared), ReadKind::Body, maximum))
     }
 }
 
@@ -2312,10 +2334,15 @@ impl HttpStreamSourceProducer {
             ("callback.callback", size_of_val(&callback.callback)),
             ("callback.pending", size_of_val(&callback.pending)),
             ("callback.dispatching", size_of_val(&callback.dispatching)),
+            (
+                "callback.resident_reads",
+                size_of_val(&callback.resident_reads),
+            ),
             ("host", size_of_val(&shared.host)),
             ("event", size_of_val(&shared.event)),
             ("direct_wait", size_of_val(&shared.direct_wait)),
             ("retimed_wait", size_of_val(&shared.retimed_wait)),
+            ("resident_wait", size_of_val(&shared.resident_wait)),
             (
                 "uninitialized_read_timeout",
                 size_of_val(&shared.uninitialized_read_timeout),
@@ -2805,6 +2832,236 @@ impl Drop for StreamReadFuture {
         let first = self.retire_inner();
         finish_retirement_panic(first, unwinding);
     }
+}
+
+/// Keeps `ResidentRead` out of the crate's public paths, so that only this
+/// crate's sources make one.
+mod resident {
+    use std::rc::Rc;
+
+    use super::ReadKind;
+    use super::ResidentPhase;
+    use super::StreamShared;
+
+    /// A holder read of a stream source that a `new_shared` constructor built.
+    /// It is the source's read future without the box: it keeps its wait in the
+    /// source's state, admits the read on its first poll, holds the state until
+    /// the read completes, and retires an unfinished read when dropped.
+    pub struct ResidentRead {
+        /// `None` once the read completed or failed to start.
+        pub(super) shared: Option<Rc<StreamShared>>,
+        pub(super) kind: ReadKind,
+        pub(super) maximum: u32,
+        pub(super) phase: ResidentPhase,
+    }
+}
+
+pub(crate) use resident::ResidentRead;
+
+/// How a resident read stands between its polls.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ResidentPhase {
+    /// Not polled, so not admitted, as an unpolled read future.
+    Unstarted,
+    /// Admitted and waiting on the source's direct wait.
+    Direct,
+    /// Admitted and waiting on the `TimedWait` in `StreamShared::resident_wait`.
+    Timed,
+}
+
+impl ResidentRead {
+    fn new(shared: Rc<StreamShared>, kind: ReadKind, maximum: u32) -> Self {
+        Self {
+            shared: Some(shared),
+            kind,
+            maximum,
+            phase: ResidentPhase::Unstarted,
+        }
+    }
+
+    pub(crate) fn poll_header(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<HttpHeaderEvent, HttpError>> {
+        self.poll(context).map(|result| {
+            result.map(|output| match output {
+                StreamReadOutput::Header(event) => event,
+                StreamReadOutput::Body(_) => unreachable!("a header read returns a header event"),
+            })
+        })
+    }
+
+    pub(crate) fn poll_body(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<HttpBodyEvent, HttpError>> {
+        self.poll(context).map(|result| {
+            result.map(|output| match output {
+                StreamReadOutput::Body(event) => event,
+                StreamReadOutput::Header(_) => unreachable!("a body read returns a body event"),
+            })
+        })
+    }
+
+    fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<StreamReadOutput, HttpError>> {
+        let shared = self
+            .shared
+            .as_ref()
+            .expect("a completed resident read cannot be polled again");
+        shared.assert_owner();
+        let wait = match self.phase {
+            ResidentPhase::Unstarted => {
+                if let Err(error) = admit_resident_read(shared, self.kind, self.maximum) {
+                    self.shared = None;
+                    return Poll::Ready(Err(error));
+                }
+                ExclusiveWait::Idle
+            }
+            ResidentPhase::Direct => ExclusiveWait::Direct,
+            ResidentPhase::Timed => ExclusiveWait::Timed(take_resident_wait(shared)),
+        };
+        let mut guard = ResidentPollGuard {
+            read: self,
+            wait,
+            completed: false,
+            armed: true,
+        };
+        let result = guard.operation().poll(context);
+        guard.armed = false;
+        let wait = std::mem::replace(&mut guard.wait, ExclusiveWait::Idle);
+        let read = &mut *guard.read;
+        if result.is_ready() {
+            drop(read.shared.take());
+            return result;
+        }
+        read.phase = match wait {
+            ExclusiveWait::Direct => ResidentPhase::Direct,
+            ExclusiveWait::Timed(wait) => {
+                let shared = read
+                    .shared
+                    .as_ref()
+                    .expect("a waiting read holds the state");
+                store_resident_wait(shared, wait);
+                ResidentPhase::Timed
+            }
+            ExclusiveWait::Idle => unreachable!("a pending read waits"),
+        };
+        Poll::Pending
+    }
+}
+
+impl Drop for ResidentRead {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        let mut wait = match self.phase {
+            ResidentPhase::Unstarted => return,
+            ResidentPhase::Direct => ExclusiveWait::Direct,
+            ResidentPhase::Timed => ExclusiveWait::Timed(take_resident_wait(&shared)),
+        };
+        let unwinding = std::thread::panicking();
+        let mut first = ReadOperation {
+            shared: &shared,
+            role: ExclusiveRead {
+                suspend_free: false,
+                wait: PhantomData,
+            },
+            kind: self.kind,
+            maximum: self.maximum,
+            wait: &mut wait,
+            completed: &mut false,
+        }
+        .retire_inner();
+        retain_retirement_panic(
+            &mut first,
+            catch_unwind(AssertUnwindSafe(|| drop(shared))).err(),
+        );
+        finish_retirement_panic(first, unwinding);
+    }
+}
+
+/// Retires a resident read whose poll unwinds, as dropping its read future
+/// would, and releases the source state.
+struct ResidentPollGuard<'a> {
+    read: &'a mut ResidentRead,
+    wait: ExclusiveWait,
+    completed: bool,
+    armed: bool,
+}
+
+impl ResidentPollGuard<'_> {
+    fn operation(&mut self) -> ReadOperation<'_, ExclusiveRead> {
+        ReadOperation {
+            shared: self
+                .read
+                .shared
+                .as_ref()
+                .expect("a polled resident read holds the state"),
+            role: ExclusiveRead {
+                suspend_free: false,
+                wait: PhantomData,
+            },
+            kind: self.read.kind,
+            maximum: self.read.maximum,
+            wait: &mut self.wait,
+            completed: &mut self.completed,
+        }
+    }
+}
+
+impl Drop for ResidentPollGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let unwinding = std::thread::panicking();
+        let mut first = self.operation().retire_inner();
+        let shared = self.read.shared.take();
+        retain_retirement_panic(
+            &mut first,
+            catch_unwind(AssertUnwindSafe(|| drop(shared))).err(),
+        );
+        finish_retirement_panic(first, unwinding);
+    }
+}
+
+/// Admits a resident read as an exclusive read, as a read future's first poll
+/// admits its read.
+fn admit_resident_read(
+    shared: &Rc<StreamShared>,
+    kind: ReadKind,
+    maximum: u32,
+) -> Result<(), HttpError> {
+    validate_read(shared, kind, maximum)?;
+    let mut state = shared.state.borrow_mut();
+    if state.active_read.is_some() || state.suspend_wait_active {
+        return Err(read_already_active());
+    }
+    state.next_read_id = state.next_read_id.wrapping_add(1);
+    state.active_read = Some(ReadActivity::Exclusive);
+    Ok(())
+}
+
+/// Takes a waiting resident read's `TimedWait` out of its box, which stays for
+/// the next wait.
+fn take_resident_wait(shared: &StreamShared) -> TimedWait {
+    let mut slot = shared.resident_wait.take();
+    let wait = slot
+        .as_mut()
+        .and_then(|wait| wait.take())
+        .expect("a timed resident read keeps its wait");
+    shared.resident_wait.set(slot);
+    wait
+}
+
+fn store_resident_wait(shared: &StreamShared, wait: TimedWait) {
+    let mut slot = shared.resident_wait.take();
+    match &mut slot {
+        Some(stored) => **stored = Some(wait),
+        None => slot = Some(Box::new(Some(wait))),
+    }
+    shared.resident_wait.set(slot);
 }
 
 enum IngressReceiverSource {

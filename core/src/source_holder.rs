@@ -27,6 +27,7 @@ use crate::ids::StreamId;
 use crate::ingress_completion::IngressCompletion;
 use crate::source::HttpSource;
 use crate::source::LocalSourceFuture;
+use crate::stream_source::ResidentRead;
 
 struct SourceEntry {
     /// Distinguishes this generation from every other generation of its holder.
@@ -300,19 +301,38 @@ pub enum SourceReleaseError {
     ReadInProgress,
 }
 
-trait TerminalEvent {
+trait TerminalEvent: Sized {
     fn is_terminal(&self) -> bool;
+
+    fn poll_resident(
+        read: &mut ResidentRead,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<Self, HttpError>>;
 }
 
 impl TerminalEvent for HttpHeaderEvent {
     fn is_terminal(&self) -> bool {
         self.eom()
     }
+
+    fn poll_resident(
+        read: &mut ResidentRead,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<Self, HttpError>> {
+        read.poll_header(context)
+    }
 }
 
 impl TerminalEvent for HttpBodyEvent {
     fn is_terminal(&self) -> bool {
         self.eom()
+    }
+
+    fn poll_resident(
+        read: &mut ResidentRead,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<Self, HttpError>> {
+        read.poll_body(context)
     }
 }
 
@@ -326,6 +346,9 @@ enum ReadInner<T> {
     Future(LocalSourceFuture<Result<T, HttpError>>),
     /// The source itself, polled while the holder's state is borrowed.
     InPlace { poll: InPlacePoll<T>, maximum: u32 },
+    /// A stream source's read that keeps its state in the source, polled as its
+    /// read future would be.
+    Resident(ResidentRead),
     /// A read that panicked while polled. Its future has been dropped.
     Retired,
 }
@@ -483,6 +506,7 @@ where
             ReadInner::InPlace { poll, maximum } => {
                 poll_in_place(&self.state, self.generation, *poll, *maximum, context)
             }
+            ReadInner::Resident(read) => T::poll_resident(read, context),
             ReadInner::Retired => unreachable!("a retired holder read is completed"),
         }
     }
@@ -728,7 +752,12 @@ impl HttpSourceHolder {
     /// Instead each poll of the returned future polls it in place, and fails with
     /// `DROPPED` once the source has been stopped, cleared, replaced, or destroyed
     /// with the holder. A read pending at that point is woken, because its source
-    /// may never wake it.
+    /// may never wake it. A read of a source that [`HttpIngressBody::new_shared`]
+    /// or [`HttpResponseSource::new_shared`] built keeps its state in the source
+    /// instead of a boxed future, with the same outcomes.
+    ///
+    /// [`HttpIngressBody::new_shared`]: crate::stream_source::HttpIngressBody::new_shared
+    /// [`HttpResponseSource::new_shared`]: crate::stream_source::HttpResponseSource::new_shared
     pub fn read_body_event_unboxed(&mut self, maximum: u32) -> HolderBodyRead {
         self.read_body_event_concrete(maximum)
     }
@@ -754,6 +783,8 @@ impl HttpSourceHolder {
                     poll: poll_source_body,
                     maximum,
                 }
+            } else if let Some(read) = entry.source.resident_body_read(maximum) {
+                ReadInner::Resident(read)
             } else {
                 ReadInner::Future(entry.source.read_body_event(maximum))
             };
@@ -813,6 +844,27 @@ impl HttpSourceHolder {
             }
         }
         poll
+    }
+
+    /// The held source's resident read, for the hybrid source that owns this
+    /// holder outright and reads it within its own holder's read. `None` while
+    /// this holder has a read or a pending or orphaned forwarded poll, its state
+    /// is borrowed, or it is empty. The caller then reads it through
+    /// [`HttpSource::read_body_event`], which handles those cases.
+    pub(crate) fn upstream_resident_body_read(&mut self, maximum: u32) -> Option<ResidentRead> {
+        let mut guard = SourceCallGuard {
+            state: &self.state,
+            armed: false,
+        };
+        let mut state = self.state.try_borrow_mut().ok()?;
+        if state.active_read || state.forwarded != ForwardedPoll::Idle {
+            return None;
+        }
+        let entry = state.source.as_mut()?;
+        guard.armed = true;
+        let read = entry.source.resident_body_read(maximum);
+        guard.armed = false;
+        read
     }
 
     pub(crate) fn unavailable_error() -> HttpError {

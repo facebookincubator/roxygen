@@ -17,6 +17,7 @@ use crate::events::HttpBodyEvent;
 use crate::events::HttpHeaderEvent;
 use crate::ids::StreamId;
 use crate::ingress_completion::IngressCompletion;
+use crate::stream_source::ResidentRead;
 
 /// An owner-local future returned by an HTTP source.
 ///
@@ -117,5 +118,17 @@ pub trait HttpSource: 'static {
             HttpErrorCode::INVALID_STATE_TRANSITION,
             b"HTTP source does not poll body events",
         )))
+    }
+
+    /// A body read that keeps its state in a stream source, which
+    /// [`HttpSourceHolder`] polls as it would poll the future that
+    /// [`Self::read_body_event`] returns. The holder asks when a body read
+    /// starts, after [`Self::polls_body_events`] returned `false`. Only a source
+    /// that owns its upstream holder outright forwards it. Defaults to `None`.
+    ///
+    /// [`HttpSourceHolder`]: crate::source_holder::HttpSourceHolder
+    #[doc(hidden)]
+    fn resident_body_read(&mut self, _maximum: u32) -> Option<ResidentRead> {
+        None
     }
 }

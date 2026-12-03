@@ -20,6 +20,7 @@ use crate::message::HttpMessage;
 use crate::source::HttpSource;
 use crate::source::LocalSourceFuture;
 use crate::source_holder::HttpSourceHolder;
+use crate::stream_source::ResidentRead;
 
 /// Supplies a fixed header event before forwarding to an owned upstream source.
 pub struct HttpHybridSource {
@@ -145,5 +146,9 @@ impl HttpSource for HttpHybridSource {
             Some(upstream) => upstream.poll_body_event_exclusive(context, maximum),
             None => Poll::Ready(Err(HttpSourceHolder::unavailable_error())),
         }
+    }
+
+    fn resident_body_read(&mut self, maximum: u32) -> Option<ResidentRead> {
+        self.upstream.as_mut()?.upstream_resident_body_read(maximum)
     }
 }

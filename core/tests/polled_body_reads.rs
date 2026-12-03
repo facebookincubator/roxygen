@@ -24,8 +24,13 @@ use std::task::Wake;
 use std::task::Waker;
 use std::thread::ThreadId;
 use std::time::Duration;
+use std::time::Instant;
 
 use bytes::Bytes;
+use roxygen_runtime::host::Host;
+use roxygen_runtime::host::LocalFuture;
+use roxygen_runtime::host::LocalHost;
+use roxygen_runtime::host::TokioHost;
 
 use crate::alloc_count::count_allocations;
 use crate::alloc_count::std_allocations_observable;
@@ -33,14 +38,22 @@ use crate::buf_queue::BufQueue;
 use crate::error::HttpError;
 use crate::error::HttpErrorCode;
 use crate::events::HttpBodyEvent;
+use crate::events::HttpBodyEventType;
 use crate::events::HttpHeaderEvent;
 use crate::fixed_source::HttpFixedSource;
+use crate::http::HttpMethod;
 use crate::hybrid_source::HttpHybridSource;
+use crate::ids::StreamId;
 use crate::message::HttpMessage;
 use crate::source::HttpSource;
 use crate::source::LocalSourceFuture;
+use crate::source_holder::HolderBodyRead;
 use crate::source_holder::HttpSourceHolder;
 use crate::source_holder::SourceReleaseError;
+use crate::stream_source::FlowControlState;
+use crate::stream_source::HttpIngressBody;
+use crate::stream_source::HttpStreamSourceProducer;
+use crate::stream_source::HttpStreamSourceSharedCallback;
 
 #[derive(Default)]
 struct Log {
@@ -1846,4 +1859,763 @@ fn a_pending_in_place_header_read_is_woken_when_its_source_generation_goes_away(
             "{invalidation:?}: every source generation is stopped and dropped"
         );
     }
+}
+
+/// Which callback of an owned request's body source panics, after it records
+/// its event.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum CallbackPanic {
+    #[default]
+    Never,
+    BytesProcessed,
+    SourceComplete,
+}
+
+/// Records the completions of an owned request's body source.
+#[derive(Default)]
+struct Completions {
+    errors: RefCell<Vec<Option<HttpErrorCode>>>,
+    panic: CallbackPanic,
+    /// Runs at each completion, after the completion is recorded.
+    on_complete: RefCell<Option<Box<dyn Fn()>>>,
+}
+
+impl HttpStreamSourceSharedCallback for Completions {
+    fn bytes_processed(&self, _id: StreamId, _amount: usize, _to_acknowledge: usize) {
+        if self.panic == CallbackPanic::BytesProcessed {
+            panic_any("flow control");
+        }
+    }
+
+    fn source_complete(&self, _id: StreamId, error: Option<HttpError>) {
+        self.errors
+            .borrow_mut()
+            .push(error.map(|error| error.code()));
+        if let Some(on_complete) = self.on_complete.borrow().as_ref() {
+            on_complete();
+        }
+        if self.panic == CallbackPanic::SourceComplete {
+            panic_any("source completion");
+        }
+    }
+}
+
+/// A Tokio host that counts its live sleeps, which are the armed read timers of
+/// a source's waits. Unless `fires`, a sleep never fires and keeps no waker.
+struct SleepCountingHost {
+    sleeps: Rc<Cell<usize>>,
+    fires: bool,
+}
+
+/// One live sleep of a [`SleepCountingHost`], counted until it fires or is dropped.
+struct LiveSleep(Rc<Cell<usize>>);
+
+impl Drop for LiveSleep {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+impl LocalHost for SleepCountingHost {
+    fn spawn_local(&self, future: LocalFuture) {
+        TokioHost.spawn_local(future);
+    }
+
+    fn now(&self) -> Instant {
+        TokioHost.now()
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> LocalFuture {
+        self.sleeps.set(self.sleeps.get() + 1);
+        let live = LiveSleep(Rc::clone(&self.sleeps));
+        if !self.fires {
+            return Box::pin(async move {
+                let _live = live;
+                std::future::pending::<()>().await;
+            });
+        }
+        let sleep = TokioHost.sleep_until(deadline);
+        Box::pin(async move {
+            sleep.await;
+            drop(live);
+        })
+    }
+
+    fn yield_to_io(&self) -> LocalFuture {
+        TokioHost.yield_to_io()
+    }
+}
+
+const READ_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The holders through which a test reads the request body of an owned driver.
+#[derive(Clone, Copy, Debug)]
+enum OwnedChain {
+    /// A holder of the request source, as a session-level application reads it.
+    Direct,
+    /// The request that the server's handler adapter gives a handler: a holder
+    /// of a hybrid source that supplies the head before the body of the request
+    /// source's own holder.
+    Handler,
+    /// An echo response: a holder of a hybrid source that supplies a 200 head
+    /// before the body of that handler request.
+    Echo,
+}
+
+const CHAINS: [OwnedChain; 3] = [OwnedChain::Direct, OwnedChain::Handler, OwnedChain::Echo];
+
+/// The request body source that an owned driver builds, after its head.
+struct OwnedBody {
+    body: HttpIngressBody,
+    head: HttpMessage,
+    producer: HttpStreamSourceProducer,
+    completions: Rc<Completions>,
+    sleeps: Rc<Cell<usize>>,
+}
+
+/// An owned request body whose source has a read timeout of `read_timeout`,
+/// unless it is zero.
+fn owned_body(read_timeout: Duration, panic: CallbackPanic) -> OwnedBody {
+    owned_body_with_timers(read_timeout, panic, true)
+}
+
+/// [`owned_body`] on a host whose read timers fire only if `timers_fire`.
+fn owned_body_with_timers(
+    read_timeout: Duration,
+    panic: CallbackPanic,
+    timers_fire: bool,
+) -> OwnedBody {
+    let completions = Rc::new(Completions {
+        panic,
+        ..Completions::default()
+    });
+    let sleeps = Rc::new(Cell::new(0));
+    let body = HttpIngressBody::new_shared(
+        StreamId::new(1),
+        Rc::clone(&completions) as Rc<dyn HttpStreamSourceSharedCallback>,
+        65_535,
+        Host::new(Rc::new(SleepCountingHost {
+            sleeps: Rc::clone(&sleeps),
+            fires: timers_fire,
+        })),
+    )
+    .expect("a valid receive window");
+    let mut head = HttpMessage::new();
+    head.set_method(HttpMethod::Post).expect("a valid method");
+    head.set_url(b"/upload", false).expect("a valid URL");
+    assert!(body.initialize_body_only(&mut head, false));
+    let producer = body.producer();
+    if !read_timeout.is_zero() {
+        assert!(producer.set_read_timeout(read_timeout));
+    }
+    OwnedBody {
+        body,
+        head,
+        producer,
+        completions,
+        sleeps,
+    }
+}
+
+struct OwnedRequest {
+    holder: HttpSourceHolder,
+    producer: HttpStreamSourceProducer,
+    completions: Rc<Completions>,
+    sleeps: Rc<Cell<usize>>,
+}
+
+impl OwnedBody {
+    fn read_through(self, chain: OwnedChain) -> OwnedRequest {
+        let source = self.body.into_source_owner().into_source_holder();
+        let holder = match chain {
+            OwnedChain::Direct => source,
+            OwnedChain::Handler | OwnedChain::Echo => {
+                let head = HttpHeaderEvent::new(self.head, false).expect("a request head");
+                let request = HttpSourceHolder::new(Box::new(HttpHybridSource::from_header_event(
+                    head, source,
+                )));
+                match chain {
+                    OwnedChain::Echo => HttpSourceHolder::new(Box::new(hybrid_over(request))),
+                    _ => request,
+                }
+            }
+        };
+        OwnedRequest {
+            holder,
+            producer: self.producer,
+            completions: self.completions,
+            sleeps: self.sleeps,
+        }
+    }
+}
+
+fn owned_request(chain: OwnedChain) -> OwnedRequest {
+    owned_body(READ_TIMEOUT, CallbackPanic::Never).read_through(chain)
+}
+
+fn token() -> BufQueue {
+    BufQueue::from_bytes(Bytes::from_static(b"token"), 5).expect("body fits")
+}
+
+/// Reads the suspend that an empty request returns first, so that the next read
+/// waits.
+fn take_suspend(holder: &mut HttpSourceHolder) {
+    let Poll::Ready(Ok(suspend)) = poll(&mut holder.read_body_event_unboxed(16)) else {
+        panic!("the first empty read suspends");
+    };
+    assert_eq!(suspend.event_type(), HttpBodyEventType::Suspend);
+}
+
+/// Takes the first suspend, then starts a read that waits, polled with `waker`.
+fn waiting_read(holder: &mut HttpSourceHolder, waker: &Waker) -> HolderBodyRead {
+    take_suspend(holder);
+    let mut read = holder.read_body_event_unboxed(16);
+    assert!(
+        Pin::new(&mut read)
+            .poll(&mut Context::from_waker(waker))
+            .is_pending()
+    );
+    read
+}
+
+fn run_paused(test: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("test runtime")
+        .block_on(async move {
+            tokio::time::pause();
+            test.await;
+        });
+}
+
+/// A consumer that clears its owned request while a body read waits leaves the
+/// read to observe the stop. The read keeps the source state and its timer, and
+/// defers the source's completion, until its next poll returns the stop's error.
+#[test]
+fn a_read_waiting_on_a_cleared_owned_request_observes_the_stop() {
+    run_paused(async {
+        for chain in CHAINS {
+            let OwnedRequest {
+                mut holder,
+                producer,
+                completions,
+                sleeps,
+            } = owned_request(chain);
+            let wake = Arc::new(CountingWake::default());
+            let waker = Waker::from(Arc::clone(&wake));
+            let mut read = waiting_read(&mut holder, &waker);
+            assert_eq!(
+                sleeps.get(),
+                1,
+                "{chain:?}: the waiting read armed its timer"
+            );
+
+            holder.clear(Some(HttpErrorCode::CANCEL));
+            assert!(
+                completions.errors.borrow().is_empty(),
+                "{chain:?}: the waiting read defers the completion"
+            );
+            assert_eq!(sleeps.get(), 1, "{chain:?}");
+            assert!(
+                producer.is_live(),
+                "{chain:?}: the read keeps the source state"
+            );
+            assert_eq!(wake.wakes(), 1, "{chain:?}: the stop woke the read once");
+
+            let Poll::Ready(Err(error)) =
+                Pin::new(&mut read).poll(&mut Context::from_waker(&waker))
+            else {
+                panic!("{chain:?}: the woken read fails");
+            };
+            assert_eq!(error.code(), HttpErrorCode::CANCEL, "{chain:?}");
+            assert_eq!(
+                *completions.errors.borrow(),
+                [Some(HttpErrorCode::CANCEL)],
+                "{chain:?}"
+            );
+            assert_eq!(sleeps.get(), 0, "{chain:?}");
+            assert!(
+                !producer.is_live(),
+                "{chain:?}: the read released the source state"
+            );
+        }
+    });
+}
+
+/// A read of an owned request that is cleared before the read's first poll
+/// does not hold the source, which completes at the stop. The read's first
+/// poll then fails with the stop's error.
+#[test]
+fn a_read_of_an_owned_request_cleared_before_its_first_poll_fails_with_the_stop() {
+    run_paused(async {
+        for chain in CHAINS {
+            let OwnedRequest {
+                mut holder,
+                producer,
+                completions,
+                sleeps,
+            } = owned_request(chain);
+            let mut read = holder.read_body_event_unboxed(16);
+            holder.clear(Some(HttpErrorCode::CANCEL));
+            assert_eq!(
+                *completions.errors.borrow(),
+                [Some(HttpErrorCode::CANCEL)],
+                "{chain:?}: the source completes at the stop"
+            );
+            assert!(
+                producer.is_live(),
+                "{chain:?}: the read keeps the source state"
+            );
+
+            let Poll::Ready(Err(error)) = poll(&mut read) else {
+                panic!("{chain:?}: the read fails at once");
+            };
+            assert_eq!(error.code(), HttpErrorCode::CANCEL, "{chain:?}");
+            assert_eq!(
+                *completions.errors.borrow(),
+                [Some(HttpErrorCode::CANCEL)],
+                "{chain:?}"
+            );
+            assert_eq!(sleeps.get(), 0, "{chain:?}");
+            assert!(!producer.is_live(), "{chain:?}");
+        }
+    });
+}
+
+/// A consumer that replaces its owned request's source while a body read waits
+/// can read the replacement at once. The waiting read then fails as a stop
+/// without an error makes a read fail: "Abandoned reading", or "Stopped
+/// reading" for a source that drains on drop.
+#[test]
+fn a_read_waiting_on_a_replaced_owned_request_observes_the_stop() {
+    run_paused(async {
+        for chain in CHAINS {
+            for drain in [false, true] {
+                let body = owned_body(READ_TIMEOUT, CallbackPanic::Never);
+                let _drain = drain.then(|| body.body.drain_on_drop());
+                let OwnedRequest {
+                    mut holder,
+                    completions,
+                    ..
+                } = body.read_through(chain);
+                let mut read = waiting_read(&mut holder, Waker::noop());
+                holder.set_source(Box::new(HttpFixedSource::make_fixed_body(
+                    BufQueue::from_bytes(Bytes::from_static(b"next"), 4).expect("body fits"),
+                )));
+                let Poll::Ready(Ok(event)) = poll(&mut holder.read_body_event_unboxed(16)) else {
+                    panic!("{chain:?}, drain {drain}: the replacement is read at once");
+                };
+                assert_eq!(bytes_of(&event), b"next", "{chain:?}, drain {drain}");
+                assert!(
+                    completions.errors.borrow().is_empty(),
+                    "{chain:?}, drain {drain}: the waiting read defers the completion"
+                );
+
+                let Poll::Ready(Err(error)) = poll(&mut read) else {
+                    panic!("{chain:?}, drain {drain}: the waiting read fails");
+                };
+                assert_eq!(error.code(), HttpErrorCode::NO_ERROR, "{chain:?}");
+                let message: &[u8] = if drain {
+                    b"Stopped reading"
+                } else {
+                    b"Abandoned reading"
+                };
+                assert_eq!(error.message(), message, "{chain:?}, drain {drain}");
+                let completed: &[Option<HttpErrorCode>] = if drain {
+                    &[]
+                } else {
+                    &[Some(HttpErrorCode::NO_ERROR)]
+                };
+                assert_eq!(
+                    *completions.errors.borrow(),
+                    completed,
+                    "{chain:?}, drain {drain}"
+                );
+            }
+        }
+    });
+}
+
+/// Dropping an owned request's holder while a body read waits stops the source
+/// as clearing it without an error does.
+#[test]
+fn a_read_waiting_on_a_dropped_owned_request_holder_observes_the_stop() {
+    run_paused(async {
+        for chain in CHAINS {
+            let OwnedRequest {
+                mut holder,
+                producer,
+                completions,
+                sleeps,
+            } = owned_request(chain);
+            let mut read = waiting_read(&mut holder, Waker::noop());
+            drop(holder);
+            assert!(
+                completions.errors.borrow().is_empty(),
+                "{chain:?}: the waiting read defers the completion"
+            );
+            assert_eq!(sleeps.get(), 1, "{chain:?}");
+            assert!(
+                producer.is_live(),
+                "{chain:?}: the read keeps the source state"
+            );
+
+            let Poll::Ready(Err(error)) = poll(&mut read) else {
+                panic!("{chain:?}: the waiting read fails");
+            };
+            assert_eq!(
+                (error.code(), error.message()),
+                (HttpErrorCode::NO_ERROR, &b"Abandoned reading"[..]),
+                "{chain:?}"
+            );
+            assert_eq!(
+                *completions.errors.borrow(),
+                [Some(HttpErrorCode::NO_ERROR)],
+                "{chain:?}"
+            );
+            assert_eq!(sleeps.get(), 0, "{chain:?}");
+            assert!(!producer.is_live(), "{chain:?}");
+        }
+    });
+}
+
+/// A handler that drops a waiting body read of an owned request ends the
+/// source's read at once: the read timer is disarmed and the source completes
+/// as soon as it can, and a read of the source released from the holder is
+/// admitted.
+#[test]
+fn a_dropped_owned_request_read_ends_the_source_read_at_once() {
+    run_paused(async {
+        for chain in CHAINS {
+            let OwnedRequest {
+                mut holder,
+                producer,
+                completions,
+                sleeps,
+            } = owned_request(chain);
+            let read = waiting_read(&mut holder, Waker::noop());
+            assert_eq!(
+                sleeps.get(),
+                1,
+                "{chain:?}: the waiting read armed its timer"
+            );
+            assert!(producer.abort(HttpErrorCode::TRANSPORT_READ_ERROR, b"gone"));
+            assert!(
+                completions.errors.borrow().is_empty(),
+                "{chain:?}: the waiting read holds the source"
+            );
+
+            drop(read);
+            assert_eq!(
+                sleeps.get(),
+                0,
+                "{chain:?}: dropping the read disarmed its timer"
+            );
+            assert_eq!(
+                *completions.errors.borrow(),
+                [None],
+                "{chain:?}: dropping the read completed the source"
+            );
+
+            let mut source = holder
+                .release()
+                .expect("no read is active")
+                .expect("the holder held the source");
+            let Poll::Ready(Err(error)) = poll(&mut source.read_body_event(16)) else {
+                panic!("{chain:?}: a read of the released source fails with the abort");
+            };
+            assert_eq!(
+                error.code(),
+                HttpErrorCode::TRANSPORT_READ_ERROR,
+                "{chain:?}"
+            );
+            assert_eq!(*completions.errors.borrow(), [None], "{chain:?}");
+        }
+    });
+}
+
+/// After a waiting body read of an owned request is dropped, with or without a
+/// read timeout, a read of the source released from the holder waits, and the
+/// next body wakes it.
+#[test]
+fn a_read_after_a_dropped_owned_request_read_is_woken_by_the_next_body() {
+    run_paused(async {
+        for chain in CHAINS {
+            for read_timeout in [READ_TIMEOUT, Duration::ZERO] {
+                let OwnedRequest {
+                    mut holder,
+                    producer,
+                    completions,
+                    sleeps,
+                } = owned_body(read_timeout, CallbackPanic::Never).read_through(chain);
+                drop(waiting_read(&mut holder, Waker::noop()));
+                assert_eq!(sleeps.get(), 0, "{chain:?}, {read_timeout:?}");
+                assert!(
+                    completions.errors.borrow().is_empty(),
+                    "{chain:?}, {read_timeout:?}"
+                );
+
+                let mut source = holder
+                    .release()
+                    .expect("no read is active")
+                    .expect("the holder held the source");
+                let wake = Arc::new(CountingWake::default());
+                let waker = Waker::from(Arc::clone(&wake));
+                let mut context = Context::from_waker(&waker);
+                let mut read = source.read_body_event(16);
+                assert!(
+                    read.as_mut().poll(&mut context).is_pending(),
+                    "{chain:?}, {read_timeout:?}: the read is admitted and waits"
+                );
+                assert_eq!(producer.body(token(), 0, false), FlowControlState::Open);
+                assert_eq!(
+                    wake.wakes(),
+                    1,
+                    "{chain:?}, {read_timeout:?}: the body woke the read"
+                );
+                let Poll::Ready(Ok(event)) = read.as_mut().poll(&mut context) else {
+                    panic!("{chain:?}, {read_timeout:?}: the woken read returns the body");
+                };
+                assert_eq!(bytes_of(&event), b"token", "{chain:?}, {read_timeout:?}");
+            }
+        }
+    });
+}
+
+/// A body read of an owned request that returns the terminal event completes
+/// the source once and empties every holder. Dropping the outer holder
+/// afterwards does not stop the source again.
+#[test]
+fn a_terminal_owned_request_read_completes_the_source_once() {
+    run_paused(async {
+        for chain in CHAINS {
+            let OwnedRequest {
+                mut holder,
+                producer,
+                completions,
+                sleeps,
+            } = owned_request(chain);
+            assert_eq!(producer.body(token(), 0, true), FlowControlState::Open);
+            let Poll::Ready(Ok(event)) = poll(&mut holder.read_body_event_unboxed(16)) else {
+                panic!("{chain:?}: the queued body is read");
+            };
+            assert_eq!(bytes_of(&event), b"token", "{chain:?}");
+            assert!(event.eom(), "{chain:?}");
+            assert_eq!(*completions.errors.borrow(), [None], "{chain:?}");
+            assert!(
+                !holder.readable(),
+                "{chain:?}: the terminal event consumed the request"
+            );
+            assert!(
+                !producer.is_live(),
+                "{chain:?}: every holder dropped the source"
+            );
+
+            drop(holder);
+            assert_eq!(
+                *completions.errors.borrow(),
+                [None],
+                "{chain:?}: the source was not stopped again"
+            );
+            assert_eq!(sleeps.get(), 0, "{chain:?}");
+        }
+    });
+}
+
+/// A body read of an owned request that waits past the source's read timeout
+/// fails with `READ_TIMEOUT`, which completes the source and ends the request.
+#[test]
+fn an_owned_request_read_times_out_while_it_waits() {
+    run_paused(async {
+        for chain in CHAINS {
+            let OwnedRequest {
+                mut holder,
+                producer,
+                completions,
+                sleeps,
+            } = owned_request(chain);
+            let start = tokio::time::Instant::now();
+            let read = waiting_read(&mut holder, Waker::noop());
+            assert_eq!(sleeps.get(), 1, "{chain:?}");
+
+            let Err(error) = read.await else {
+                panic!("{chain:?}: the read times out");
+            };
+            assert!(start.elapsed() >= READ_TIMEOUT, "{chain:?}");
+            assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT, "{chain:?}");
+            assert_eq!(error.message(), b"Read timeout after 1000", "{chain:?}");
+            assert_eq!(
+                *completions.errors.borrow(),
+                [Some(HttpErrorCode::READ_TIMEOUT)],
+                "{chain:?}"
+            );
+            assert_eq!(sleeps.get(), 0, "{chain:?}");
+            assert!(!holder.readable(), "{chain:?}: the error ended the request");
+            assert!(
+                !producer.is_live(),
+                "{chain:?}: every holder dropped the source"
+            );
+        }
+    });
+}
+
+/// A handler's read of a request whose source holder still has a read of its
+/// own fails as a second read of that holder does, which ends the request and
+/// stops the source.
+#[test]
+fn a_handler_read_over_a_request_holder_with_an_active_read_fails() {
+    run_paused(async {
+        let OwnedBody {
+            body,
+            head,
+            producer,
+            completions,
+            ..
+        } = owned_body(READ_TIMEOUT, CallbackPanic::Never);
+        let mut source = body.into_source_owner().into_source_holder();
+        let mut earlier = source.read_body_event_unboxed(16);
+        let head = HttpHeaderEvent::new(head, false).expect("a request head");
+        let mut holder =
+            HttpSourceHolder::new(Box::new(HttpHybridSource::from_header_event(head, source)));
+        let Poll::Ready(Err(error)) = poll(&mut holder.read_body_event_unboxed(16)) else {
+            panic!("the handler's read fails at once");
+        };
+        assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
+        assert_eq!(error.message(), b"HTTP source already has an active read");
+        assert!(!holder.readable(), "the error ended the request");
+        assert_eq!(
+            *completions.errors.borrow(),
+            [Some(HttpErrorCode::NO_ERROR)]
+        );
+
+        let Poll::Ready(Err(error)) = poll(&mut earlier) else {
+            panic!("the earlier read fails with the stop");
+        };
+        assert_eq!(
+            (error.code(), error.message()),
+            (HttpErrorCode::NO_ERROR, &b"Abandoned reading"[..])
+        );
+        assert_eq!(
+            *completions.errors.borrow(),
+            [Some(HttpErrorCode::NO_ERROR)]
+        );
+        assert!(!producer.is_live());
+    });
+}
+
+/// A source callback that panics during a body read of an owned request
+/// unwinds out of the read. The panic consumes the request, the source
+/// completes once, and the source state is dropped.
+#[cfg(panic = "unwind")]
+#[test]
+fn a_panicking_source_callback_unwinds_out_of_an_owned_request_read() {
+    run_paused(async {
+        for chain in CHAINS {
+            for (panic, message, completion) in [
+                (CallbackPanic::SourceComplete, "source completion", None),
+                (
+                    CallbackPanic::BytesProcessed,
+                    "flow control",
+                    Some(HttpErrorCode::NO_ERROR),
+                ),
+            ] {
+                let OwnedRequest {
+                    mut holder,
+                    producer,
+                    completions,
+                    ..
+                } = owned_body(READ_TIMEOUT, panic).read_through(chain);
+                assert_eq!(producer.body(token(), 0, true), FlowControlState::Open);
+                let mut read = holder.read_body_event_unboxed(16);
+                let Err(payload) = catch_unwind(AssertUnwindSafe(|| poll(&mut read))) else {
+                    panic!("{chain:?}: the callback's panic unwinds out of the read");
+                };
+                assert_eq!(payload.downcast_ref::<&str>(), Some(&message), "{chain:?}");
+                assert_eq!(
+                    *completions.errors.borrow(),
+                    [completion],
+                    "{chain:?}, {message}"
+                );
+                assert!(
+                    !holder.readable(),
+                    "{chain:?}, {message}: the panic consumed the request"
+                );
+                assert!(
+                    !producer.is_live(),
+                    "{chain:?}, {message}: the source state was dropped"
+                );
+            }
+        }
+    });
+}
+
+/// A waker whose destructor panics when a waiting body read of an owned request
+/// replaces it unwinds out of the read. With or without a read timeout, the
+/// read releases its wait, its timer and every waker it kept before the panic
+/// consumes the request and the source completes.
+#[cfg(panic = "unwind")]
+#[test]
+fn a_waker_panic_while_an_owned_request_read_waits_releases_the_wait() {
+    run_paused(async {
+        for chain in CHAINS {
+            for read_timeout in [READ_TIMEOUT, Duration::ZERO] {
+                let OwnedRequest {
+                    mut holder,
+                    producer,
+                    completions,
+                    sleeps,
+                } = owned_body_with_timers(read_timeout, CallbackPanic::Never, false)
+                    .read_through(chain);
+                let first = owner_waker(None, Some(Box::new(|| panic!("waker drop"))));
+                let mut read = waiting_read(&mut holder, &first);
+                // The read's wait keeps the only remaining reference to the first
+                // waker, because the host's read timers keep none.
+                drop(first);
+                let wake = Arc::new(CountingWake::default());
+                let next = Waker::from(Arc::clone(&wake));
+                let at_completion = Rc::new(Cell::new(None));
+                let observed = Rc::clone(&at_completion);
+                let live_sleeps = Rc::clone(&sleeps);
+                let references = Arc::downgrade(&wake);
+                *completions.on_complete.borrow_mut() = Some(Box::new(move || {
+                    observed.set(Some((live_sleeps.get(), references.strong_count())));
+                }));
+
+                let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                    Pin::new(&mut read).poll(&mut Context::from_waker(&next))
+                })) else {
+                    panic!(
+                        "{chain:?}, {read_timeout:?}: the waker's panic unwinds out of the read"
+                    );
+                };
+                assert_eq!(
+                    payload.downcast_ref::<&str>(),
+                    Some(&"waker drop"),
+                    "{chain:?}, {read_timeout:?}"
+                );
+                assert_eq!(
+                    *completions.errors.borrow(),
+                    [Some(HttpErrorCode::NO_ERROR)],
+                    "{chain:?}, {read_timeout:?}"
+                );
+                assert_eq!(
+                    at_completion.get(),
+                    Some((0, 2)),
+                    "{chain:?}, {read_timeout:?}: (live timers, references to the next waker) when \
+                     the source completes"
+                );
+                assert_eq!(
+                    wake.wakes(),
+                    0,
+                    "{chain:?}, {read_timeout:?}: the source's stop does not wake the failed read"
+                );
+                assert!(
+                    !holder.readable(),
+                    "{chain:?}, {read_timeout:?}: the panic consumed the request"
+                );
+                assert!(!producer.is_live(), "{chain:?}, {read_timeout:?}");
+            }
+        }
+    });
 }

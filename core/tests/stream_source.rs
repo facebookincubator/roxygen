@@ -30,6 +30,8 @@ use roxygen_runtime::host::Host;
 use roxygen_runtime::host::LocalFuture;
 use roxygen_runtime::host::LocalHost;
 use roxygen_runtime::host::TokioHost;
+use roxygen_runtime::host::timer::WheelTimer;
+use roxygen_runtime::host::timer::WheelWakeup;
 use tokio::runtime::Builder;
 use tokio::time;
 
@@ -55,6 +57,8 @@ use crate::message::HttpMessage;
 use crate::source::HttpSource;
 use crate::source::LocalSourceFuture;
 use crate::source_filter::MutateFilter;
+use crate::source_holder::HolderBodyRead;
+use crate::source_holder::HolderHeaderRead;
 use crate::source_holder::HttpSourceHolder;
 use crate::stream_source::DeferredReadTimeout;
 use crate::stream_source::FlowControlState;
@@ -5275,6 +5279,343 @@ mod stream_source {
             allocation <= 512,
             "each stream source allocates {allocation} B for its shared state"
         );
+    }
+
+    #[test]
+    fn holder_reads_stay_within_their_size() {
+        let (body, header) = (size_of::<HolderBodyRead>(), size_of::<HolderHeaderRead>());
+        println!("HolderBodyRead: {body} B, HolderHeaderRead: {header} B");
+        assert!(body <= 48, "a holder body read takes {body} B");
+        assert!(header <= 48, "a holder header read takes {header} B");
+    }
+
+    /// A callback that ignores every event.
+    struct IgnoredEvents;
+
+    impl HttpStreamSourceCallback for IgnoredEvents {}
+
+    impl HttpStreamSourceSharedCallback for IgnoredEvents {}
+
+    #[test]
+    fn stream_sources_do_not_poll_their_body_events() {
+        let (session, _session_producer, _session_log) = session_source(65_535);
+        let asynchronous = HttpStreamSource::new_async(None, None, 65_535).unwrap();
+        let (ingress, _ingress_producer, _ingress_log) = request_owner();
+        let response = HttpResponseSource::new(StreamId::new(1), None, 65_535, Host::tokio())
+            .unwrap()
+            .into_source_owner();
+        let shared = [false, true].map(|response_source| {
+            shared_source(
+                response_source,
+                Rc::new(IgnoredEvents),
+                65_535,
+                Host::tokio(),
+            )
+            .unwrap()
+        });
+        for (name, source) in [
+            ("session", &session),
+            ("async", &asynchronous),
+            ("ingress body", ingress.source().unwrap()),
+            ("response", response.source().unwrap()),
+            ("shared ingress body", shared[0].source().unwrap()),
+            ("shared response", shared[1].source().unwrap()),
+        ] {
+            assert!(!source.polls_body_events(), "{name}");
+        }
+    }
+
+    /// A holder of `owner`'s source after its head, and a body of `token`
+    /// queued on it.
+    fn holder_with_a_queued_body(
+        owner: HttpStreamSourceOwner,
+        response_source: bool,
+    ) -> HttpSourceHolder {
+        let source = owner.source().unwrap();
+        let mut head = if response_source {
+            response(200, None)
+        } else {
+            request(None)
+        };
+        assert!(source.initialize_body_only(&mut head, false));
+        assert_eq!(
+            source.producer().body(body(b"token"), 0, false),
+            FlowControlState::Open
+        );
+        owner.into_source_holder()
+    }
+
+    /// Counts the allocations of a holder read of the queued body.
+    fn queued_holder_read_allocations(mut holder: HttpSourceHolder) -> usize {
+        let (polled, allocations) =
+            count_allocations(|| poll_once(Pin::new(&mut holder.read_body_event_unboxed(16))));
+        let Poll::Ready(Ok(event)) = polled else {
+            panic!("the queued body is read");
+        };
+        assert_eq!(body_text(&event), b"token");
+        allocations
+    }
+
+    /// A holder read of a source that an owned driver built, as a session-level
+    /// application reads its request or an owned client its response, keeps the
+    /// read's state in the source and does not allocate.
+    #[test]
+    fn a_holder_reads_a_queued_owned_driver_body_without_allocating() {
+        let allocations = [false, true].map(|response_source| {
+            let owner = shared_source(
+                response_source,
+                Rc::new(IgnoredEvents),
+                65_535,
+                Host::tokio(),
+            )
+            .unwrap();
+            queued_holder_read_allocations(holder_with_a_queued_body(owner, response_source))
+        });
+        if std_allocations_observable() {
+            assert_eq!(allocations, [0, 0], "request and response sources");
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
+    }
+
+    /// A holder read of a stream source that an owned driver did not build boxes
+    /// the source's read future.
+    #[test]
+    fn a_holder_read_of_another_stream_source_boxes_its_read_future() {
+        let allocations = [false, true].map(|response_source| {
+            let owner = if response_source {
+                HttpResponseSource::new(StreamId::new(7), None, 65_535, Host::tokio())
+                    .unwrap()
+                    .into_source_owner()
+            } else {
+                HttpIngressBody::new(StreamId::new(7), IgnoredEvents, 65_535, Host::tokio())
+                    .unwrap()
+                    .into_source_owner()
+            };
+            queued_holder_read_allocations(holder_with_a_queued_body(owner, response_source))
+        });
+        if std_allocations_observable() {
+            assert_eq!(allocations, [1, 1], "request and response sources");
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
+    }
+
+    /// The request that the server's handler adapter gives a handler on the
+    /// owned drivers: a holder of a hybrid source that supplies the head before
+    /// the body of the request source the driver built, which has its own holder.
+    fn owned_handler_request(host: Host) -> (HttpSourceHolder, HttpStreamSourceProducer) {
+        let body =
+            HttpIngressBody::new_shared(StreamId::new(1), Rc::new(IgnoredEvents), 65_535, host)
+                .unwrap();
+        let mut head = request(None);
+        assert!(body.initialize_body_only(&mut head, false));
+        let producer = body.producer();
+        let head = HttpHeaderEvent::new(head, false).unwrap();
+        let hybrid = HttpHybridSource::from_header_event(
+            head,
+            body.into_source_owner().into_source_holder(),
+        );
+        (HttpSourceHolder::new(Box::new(hybrid)), producer)
+    }
+
+    /// A handler's read of a queued body of an owned driver's request reads the
+    /// source through the hybrid source and both holders without allocating.
+    #[test]
+    fn a_handler_reads_a_queued_owned_request_body_without_allocating() {
+        let (mut holder, producer) = owned_handler_request(Host::tokio());
+        assert_eq!(
+            producer.body(body(b"token"), 0, false),
+            FlowControlState::Open
+        );
+        let (polled, allocations) =
+            count_allocations(|| poll_once(Pin::new(&mut holder.read_body_event_unboxed(16))));
+        let Poll::Ready(Ok(event)) = polled else {
+            panic!("the queued body is read");
+        };
+        assert_eq!(body_text(&event), b"token");
+        if std_allocations_observable() {
+            assert_eq!(allocations, 0);
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
+    }
+
+    /// One body for a handler that outruns ingress: an empty read returns a
+    /// suspend, which the handler drops, and the next read waits until the
+    /// producer pushes `next`.
+    fn suspend_then_read(
+        holder: &mut HttpSourceHolder,
+        producer: &HttpStreamSourceProducer,
+        next: BufQueue,
+    ) -> HttpBodyEvent {
+        let Poll::Ready(Ok(suspend)) = poll_once(Pin::new(&mut holder.read_body_event_unboxed(16)))
+        else {
+            panic!("an empty read suspends");
+        };
+        assert_eq!(suspend.event_type(), HttpBodyEventType::Suspend);
+        drop(suspend);
+        let mut read = holder.read_body_event_unboxed(16);
+        assert!(poll_once(Pin::new(&mut read)).is_pending());
+        assert_eq!(producer.body(next, 0, false), FlowControlState::Open);
+        let Poll::Ready(Ok(event)) = poll_once(Pin::new(&mut read)) else {
+            panic!("the pushed body completes the waiting read");
+        };
+        event
+    }
+
+    /// A handler that outruns an owned driver's ingress allocates only each
+    /// suspend's resume.
+    #[test]
+    fn a_handler_outrunning_owned_ingress_allocates_only_the_suspend() {
+        let (mut holder, producer) = owned_handler_request(Host::tokio());
+        // The first suspend creates the source's event baton.
+        suspend_then_read(&mut holder, &producer, body(b"first"));
+        let next = body(b"token");
+        let (event, allocations) =
+            count_allocations(|| suspend_then_read(&mut holder, &producer, next));
+        assert_eq!(body_text(&event), b"token");
+        if std_allocations_observable() {
+            assert_eq!(allocations, 1, "the suspend's resume");
+        } else {
+            eprintln!("allocation counts need a statically linked std");
+        }
+    }
+
+    /// A wheel that is never expired, so its timeouts do not fire.
+    struct NoWakeup;
+
+    impl WheelWakeup for NoWakeup {
+        fn arm(&self, _deadline: Instant) {}
+
+        fn disarm(&self) {}
+    }
+
+    /// A Tokio host whose timeouts take slots on a wheel, so that arming a
+    /// timeout after the first allocates nothing.
+    struct WheelHost(Rc<WheelTimer>);
+
+    impl LocalHost for WheelHost {
+        fn spawn_local(&self, future: LocalFuture) {
+            TokioHost.spawn_local(future);
+        }
+
+        fn now(&self) -> Instant {
+            TokioHost.now()
+        }
+
+        fn sleep_until(&self, deadline: Instant) -> LocalFuture {
+            TokioHost.sleep_until(deadline)
+        }
+
+        fn yield_to_io(&self) -> LocalFuture {
+            TokioHost.yield_to_io()
+        }
+
+        fn wheel_timer(&self) -> Option<Rc<WheelTimer>> {
+            Some(Rc::clone(&self.0))
+        }
+    }
+
+    /// With a read timeout, once the source has waited, a handler that outruns
+    /// an owned driver's ingress still allocates only each suspend's resume: a
+    /// waiting read does not allocate for its timed wait.
+    #[test]
+    fn a_timed_handler_outrunning_owned_ingress_allocates_only_the_suspend() {
+        run_paused(async {
+            let wheel = WheelTimer::new(
+                Duration::from_millis(1),
+                TokioHost.now(),
+                Box::new(NoWakeup),
+            );
+            let (mut holder, producer) =
+                owned_handler_request(Host::new(Rc::new(WheelHost(wheel))));
+            assert!(producer.set_read_timeout(Duration::from_secs(5)));
+            // The first round creates the event baton and binds its timer slot.
+            suspend_then_read(&mut holder, &producer, body(b"first"));
+            let next = body(b"token");
+            let (event, allocations) =
+                count_allocations(|| suspend_then_read(&mut holder, &producer, next));
+            assert_eq!(body_text(&event), b"token");
+            if std_allocations_observable() {
+                assert_eq!(allocations, 1, "the suspend's resume");
+            } else {
+                eprintln!("allocation counts need a statically linked std");
+            }
+        });
+    }
+
+    /// A resident read that the source refuses because another read is admitted
+    /// leaves the admitted read's timed wait in place, so the next body wakes the
+    /// admitted read. A holder admits one read at a time, so the test makes the
+    /// reads itself.
+    #[test]
+    fn a_refused_resident_read_leaves_the_admitted_read_waiting() {
+        run_paused(async {
+            let ingress = HttpIngressBody::new_shared(
+                StreamId::new(1),
+                Rc::new(IgnoredEvents),
+                65_535,
+                Host::tokio(),
+            )
+            .unwrap();
+            let mut head = request(None);
+            assert!(ingress.initialize_body_only(&mut head, false));
+            let producer = ingress.producer();
+            assert!(producer.set_read_timeout(Duration::from_secs(5)));
+            let mut source = ingress
+                .into_source_owner()
+                .into_source_holder()
+                .release()
+                .unwrap()
+                .unwrap();
+            let mut context = Context::from_waker(Waker::noop());
+            let Poll::Ready(Ok(suspend)) = source
+                .resident_body_read(16)
+                .unwrap()
+                .poll_body(&mut context)
+            else {
+                panic!("an empty read suspends");
+            };
+            assert_eq!(suspend.event_type(), HttpBodyEventType::Suspend);
+            drop(suspend);
+            let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut admitted = source.resident_body_read(16).unwrap();
+            assert!(
+                admitted
+                    .poll_body(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+
+            let Poll::Ready(Err(error)) = source
+                .resident_body_read(16)
+                .unwrap()
+                .poll_body(&mut context)
+            else {
+                panic!("the source refuses a second read");
+            };
+            assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
+            assert_eq!(
+                error.message(),
+                b"HTTP stream source already has an active read or resume wait"
+            );
+
+            assert_eq!(
+                producer.body(body(b"token"), 0, false),
+                FlowControlState::Open
+            );
+            assert_eq!(
+                wakes.0.load(Ordering::SeqCst),
+                1,
+                "the body wakes the admitted read"
+            );
+            let Poll::Ready(Ok(event)) = admitted.poll_body(&mut Context::from_waker(&waker))
+            else {
+                panic!("the admitted read returns the body");
+            };
+            assert_eq!(body_text(&event), b"token");
+        });
     }
 }
 
