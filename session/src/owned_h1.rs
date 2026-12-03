@@ -2289,7 +2289,6 @@ impl<A: OwnedApplication> Driver<A> {
                 break eom;
             }
         };
-        self.stream_wake.mark();
         if eom {
             let exchange = self
                 .exchange
@@ -2314,6 +2313,10 @@ impl<A: OwnedApplication> Driver<A> {
                 .expect("the application remains owned")
                 .response_complete();
             check_cancel(&self.control, &self.context)?;
+        } else {
+            // After the last event, the request source's callbacks and the retirement check mark
+            // the signal for what this phase still takes: the request's end or a parsing resume.
+            self.stream_wake.mark();
         }
         Ok(false)
     }

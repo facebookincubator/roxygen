@@ -1173,9 +1173,9 @@ fn owned_h1_polls_a_drained_reader_once_per_read() {
         "(polls, reads): four reads, each polled once, after one poll that waited",
     );
     assert_eq!(
-        turns, 15,
+        turns, 12,
         "a drained reader makes no turn due; counting its read start as due would add an empty \
-         turn after each drained read (21)",
+         turn after each drained read (18)",
     );
     let response = |body: &str| {
         format!(
@@ -7396,6 +7396,87 @@ fn a_pushed_body_event_whose_write_waits_takes_one_driver_turn() {
             "queued {queued}"
         );
     }
+}
+
+/// Serves one keep-alive GET, read whole on the first poll, with `body` as its response body, by
+/// an exchange that takes its ingress receipt or, with `skip_receipt`, does not. Writes complete
+/// when first polled, directly or, when `queued`, through an open, unsaturated [`FenceQueue`],
+/// over which the response retires at serialization. Returns the driver turns of that poll, how
+/// many exchanges it retired, and the bytes it wrote.
+fn get_served_in_one_poll(
+    body: &'static [u8],
+    skip_receipt: bool,
+    queued: bool,
+) -> (usize, usize, Vec<u8>) {
+    run_on_host(move |context| {
+        Box::pin(async move {
+            let (transport, state, fence) =
+                FencedTransport::new([ReadAction::Data(KEEP_ALIVE_GET.to_vec())], queued);
+            fence.open.set(true);
+            fence.unsaturated.set(true);
+            let (mut application, probes) = H1App::new(vec![Response::fixed(200, body)]);
+            application.skip_receipt = skip_receipt;
+            let (session, handle) =
+                OwnedH1Session::new(application, owned_options(context, transport)).unwrap();
+            let mut run = std::pin::pin!(session.run());
+            let before = driver_turns();
+            assert!(poll_once(run.as_mut()).is_pending());
+            let turns = driver_turns() - before;
+            let completed = probes.borrow()[0].completed.get();
+            let output = state.borrow().writes.concat();
+            assert!(handle.initiate_drain().unwrap());
+            run.await.unwrap();
+            (turns, completed, output)
+        })
+    })
+}
+
+/// A GET whose response is ready at once is served in one poll. Over an unsaturated write queue,
+/// as on an owned TCP connection, that poll takes two driver turns. The first delivers the
+/// request and serializes the response head. The second serializes the body, which ends the
+/// response and retires the exchange, and starts the write in place of a third turn. With direct
+/// writes, the exchange retires only once its write completes, in a third turn. A response
+/// without a body ends in the first turn, but the second still takes the end of the request, so
+/// it takes as many turns. With a body, marking the exchange's signal after the last event would
+/// hold the write back for a turn that only takes that mark.
+#[test]
+fn a_get_answered_at_once_takes_two_driver_turns_over_a_write_queue() {
+    let response = |body: &[u8]| {
+        format!(
+            "HTTP/1.1 200 \r\nDate: Tue, 03 Nov 2026 00:00:00 GMT\r\nConnection: keep-alive\r\n\
+             Content-Length: {}\r\n\r\n{}",
+            body.len(),
+            String::from_utf8_lossy(body)
+        )
+    };
+    let actual: Vec<_> = [b"hello".as_slice(), b""]
+        .into_iter()
+        .flat_map(|body| [(body, false), (body, true)])
+        .flat_map(|(body, skip_receipt)| [(body, skip_receipt, false), (body, skip_receipt, true)])
+        .map(|(body, skip_receipt, queued)| {
+            let (turns, completed, output) = get_served_in_one_poll(body, skip_receipt, queued);
+            assert_eq!(
+                String::from_utf8_lossy(&output),
+                response(body),
+                "skip_receipt {skip_receipt}, queued {queued}"
+            );
+            (body.len(), skip_receipt, queued, turns, completed)
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (5, false, false, 3, 1),
+            (5, false, true, 2, 1),
+            (5, true, false, 3, 1),
+            (5, true, true, 2, 1),
+            (0, false, false, 3, 1),
+            (0, false, true, 2, 1),
+            (0, true, false, 3, 1),
+            (0, true, true, 2, 1),
+        ],
+        "(body length, skip_receipt, queued, driver turns, exchanges retired)"
+    );
 }
 
 /// A cancel that lands right after a body event is serialized, where another thread's worker
