@@ -917,7 +917,10 @@ impl<A: OwnedApplication> Core<A> {
         }
         let mut progress = false;
         let produced = produce(state, exchange, cx, sink, &mut progress);
-        if settle_response(state, id, exchange, produced) && progress {
+        // A pending application has registered the waker, so a `Ready` after progress would only
+        // add a poll that finds it still pending.
+        let app_pending = matches!(produced, Ok(Stop::AppPending));
+        if settle_response(state, id, exchange, produced) && progress && !app_pending {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -2296,6 +2299,20 @@ impl<S: PullSink> PullSink for WholeBody<S> {
     }
 }
 
+/// Why a call that stages a stream's frames returned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Stop {
+    /// The application, a body source or a body resume returned `Pending` and registered the
+    /// context's waker.
+    AppPending,
+    /// The sink took no more, or the stream's send half ended.
+    SinkLimited,
+    /// The event cap ended the call, which woke the stream again.
+    Capped,
+    /// The FIN is staged.
+    Done,
+}
+
 /// Produces response frames into the sink until the application or the allowance runs out.
 fn produce<E: OwnedExchange, S: PullSink>(
     state: &mut State,
@@ -2303,15 +2320,15 @@ fn produce<E: OwnedExchange, S: PullSink>(
     cx: &mut Context<'_>,
     sink: &mut S,
     progress: &mut bool,
-) -> Result<(), HttpError> {
+) -> Result<Stop, HttpError> {
     for _ in 0..EVENTS_PER_POLL {
         if !exchange.pending.is_empty() {
             match flush(sink, &mut exchange.pending) {
                 Ok(pushed) => *progress |= pushed,
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(Stop::SinkLimited),
             }
             if !exchange.pending.is_empty() {
-                return Ok(());
+                return Ok(Stop::SinkLimited);
             }
         }
         let application = exchange
@@ -2319,17 +2336,18 @@ fn produce<E: OwnedExchange, S: PullSink>(
             .as_mut()
             .expect("a producing exchange owns its application");
         match exchange.egress {
-            Egress::Done => return Ok(()),
+            Egress::Done => return Ok(Stop::Done),
             Egress::Finish => {
-                if sink.finish().is_ok() {
-                    *progress = true;
-                    exchange.egress = Egress::Done;
+                if sink.finish().is_err() {
+                    return Ok(Stop::SinkLimited);
                 }
-                return Ok(());
+                *progress = true;
+                exchange.egress = Egress::Done;
+                return Ok(Stop::Done);
             }
             Egress::Headers => {
                 let Poll::Ready(event) = application.poll_headers(cx) else {
-                    return Ok(());
+                    return Ok(Stop::AppPending);
                 };
                 let mut event = event?;
                 let head = event.headers();
@@ -2359,7 +2377,7 @@ fn produce<E: OwnedExchange, S: PullSink>(
                 };
                 event.on_headers_encoded(size);
                 if !stage_headers(state, sink, &mut exchange.pending, block, progress) {
-                    return Ok(());
+                    return Ok(Stop::SinkLimited);
                 }
                 if status >= 200 {
                     exchange.tunnel = exchange.connect && (200..300).contains(&status);
@@ -2373,7 +2391,7 @@ fn produce<E: OwnedExchange, S: PullSink>(
             Egress::Body => {
                 if let Some(resume) = &mut exchange.resume {
                     match resume.as_mut().poll(cx) {
-                        Poll::Pending => return Ok(()),
+                        Poll::Pending => return Ok(Stop::AppPending),
                         Poll::Ready(ResumeStatus::Cancelled) => {
                             return Err(HttpError::with_message(
                                 HttpErrorCode::CORO_CANCELLED,
@@ -2385,11 +2403,11 @@ fn produce<E: OwnedExchange, S: PullSink>(
                 }
                 let allowance = sink.allowance();
                 if allowance == 0 {
-                    return Ok(());
+                    return Ok(Stop::SinkLimited);
                 }
                 let maximum = body_maximum(allowance);
                 let Poll::Ready(event) = application.poll_body(cx, maximum as u32) else {
-                    return Ok(());
+                    return Ok(Stop::AppPending);
                 };
                 let event = event?;
                 let eom = event.eom();
@@ -2407,7 +2425,7 @@ fn produce<E: OwnedExchange, S: PullSink>(
                             let header = state.frame_header(FrameType::DATA, body.chain_length());
                             match stage(sink, &mut exchange.pending, header, body) {
                                 Ok(pushed) => *progress |= pushed,
-                                Err(_) => return Ok(()),
+                                Err(_) => return Ok(Stop::SinkLimited),
                             }
                         }
                     }
@@ -2422,7 +2440,7 @@ fn produce<E: OwnedExchange, S: PullSink>(
                         );
                         let block = state.out.split().freeze();
                         if !stage_headers(state, sink, &mut exchange.pending, block, progress) {
-                            return Ok(());
+                            return Ok(Stop::SinkLimited);
                         }
                     }
                     HttpBodyEventKind::Suspend(resume) => exchange.resume = Some(resume),
@@ -2443,7 +2461,7 @@ fn produce<E: OwnedExchange, S: PullSink>(
     // The cap ended the call while every poll returned Ready, so the polls did not register a
     // waker: put the stream back on the pull-ready list.
     cx.waker().wake_by_ref();
-    Ok(())
+    Ok(Stop::Capped)
 }
 
 /// Applies the outcome of `produce`: a failed response cancels the exchange and queues its stream's
@@ -2452,7 +2470,7 @@ fn settle_response<E: OwnedExchange>(
     state: &State,
     id: StreamId,
     exchange: &mut Exchange<E>,
-    produced: Result<(), HttpError>,
+    produced: Result<Stop, HttpError>,
 ) -> bool {
     if let Err(failure) = produced {
         cancel(exchange, &failure, false);

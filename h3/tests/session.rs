@@ -167,6 +167,8 @@ struct Plan {
     head_gate: Option<Gate>,
     /// A gate the first body poll suspends on.
     suspend: Option<Gate>,
+    /// A gate every body poll waits for.
+    body_gate: Option<Gate>,
     /// Whether the head fails instead.
     fail: bool,
     /// The code the body fails with instead.
@@ -193,6 +195,7 @@ impl Default for Plan {
             trailers: None,
             head_gate: None,
             suspend: None,
+            body_gate: None,
             fail: false,
             body_failure: None,
             empty_events: 0,
@@ -408,9 +411,12 @@ impl OwnedExchange for TestExchange {
 
     fn poll_body(
         &mut self,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         maximum: u32,
     ) -> Poll<Result<HttpBodyEvent, HttpError>> {
+        if let Some(gate) = &self.plan.body_gate {
+            std::task::ready!(gate.poll(cx));
+        }
         self.state.borrow_mut().maxima.push(maximum);
         if let Some(code) = self.plan.body_failure {
             return Poll::Ready(Err(HttpError::with_message(code, b"the body failed")));
@@ -4327,10 +4333,16 @@ fn suspend_parks_the_stream_until_resumed() {
     let mut h = Harness::ready_with(H3ApplicationBuilder::new(), plan);
     let id = client_bidi(0);
     h.receive(id, &headers_frame(GET), true);
-    assert!(h.pull(id, 1 << 20).0.is_ready(), "the head goes out");
-    assert!(h.pull(id, 1 << 20).0.is_pending(), "the body is suspended");
-    assert!(!h.conn.get(id).finished);
     h.conn.take_stream_wakes();
+    assert!(h.pull(id, 1 << 20).0.is_pending(), "the body is suspended");
+    let parts = h.response(id);
+    assert!(matches!(parts.as_slice(), [Part::Headers(_)]), "{parts:?}");
+    assert!(!h.conn.get(id).finished);
+    let wakes = h.conn.take_stream_wakes();
+    assert!(
+        wakes.is_empty(),
+        "the stream waits for the resume without a wake: {wakes:?}"
+    );
 
     gate.open();
     assert_eq!(
@@ -4339,6 +4351,34 @@ fn suspend_parks_the_stream_until_resumed() {
         "resuming wakes the stream"
     );
     assert!(h.pull(id, 1 << 20).0.is_ready());
+    assert_eq!(body_of(&h.response(id)), b"hello");
+    assert!(h.conn.get(id).finished);
+}
+
+#[test]
+fn the_call_that_stages_the_head_of_a_pending_body_returns_pending() {
+    let gate = Gate::default();
+    let plan = Plan {
+        body_gate: Some(gate.clone()),
+        ..Plan::default()
+    };
+    let mut h = Harness::ready_with(H3ApplicationBuilder::new(), plan);
+    let id = client_bidi(0);
+    h.receive(id, &headers_frame(GET), true);
+    h.conn.take_stream_wakes();
+    // The call that stages the head returns Pending: the waiting body poll registered the waker.
+    assert_eq!(h.pull_all(id, 1 << 20), 0, "Ready calls before Pending");
+    let parts = h.response(id);
+    assert!(matches!(parts.as_slice(), [Part::Headers(_)]), "{parts:?}");
+    let wakes = h.conn.take_stream_wakes();
+    assert!(
+        wakes.is_empty(),
+        "the stream waits for the body without a wake: {wakes:?}"
+    );
+
+    gate.open();
+    assert_eq!(h.conn.take_stream_wakes(), vec![id]);
+    h.pull_all(id, 1 << 20);
     assert_eq!(body_of(&h.response(id)), b"hello");
     assert!(h.conn.get(id).finished);
 }

@@ -90,6 +90,7 @@ use crate::fields;
 use crate::session::CONTROL_ORDER;
 use crate::session::EVENTS_PER_POLL;
 use crate::session::MAX_BODY_POLL;
+use crate::session::Stop;
 use crate::session::Verdict;
 use crate::session::abort_stream;
 use crate::session::app_code;
@@ -622,13 +623,18 @@ impl Core {
             return Poll::Pending;
         }
         let mut progress = false;
-        if let Err(error) = send_request(&mut self.state, exchange, cx, sink, &mut progress) {
-            // A `PullSink` cannot reset the stream, so the read that this wake queues resets it.
-            exchange.upload_failure = Some(error);
-            exchange.signals.cell.wake_stream();
-            return Poll::Pending;
-        }
-        if progress {
+        let stop = match send_request(&mut self.state, exchange, cx, sink, &mut progress) {
+            Ok(stop) => stop,
+            Err(error) => {
+                // A `PullSink` cannot reset the stream, so the read that this wake queues
+                // resets it.
+                exchange.upload_failure = Some(error);
+                exchange.signals.cell.wake_stream();
+                return Poll::Pending;
+            }
+        };
+        // A pending body source has registered the waker, so a `Ready` would add an idle poll.
+        if progress && stop != Stop::AppPending {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -1453,45 +1459,46 @@ fn send_request<S: PullSink>(
     cx: &mut Context<'_>,
     sink: &mut S,
     progress: &mut bool,
-) -> Result<(), HttpError> {
+) -> Result<Stop, HttpError> {
     if let Some((header, block)) = exchange.head.take() {
         let len = block.len();
         let block =
             BufQueue::from_bytes(block, len).expect("a queue sized for its one segment accepts it");
         match stage(sink, &mut exchange.pending, header, block) {
             Ok(pushed) => *progress |= pushed,
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(Stop::SinkLimited),
         }
     }
     for _ in 0..EVENTS_PER_POLL {
         if !exchange.pending.is_empty() {
             match flush(sink, &mut exchange.pending) {
                 Ok(pushed) => *progress |= pushed,
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(Stop::SinkLimited),
             }
             if !exchange.pending.is_empty() {
-                return Ok(());
+                return Ok(Stop::SinkLimited);
             }
         }
         let Some(upload) = &mut exchange.upload else {
-            if sink.finish().is_ok() {
-                exchange.fin = true;
-                exchange.retire_cancellation();
-                if !exchange.busy() && state.shared.draining.get() {
-                    state.shared.work.wake();
-                }
-                *progress = true;
+            if sink.finish().is_err() {
+                return Ok(Stop::SinkLimited);
             }
-            return Ok(());
+            exchange.fin = true;
+            exchange.retire_cancellation();
+            if !exchange.busy() && state.shared.draining.get() {
+                state.shared.work.wake();
+            }
+            *progress = true;
+            return Ok(Stop::Done);
         };
         let allowance = sink.allowance();
         if allowance == 0 {
-            return Ok(());
+            return Ok(Stop::SinkLimited);
         }
         let maximum = body_maximum(allowance);
         upload.offered = upload.offered.max(maximum);
         let Poll::Ready(event) = upload.poll(cx, maximum as u32) else {
-            return Ok(());
+            return Ok(Stop::AppPending);
         };
         // An event within `offered` but over the allowance goes out through the pending bytes.
         let offered = mem::take(&mut upload.offered);
@@ -1550,14 +1557,14 @@ fn send_request<S: PullSink>(
             let header = state.out.split().freeze();
             match stage(sink, &mut exchange.pending, header, payload) {
                 Ok(pushed) => *progress |= pushed,
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(Stop::SinkLimited),
             }
         }
     }
     // The cap ended the call while every poll returned Ready, so the polls did not register a
     // waker: put the stream back on the pull-ready list.
     cx.waker().wake_by_ref();
-    Ok(())
+    Ok(Stop::Capped)
 }
 
 /// Returns the control stream's header and SETTINGS frame: a QPACK dynamic table capacity of 0 and

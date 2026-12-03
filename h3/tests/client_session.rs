@@ -333,13 +333,15 @@ impl Harness {
             .poll_session(&mut Context::from_waker(&waker), conn);
     }
 
-    /// Calls `poll_send` on `id` until it returns `Pending`, and records what it pushed as sent.
-    fn pull(&mut self, id: StreamId) {
-        self.pull_within(id, usize::MAX);
+    /// Calls `poll_send` on `id` until it returns `Pending`, records what it pushed as sent, and
+    /// returns the number of `Ready` calls.
+    fn pull(&mut self, id: StreamId) -> usize {
+        self.pull_within(id, usize::MAX)
     }
 
     /// Pulls as `pull` does, with a sink that takes at most `allowance` bytes on each call.
-    fn pull_within(&mut self, id: StreamId, allowance: usize) {
+    fn pull_within(&mut self, id: StreamId, allowance: usize) -> usize {
+        let mut ready = 0;
         loop {
             let mut sink = FakeSink::new(allowance);
             let waker = self.conn.stream_waker_for(id);
@@ -352,8 +354,9 @@ impl Harness {
             stream.sent.extend_from_slice(&sink.pushed);
             stream.finished |= sink.finished;
             if poll.is_pending() {
-                return;
+                return ready;
             }
+            ready += 1;
         }
     }
 
@@ -2481,6 +2484,31 @@ fn a_request_body_goes_out_as_data_frames_then_a_fin() {
     assert!(h.conn.get(id).finished);
     let head = h.request_head(id);
     assert_eq!(head.message.request_method(), Some("POST"));
+}
+
+#[test]
+fn the_call_that_stages_the_head_of_a_pending_upload_returns_pending() {
+    let mut h = Harness::connected();
+    let (id, _response, producer) = h.commit_upload(post("/upload"));
+    h.conn.take_stream_wakes();
+    // The call that stages the head returns Pending: the waiting body read registered the waker.
+    assert_eq!(h.pull(id), 0, "Ready calls before Pending");
+    let frames = h.sent_frames(id);
+    assert!(
+        matches!(frames.as_slice(), [Frame::Headers(_)]),
+        "{frames:?}"
+    );
+    let wakes = h.conn.take_stream_wakes();
+    assert!(
+        wakes.is_empty(),
+        "the stream waits for the body without a wake: {wakes:?}"
+    );
+
+    producer.body(bytes(b"hello"), 0, true);
+    assert_eq!(h.conn.take_stream_wakes(), vec![id]);
+    h.pull(id);
+    assert_eq!(sent_data(&mut h, id), b"hello");
+    assert!(h.conn.get(id).finished);
 }
 
 #[test]
