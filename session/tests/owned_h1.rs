@@ -52,6 +52,7 @@ use crate::owned_h1::driver_turns;
 use crate::owned_h1::phase_checks;
 use crate::owned_h1::read_start_checks;
 use crate::owned_h1::read_write_polls_and_signal_takes;
+use crate::owned_h1::request_sources;
 use crate::owned_h1::waker_registrations;
 use crate::uniplex::UniplexWriteCompletion;
 use crate::uniplex::UniplexWriteQueue;
@@ -344,6 +345,8 @@ struct H1App {
     response_resume: Option<Rc<ResumeProbe>>,
     /// The handle of the session serving this application, which `new_with` supplies.
     session: Option<OwnedH1Handle>,
+    /// Creates each exchange without its ingress receipt, as the server's handler adapter does.
+    skip_receipt: bool,
 }
 
 /// Where an exchange with `H1App::stop_request` stops its request body.
@@ -407,7 +410,7 @@ fn drain_from(drain_in: &CancelIn, callback: &str) {
 }
 
 /// A sendable copy of one exchange's observations, taken after the run.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Observed {
     method: Option<HttpMethod>,
     request_method: Vec<u8>,
@@ -522,6 +525,7 @@ impl H1App {
                 script_held: Rc::default(),
                 response_resume: None,
                 session: None,
+                skip_receipt: false,
             },
             probes,
         )
@@ -556,6 +560,24 @@ impl OwnedApplication for H1App {
     type Exchange = H1Exchange;
 
     fn new_exchange(&self, _stream: StreamId, _ingress: IngressCompletion) -> H1Exchange {
+        self.exchange()
+    }
+
+    fn new_exchange_with(
+        &self,
+        stream: StreamId,
+        ingress: impl FnOnce() -> IngressCompletion,
+    ) -> H1Exchange {
+        if self.skip_receipt {
+            self.exchange()
+        } else {
+            self.new_exchange(stream, ingress())
+        }
+    }
+}
+
+impl H1App {
+    fn exchange(&self) -> H1Exchange {
         let probe = Rc::new(H1Probe {
             cancel_in: Rc::clone(&self.cancel_in),
             ..H1Probe::default()
@@ -1390,6 +1412,297 @@ fn owned_h1_spawns_no_task_per_request() {
         "every request was served on the one connection"
     );
     assert_eq!(spawned, 0, "the driver spawns no task for any request");
+}
+
+/// What `receipt_run` produced: the bytes written (without their `Date` values) and the length
+/// of each write, how the connection closed, the run's error, the exchange lifecycle events and
+/// what each exchange observed.
+#[derive(Debug, PartialEq)]
+struct ReceiptRun {
+    output: String,
+    writes: Vec<usize>,
+    close: CloseKind,
+    error: Option<HttpErrorCode>,
+    events: Vec<(&'static str, usize)>,
+    observed: Vec<Observed>,
+}
+
+/// Serves `reads` on a session configured as `owned_options` and then `configure`, with
+/// `responses`, by exchanges that take their ingress receipts or, with `skip_receipt`, do not.
+/// With `cancel_in`, each exchange cancels the connection from that callback. Returns what the
+/// run produced, how many request sources it built and how many times it read the host clock.
+fn receipt_run(
+    reads: Vec<ReadAction>,
+    responses: Vec<Response>,
+    configure: fn(&mut OwnedH1Options),
+    cancel_in: Option<&'static str>,
+    skip_receipt: bool,
+) -> (ReceiptRun, usize, usize) {
+    run_on_host_with(move |host, context| {
+        Box::pin(async move {
+            take_events();
+            let (transport, state) = ScriptedTransport::new(reads);
+            let (mut application, probes) = H1App::new(responses);
+            application.skip_receipt = skip_receipt;
+            let slot = Rc::clone(&application.cancel_in);
+            let mut options = owned_options(context, transport);
+            configure(&mut options);
+            let (session, handle) = OwnedH1Session::new(application, options).unwrap();
+            *slot.borrow_mut() = cancel_in.map(|callback| (callback, handle.clone()));
+            let (sources, clock_reads) = (request_sources(), host.now_reads());
+            let result = session.run().await;
+            let sources = request_sources() - sources;
+            let clock_reads = host.now_reads() - clock_reads;
+            slot.borrow_mut().take();
+            let wire = wire_of(&state, result);
+            let run = ReceiptRun {
+                output: without_dates(&wire.output),
+                writes: wire.writes,
+                close: wire.close,
+                error: wire.error,
+                events: take_events(),
+                observed: probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.observed())
+                    .collect(),
+            };
+            (run, sources, clock_reads)
+        })
+    })
+}
+
+fn unconfigured(_options: &mut OwnedH1Options) {}
+
+/// One connection of `header_only_request_without_a_receipt_builds_no_source`: `reads`, with
+/// `response` for every exchange, served as `receipt_run` does.
+#[derive(Clone, Copy)]
+struct ReceiptCase {
+    name: &'static str,
+    reads: fn() -> Vec<ReadAction>,
+    response: fn() -> Response,
+    configure: fn(&mut OwnedH1Options),
+    cancel_in: Option<&'static str>,
+}
+
+impl ReceiptCase {
+    fn run(self, skip_receipt: bool) -> (ReceiptRun, usize, usize) {
+        receipt_run(
+            (self.reads)(),
+            vec![(self.response)()],
+            self.configure,
+            self.cancel_in,
+            skip_receipt,
+        )
+    }
+}
+
+/// An exchange that does not take its ingress receipt gets no request source for a request that
+/// cannot carry a body: one without `Content-Length` or `Transfer-Encoding` that is not an
+/// upgrade. The connection behaves as it does for one that takes the receipt: the same bytes,
+/// writes, close, error, lifecycle events and observed requests. That holds when the head ends
+/// in a one-byte read, when a CONNECT parses as an ordinary request, and when a peer EOF, a
+/// malformed head, a connection cancel or an EOF abort ends a request before its handoff. A
+/// request that can carry a body, including one with `content-length: 0`, still gets a source.
+/// The end of a request without a source reads no clock.
+#[test]
+fn header_only_request_without_a_receipt_builds_no_source() {
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+    fn ordinary_upgrades(options: &mut OwnedH1Options) {
+        options.http1 = ordinary_request_policy();
+    }
+    fn eof_abort(options: &mut OwnedH1Options) {
+        options.io.abort_exchanges_on_eof = true;
+    }
+    fn body(request: &[u8]) -> Vec<ReadAction> {
+        vec![ReadAction::Data(request.to_vec()), ReadAction::Eof]
+    }
+    let case = |name, reads| ReceiptCase {
+        name,
+        reads,
+        response: || Response::fixed(200, b"hello"),
+        configure: unconfigured,
+        cancel_in: None,
+    };
+    // Each case, the request sources that it builds without receipts, and the clock reads with
+    // receipts and without.
+    let cases = [
+        (
+            case("GET", || vec![ReadAction::Data(GET.to_vec())]),
+            0,
+            1,
+            0,
+        ),
+        (
+            case("three pipelined GETs", || {
+                vec![ReadAction::Data(pipelined_gets(3))]
+            }),
+            0,
+            3,
+            0,
+        ),
+        (
+            case("GET in one-byte reads", || one_byte_reads(GET)),
+            0,
+            1,
+            0,
+        ),
+        (
+            case("POST", || {
+                body(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello")
+            }),
+            1,
+            1,
+            1,
+        ),
+        (
+            case("content-length: 0", || {
+                body(b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n")
+            }),
+            1,
+            1,
+            1,
+        ),
+        (
+            case("chunked", || {
+                body(
+                    b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                )
+            }),
+            1,
+            1,
+            1,
+        ),
+        (
+            ReceiptCase {
+                response: || Response::tunnel(200, b"y", true),
+                ..case("WebSocket upgrade", || {
+                    vec![
+                        ReadAction::Data([WEBSOCKET_HEAD, b"x"].concat()),
+                        ReadAction::Eof,
+                    ]
+                })
+            },
+            1,
+            1,
+            1,
+        ),
+        (
+            ReceiptCase {
+                response: || Response::tunnel(200, b"y", false),
+                ..case("CONNECT", || {
+                    vec![
+                        ReadAction::Data([CONNECT_HEAD, b"x"].concat()),
+                        ReadAction::Eof,
+                    ]
+                })
+            },
+            1,
+            1,
+            1,
+        ),
+        (
+            ReceiptCase {
+                configure: ordinary_upgrades,
+                ..case("CONNECT as an ordinary request", || body(CONNECT_HEAD))
+            },
+            0,
+            1,
+            0,
+        ),
+        (
+            case("peer EOF in the head", || {
+                body(b"GET / HTTP/1.1\r\nHost: a\r\n")
+            }),
+            0,
+            0,
+            0,
+        ),
+        (
+            case("malformed head", || {
+                body(b"GET / HTTP/1.1\r\nHost a\r\n\r\n")
+            }),
+            0,
+            0,
+            0,
+        ),
+        (
+            ReceiptCase {
+                cancel_in: Some("new_exchange"),
+                ..case("connection cancel", || vec![ReadAction::Data(GET.to_vec())])
+            },
+            0,
+            0,
+            0,
+        ),
+        (
+            ReceiptCase {
+                configure: eof_abort,
+                ..case("EOF abort", || {
+                    body(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")
+                })
+            },
+            0,
+            2,
+            0,
+        ),
+    ];
+    for (case, receiptless_sources, receipt_clock_reads, receiptless_clock_reads) in cases {
+        let (receipt, sources, clock_reads) = case.run(false);
+        assert_eq!(
+            sources,
+            receipt.observed.len(),
+            "{}: one source per exchange",
+            case.name
+        );
+        assert_eq!(
+            clock_reads, receipt_clock_reads,
+            "{}: clock reads with receipts",
+            case.name
+        );
+        let (receiptless, sources, clock_reads) = case.run(true);
+        assert_eq!(
+            sources, receiptless_sources,
+            "{}: sources without receipts",
+            case.name
+        );
+        assert_eq!(
+            clock_reads, receiptless_clock_reads,
+            "{}: clock reads without receipts",
+            case.name
+        );
+        assert_eq!(receiptless, receipt, "{}", case.name);
+    }
+}
+
+/// Over the corpus, cut each way and followed by a peer EOF, exchanges that do not take their
+/// ingress receipts get the same bytes, writes, close, error, lifecycle events and requests as
+/// exchanges that do.
+#[test]
+fn the_corpus_serves_alike_without_receipts() {
+    let mut differences = Vec::new();
+    for vector in corpus() {
+        for split in [Split::Whole, Split::Every7, Split::OneByte] {
+            let run = |skip_receipt| {
+                let reads = split
+                    .reads(&vector.input)
+                    .into_iter()
+                    .map(ReadAction::Data)
+                    .chain([ReadAction::Eof])
+                    .collect();
+                let responses = vector.responses.clone();
+                receipt_run(reads, responses, unconfigured, None, skip_receipt).0
+            };
+            let (receipt, receiptless) = (run(false), run(true));
+            if receiptless != receipt {
+                differences.push(format!(
+                    "{} {split:?}:\n  receipt:     {receipt:?}\n  receiptless: {receiptless:?}",
+                    vector.name
+                ));
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
 #[test]
@@ -3948,6 +4261,49 @@ fn cancel_from_a_transport_callback_fails_the_connection() {
                 "{case}: nothing is written after the cancel"
             );
         }
+    }
+}
+
+/// Over an unsaturated write queue, a GET's header-only response may retire at its
+/// serialization. The capacity check that would start its write runs first, so a cancel from
+/// that check cancels the exchange, whether or not it took its ingress receipt.
+#[test]
+fn a_cancel_from_the_first_capacity_check_cancels_an_unsaturated_exchange() {
+    for skip_receipt in [false, true] {
+        let (owned, probes) = run_on_host(move |context| {
+            Box::pin(async move {
+                let (transport, state, fence) =
+                    FencedTransport::new([ReadAction::Data(KEEP_ALIVE_GET.to_vec())], true);
+                fence.open.set(true);
+                fence.unsaturated.set(true);
+                let (mut application, probes) = H1App::new(vec![Response::fixed(204, b"")]);
+                application.skip_receipt = skip_receipt;
+                let (session, handle) =
+                    OwnedH1Session::new(application, owned_options(context, transport)).unwrap();
+                *fence.reentry.borrow_mut() =
+                    Some(("can_write", Box::new(move || handle.cancel())));
+                let result = session.run().await;
+                fence.reentry.borrow_mut().take();
+                let observed: Vec<_> = probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.observed())
+                    .collect();
+                (wire_of(&state, result), observed)
+            })
+        });
+        let case = format!("skip_receipt {skip_receipt}");
+        assert_eq!(owned.error, Some(HttpErrorCode::CORO_CANCELLED), "{case}");
+        assert_eq!(owned.close, CloseKind::Reset, "{case}");
+        assert!(owned.output.is_empty(), "{case}: nothing is written");
+        assert_eq!(probes.len(), 1, "{case}");
+        assert_eq!(
+            probes[0].cancelled,
+            [(HttpErrorCode::CORO_CANCELLED, false)],
+            "{case}: the live exchange is cancelled, not retired"
+        );
+        assert_eq!(probes[0].completed, 0, "{case}");
+        assert_eq!(probes[0].dropped, 1, "{case}");
     }
 }
 

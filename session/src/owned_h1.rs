@@ -91,6 +91,7 @@ use roxygen_core::events::HttpBodyEventKind;
 use roxygen_core::events::HttpHeaderEvent;
 use roxygen_core::events::ResumeFuture;
 use roxygen_core::fixed_source::get_error_response;
+use roxygen_core::headers::HttpHeaderCode;
 use roxygen_core::http::TransportDirection;
 use roxygen_core::ids::StreamId;
 use roxygen_core::message::HttpMessage;
@@ -162,6 +163,7 @@ thread_local! {
     static UPSTREAM_POLLS: Cell<usize> = const { Cell::new(0) };
     static HOLDER_DRIVES: Cell<usize> = const { Cell::new(0) };
     static WAKE_RECORD_CLEARS: Cell<usize> = const { Cell::new(0) };
+    static REQUEST_SOURCES: Cell<usize> = const { Cell::new(0) };
     static AFTER_BODY_EVENT_SERIALIZED: RefCell<Option<Box<dyn FnOnce()>>> =
         const { RefCell::new(None) };
     static BEFORE_POLL_EXIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -225,6 +227,12 @@ pub(crate) fn response_deliveries() -> (usize, usize) {
         RESPONSE_DELIVERIES.with(Cell::get),
         DYN_RESPONSE_DELIVERIES.with(Cell::get),
     )
+}
+
+/// How many request sources the owned HTTP/1.1 downstream drivers on this thread have built.
+#[cfg(test)]
+pub(crate) fn request_sources() -> usize {
+    REQUEST_SOURCES.with(Cell::get)
 }
 
 /// How many byte-event refusal errors the owned HTTP/1.1 drivers on this thread have built
@@ -747,10 +755,11 @@ fn cancel_byte_events(registrations: Vec<HttpByteEventRegistration>) {
     }
 }
 
-/// The one live exchange and its request source.
+/// The one live exchange and its request source. A request without a source has a detached
+/// producer, and no signals or drain.
 struct Exchange<E: OwnedExchange> {
     application: Option<E>,
-    signals: Rc<IngressSignals>,
+    signals: Option<Rc<IngressSignals>>,
     source: Option<HttpIngressBody>,
     producer: HttpStreamSourceProducer,
     drain: Option<HttpStreamSourceDrain>,
@@ -793,6 +802,74 @@ impl<E: OwnedExchange> Drop for Exchange<E> {
                 resume_unwind(panic);
             }
         }
+    }
+}
+
+impl<E: OwnedExchange> Exchange<E> {
+    /// Whether the request source completed. A request without a source completes at its
+    /// handoff, as a header-only source does when the handoff retires its empty body.
+    fn source_complete(&self) -> bool {
+        self.signals
+            .as_ref()
+            .map_or(self.started, |signals| signals.source_complete.get())
+    }
+
+    /// `IngressSignals::stopped`; false for a request without a source.
+    fn stopped(&self) -> bool {
+        self.signals
+            .as_ref()
+            .is_some_and(|signals| signals.stopped())
+    }
+
+    fn attach_source(&mut self, source: RequestSource) {
+        self.signals = Some(source.signals);
+        self.source = Some(source.body);
+        self.producer = source.producer;
+        self.drain = Some(source.drain);
+    }
+}
+
+struct RequestSource {
+    signals: Rc<IngressSignals>,
+    body: HttpIngressBody,
+    producer: HttpStreamSourceProducer,
+    drain: HttpStreamSourceDrain,
+}
+
+/// Builds the source of request `id`, with its signals, producer and drain.
+fn request_source(
+    id: StreamId,
+    config: &UniplexConfig,
+    context: &WorkerContext,
+    control: &Control,
+    stream_wake: &Arc<Signal>,
+) -> RequestSource {
+    #[cfg(test)]
+    count(&REQUEST_SOURCES);
+    let signals = Rc::new(IngressSignals {
+        source_complete: Cell::new(false),
+        completed: Cell::new(None),
+        stream: Arc::clone(stream_wake),
+        owner: Rc::clone(&control.owner),
+        drive: None,
+        returning: Cell::new(None),
+    });
+    let body = HttpIngressBody::new_shared(
+        id,
+        signals.clone(),
+        config.buffer_limit as u32,
+        context.host().clone(),
+    )
+    .expect("the driver validated its buffer limit");
+    let producer = body.producer();
+    // Parsing resumes once the unread body is below the limit it paused at.
+    producer.set_resume_threshold(Some(config.ingress_buffer_limit));
+    let drain = body.drain_on_drop();
+    RequestSource {
+        signals,
+        body,
+        producer,
+        drain,
     }
 }
 
@@ -1103,41 +1180,30 @@ impl<A: OwnedApplication> CodecInput<'_, A> {
                 b"owned H1 request began while another exchange is live",
             ));
         }
-        let signals = Rc::new(IngressSignals {
-            source_complete: Cell::new(false),
-            completed: Cell::new(None),
-            stream: Arc::clone(self.stream_wake),
-            owner: Rc::clone(&self.control.owner),
-            drive: None,
-            returning: Cell::new(None),
-        });
-        let source = HttpIngressBody::new_shared(
-            id,
-            signals.clone(),
-            self.config.buffer_limit as u32,
-            self.context.host().clone(),
-        )
-        .map_err(|_| {
-            failure(
-                HttpErrorCode::INVALID_STATE_TRANSITION,
-                b"invalid owned H1 request window",
-            )
-        })?;
-        let producer = source.producer();
-        // Parsing resumes once the unread body is below the limit it paused at.
-        producer.set_resume_threshold(Some(self.config.ingress_buffer_limit));
-        let drain = source.drain_on_drop();
+        // Unless the application takes the ingress receipt, `HeadersComplete` builds the source,
+        // and only for a request that can carry a body.
+        let mut built = None;
         let application = self.application.new_exchange_with(id, || {
-            source
+            let source = request_source(
+                id,
+                self.config,
+                self.context,
+                self.control,
+                self.stream_wake,
+            );
+            let receipt = source
+                .body
                 .ingress_completion()
-                .expect("a fresh request source has an ingress receipt")
+                .expect("a fresh request source has an ingress receipt");
+            built = Some(source);
+            receipt
         });
-        *self.exchange = Some(Box::new(Exchange {
+        let mut exchange = Box::new(Exchange {
             application: Some(application),
-            signals,
-            source: Some(source),
-            producer,
-            drain: Some(drain),
+            signals: None,
+            source: None,
+            producer: HttpStreamSourceProducer::detached(),
+            drain: None,
             head: None,
             started: false,
             body_events: false,
@@ -1152,7 +1218,11 @@ impl<A: OwnedApplication> CodecInput<'_, A> {
             write_boundary: 0,
             registered_byte_events: false,
             retires_at_serialization: false,
-        }));
+        });
+        if let Some(source) = built {
+            exchange.attach_source(source);
+        }
+        *self.exchange = Some(exchange);
         check_cancel(self.control, self.context)
     }
 }
@@ -1176,24 +1246,40 @@ impl<A: OwnedApplication> HttpCodecCallback for CodecInput<'_, A> {
                     self.fail(error);
                 }
             }
-            CodecEvent::HeadersComplete { mut message, .. } => {
+            CodecEvent::HeadersComplete {
+                stream,
+                mut message,
+            } => {
                 let Some(exchange) = self.exchange.as_mut() else {
                     return actions;
                 };
-                let source = exchange
-                    .source
-                    .as_ref()
-                    .expect("an unstarted request retains its source");
-                if !source.initialize_body_only(&mut message, false) {
+                // The codec marks a downstream CONNECT upgraded and a WebSocket upgrade request
+                // as one, unless it parses them as ordinary requests.
+                let upgrade = message.is_ingress_websocket_upgrade() || message.is_upgraded();
+                // The codec frames no body for any other request, so its source would only
+                // validate the head, which cannot fail, and queue an empty EOM.
+                if exchange.source.is_none()
+                    && (upgrade
+                        || message.headers().exists(HttpHeaderCode::ContentLength)
+                        || message.headers().exists(HttpHeaderCode::TransferEncoding))
+                {
+                    exchange.attach_source(request_source(
+                        stream,
+                        self.config,
+                        self.context,
+                        self.control,
+                        self.stream_wake,
+                    ));
+                }
+                if let Some(source) = &exchange.source
+                    && !source.initialize_body_only(&mut message, false)
+                {
                     self.fail(failure(
                         HttpErrorCode::HEADER_PARSE_ERROR,
                         b"ingress source rejected request head",
                     ));
                     return actions;
                 }
-                // The codec marks a downstream CONNECT upgraded and a WebSocket upgrade request
-                // as one, unless it parses them as ordinary requests.
-                let upgrade = message.is_ingress_websocket_upgrade() || message.is_upgraded();
                 exchange.upgrade = upgrade;
                 exchange.closing_request = !message.wants_keepalive();
                 exchange.head = Some(message);
@@ -1705,7 +1791,7 @@ impl<A: OwnedApplication> Driver<A> {
                     && (exchange.retires_at_serialization
                         || exchange.write_boundary <= self.summary.bytes_written)
             } else {
-                exchange.signals.source_complete.get()
+                exchange.source_complete()
             }
         })
     }
@@ -1821,7 +1907,7 @@ impl<A: OwnedApplication> Driver<A> {
         if let Some(exchange) = &self.exchange
             && !exchange.ingress_complete
             && !exchange.response_complete
-            && exchange.signals.stopped()
+            && exchange.stopped()
         {
             stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
         }
@@ -1983,9 +2069,10 @@ impl<A: OwnedApplication> Driver<A> {
             self.flow_pause = false;
             self.codec.get_mut().set_parser_paused(self.exchange_pause);
         }
-        if !exchange.consumed && exchange.signals.source_complete.get() {
+        if !exchange.consumed && exchange.source_complete() {
             exchange.consumed = true;
-            if let Some(Err(error)) = exchange.signals.completed.take()
+            if let Some(signals) = &exchange.signals
+                && let Some(Err(error)) = signals.completed.take()
                 && !exchange.response_complete
             {
                 // If the reader stopped an ordinary request without error, its response still
@@ -2002,14 +2089,20 @@ impl<A: OwnedApplication> Driver<A> {
         if !exchange.started
             && let Some(head) = exchange.head.take()
         {
-            let mut source = exchange
-                .source
-                .take()
-                .expect("an unstarted request retains its source");
-            let eom = exchange.ingress_complete && !exchange.body_events;
-            if eom {
-                source = source.retire_empty_body(&mut context)?;
-            }
+            let (source, eom) = match exchange.source.take() {
+                Some(mut source) => {
+                    let eom = exchange.ingress_complete && !exchange.body_events;
+                    if eom {
+                        source = source.retire_empty_body(&mut context)?;
+                    }
+                    (source, eom)
+                }
+                None => {
+                    // The parse that delivers a head without a source also completes its request.
+                    debug_assert!(exchange.ingress_complete && !exchange.body_events);
+                    (HttpIngressBody::header_only(), true)
+                }
+            };
             exchange.started = true;
             self.control.complete_handshake();
             if let Some(deadline) = self.deadline.as_deref_mut() {
@@ -2068,7 +2161,7 @@ impl<A: OwnedApplication> Driver<A> {
                 drain_codec(self.codec.get_mut(), &mut self.egress)?;
             }
             // So does a stop that the exchange's callbacks reported.
-            if !exchange.ingress_complete && exchange.signals.stopped() {
+            if !exchange.ingress_complete && exchange.stopped() {
                 stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
             }
             let generated = self.codec.get_mut().generate(
@@ -2137,7 +2230,7 @@ impl<A: OwnedApplication> Driver<A> {
                 refuse_byte_events(registrations, &self.control, &self.context)?;
                 // A stop reported with this event, which may be the response's last, or from its
                 // byte events' cancellation.
-                if !exchange.ingress_complete && exchange.signals.stopped() {
+                if !exchange.ingress_complete && exchange.stopped() {
                     stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
                 }
                 let eom = event.eom();
@@ -2230,7 +2323,7 @@ impl<A: OwnedApplication> Driver<A> {
         let Some(exchange) = self.exchange.as_mut() else {
             return false;
         };
-        if !exchange.consumed && exchange.signals.source_complete.get() {
+        if !exchange.consumed && exchange.source_complete() {
             self.stream_wake.mark();
             return false;
         }
