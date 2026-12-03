@@ -8191,6 +8191,215 @@ fn owned_h1_writes_in_the_recorded_pieces() {
     assert_eq!(actual, expected, "write lengths:\n{}", actual.join("\n"));
 }
 
+/// The egress bound and write size of `pipelined_after_a_body_of`.
+const NEAR_FULL_LIMIT: usize = 16 << 10;
+
+/// The second request of `pipelined_after_a_body_of`.
+#[derive(Clone, Copy, Debug)]
+enum Behind {
+    /// A GET that closes the connection, answered with `hello`.
+    Get,
+    /// A malformed start line, which gets the codec's 400 and resets the connection.
+    Malformed,
+    /// A GET that closes the connection, answered with a chunked response whose only content is
+    /// a trailer field of [`NEAR_FULL_TRAILER`]. It has no body, which the room bound could
+    /// split into other chunks.
+    Trailers,
+}
+
+/// The trailer value of `Behind::Trailers`: 40 bytes.
+const NEAR_FULL_TRAILER: &str = "0123456789012345678901234567890123456789";
+
+/// Serves a keep-alive GET whose response is `body` bytes of `a`, with `behind` pipelined after
+/// it. `buffer_limit` and `maximum_write_size` are [`NEAR_FULL_LIMIT`], reads are 4 KiB, and the
+/// driver adds no `Date`. Writes complete when first polled, directly or, when `queue` is set,
+/// through an open [`FenceQueue`] that is unsaturated when `queue` is `Some(true)`.
+fn pipelined_after_a_body_of(behind: Behind, body: usize, queue: Option<bool>) -> Wire {
+    run_on_host(move |context| {
+        Box::pin(async move {
+            let input = match behind {
+                Behind::Get | Behind::Trailers => pipelined_gets(2),
+                Behind::Malformed => [
+                    KEEP_ALIVE_GET,
+                    b"GET/ HTTP/1.1\r\nHost: a\r\n\r\n".as_slice(),
+                ]
+                .concat(),
+            };
+            let (transport, state, fence) =
+                FencedTransport::new([ReadAction::Data(input)], queue.is_some());
+            fence.unsaturated.set(queue == Some(true));
+            fence.open.set(true);
+            let second = match behind {
+                Behind::Trailers => Response {
+                    content_length: false,
+                    trailers: vec![("x-trailer", NEAR_FULL_TRAILER)],
+                    ..Response::fixed(200, b"")
+                },
+                Behind::Get | Behind::Malformed => Response::fixed(200, b"hello"),
+            };
+            let (application, _probes) =
+                H1App::new(vec![Response::fixed(200, &vec![b'a'; body]), second]);
+            let mut options = owned_options(context, transport);
+            options.io.buffer_limit = NEAR_FULL_LIMIT;
+            options.io.maximum_write_size = NEAR_FULL_LIMIT;
+            options.io.ingress_buffer_limit = 4 << 10;
+            options.io.maximum_read_size = 4 << 10;
+            options.io.read_allocation_size = 4 << 10;
+            options.io.add_date_header_to_response = false;
+            let (session, _handle) = OwnedH1Session::new(application, options).unwrap();
+            let result = session.run().await;
+            wire_of(&state, result)
+        })
+    })
+}
+
+/// The output and error of `pipelined_after_a_body_of(behind, body, _)`: both responses, whole.
+fn pipelined_after_a_body_wire(behind: Behind, body: usize) -> (Vec<u8>, Option<HttpErrorCode>) {
+    let head = |connection: &str, length: usize| {
+        format!(
+            "HTTP/1.1 200 \r\nDate: Tue, 03 Nov 2026 00:00:00 GMT\r\nConnection: {connection}\r\n\
+             Content-Length: {length}\r\n\r\n"
+        )
+    };
+    let mut wire = head("keep-alive", body).into_bytes();
+    wire.resize(wire.len() + body, b'a');
+    match behind {
+        Behind::Get => {
+            wire.extend_from_slice(head("close", 5).as_bytes());
+            wire.extend_from_slice(b"hello");
+            (wire, None)
+        }
+        Behind::Malformed => {
+            wire.extend_from_slice(
+                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            );
+            (wire, Some(HttpErrorCode::HEADER_PARSE_ERROR))
+        }
+        Behind::Trailers => {
+            wire.extend_from_slice(
+                format!(
+                    "HTTP/1.1 200 \r\nDate: Tue, 03 Nov 2026 00:00:00 GMT\r\n\
+                     Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\
+                     x-trailer: {NEAR_FULL_TRAILER}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            (wire, None)
+        }
+    }
+}
+
+/// Runs `pipelined_after_a_body_of` for every first body from 400 to 18 bytes below
+/// [`NEAR_FULL_LIMIT`], and asserts that each run writes both responses and ends as expected.
+fn assert_pipelined_after_near_full_bodies(behind: Behind, queue: Option<bool>) {
+    let failures: Vec<String> = (NEAR_FULL_LIMIT - 400..NEAR_FULL_LIMIT - 17)
+        .filter_map(|body| {
+            let wire = pipelined_after_a_body_of(behind, body, queue);
+            ((wire.output, wire.error) != pipelined_after_a_body_wire(behind, body)).then(|| {
+                format!(
+                    "body {body}: writes {:?}, error {:?}",
+                    wire.writes, wire.error
+                )
+            })
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{behind:?}, queue {queue:?}:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// Over an unsaturated write queue, the first response retires at serialization, and its write
+/// waits for the second request's response to join it. When the second response's head does
+/// not fit beside the first response in the egress, the first response is written and the head
+/// follows it. Two responses that fit still share one write.
+#[test]
+fn a_pipelined_head_that_does_not_fit_beside_queued_output_follows_its_write() {
+    assert_pipelined_after_near_full_bodies(Behind::Get, Some(true));
+    let writes = |body| pipelined_after_a_body_of(Behind::Get, body, Some(true)).writes;
+    // Each response has a head of 101 or 92 bytes, and the second has a 5-byte body.
+    assert_eq!(writes(NEAR_FULL_LIMIT - 400), [16182], "both responses fit");
+    assert_eq!(
+        writes(NEAR_FULL_LIMIT - 192),
+        [16293, 97],
+        "the second head is 1 byte over the limit"
+    );
+}
+
+/// As above, for the codec's error response to a malformed pipelined request.
+#[test]
+fn a_pipelined_error_response_that_does_not_fit_beside_queued_output_follows_its_write() {
+    assert_pipelined_after_near_full_bodies(Behind::Malformed, Some(true));
+}
+
+/// As above, for the trailer section of a pipelined chunked response whose head fits beside
+/// the first response.
+#[test]
+fn a_pipelined_trailer_section_that_does_not_fit_beside_queued_output_follows_its_write() {
+    assert_pipelined_after_near_full_bodies(Behind::Trailers, Some(true));
+}
+
+/// A saturated write queue keeps the first response's write fence, so the second request is
+/// parsed only once the first response is written.
+#[test]
+fn pipelined_requests_after_near_full_bodies_over_a_saturated_queue() {
+    assert_pipelined_after_near_full_bodies(Behind::Get, Some(false));
+    assert_pipelined_after_near_full_bodies(Behind::Malformed, Some(false));
+    assert_pipelined_after_near_full_bodies(Behind::Trailers, Some(false));
+}
+
+/// Direct writes keep the first response's write fence too.
+#[test]
+fn pipelined_requests_after_near_full_bodies_with_direct_writes() {
+    assert_pipelined_after_near_full_bodies(Behind::Get, None);
+    assert_pipelined_after_near_full_bodies(Behind::Malformed, None);
+    assert_pipelined_after_near_full_bodies(Behind::Trailers, None);
+}
+
+/// Serves a closing GET whose response sends a `103` head, then `hello`, with `buffer_limit`
+/// and `maximum_write_size` at 128 bytes: each head fits in the egress alone, but not beside the
+/// other. Writes complete as in `pipelined_after_a_body_of`.
+fn interim_and_final_heads_over_the_limit(queue: Option<bool>) -> Wire {
+    run_on_host(move |context| {
+        Box::pin(async move {
+            let (transport, state, fence) =
+                FencedTransport::new([ReadAction::Data(CLOSING_GET.to_vec())], queue.is_some());
+            fence.unsaturated.set(queue == Some(true));
+            fence.open.set(true);
+            let (application, _probes) = H1App::new(vec![Response {
+                interim: vec![103],
+                ..Response::fixed(200, b"hello")
+            }]);
+            let mut options = owned_options(context, transport);
+            options.io.buffer_limit = 128;
+            options.io.maximum_write_size = 128;
+            options.io.ingress_buffer_limit = 128;
+            options.io.maximum_read_size = 128;
+            options.io.read_allocation_size = 128;
+            options.io.add_date_header_to_response = false;
+            let (session, _handle) = OwnedH1Session::new(application, options).unwrap();
+            let result = session.run().await;
+            wire_of(&state, result)
+        })
+    })
+}
+
+/// A head waits for the next write only behind a retired response's output. The `103` head
+/// and the final head of one response that do not fit in the egress together still fail the
+/// connection with nothing written, directly or over a write queue.
+#[test]
+fn interim_and_final_heads_that_overflow_the_egress_together_still_fail() {
+    for queue in [None, Some(false), Some(true)] {
+        let wire = interim_and_final_heads_over_the_limit(queue);
+        assert_eq!(
+            (wire.writes, wire.error),
+            (vec![], Some(HttpErrorCode::INTERNAL_ERROR)),
+            "queue {queue:?}"
+        );
+    }
+}
+
 /// A response body of one-byte chunks, each ready when polled once `start` is called; the
 /// `cancel_at`th ready poll cancels the session through `handle`.
 struct BurstBody {

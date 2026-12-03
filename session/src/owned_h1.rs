@@ -87,11 +87,13 @@ use roxygen_core::buf_queue::BufQueue;
 use roxygen_core::byte_event::HttpByteEventRegistration;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
+use roxygen_core::events::HttpBodyEvent;
 use roxygen_core::events::HttpBodyEventKind;
 use roxygen_core::events::HttpHeaderEvent;
 use roxygen_core::events::ResumeFuture;
 use roxygen_core::fixed_source::get_error_response;
 use roxygen_core::headers::HttpHeaderCode;
+use roxygen_core::headers::HttpHeaders;
 use roxygen_core::http::TransportDirection;
 use roxygen_core::ids::StreamId;
 use roxygen_core::message::HttpMessage;
@@ -779,6 +781,10 @@ struct Exchange<E: OwnedExchange> {
     response_complete: bool,
     /// A suspended response body read's resume, awaited before the body is read again.
     resume: Option<ResumeFuture>,
+    /// The response head, polled but not serialized, which waits for the next write to make room.
+    held_head: Option<HttpHeaderEvent>,
+    /// The response's trailer section, held as `held_head` is.
+    held_trailers: Option<HttpHeaders>,
     write_boundary: u64,
     /// The response registered a byte event, which was cancelled. The exchange keeps the write
     /// fence.
@@ -794,6 +800,7 @@ impl<E: OwnedExchange> Drop for Exchange<E> {
         capture(&mut panic, || drop(self.source.take()));
         capture(&mut panic, || drop(self.drain.take()));
         capture(&mut panic, || drop(self.resume.take()));
+        capture(&mut panic, || drop(self.held_head.take()));
         capture(&mut panic, || drop(self.head.take()));
         if let Some(panic) = panic {
             if std::thread::panicking() {
@@ -946,6 +953,18 @@ fn cancelled() -> HttpError {
         HttpErrorCode::CORO_CANCELLED,
         b"owned H1 connection cancelled",
     )
+}
+
+/// Whether the codec failed a frame with `error` because it does not fit in the egress beside
+/// a retired exchange's output, which ends at `retired_output_end` and stays queued while fewer
+/// bytes are `scheduled`. The codec fails such a frame with `INTERNAL_ERROR` and leaves its own
+/// state unchanged, so the frame is serialized again once the next write takes that output.
+fn refused_behind_retired_output(
+    error: &HttpError,
+    scheduled: u64,
+    retired_output_end: u64,
+) -> bool {
+    error.code() == HttpErrorCode::INTERNAL_ERROR && scheduled < retired_output_end
 }
 
 struct NoopCallback;
@@ -1131,11 +1150,17 @@ struct Driver<A: OwnedApplication> {
     /// The result of shutting down the write side, once a staged close after a stopped upload
     /// has done so.
     write_shutdown: Option<Result<(), HttpError>>,
-    /// The response body was not polled because the next write must make room for it.
-    body_awaits_egress: bool,
+    /// The response waits for the next write to make room: its body was not polled, or its head
+    /// or trailer section did not fit beside a retired exchange's output.
+    response_awaits_egress: bool,
+    /// Where the last retired exchange's output ends in the connection's output. An exchange
+    /// that retires at serialization leaves its output queued until a write schedules past this.
+    retired_output_end: u64,
     fatal: Option<HttpError>,
     /// The connection failed with an error response queued: it resets once that is written.
     closing_error: Option<HttpError>,
+    /// The status of that error response, while it waits for the next write to make room.
+    held_error_status: Option<u16>,
     /// A failed read that resets the connection once the serialized bytes are written. As in
     /// `UniplexSession`, it stays the run's error if another failure resets first.
     failed_read: Option<HttpError>,
@@ -1215,6 +1240,8 @@ impl<A: OwnedApplication> CodecInput<'_, A> {
             response_headers: false,
             response_complete: false,
             resume: None,
+            held_head: None,
+            held_trailers: None,
             write_boundary: 0,
             registered_byte_events: false,
             retires_at_serialization: false,
@@ -1472,9 +1499,11 @@ impl<A: OwnedApplication> Driver<A> {
                 upgrade_pending: false,
                 ingress_stopped: false,
                 write_shutdown: None,
-                body_awaits_egress: false,
+                response_awaits_egress: false,
+                retired_output_end: 0,
                 fatal: None,
                 closing_error: None,
+                held_error_status: None,
                 failed_read: None,
                 panic: None,
                 transport_reset: false,
@@ -1610,13 +1639,16 @@ impl<A: OwnedApplication> Driver<A> {
                 }
                 progress = true;
             }
-            if self.fatal.is_none()
-                && self.closing_error.is_some()
-                && self.egress.is_empty()
-                && !self.writes_pending()
-            {
-                let error = self.closing_error.take().expect("checked above");
-                self.abort(error);
+            if self.fatal.is_none() && self.closing_error.is_some() && self.egress.is_empty() {
+                if let Some(status) = self.held_error_status.take() {
+                    if let Err(error) = self.queue_error_response(status) {
+                        self.abort(error);
+                    }
+                    progress = true;
+                } else if !self.writes_pending() {
+                    let error = self.closing_error.take().expect("checked above");
+                    self.abort(error);
+                }
             }
             if self.fatal.is_some() && !self.transport_reset {
                 self.reset_transport();
@@ -2138,10 +2170,16 @@ impl<A: OwnedApplication> Driver<A> {
             .as_mut()
             .expect("the application remains owned");
         let eom = if !exchange.response_headers {
-            let Poll::Ready(headers) = application.poll_headers(&mut context) else {
-                return Ok(false);
+            let headers = match exchange.held_head.take() {
+                Some(headers) => Ok(headers),
+                None => {
+                    let Poll::Ready(headers) = application.poll_headers(&mut context) else {
+                        return Ok(false);
+                    };
+                    check_cancel(&self.control, &self.context)?;
+                    headers
+                }
             };
-            check_cancel(&self.control, &self.context)?;
             if eof_due {
                 drop(headers);
                 self.judge_eof();
@@ -2164,7 +2202,7 @@ impl<A: OwnedApplication> Driver<A> {
             if !exchange.ingress_complete && exchange.stopped() {
                 stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
             }
-            let generated = self.codec.get_mut().generate(
+            let generated = match self.codec.get_mut().generate(
                 &mut self.egress,
                 EgressFrame::Headers {
                     stream,
@@ -2173,7 +2211,21 @@ impl<A: OwnedApplication> Driver<A> {
                     extra_headers: None,
                 },
                 &mut NoopCallback,
-            )?;
+            ) {
+                Ok(generated) => generated,
+                Err(error)
+                    if refused_behind_retired_output(
+                        &error,
+                        self.summary.bytes_scheduled,
+                        self.retired_output_end,
+                    ) =>
+                {
+                    exchange.held_head = Some(headers);
+                    self.response_awaits_egress = true;
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            };
             exchange.response_headers = final_headers;
             if final_headers && self.upgrade_pending {
                 // As `UniplexSession`: the final head accepts or rejects the upgrade, and parsing
@@ -2203,22 +2255,29 @@ impl<A: OwnedApplication> Driver<A> {
                 check_cancel(&self.control, &self.context)?;
             }
             loop {
-                // As OwnedH2's serialization budget: what is already queued and the framing count
-                // against one write.
-                let room = self
-                    .config
-                    .maximum_write_size
-                    .saturating_sub(self.egress.chain_length())
-                    .min(self.egress.remaining_capacity())
-                    .saturating_sub(CHUNK_OVERHEAD);
-                if room == 0 {
-                    self.body_awaits_egress = true;
-                    return Ok(false);
-                }
-                let Poll::Ready(event) = application.poll_body(&mut context, room as u32) else {
-                    return Ok(false);
+                let event = match exchange.held_trailers.take() {
+                    Some(trailers) => Ok(HttpBodyEvent::trailers(trailers)),
+                    None => {
+                        // As OwnedH2's serialization budget: what is already queued and the
+                        // framing count against one write.
+                        let room = self
+                            .config
+                            .maximum_write_size
+                            .saturating_sub(self.egress.chain_length())
+                            .min(self.egress.remaining_capacity())
+                            .saturating_sub(CHUNK_OVERHEAD);
+                        if room == 0 {
+                            self.response_awaits_egress = true;
+                            return Ok(false);
+                        }
+                        let Poll::Ready(event) = application.poll_body(&mut context, room as u32)
+                        else {
+                            return Ok(false);
+                        };
+                        check_cancel(&self.control, &self.context)?;
+                        event
+                    }
                 };
-                check_cancel(&self.control, &self.context)?;
                 if eof_due {
                     drop(event);
                     self.judge_eof();
@@ -2269,14 +2328,28 @@ impl<A: OwnedApplication> Driver<A> {
                         }
                     }
                     HttpBodyEventKind::Trailers(trailers) => {
-                        self.codec.get_mut().generate(
+                        match self.codec.get_mut().generate(
                             &mut self.egress,
                             EgressFrame::Trailers {
                                 stream,
                                 trailers: &trailers,
                             },
                             &mut NoopCallback,
-                        )?;
+                        ) {
+                            Ok(_) => {}
+                            Err(error)
+                                if refused_behind_retired_output(
+                                    &error,
+                                    self.summary.bytes_scheduled,
+                                    self.retired_output_end,
+                                ) =>
+                            {
+                                exchange.held_trailers = Some(trailers);
+                                self.response_awaits_egress = true;
+                                return Ok(false);
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                     HttpBodyEventKind::Suspend(resume) => exchange.resume = Some(resume),
                     _ => {
@@ -2338,6 +2411,7 @@ impl<A: OwnedApplication> Driver<A> {
             return false;
         }
         let mut exchange = self.exchange.take().expect("the exchange was present");
+        self.retired_output_end = exchange.write_boundary;
         if let Some(application) = exchange.application.take() {
             capture(&mut self.panic, || application.complete());
         }
@@ -2496,7 +2570,7 @@ impl<A: OwnedApplication> Driver<A> {
             .bytes_scheduled
             .saturating_add(data.chain_length() as u64);
         self.write_end = self.summary.bytes_scheduled;
-        if std::mem::take(&mut self.body_awaits_egress) {
+        if std::mem::take(&mut self.response_awaits_egress) {
             self.stream_wake.mark();
         }
         if let Some(queue) = &mut self.write_queue {
@@ -2685,6 +2759,16 @@ impl<A: OwnedApplication> Driver<A> {
         status: u16,
     ) -> Result<(), HttpError> {
         self.cancel_exchange(&error, peer);
+        self.queue_error_response(status)?;
+        self.closing_error = Some(error);
+        Ok(())
+    }
+
+    /// Serializes the error response with `status`. Behind a retired exchange's output that
+    /// leaves no room for it, the response waits for the next write, as a response head does in
+    /// `poll_exchange`.
+    #[cold]
+    fn queue_error_response(&mut self, status: u16) -> Result<(), HttpError> {
         let mut response = get_error_response(status, b"").map_err(|source| {
             HttpError::with_message(HttpErrorCode::INTERNAL_ERROR, source.to_string().as_bytes())
         })?;
@@ -2692,7 +2776,7 @@ impl<A: OwnedApplication> Driver<A> {
             .message_mut()
             .expect("a new error response retains its message");
         let stream = self.codec.last_incoming_stream_id();
-        self.codec.get_mut().generate(
+        match self.codec.get_mut().generate(
             &mut self.egress,
             EgressFrame::Headers {
                 stream,
@@ -2701,9 +2785,20 @@ impl<A: OwnedApplication> Driver<A> {
                 extra_headers: None,
             },
             &mut NoopCallback,
-        )?;
-        self.closing_error = Some(error);
-        Ok(())
+        ) {
+            Ok(_) => Ok(()),
+            Err(error)
+                if refused_behind_retired_output(
+                    &error,
+                    self.summary.bytes_scheduled,
+                    self.retired_output_end,
+                ) =>
+            {
+                self.held_error_status = Some(status);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Fails the connection for a failed read. As in `UniplexSession`, the exchange is cancelled
