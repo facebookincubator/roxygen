@@ -47,6 +47,7 @@ use roxygen_core::priority::HttpPriority;
 use super::codec_impl::Http2Codec;
 use super::constants::CONNECTION_PREFACE;
 use super::constants::FRAME_HEADER_SIZE;
+use super::constants::MAX_FRAME_PAYLOAD_LENGTH;
 use super::constants::MAX_FRAME_PAYLOAD_LENGTH_MIN;
 use super::constants::MAX_WINDOW_UPDATE_SIZE;
 use super::frame;
@@ -9640,6 +9641,7 @@ fn multi_frame_data_matches_the_reference_frame_loop() {
                                 &actual.body,
                                 frame_size,
                                 padding,
+                                compact,
                                 actual.output.remaining_capacity(),
                             );
                             assert_eq!(bound != 0, succeeds, "{context}");
@@ -9760,6 +9762,260 @@ fn multi_frame_data_matches_the_reference_frame_loop() {
                 }
             }
         }
+    }
+}
+
+static DATA_BODY: [u8; 64 * 1024] = [b'd'; 64 * 1024];
+
+/// A compact-DATA upstream codec, as an owned session configures it, with an
+/// open stream whose request HEADERS are already in `output`.
+fn codec_with_request_headers(output: &mut BufQueue) -> (Http2Codec, StreamId) {
+    let mut codec = Http2Codec::new(TransportDirection::Upstream);
+    codec.set_compact_data(true);
+    let stream = codec.create_stream();
+    codec
+        .generate(
+            output,
+            EgressFrame::Headers {
+                stream,
+                message: &request(b"/upload"),
+                end_stream: false,
+                extra_headers: None,
+            },
+            &mut Trace::default(),
+        )
+        .unwrap();
+    (codec, stream)
+}
+
+/// Generates request HEADERS, then one DATA event per body length, into one
+/// output, and returns the output and the allocations that the `counted`
+/// events, which follow the `queued` ones, made.
+fn data_event_allocations(queued: &[usize], counted: &[usize]) -> (BufQueue, usize) {
+    let mut output = BufQueue::new(1 << 20);
+    let (mut codec, stream) = codec_with_request_headers(&mut output);
+    let mut trace = Trace {
+        events: Vec::with_capacity(64),
+    };
+    let mut generate = |output: &mut BufQueue, body| {
+        codec
+            .generate(
+                output,
+                EgressFrame::Body {
+                    stream,
+                    body,
+                    padding: None,
+                    end_stream: false,
+                },
+                &mut trace,
+            )
+            .unwrap()
+    };
+    let body = |&length: &usize| {
+        BufQueue::from_bytes(Bytes::from_static(&DATA_BODY[..length]), length).unwrap()
+    };
+    for length in queued {
+        generate(&mut output, body(length));
+    }
+    let bodies = counted.iter().map(body).collect::<Vec<_>>();
+    let ((), allocations) = count_allocations(|| {
+        for body in bodies {
+            generate(&mut output, body);
+        }
+    });
+    (output, allocations)
+}
+
+#[test]
+fn multi_frame_data_is_written_straight_into_the_output() {
+    let observable = std_allocations_observable();
+    let headers_length = data_event_allocations(&[], &[]).0.chain_length();
+
+    // HEADERS take one segment, so the first event gives the output its
+    // segment container, and the header arena makes its first two allocations.
+    let (output, allocations) = data_event_allocations(&[], &[20 * 1024]);
+    assert_eq!(
+        output.chain_length(),
+        headers_length + 20 * 1024 + 2 * FRAME_HEADER_SIZE
+    );
+    if observable {
+        assert_eq!(allocations, 3, "one 20 KiB DATA event after HEADERS");
+    } else {
+        eprintln!("allocation counts need a statically linked std; counted {allocations}");
+    }
+
+    // Behind a queued event, an event adds only the container growth from 6
+    // to 12 segments.
+    let (output, allocations) = data_event_allocations(&[20 * 1024], &[20 * 1024]);
+    assert_eq!(
+        output.chain_length(),
+        headers_length + 2 * (20 * 1024 + 2 * FRAME_HEADER_SIZE)
+    );
+    if observable {
+        assert_eq!(allocations, 1, "a 20 KiB DATA event behind a queued one");
+    } else {
+        eprintln!("allocation counts need a statically linked std; counted {allocations}");
+    }
+
+    // The later events add only the container growth: from 10 to 20 and then
+    // 40 segments.
+    let (output, allocations) = data_event_allocations(&[], &[64 * 1024; 4]);
+    assert_eq!(
+        output.chain_length(),
+        headers_length + 4 * (64 * 1024 + 4 * FRAME_HEADER_SIZE)
+    );
+    if observable {
+        assert_eq!(allocations, 5, "four 64 KiB DATA events after HEADERS");
+    } else {
+        eprintln!("allocation counts need a statically linked std; counted {allocations}");
+    }
+}
+
+#[test]
+fn multi_frame_data_does_not_grow_an_output_with_room_for_its_segments() {
+    // HEADERS and three more segments in a container of eight.
+    let mut output = BufQueue::with_segment_capacity(1 << 20, 8);
+    let (mut codec, stream) = codec_with_request_headers(&mut output);
+    (0..3).for_each(|_| output.push_static(b"queued").unwrap());
+    assert_eq!(output.segment_count(), 4);
+    assert_eq!(output.segment_growth_hint(), 8);
+    // One full frame, then a final frame of 1024 one-byte segments, which
+    // compact DATA copies into one segment.
+    let mut body =
+        BufQueue::from_bytes(Bytes::from_static(&DATA_BODY[..16 * 1024]), usize::MAX / 2).unwrap();
+    (0..1024).for_each(|_| body.push_static(b"d").unwrap());
+    let length = output.chain_length() + body.chain_length() + 2 * FRAME_HEADER_SIZE;
+
+    codec
+        .generate(
+            &mut output,
+            EgressFrame::Body {
+                stream,
+                body,
+                padding: None,
+                end_stream: false,
+            },
+            &mut Trace::default(),
+        )
+        .unwrap();
+
+    assert_eq!(output.chain_length(), length);
+    assert_eq!(
+        output.segment_count(),
+        7,
+        "a header, the full payload and the compacted final frame"
+    );
+    assert_eq!(
+        output.segment_growth_hint(),
+        8,
+        "three new segments fit the container's room"
+    );
+}
+
+#[test]
+fn multi_frame_data_that_cannot_be_written_leaves_the_output_unchanged() {
+    let length = 20 * 1024;
+    let frames_length = length + 2 * FRAME_HEADER_SIZE;
+    let mut huge_frames = Http2Codec::new(TransportDirection::Upstream);
+    let mut settings = BufQueue::new(1024);
+    frame::write_settings(
+        &mut settings,
+        &[Setting {
+            identifier: SettingsId::MaxFrameSize.as_u16(),
+            value: MAX_FRAME_PAYLOAD_LENGTH,
+        }],
+    )
+    .unwrap();
+    let settings = bytes(&settings);
+    assert_eq!(
+        ingress_one(&mut huge_frames, &settings, &mut Trace::default()).consumed,
+        settings.len()
+    );
+    let huge_body = MAX_FRAME_PAYLOAD_LENGTH as usize + 1;
+
+    // (room for frames, body length, padding, codec, expected error): one byte
+    // short of both frames, room for less than a frame header, and a padded
+    // frame of the largest frame size, whose length field cannot carry it.
+    let cases = [
+        (
+            frames_length - 1,
+            length,
+            None,
+            None,
+            format!(
+                "buffer limit {} exceeded: 16393 existing bytes plus 4105 incoming bytes",
+                frames_length - 1,
+            ),
+        ),
+        (
+            3,
+            length,
+            None,
+            None,
+            "buffer limit 3 exceeded: 0 existing bytes plus 16393 incoming bytes".to_owned(),
+        ),
+        (
+            2 * huge_body,
+            huge_body,
+            Some(0),
+            Some(huge_frames),
+            "invalid local frame input: frame payload exceeds the 24-bit length field".to_owned(),
+        ),
+    ];
+    for (room, body_length, padding, huge_frames, expected) in cases {
+        // HEADERS, then a unique segment with spare capacity that a frame
+        // header could be copied into.
+        let mut output = BufQueue::new(usize::MAX);
+        let (mut codec, mut stream) = codec_with_request_headers(&mut output);
+        let mut tail = Vec::with_capacity(64);
+        tail.extend_from_slice(b"prefix");
+        output.push_vec(tail).unwrap();
+        output.set_limit(output.chain_length() + room).unwrap();
+        if let Some(huge_frames) = huge_frames {
+            codec = huge_frames;
+            stream = codec.create_stream();
+        }
+        let before = bytes(&output);
+        let pointers = output
+            .segments()
+            .map(|segment| segment.as_ptr())
+            .collect::<Vec<_>>();
+        let bound = output.backing_capacity_upper_bound();
+        let hint = output.segment_growth_hint();
+        let body = if body_length <= DATA_BODY.len() {
+            BufQueue::from_bytes(Bytes::from_static(&DATA_BODY[..body_length]), body_length)
+        } else {
+            BufQueue::from_vec(vec![0; body_length], body_length)
+        }
+        .unwrap();
+        let mut trace = Trace::default();
+
+        let error = codec
+            .generate(
+                &mut output,
+                EgressFrame::Body {
+                    stream,
+                    body,
+                    padding,
+                    end_stream: true,
+                },
+                &mut trace,
+            )
+            .unwrap_err();
+
+        assert_eq!(error.message(), expected.as_bytes(), "room {room}");
+        assert_eq!(bytes(&output), before, "room {room}");
+        assert_eq!(
+            output
+                .segments()
+                .map(|segment| segment.as_ptr())
+                .collect::<Vec<_>>(),
+            pointers,
+            "room {room}"
+        );
+        assert_eq!(output.backing_capacity_upper_bound(), bound, "room {room}");
+        assert_eq!(output.segment_growth_hint(), hint, "room {room}");
+        assert!(trace.events.is_empty(), "room {room}");
     }
 }
 

@@ -422,6 +422,25 @@ impl Segments {
         }
     }
 
+    /// Makes room for `additional` more segments. An inline queue moves into a
+    /// container of at least the smallest capacity.
+    fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::Inline(segment, hint) => {
+                let queued = usize::from(!segment.is_empty());
+                if queued + additional > 1 {
+                    let capacity = (queued + additional).max(MIN_SEGMENT_CAPACITY);
+                    let mut segments = Container::with_capacity(capacity);
+                    if queued != 0 {
+                        segments.push_back(std::mem::take(segment));
+                    }
+                    *self = Self::Many(segments, *hint);
+                }
+            }
+            Self::Many(segments, hint) => reserve_hinted(segments, additional, usize::from(*hint)),
+        }
+    }
+
     /// Moves every segment out and leaves this queue unallocated. A departing
     /// container leaves its capacity behind as the refill hint.
     fn take(&mut self) -> Self {
@@ -1116,6 +1135,45 @@ impl BufQueue {
         match &self.segments {
             Segments::Inline(..) => 0,
             Segments::Many(segments, _) => segment_hint(segments.capacity()),
+        }
+    }
+
+    /// Makes room for `segments` more segments, so that adding them does not
+    /// grow the segment container.
+    #[doc(hidden)]
+    pub fn reserve_segments(&mut self, segments: usize) {
+        self.segments.reserve(segments);
+    }
+
+    /// Keeps the first `length` bytes and drops the rest, cutting a boundary
+    /// segment's view. A queue of at most `length` bytes is left unchanged. The
+    /// backing bound stays as it was until the queue is empty.
+    #[doc(hidden)]
+    pub fn truncate(&mut self, length: usize) {
+        while self.length > length {
+            let excess = self.length - length;
+            let back = match &mut self.segments {
+                Segments::Inline(segment, _) => segment,
+                Segments::Many(segments, _) => segments
+                    .back_mut()
+                    .expect("cached nonzero length requires a back segment"),
+            };
+            if back.len() > excess {
+                back.truncate(back.len() - excess);
+                self.length = length;
+                return;
+            }
+            let back = match &mut self.segments {
+                Segments::Inline(segment, _) => std::mem::take(segment),
+                Segments::Many(segments, _) => segments
+                    .pop_back()
+                    .expect("cached nonzero length requires a back segment"),
+            };
+            self.length -= back.len();
+            if self.is_empty() {
+                self.backing = Backing::EMPTY;
+            }
+            drop(back);
         }
     }
 
@@ -2847,6 +2905,91 @@ mod tests {
         refill(&mut many, 100);
         assert!(many_capacity(&many).unwrap() > 64);
         assert_eq!(many.segment_growth_hint(), 64);
+    }
+
+    #[test]
+    fn reserved_segments_are_pushed_with_at_most_one_allocation() {
+        let observable = std_allocations_observable();
+        // (segments queued, container capacity, allocations): an empty queue,
+        // one inline segment, a full container, and a container with room.
+        for (queued, capacity, expected) in [(0, 0, 1), (1, 0, 1), (4, 0, 1), (2, 16, 0)] {
+            let mut queue = BufQueue::with_segment_capacity(64, capacity);
+            (0..queued).for_each(|_| queue.push_static(b"head").unwrap());
+            let ((), allocations) = count_allocations(|| {
+                queue.reserve_segments(9);
+                (0..9).for_each(|_| queue.push_static(b"push").unwrap());
+            });
+            assert_eq!(queue.segment_count(), queued + 9);
+            assert_eq!(queue.chain_length(), 4 * (queued + 9));
+            if observable {
+                assert_eq!(
+                    allocations, expected,
+                    "{queued} queued, capacity {capacity}"
+                );
+            } else {
+                eprintln!("allocation count needs a statically linked std; counted {allocations}");
+            }
+        }
+    }
+
+    #[test]
+    fn truncate_keeps_what_a_split_of_the_same_length_takes() {
+        let mut rng = Rng(0x7a3c_91d2_4b5e_0f68);
+        for _ in 0..200 {
+            let queue = random_queue(&mut rng, 6, 40);
+            for length in split_amounts(&queue) {
+                let mut truncated = queue.clone_shared();
+                truncated.truncate(length);
+                let mut expected = queue.clone_shared();
+                let expected = expected.split_at_most(length);
+                let (actual, expected) = (observe(&truncated), observe(&expected));
+                assert_eq!(actual.segments, expected.segments, "length {length}");
+                assert_eq!(actual.length, expected.length, "length {length}");
+                assert_eq!(actual.limit, queue.limit(), "length {length}");
+                assert_eq!(actual.iovecs, expected.iovecs, "length {length}");
+                if length == 0 {
+                    assert_eq!(actual.backing_capacity, Some(0));
+                } else {
+                    assert_eq!(actual.backing_capacity, observe(&queue).backing_capacity);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncate_restores_a_queue_that_writes_extended() {
+        for queued in [0, 1, 3] {
+            // Static segments, then a unique tail with spare capacity.
+            let mut queue = four_byte_segments(queued.max(1) - 1);
+            if queued != 0 {
+                let mut tail = Vec::with_capacity(64);
+                tail.extend_from_slice(b"tail");
+                queue.push_vec(tail).unwrap();
+            }
+            queue.set_limit(1024).unwrap();
+            let before = observe(&queue);
+            let before_bytes = queue.segments().flatten().copied().collect::<Vec<_>>();
+
+            assert_eq!(
+                queue.try_append_copy_to_tail(b"copied").unwrap(),
+                queued != 0
+            );
+            queue.push_static(b"payload").unwrap();
+            queue.push_vec(vec![7; 10]).unwrap();
+            queue.truncate(before.length);
+
+            let after = observe(&queue);
+            assert_eq!(after.segments, before.segments, "{queued} queued");
+            assert_eq!(after.length, before.length, "{queued} queued");
+            assert_eq!(after.segment_count, before.segment_count, "{queued} queued");
+            assert_eq!(
+                queue.segments().flatten().copied().collect::<Vec<_>>(),
+                before_bytes,
+                "{queued} queued"
+            );
+            queue.truncate(before.length + 1);
+            assert_eq!(observe(&queue).segments, before.segments, "{queued} queued");
+        }
     }
 
     /// Counts heap allocations made on a thread while its counter is enabled,

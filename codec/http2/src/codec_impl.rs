@@ -2825,26 +2825,33 @@ impl HttpCodec for Http2Codec {
                     return Ok(GeneratedFrame::default());
                 }
                 let max_frame = self.max_send_frame_size();
-                let direct = body.chain_length() <= max_frame
-                    && body
-                        .chain_length()
-                        .checked_add(
-                            FRAME_HEADER_SIZE + padding.map_or(0, |amount| usize::from(amount) + 1),
-                        )
-                        .is_some_and(|length| length <= output.remaining_capacity());
-                let mut staged = if body.chain_length() > max_frame {
-                    BufQueue::with_segment_capacity(
-                        output.remaining_capacity(),
-                        frame::data_frames_segment_bound(
-                            &body,
-                            max_frame,
-                            padding,
-                            output.remaining_capacity(),
-                        ),
-                    )
+                let padding_length = padding.map_or(0, |amount| usize::from(amount) + 1);
+                // A body that does not fit is staged, so that its failure
+                // leaves `output` as it was.
+                let direct = if body.chain_length() <= max_frame {
+                    body.chain_length()
+                        .checked_add(FRAME_HEADER_SIZE + padding_length)
+                        .is_some_and(|length| length <= output.remaining_capacity())
                 } else {
-                    BufQueue::new(output.remaining_capacity())
+                    // Every frame carries at most `max_frame` bytes, so when
+                    // all of them fit and a frame of `max_frame` bytes fits
+                    // the length field, none of them fails.
+                    let segments = frame::data_frames_segment_bound(
+                        &body,
+                        max_frame,
+                        padding,
+                        self.compact_data,
+                        output.remaining_capacity(),
+                    );
+                    let fits = segments != 0
+                        && max_frame + padding_length <= MAX_FRAME_PAYLOAD_LENGTH as usize;
+                    if fits {
+                        output.reserve_segments(segments);
+                    }
+                    fits
                 };
+                let mut staged = BufQueue::new(output.remaining_capacity());
+                let length_before = output.chain_length();
                 let destination = if direct { &mut *output } else { &mut staged };
                 let mut bytes_written = 0;
                 let mut first_payload_offset = None;
@@ -2852,41 +2859,61 @@ impl HttpCodec for Http2Codec {
                 // bytes, so all of them have the same length.
                 let mut full_frames = 0;
                 let mut full_frame_length = 0;
-                while body.chain_length() > max_frame {
-                    let written = frame::write_data_from_with(
-                        destination,
-                        &mut body,
-                        max_frame,
-                        stream,
-                        padding,
-                        Some(&mut self.data_headers),
-                    )
-                    .map_err(local_frame_error)?;
-                    first_payload_offset
-                        .get_or_insert((FRAME_HEADER_SIZE + usize::from(padding.is_some())) as u64);
-                    full_frames += 1;
-                    full_frame_length = written;
-                    bytes_written += written;
-                }
-                let written = if self.compact_data && padding.is_none() {
-                    frame::write_compact_data_with(
-                        destination,
-                        body,
-                        stream,
-                        end_stream,
-                        Some(&mut self.data_headers),
-                    )
-                } else {
-                    frame::write_data_with(
-                        destination,
-                        body,
-                        stream,
-                        padding,
-                        end_stream,
-                        Some(&mut self.data_headers),
-                    )
-                }
-                .map_err(local_frame_error)?;
+                let written = 'frames: {
+                    while body.chain_length() > max_frame {
+                        // The first header takes its own segment, as in an
+                        // empty staging queue, so that a direct write leaves
+                        // the same segments as a staged one.
+                        let written = match frame::write_data_from_with(
+                            destination,
+                            &mut body,
+                            max_frame,
+                            stream,
+                            padding,
+                            full_frames == 0,
+                            Some(&mut self.data_headers),
+                        ) {
+                            Ok(written) => written,
+                            Err(error) => break 'frames Err(error),
+                        };
+                        first_payload_offset.get_or_insert(
+                            (FRAME_HEADER_SIZE + usize::from(padding.is_some())) as u64,
+                        );
+                        full_frames += 1;
+                        full_frame_length = written;
+                        bytes_written += written;
+                    }
+                    if self.compact_data && padding.is_none() {
+                        frame::write_compact_data_with(
+                            destination,
+                            body,
+                            stream,
+                            end_stream,
+                            Some(&mut self.data_headers),
+                        )
+                    } else {
+                        frame::write_data_with(
+                            destination,
+                            body,
+                            stream,
+                            padding,
+                            end_stream,
+                            Some(&mut self.data_headers),
+                        )
+                    }
+                };
+                let written = match written {
+                    Ok(written) => written,
+                    Err(error) => {
+                        // A direct write fails, if at all, in its first frame
+                        // and before that frame writes. Release builds still
+                        // cut `output` back, so that a failure never leaves
+                        // part of a body behind.
+                        debug_assert_eq!(output.chain_length(), length_before);
+                        output.truncate(length_before);
+                        return Err(local_frame_error(error));
+                    }
+                };
                 first_payload_offset
                     .get_or_insert((FRAME_HEADER_SIZE + usize::from(padding.is_some())) as u64);
                 bytes_written += written;

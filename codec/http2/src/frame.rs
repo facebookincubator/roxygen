@@ -1184,7 +1184,9 @@ pub(crate) fn write_data_with(
 }
 
 /// Writes a DATA frame without END_STREAM around the first `length` bytes of
-/// `data`, moving those segments straight into `output`.
+/// `data`, moving those segments straight into `output`. With `own_segment`,
+/// the header takes its own segment, as it would in an empty `output`, and is
+/// not copied into the output's tail.
 ///
 /// On failure the frame's payload is dropped before returning, as
 /// [`write_data`] drops its payload, and the rest of `data` stays queued.
@@ -1194,15 +1196,24 @@ pub(crate) fn write_data_from_with(
     length: usize,
     stream: u32,
     padding: Option<u8>,
+    own_segment: bool,
     headers: Option<&mut DataHeaderArena>,
 ) -> Result<usize, FrameError> {
     let length = length.min(data.chain_length());
     let headers = header_arena(headers, data).filter(|_| length != 0);
-    let moved =
-        write_data_header(output, length, stream, padding, false, headers).and_then(|total| {
-            output.append_prefix_from(data, length)?;
+    let header = if own_segment {
+        let mut header = BufQueue::new(output.remaining_capacity());
+        write_data_header(&mut header, length, stream, padding, false, headers).and_then(|total| {
+            output.append(&mut header)?;
             Ok(total)
-        });
+        })
+    } else {
+        write_data_header(output, length, stream, padding, false, headers)
+    };
+    let moved = header.and_then(|total| {
+        output.append_prefix_from(data, length)?;
+        Ok(total)
+    });
     let total = match moved {
         Ok(total) => total,
         Err(error) => {
@@ -1214,14 +1225,17 @@ pub(crate) fn write_data_from_with(
     Ok(total)
 }
 
-/// Segment capacity that stages `body` as DATA frames of at most `max_frame`
+/// Segment capacity that writes `body` as DATA frames of at most `max_frame`
 /// payload bytes: each frame adds a header, at most one split boundary and at
-/// most one padding segment. Zero when the frames exceed `capacity`, so that a
-/// write that is going to fail does not reserve anything.
+/// most one padding segment. With `compact`, an unpadded final frame that
+/// [`write_compact_data_with`] copies adds one segment, however many its
+/// payload has. Zero when the frames exceed `capacity`, so that a write that is
+/// going to fail does not reserve anything.
 pub(crate) fn data_frames_segment_bound(
     body: &BufQueue,
     max_frame: usize,
     padding: Option<u8>,
+    compact: bool,
     capacity: usize,
 ) -> usize {
     if max_frame == 0 {
@@ -1237,7 +1251,26 @@ pub(crate) fn data_frames_segment_bound(
     if !fits {
         return 0;
     }
-    body.segment_count() + frames * (2 + usize::from(padding.is_some_and(|amount| amount != 0)))
+    let per_frame = 2 + usize::from(padding.is_some_and(|amount| amount != 0));
+    let full_frames = frames.saturating_sub(1);
+    let full_length = full_frames * max_frame;
+    if !compact
+        || padding.is_some()
+        || length - full_length > COMPACT_WRITE_LIMIT - FRAME_HEADER_SIZE
+    {
+        return body.segment_count() + frames * per_frame;
+    }
+    // The segments that start within the full frames.
+    let full_segments = body
+        .segments()
+        .scan(0, |start, segment| {
+            let segment_start = *start;
+            *start += segment.len();
+            Some(segment_start)
+        })
+        .take_while(|&segment_start| segment_start < full_length)
+        .count();
+    full_segments + full_frames * per_frame + 1
 }
 
 fn write_data_header(
@@ -1798,6 +1831,7 @@ mod data_header_tests {
                 length,
                 stream,
                 None,
+                false,
                 headers.as_deref_mut(),
             )
             .unwrap();
