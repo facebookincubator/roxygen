@@ -582,6 +582,9 @@ struct CiphertextState<S> {
     write_waker: Option<std::task::Waker>,
     barrier_waker: Option<std::task::Waker>,
     foreground_role: ForegroundRole,
+    /// Whether `read_waker` waits for staging room, which ciphertext progress frees. Otherwise the
+    /// read waits for TCP, whose readiness wakes it.
+    read_waits_for_room: bool,
     flush_requested: bool,
     shutdown_requested: bool,
     shutdown_complete: bool,
@@ -718,6 +721,19 @@ where
         .for_each(std::task::Waker::wake);
     }
 
+    /// Wakes the waiters that a ciphertext trim or a completed flush can unblock.
+    fn wake_progress_waiters(&mut self) {
+        let read = if std::mem::take(&mut self.read_waits_for_room) {
+            self.read_waker.take()
+        } else {
+            None
+        };
+        [read, self.write_waker.take(), self.barrier_waker.take()]
+            .into_iter()
+            .flatten()
+            .for_each(std::task::Waker::wake);
+    }
+
     fn abort(&mut self, reset: bool, error: Option<io::Error>) {
         if self.stopped {
             return;
@@ -791,7 +807,7 @@ where
                         self.pending
                             .trim_start(written)
                             .expect("validated ciphertext progress fits the pending queue");
-                        self.wake_waiters();
+                        self.wake_progress_waiters();
                         continue;
                     }
                     Poll::Ready(Ok(_)) => {
@@ -842,7 +858,7 @@ where
                 match Pin::new(stream).poll_flush(context) {
                     Poll::Ready(Ok(())) => {
                         self.flush_requested = false;
-                        self.wake_waiters();
+                        self.wake_progress_waiters();
                         continue;
                     }
                     Poll::Ready(Err(error)) => {
@@ -943,6 +959,7 @@ where
                 write_waker: None,
                 barrier_waker: None,
                 foreground_role: ForegroundRole::Barrier,
+                read_waits_for_room: false,
                 flush_requested: false,
                 shutdown_requested: false,
                 shutdown_complete: false,
@@ -1103,6 +1120,7 @@ where
             let available = TLS_CIPHERTEXT_STAGING_LIMIT - state.pending.chain_length();
             if available == 0 {
                 state.register_foreground_waker(context.waker());
+                state.read_waits_for_room |= matches!(state.foreground_role, ForegroundRole::Read);
                 return Poll::Pending;
             }
 

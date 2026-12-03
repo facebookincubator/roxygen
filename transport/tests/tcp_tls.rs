@@ -3079,6 +3079,164 @@ mod tcp_tls {
         assert!(write_signal.take());
     }
 
+    /// A read that stages ciphertext while staging is full, as tokio-rustls does to send an alert
+    /// for a bad record, is woken once TCP takes part of the staged ciphertext, also when a write
+    /// starts waiting for staging room after it.
+    #[test]
+    fn tls_ciphertext_progress_wakes_a_read_waiting_for_staging_room() {
+        let control = CiphertextProbeControl::default();
+        let mut stream =
+            OwnedCiphertextStream::new(control.stream(std::iter::empty::<CiphertextSend>()));
+        let mut neutral_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut neutral_context, &vec![b'x'; 128 * 1024]),
+            Poll::Ready(Ok(written)) if written == 128 * 1024,
+        ));
+
+        let read_signal = Arc::new(WakeSignal::default());
+        let read_waker = Waker::from(Arc::clone(&read_signal));
+        let mut read_context = Context::from_waker(&read_waker);
+        stream.set_read_role_for_test();
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut read_context, b"alert")
+                .is_pending()
+        );
+        let write_signal = Arc::new(WakeSignal::default());
+        let write_waker = Waker::from(Arc::clone(&write_signal));
+        let mut write_context = Context::from_waker(&write_waker);
+        stream.set_write_role_for_test();
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut write_context, b"data")
+                .is_pending()
+        );
+
+        control.allow_send(1024);
+        assert!(
+            stream
+                .poll_background_for_test(&mut neutral_context)
+                .is_pending()
+        );
+        assert!(read_signal.take(), "the freed room wakes the read");
+        assert!(write_signal.take(), "the freed room wakes the write");
+        stream.set_read_role_for_test();
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut read_context, b"alert"),
+            Poll::Ready(Ok(5)),
+        ));
+    }
+
+    /// Ciphertext progress wakes a write that waits for staging room and a flush, but not a read
+    /// that waits for TCP, which TCP readiness wakes. The read first waits for staging room once.
+    /// Then in each of three rounds the read pends on TCP, a write pends on full staging, and TCP
+    /// takes 1 KiB, which the write restages. Last, TCP takes the rest, and a flush completes
+    /// while the read pends on TCP.
+    #[test]
+    fn tls_ciphertext_progress_wakes_a_waiting_write_but_not_a_pending_read() {
+        let control = CiphertextProbeControl::default();
+        let mut stream =
+            OwnedCiphertextStream::new(control.stream(std::iter::empty::<CiphertextSend>()));
+        let full = vec![b'x'; 128 * 1024];
+        let mut neutral_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut neutral_context, &full),
+            Poll::Ready(Ok(written)) if written == full.len(),
+        ));
+        let read_signal = Arc::new(WakeSignal::default());
+        let read_waker = Waker::from(Arc::clone(&read_signal));
+        let mut read_context = Context::from_waker(&read_waker);
+        let write_signal = Arc::new(WakeSignal::default());
+        let write_waker = Waker::from(Arc::clone(&write_signal));
+        let mut write_context = Context::from_waker(&write_waker);
+        let barrier_signal = Arc::new(WakeSignal::default());
+        let barrier_waker = Waker::from(Arc::clone(&barrier_signal));
+        let mut barrier_context = Context::from_waker(&barrier_waker);
+        let mut bytes = [0; 1];
+
+        stream.set_read_role_for_test();
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut read_context, &full[..1024])
+                .is_pending()
+        );
+        control.allow_send(1024);
+        assert!(
+            stream
+                .poll_background_for_test(&mut neutral_context)
+                .is_pending()
+        );
+        assert!(read_signal.take(), "the freed room wakes the read");
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut read_context, &full[..1024]),
+            Poll::Ready(Ok(1024)),
+        ));
+
+        let mut wakes = [0; 4];
+        for _ in 0..3 {
+            stream.set_read_role_for_test();
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_read(&mut read_context, &mut ReadBuf::new(&mut bytes))
+                    .is_pending()
+            );
+            stream.set_write_role_for_test();
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_write(&mut write_context, &full[..1024])
+                    .is_pending()
+            );
+
+            control.allow_send(1024);
+            assert!(
+                stream
+                    .poll_background_for_test(&mut neutral_context)
+                    .is_pending()
+            );
+            wakes[0] += usize::from(read_signal.take());
+            wakes[1] += usize::from(write_signal.take());
+            assert!(matches!(
+                Pin::new(&mut stream).poll_write(&mut write_context, &full[..1024]),
+                Poll::Ready(Ok(1024)),
+            ));
+        }
+
+        control.allow_send(full.len());
+        assert!(
+            stream
+                .poll_background_for_test(&mut neutral_context)
+                .is_pending()
+        );
+        stream.set_read_role_for_test();
+        assert!(
+            Pin::new(&mut stream)
+                .poll_read(&mut read_context, &mut ReadBuf::new(&mut bytes))
+                .is_pending()
+        );
+        assert!(
+            Pin::new(&mut stream)
+                .poll_flush(&mut barrier_context)
+                .is_pending()
+        );
+        assert!(
+            stream
+                .poll_background_for_test(&mut neutral_context)
+                .is_pending()
+        );
+        wakes[2] += usize::from(read_signal.take());
+        wakes[3] += usize::from(barrier_signal.take());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut barrier_context),
+            Poll::Ready(Ok(())),
+        ));
+        assert_eq!(
+            wakes,
+            [0, 3, 0, 1],
+            "[read, write] wakes over the trims, then [read, barrier] wakes at the flush: progress \
+             wakes each waiting write and flush and no read pending on TCP",
+        );
+    }
+
     #[test]
     fn tls_cancelled_read_releases_its_registered_waker() {
         let control = CiphertextProbeControl::default();
