@@ -540,6 +540,8 @@ struct State {
     head_cache: Option<EncodedHead>,
     work: Arc<WorkQueue>,
     work_scratch: Vec<StreamId>,
+    /// Slices of the stream being read, emptied before its bytes are consumed: the transport
+    /// frees or reuses a received page only once every slice of it is dropped.
     segments: Vec<Bytes>,
     scratch: Vec<u8>,
     names: Vec<u8>,
@@ -1866,6 +1868,7 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
         }
         UniKind::Discard => used = state.segments.iter().map(Bytes::len).sum(),
     }
+    state.segments.clear();
     drop(stream);
     if used > 0
         && let Ok(mut stream) = t.stream(id)
@@ -1926,7 +1929,7 @@ fn read_frames<T: Transport, E: OwnedExchange>(
 
     let buffer = state.config.request_body_buffer;
     // Moved out of the state while the loop runs, since `on_headers` takes the whole state.
-    let segments = mem::take(&mut state.segments);
+    let mut segments = mem::take(&mut state.segments);
     let mut verdict = Verdict::Continue;
     'segments: for segment in &segments {
         let mut position = 0;
@@ -1962,6 +1965,7 @@ fn read_frames<T: Transport, E: OwnedExchange>(
             }
         }
     }
+    segments.clear();
     state.segments = segments;
     if verdict != Verdict::Continue {
         return verdict;

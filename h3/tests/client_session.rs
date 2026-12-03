@@ -1604,6 +1604,40 @@ fn a_stream_closed_after_its_whole_response_returns_its_capacity() {
     assert!(h.handle.is_idle());
 }
 
+/// The session drops its slices of the bytes it read before consuming them, so that the transport
+/// can free or reuse their memory as it consumes them: the stream's handle to what the peer sent
+/// on the control stream, and then on a request stream, is the only one left at the consume that
+/// takes the last of those bytes.
+#[test]
+fn the_session_keeps_no_slice_of_consumed_bytes() {
+    let mut h = Harness::new();
+    h.event(ConnEvent::Connected);
+    let control = server_uni(0);
+    let settings = Bytes::from(control_stream(&Settings::new()));
+    let settings_len = settings.len() as u64;
+    h.conn.receive_bytes(control, settings);
+    h.ready_edge(control, StreamReady::Opened);
+    assert_eq!(h.conn.get(control).consumed, settings_len);
+
+    let (id, response) = h.commit(get("/"));
+    h.pull(id);
+    let head = Bytes::from(headers_frame(OK));
+    let head_len = head.len() as u64;
+    h.conn.receive_bytes(id, head);
+    h.conn.get(id).peer_finished = true;
+    h.ready_edge(id, StreamReady::Readable);
+    assert_eq!(h.conn.get(id).consumed, head_len);
+    assert_eq!(
+        (
+            h.conn.get(control).unique_at_consume.clone(),
+            h.conn.get(id).unique_at_consume.clone()
+        ),
+        (vec![true], vec![true]),
+        "whether the control and response bytes were free of other handles at each consume"
+    );
+    assert_eq!(Reader::new(response).status(), 200);
+}
+
 #[test]
 fn a_request_over_the_peer_field_section_limit_is_refused() {
     let mut h = Harness::new();

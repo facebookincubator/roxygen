@@ -1796,6 +1796,39 @@ fn finished_exchange_needs_no_session_wake() {
     assert_eq!(h.conn.get(id).consumed, headers_frame(GET).len() as u64);
 }
 
+/// The session drops its slices of the bytes it read before consuming them, so that the transport
+/// can free or reuse their memory as it consumes them: the stream's handle to what the peer sent
+/// on the control stream, and then on a request stream, is the only one left at the consume that
+/// takes the last of those bytes.
+#[test]
+fn the_session_keeps_no_slice_of_consumed_bytes() {
+    let mut h = Harness::new();
+    h.event(ConnEvent::Connected);
+    let control = client_uni(0);
+    let settings = Bytes::from(control_stream(&Settings::new()));
+    let settings_len = settings.len() as u64;
+    h.conn.receive_bytes(control, settings);
+    h.ready_edge(control, StreamReady::Opened);
+    assert_eq!(h.conn.get(control).consumed, settings_len);
+
+    let id = client_bidi(0);
+    let request = Bytes::from(headers_frame(GET));
+    let request_len = request.len() as u64;
+    h.conn.receive_bytes(id, request);
+    h.conn.get(id).peer_finished = true;
+    h.ready_edge(id, StreamReady::Opened);
+    assert_eq!(h.log(), [Ev::New(1), Ev::Request { id: 1, eom: true }]);
+    assert_eq!(h.conn.get(id).consumed, request_len);
+    assert_eq!(
+        (
+            h.conn.get(control).unique_at_consume.clone(),
+            h.conn.get(id).unique_at_consume.clone()
+        ),
+        (vec![true], vec![true]),
+        "whether the control and request bytes were free of other handles at each consume"
+    );
+}
+
 #[test]
 fn head_response_carries_no_content() {
     // The application answers HEAD as it answers GET, and the session does not send the content,

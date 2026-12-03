@@ -50,6 +50,11 @@ pub(crate) struct FakeStream {
     pub(crate) peer_finished: bool,
     /// Bytes consumed so far: the credit returned.
     pub(crate) consumed: u64,
+    /// The bytes `FakeConn::receive_bytes` queued last.
+    pub(crate) received: Option<Bytes>,
+    /// Whether `received` was the only handle to its bytes right after each `consume` that left
+    /// nothing readable, which is when a transport frees or reuses the memory of the bytes.
+    pub(crate) unique_at_consume: Vec<bool>,
     /// Bytes the session sent, through `send` or the pull sink.
     pub(crate) sent: Vec<u8>,
     pub(crate) finished: bool,
@@ -75,6 +80,8 @@ impl FakeStream {
             readable: BufQueue::new(usize::MAX),
             peer_finished: false,
             consumed: 0,
+            received: None,
+            unique_at_consume: Vec::new(),
             sent: Vec::new(),
             finished: false,
             reset: None,
@@ -195,6 +202,19 @@ impl FakeConn {
                 .readable
                 .push_bytes(Bytes::copy_from_slice(bytes))
                 .expect("the queue is unbounded");
+        }
+    }
+
+    /// Receives as `receive` does, but queues `bytes` without a copy and keeps a handle to them
+    /// in `received`, which each later `consume` of the stream checks.
+    pub(crate) fn receive_bytes(&mut self, id: StreamId, bytes: Bytes) {
+        let stream = self.streams.entry(id).or_insert_with(FakeStream::new);
+        if !bytes.is_empty() && stream.stop_sending.is_none() {
+            stream
+                .readable
+                .push_bytes(bytes.clone())
+                .expect("the queue is unbounded");
+            stream.received = Some(bytes);
         }
     }
 
@@ -364,6 +384,11 @@ impl TransportStream for &mut FakeStream {
         }
         self.readable.trim_start(n).unwrap();
         self.consumed += n as u64;
+        if self.readable.is_empty()
+            && let Some(received) = &self.received
+        {
+            self.unique_at_consume.push(received.is_unique());
+        }
         Ok(CreditDue::NotDue)
     }
 

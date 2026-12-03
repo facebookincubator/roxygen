@@ -245,6 +245,8 @@ struct State {
     qpack_decoder: roxygen_qpack::Decoder,
     qpack_encoder: roxygen_qpack::Encoder,
     work_scratch: Vec<StreamId>,
+    /// Slices of the stream being read, emptied before its bytes are consumed: the transport
+    /// frees or reuses a received page only once every slice of it is dropped.
     segments: Vec<Bytes>,
     scratch: Vec<u8>,
     names: Vec<u8>,
@@ -1695,6 +1697,7 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
         }
         UniKind::Discard => used = state.segments.iter().map(Bytes::len).sum(),
     }
+    state.segments.clear();
     drop(stream);
     if used > 0
         && let Ok(mut stream) = t.stream(id)
@@ -1738,7 +1741,7 @@ fn read_frames<T: Transport>(
     drop(stream);
     let now = t.now();
 
-    let segments = mem::take(&mut state.segments);
+    let mut segments = mem::take(&mut state.segments);
     let mut verdict = Verdict::Continue;
     'segments: for segment in &segments {
         let mut position = 0;
@@ -1783,6 +1786,7 @@ fn read_frames<T: Transport>(
             }
         }
     }
+    segments.clear();
     state.segments = segments;
     settle_credit(t, id, exchange);
     if verdict != Verdict::Continue {
