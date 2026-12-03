@@ -12,7 +12,9 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::future::Future;
+use std::mem;
 use std::ops::Range;
 use std::panic;
 use std::panic::AssertUnwindSafe;
@@ -37,11 +39,13 @@ use mvfstr_driver::SinkError;
 use mvfstr_proto::BufQueue;
 use mvfstr_proto::ConnEvent;
 use mvfstr_proto::ConnOptions;
+use mvfstr_proto::DatagramError;
 use mvfstr_proto::Dir;
 use mvfstr_proto::Side;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
 use mvfstr_proto::TlsConnId;
+use mvfstr_proto::TransportConfig;
 use mvfstr_proto::Version;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
@@ -65,10 +69,13 @@ use roxygen_qpack::StringLiteral;
 use roxygen_qpack::instructions::EncoderInstruction;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::host::Host;
+use roxygen_session::owned::DatagramPushError;
 use roxygen_session::owned::OwnedApplication;
+use roxygen_session::owned::OwnedDatagramSink;
 use roxygen_session::owned::OwnedExchange;
 
 use crate::H3ApplicationBuilder;
+use crate::H3ConfigError;
 use crate::H3Session;
 use crate::allocations::count_allocations;
 use crate::codec::Frame;
@@ -86,6 +93,7 @@ use crate::codec::UniStreamHeaderDecoder;
 use crate::codec::encode_frame_header;
 use crate::fake::DataEdges;
 use crate::fake::FakeConn;
+use crate::fake::FakeDatagramSink;
 use crate::fake::FakeSink;
 use crate::session::Census;
 use crate::transport::PullSink;
@@ -217,6 +225,25 @@ struct AppState {
     maxima: Vec<u32>,
     /// The encoded size reported for each head event that records it, with its exchange's ID.
     sizes: Vec<(u64, HttpHeaderSize)>,
+    /// Datagrams the exchanges received, with the exchange's ID.
+    datagrams: Vec<(u64, Bytes)>,
+    /// Datagram payloads waiting for their exchange to send them, by exchange ID.
+    outgoing: HashMap<u64, VecDeque<Bytes>>,
+    /// The most datagrams an exchange offers the sink in one poll; all it has if `None`.
+    datagram_burst: Option<usize>,
+    /// The bursts of single exchanges, by exchange ID, which take precedence over
+    /// `datagram_burst`.
+    datagram_bursts: HashMap<u64, usize>,
+    /// The parts each datagram is pushed in; one if `None`.
+    datagram_parts: Option<usize>,
+    /// The exchanges polled for datagrams, in order.
+    datagram_polls: Vec<u64>,
+    /// The `max_size` of the sink of each datagram poll.
+    datagram_max_sizes: Vec<usize>,
+    /// The waker of each exchange whose last datagram poll did not have a datagram to send.
+    datagram_wakers: HashMap<u64, Waker>,
+    /// The failed pushes, with the exchange's ID.
+    push_errors: Vec<(u64, DatagramPushError)>,
 }
 
 /// The scripted application. It creates its exchanges through the default `new_exchange_with`,
@@ -412,6 +439,63 @@ impl OwnedExchange for TestExchange {
 
     fn fixed_response_len(&self) -> Option<usize> {
         (self.plan.fixed && !self.head_polled).then_some(self.plan.body.len())
+    }
+
+    fn datagram_received(&mut self, payload: Bytes) {
+        self.state.borrow_mut().datagrams.push((self.id, payload));
+    }
+
+    /// Pushes the exchange's waiting payloads, at most its burst of them, and returns `Ready` if
+    /// any remain. A payload that finds the sink full stays for the next poll, which the session
+    /// makes because the push found the sink full, so the poll returns `Pending` without
+    /// registering its waker. A payload refused for another reason is dropped and counts toward
+    /// the burst.
+    fn poll_datagrams(
+        &mut self,
+        cx: &mut Context<'_>,
+        sink: &mut dyn OwnedDatagramSink,
+    ) -> Poll<()> {
+        let mut guard = self.state.borrow_mut();
+        let state = &mut *guard;
+        state.datagram_polls.push(self.id);
+        state.datagram_max_sizes.push(sink.max_size());
+        let burst = state
+            .datagram_bursts
+            .get(&self.id)
+            .copied()
+            .or(state.datagram_burst)
+            .unwrap_or(usize::MAX);
+        let pieces = state.datagram_parts.unwrap_or(1);
+        let mut offered = 0;
+        loop {
+            let Some(payload) = state.outgoing.get(&self.id).and_then(|queue| queue.front()) else {
+                state.datagram_wakers.insert(self.id, cx.waker().clone());
+                return Poll::Pending;
+            };
+            if offered == burst {
+                return Poll::Ready(());
+            }
+            let step = payload.len().div_ceil(pieces).max(1);
+            let parts: Vec<Bytes> = (0..pieces)
+                .map(|piece| {
+                    payload.slice(
+                        (piece * step).min(payload.len())..((piece + 1) * step).min(payload.len()),
+                    )
+                })
+                .collect();
+            match sink.push_parts(&parts) {
+                Ok(()) => {}
+                Err(DatagramPushError::Full) => {
+                    state.push_errors.push((self.id, DatagramPushError::Full));
+                    return Poll::Pending;
+                }
+                Err(error) => state.push_errors.push((self.id, error)),
+            }
+            offered += 1;
+            if let Some(queue) = state.outgoing.get_mut(&self.id) {
+                queue.pop_front();
+            }
+        }
     }
 
     fn cancel(&mut self, error: &HttpError, peer_reset: bool) {
@@ -651,6 +735,62 @@ impl<A: OwnedApplication> Harness<A> {
     fn make_ready(&mut self) {
         self.event(ConnEvent::Connected);
         self.receive(client_uni(0), &control_stream(&Settings::new()), false);
+    }
+
+    /// Opens the peer's control stream with SETTINGS that offer HTTP Datagrams if `datagrams`.
+    fn peer_settings(&mut self, datagrams: bool) {
+        let mut settings = Settings::new();
+        if datagrams {
+            settings.set(SettingId::H3_DATAGRAM, 1).unwrap();
+        }
+        self.receive(client_uni(0), &control_stream(&settings), false);
+    }
+
+    /// Delivers one received datagram to the session.
+    fn datagram(&mut self, datagram: &[u8]) {
+        self.conn
+            .datagrams
+            .push_back(Bytes::copy_from_slice(datagram));
+        self.event(ConnEvent::DatagramsReadable);
+    }
+
+    /// Returns the datagrams the exchanges received, with each exchange's ID.
+    fn received_datagrams(&self) -> Vec<(u64, Bytes)> {
+        self.app.0.borrow().datagrams.clone()
+    }
+
+    /// Gives the exchange of `id` `payloads` to send and wakes its datagram poll if it waits.
+    fn send_datagrams(&mut self, id: StreamId, payloads: &[&'static [u8]]) {
+        let waker = {
+            let mut state = self.app.0.borrow_mut();
+            state
+                .outgoing
+                .entry(http_id(id))
+                .or_default()
+                .extend(payloads.iter().copied().map(Bytes::from_static));
+            state.datagram_wakers.remove(&http_id(id))
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Calls `poll_datagrams` once with `sink`.
+    fn pull_datagrams(&mut self, sink: &mut FakeDatagramSink) -> Poll<()> {
+        let mut cx = Context::from_waker(Waker::noop());
+        let poll = self.session.core.poll_datagrams(&mut cx, sink);
+        self.session.core.check_exchanges();
+        poll
+    }
+
+    /// Returns the exchanges polled for datagrams, in order, since the last call.
+    fn datagram_polls(&self) -> Vec<u64> {
+        mem::take(&mut self.app.0.borrow_mut().datagram_polls)
+    }
+
+    /// Counts the wakes of the connection's datagram waker.
+    fn datagram_wakes(&self) -> usize {
+        self.conn.datagram_wakes.load(Ordering::SeqCst)
     }
 
     /// Delivers data edges as `edges` says from now on, and opens the peer's control stream with
@@ -6169,4 +6309,717 @@ fn a_hit_after_the_encoder_changed_fails_the_debug_check() {
     // Without Huffman coding the encoder writes the head's literals longer.
     h.session.core.qpack_encoder_mut().set_huffman(false);
     open_with_fin(&mut h, client_bidi(1), &headers_frame(GET));
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP Datagrams.
+
+fn datagram_builder() -> H3ApplicationBuilder {
+    extended_connect().enable_datagrams(true)
+}
+
+/// Builds a harness that offers datagrams to a peer that offers them too.
+fn datagram_harness() -> Harness {
+    let mut h = Harness::with(datagram_builder());
+    h.event(ConnEvent::Connected);
+    h.peer_settings(true);
+    h
+}
+
+#[test]
+fn h3_datagram_is_advertised_only_with_datagrams() {
+    let (_, settings) = sent_settings(datagram_builder());
+    assert_eq!(settings.get(SettingId::H3_DATAGRAM), Some(1));
+    let (_, settings) = sent_settings(extended_connect());
+    assert_eq!(settings.get(SettingId::H3_DATAGRAM), None);
+
+    // The default transport takes DATAGRAM frames only with datagrams.
+    for (builder, frame_size) in [(datagram_builder(), 65_535), (extended_connect(), 0)] {
+        let h = Harness::with(builder);
+        let transport = h
+            .options
+            .transport
+            .clone()
+            .expect("accept sets the transport");
+        assert_eq!(transport.max_datagram_frame_size(), frame_size);
+    }
+    let transport = TransportConfig::builder()
+        .build()
+        .expect("the default transport settings are valid");
+    assert_eq!(
+        datagram_builder().transport(transport).validate(),
+        Err(H3ConfigError::OutOfRange {
+            field: "transport.max_datagram_frame_size"
+        }),
+        "a transport that takes no DATAGRAM frames cannot carry datagrams"
+    );
+}
+
+#[test]
+fn enable_datagrams_requires_extended_connect() {
+    assert_eq!(
+        H3ApplicationBuilder::new()
+            .enable_datagrams(true)
+            .validate(),
+        Err(H3ConfigError::Requires {
+            option: "enable_datagrams",
+            requires: "enable_extended_connect"
+        })
+    );
+    assert_eq!(datagram_builder().validate(), Ok(()));
+}
+
+#[test]
+fn a_peer_h3_datagram_above_one_is_a_settings_error() {
+    // SETTINGS_H3_DATAGRAM is 0 or 1 (RFC 9297), whether or not the server offers datagrams.
+    for builder in [H3ApplicationBuilder::new(), datagram_builder()] {
+        for (value, closed) in [
+            (0, None),
+            (1, None),
+            (2, Some(H3ErrorCode::SETTINGS_ERROR.as_u64())),
+        ] {
+            let mut h = Harness::with(builder.clone());
+            h.event(ConnEvent::Connected);
+            let mut peer = Settings::new();
+            peer.set(SettingId::H3_DATAGRAM, value).unwrap();
+            h.receive(client_uni(0), &control_stream(&peer), false);
+            assert_eq!(h.closed(), closed, "{value}");
+        }
+    }
+}
+
+#[test]
+fn datagrams_route_to_their_exchange_and_back() {
+    let mut h = datagram_harness();
+    let id = client_bidi(0);
+    h.receive(id, &headers_frame(CONNECT_UDP), false);
+
+    // Quarter Stream ID 0, context ID 0, then the payload.
+    h.datagram(b"\x00\x00ping");
+    assert_eq!(
+        h.received_datagrams(),
+        [(http_id(id), Bytes::from_static(b"\x00ping"))]
+    );
+
+    h.send_datagrams(id, &[b"\x00pong"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00\x00pong")]);
+    assert_eq!(
+        sink.parts,
+        [2],
+        "the Quarter Stream ID is a part of its own"
+    );
+    assert_eq!(Some(sink.orders[0]), h.conn.get(id).order);
+    assert_eq!(
+        h.app.0.borrow().datagram_max_sizes,
+        [1199],
+        "the exchange's sink deducts the Quarter Stream ID"
+    );
+}
+
+#[test]
+fn a_nonzero_quarter_stream_id_round_trips() {
+    let mut h = datagram_harness();
+    // Stream 4 is Quarter Stream ID 1, and stream 256 is 64, which takes two bytes.
+    for (id, qsid) in [
+        (client_bidi(1), &b"\x01"[..]),
+        (client_bidi(64), &b"\x40\x40"[..]),
+    ] {
+        h.receive(id, &headers_frame(CONNECT_UDP), false);
+        h.datagram(&[qsid, b"\x00up"].concat());
+        h.send_datagrams(id, &[b"\x00down"]);
+    }
+    assert_eq!(
+        h.received_datagrams(),
+        [
+            (http_id(client_bidi(1)), Bytes::from_static(b"\x00up")),
+            (http_id(client_bidi(64)), Bytes::from_static(b"\x00up")),
+        ]
+    );
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(
+        sink.pushed,
+        [
+            Bytes::from_static(b"\x01\x00down"),
+            Bytes::from_static(b"\x40\x40\x00down")
+        ]
+    );
+    assert_eq!(h.app.0.borrow().datagram_max_sizes, [1199, 1198]);
+}
+
+#[test]
+fn a_datagram_before_request_delivery_is_dropped() {
+    let mut h = datagram_harness();
+    let id = client_bidi(0);
+    let request = headers_frame(CONNECT_UDP);
+    let (head, rest) = request.split_at(request.len() / 2);
+    h.receive(id, head, false);
+    assert_eq!(h.log(), [Ev::New(1)]);
+    h.datagram(b"\x00\x00early");
+    h.receive(id, rest, false);
+    assert_eq!(h.log(), [Ev::New(1), Ev::Request { id: 1, eom: false }]);
+    h.datagram(b"\x00\x00late");
+    assert_eq!(
+        h.received_datagrams(),
+        [(http_id(id), Bytes::from_static(b"\x00late"))]
+    );
+}
+
+#[test]
+fn datagrams_reach_only_exchanges_that_carry_them() {
+    // A GET and a CONNECT without `:protocol` do not carry datagrams, and neither does a stream
+    // without an exchange, so they do not get a waker or a place in the queue.
+    let mut h = datagram_harness();
+    h.receive(client_bidi(0), &headers_frame(GET), true);
+    h.receive(client_bidi(1), &headers_frame(CONNECT), false);
+    h.datagram(b"\x00\x00get");
+    h.datagram(b"\x01\x00connect");
+    h.datagram(b"\x05\x00unknown");
+    assert!(h.received_datagrams().is_empty());
+    assert_eq!(h.session.core.datagram_wakers(), 0);
+    assert_eq!(h.session.core.datagram_queue_len(), 0);
+    assert_eq!(h.closed(), None);
+
+    // Without datagrams on, an Extended CONNECT does not carry them either.
+    let mut h = Harness::ready_with(extended_connect(), Plan::default());
+    h.receive(client_bidi(0), &headers_frame(CONNECT_UDP), false);
+    h.datagram(b"\x00\x00ping");
+    assert!(h.received_datagrams().is_empty());
+    assert_eq!(h.datagram_wakes(), 0);
+}
+
+#[test]
+fn datagrams_follow_the_open_sides_of_the_request_stream() {
+    let mut h = datagram_harness();
+    let id = client_bidi(0);
+    h.receive(id, &headers_frame(CONNECT_UDP), false);
+    h.datagram(b"\x00\x00one");
+    // The request's FIN closes the receive side, so later datagrams are dropped, but the
+    // exchange still sends.
+    h.receive(id, &[], true);
+    h.datagram(b"\x00\x00two");
+    assert_eq!(
+        h.received_datagrams(),
+        [(http_id(id), Bytes::from_static(b"\x00one"))]
+    );
+    h.send_datagrams(id, &[b"up"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00up")]);
+
+    // A staged response FIN closes the send side, so the exchange is not polled again.
+    let mut h = datagram_harness();
+    h.receive(id, &headers_frame(CONNECT_UDP), false);
+    h.pull_all(id, 4096);
+    assert!(h.conn.get(id).finished);
+    h.send_datagrams(id, &[b"late"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert!(h.datagram_polls().is_empty());
+    assert!(sink.pushed.is_empty());
+}
+
+#[test]
+fn a_datagram_before_the_peer_settings_is_delivered() {
+    let mut h = Harness::with(datagram_builder());
+    h.event(ConnEvent::Connected);
+    let id = client_bidi(0);
+    h.receive(id, &headers_frame(CONNECT_UDP), false);
+    h.datagram(b"\x00\x00early");
+    assert_eq!(
+        h.received_datagrams(),
+        [(http_id(id), Bytes::from_static(b"\x00early"))]
+    );
+}
+
+#[test]
+fn late_peer_settings_wake_the_datagram_waker() {
+    let mut h = Harness::with(datagram_builder());
+    h.event(ConnEvent::Connected);
+    let id = client_bidi(0);
+    h.receive(id, &headers_frame(CONNECT_UDP), false);
+    assert_eq!(h.datagram_wakes(), 1, "the delivery queues the exchange");
+    h.send_datagrams(id, &[b"data"]);
+
+    // The peer may not take datagrams, so the exchange waits.
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert!(h.datagram_polls().is_empty());
+
+    h.peer_settings(true);
+    assert_eq!(h.datagram_wakes(), 2);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(h.datagram_polls(), [1]);
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00data")]);
+}
+
+#[test]
+fn a_peer_without_h3_datagram_empties_the_queue_for_good() {
+    let mut h = Harness::with(datagram_builder());
+    h.event(ConnEvent::Connected);
+    let request = headers_frame(CONNECT_UDP);
+    for index in 0..3 {
+        h.receive(client_bidi(index), &request, false);
+    }
+    assert_eq!(h.session.core.datagram_queue_len(), 3);
+    h.peer_settings(false);
+    assert_eq!(h.session.core.datagram_queue_len(), 0);
+
+    // The session offered datagrams, so the peer may still send them.
+    h.datagram(b"\x00\x00up");
+    assert_eq!(
+        h.received_datagrams(),
+        [(http_id(client_bidi(0)), Bytes::from_static(b"\x00up"))]
+    );
+
+    for index in 3..10_003 {
+        let id = client_bidi(index);
+        h.receive(id, &request, false);
+        h.ready_edge(
+            id,
+            StreamReady::Reset {
+                code: app(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+                final_size: request.len() as u64,
+            },
+        );
+    }
+    assert_eq!(h.session.core.datagram_queue_len(), 0);
+    assert_eq!(
+        h.session.core.datagram_wakers(),
+        3,
+        "only the open exchanges keep their wakers"
+    );
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert!(h.datagram_polls().is_empty());
+}
+
+#[test]
+fn a_peer_transport_without_datagram_frames_empties_the_queue() {
+    let mut h = Harness::with(datagram_builder());
+    h.conn.max_datagram_size = 0;
+    h.event(ConnEvent::Connected);
+    h.receive(client_bidi(0), &headers_frame(CONNECT_UDP), false);
+    assert_eq!(h.session.core.datagram_queue_len(), 1);
+    h.peer_settings(true);
+    assert_eq!(h.session.core.datagram_queue_len(), 0);
+    h.receive(client_bidi(1), &headers_frame(CONNECT_UDP), false);
+    assert_eq!(h.session.core.datagram_queue_len(), 0);
+}
+
+#[test]
+fn dropped_exchanges_leave_the_datagram_queue() {
+    let mut h = Harness::with(datagram_builder());
+    h.event(ConnEvent::Connected);
+    let request = headers_frame(CONNECT_UDP);
+    let kept = client_bidi(0);
+    h.receive(kept, &request, false);
+    let open_and_reset = |h: &mut Harness, indices: Range<u64>| {
+        for index in indices {
+            let id = client_bidi(index);
+            h.receive(id, &request, false);
+            h.ready_edge(
+                id,
+                StreamReady::Reset {
+                    code: app(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+                    final_size: request.len() as u64,
+                },
+            );
+        }
+    };
+
+    // Before the peer's SETTINGS the session does not poll, so only the drops keep the queue
+    // short.
+    open_and_reset(&mut h, 1..10_001);
+    assert_eq!(h.session.core.datagram_queue_len(), 1);
+    assert_eq!(h.session.core.datagram_wakers(), 1);
+
+    // The same holds after the SETTINGS while the driver does not poll, as while the congestion
+    // window is full. The decoder stream sends its cancellations first, so that they stay
+    // within its limit.
+    h.peer_settings(true);
+    h.poll_session();
+    pull_decoder(&mut h);
+    open_and_reset(&mut h, 10_001..20_001);
+    assert_eq!(h.closed(), None);
+    assert_eq!(h.session.core.datagram_queue_len(), 1);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(h.datagram_polls(), [http_id(kept)]);
+
+    // A waker that outlives its exchange does not queue it.
+    let waker = h
+        .app
+        .0
+        .borrow_mut()
+        .datagram_wakers
+        .remove(&http_id(kept))
+        .expect("the exchange waits for its waker");
+    h.ready_edge(
+        kept,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+            final_size: request.len() as u64,
+        },
+    );
+    let wakes = h.datagram_wakes();
+    waker.wake();
+    assert_eq!(h.session.core.datagram_queue_len(), 0);
+    assert_eq!(h.datagram_wakes(), wakes);
+    assert_eq!(h.session.core.datagram_wakers(), 0);
+}
+
+#[test]
+fn a_received_datagram_does_not_schedule_a_poll() {
+    let mut h = datagram_harness();
+    let id = client_bidi(0);
+    h.receive(id, &headers_frame(CONNECT_UDP), false);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(
+        h.datagram_polls(),
+        [1],
+        "the first poll follows the delivery"
+    );
+
+    // The exchange waits for its waker, which a received datagram does not fire.
+    let wakes = h.datagram_wakes();
+    h.datagram(b"\x00\x00ping");
+    assert_eq!(
+        h.received_datagrams(),
+        [(http_id(id), Bytes::from_static(b"\x00ping"))]
+    );
+    assert_eq!(h.datagram_wakes(), wakes);
+    assert_eq!(h.session.core.datagram_queue_len(), 0);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert!(h.datagram_polls().is_empty());
+}
+
+#[test]
+fn ten_thousand_gets_allocate_no_datagram_state() {
+    for builder in [H3ApplicationBuilder::new(), datagram_builder()] {
+        let mut h = Harness::with(builder);
+        h.event(ConnEvent::Connected);
+        h.peer_settings(true);
+        let wakes = h.datagram_wakes();
+        let request = headers_frame(GET);
+        for index in 0..10_000 {
+            let id = client_bidi(index);
+            h.receive(id, &request, true);
+            assert_eq!(h.session.core.datagram_wakers(), 0);
+            h.pull_all(id, 4096);
+            h.ready_edge(id, StreamReady::Closed);
+        }
+        assert_eq!(h.log().len(), 40_000, "every GET was served");
+        assert_eq!(h.session.core.datagram_queue_len(), 0);
+        assert_eq!(h.datagram_wakes(), wakes);
+    }
+}
+
+#[test]
+fn a_second_flow_opened_while_the_first_is_producing_still_sends() {
+    let mut h = datagram_harness();
+    h.app.0.borrow_mut().datagram_burst = Some(1);
+    let first = client_bidi(0);
+    h.receive(first, &headers_frame(CONNECT_UDP), false);
+    h.send_datagrams(first, &[b"a1", b"a2", b"a3"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(
+        h.pull_datagrams(&mut sink).is_ready(),
+        "the first flow has more"
+    );
+
+    // The second flow's first poll follows its delivery, without a wake of its own.
+    let second = client_bidi(1);
+    h.send_datagrams(second, &[b"b1"]);
+    h.receive(second, &headers_frame(CONNECT_UDP), false);
+    assert!(h.pull_datagrams(&mut sink).is_ready());
+    assert_eq!(h.datagram_polls(), [1, 1, 5]);
+    assert_eq!(
+        sink.pushed,
+        [
+            Bytes::from_static(b"\x00a1"),
+            Bytes::from_static(b"\x00a2"),
+            Bytes::from_static(b"\x01b1")
+        ]
+    );
+}
+
+#[test]
+fn producers_take_turns_in_the_order_they_became_ready() {
+    let open = || {
+        let mut h = datagram_harness();
+        h.app.0.borrow_mut().datagram_burst = Some(1);
+        for (id, payloads) in [
+            (client_bidi(0), [&b"a1"[..], b"a2", b"a3"]),
+            (client_bidi(1), [&b"b1"[..], b"b2", b"b3"]),
+        ] {
+            h.send_datagrams(id, &payloads);
+            h.receive(id, &headers_frame(CONNECT_UDP), false);
+        }
+        h
+    };
+    let turns = [
+        &b"\x00a1"[..],
+        b"\x01b1",
+        b"\x00a2",
+        b"\x01b2",
+        b"\x00a3",
+        b"\x01b3",
+    ];
+
+    // With room for all, each poll gives every producer one turn.
+    let mut h = open();
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    let mut polls = 1;
+    while h.pull_datagrams(&mut sink).is_ready() {
+        polls += 1;
+    }
+    assert_eq!(polls, 3, "the third poll empties both producers");
+    assert_eq!(sink.pushed, turns);
+
+    // With room for one datagram per poll, the producer the poll did not reach goes first next.
+    // Each datagram's frame is 5 bytes: type, Length, Quarter Stream ID and two bytes.
+    let mut h = open();
+    let mut pushed = Vec::new();
+    for _ in 0..turns.len() {
+        let mut sink = FakeDatagramSink::new(1200, 5);
+        let _ = h.pull_datagrams(&mut sink);
+        pushed.extend(sink.pushed);
+    }
+    assert_eq!(pushed, turns);
+}
+
+#[test]
+fn a_full_sink_keeps_the_exchange_queued_until_it_has_room() {
+    let mut h = datagram_harness();
+    let (first, second) = (client_bidi(0), client_bidi(1));
+    h.send_datagrams(first, &[b"a1", b"a2", b"a3"]);
+    h.send_datagrams(second, &[b"b1"]);
+    h.receive(first, &headers_frame(CONNECT_UDP), false);
+    h.receive(second, &headers_frame(CONNECT_UDP), false);
+
+    // Room for one 5-byte frame: the first exchange's second push finds the sink full. The
+    // exchange returns `Pending` without a waker, and the poll stops before the second.
+    let mut sink = FakeDatagramSink::new(1200, 7);
+    assert!(h.pull_datagrams(&mut sink).is_ready());
+    assert_eq!(h.datagram_polls(), [1]);
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00a1")]);
+    assert_eq!(h.session.core.datagram_queue_len(), 2);
+
+    // The exchange the poll did not reach goes first, and finds the sink full too.
+    assert!(h.pull_datagrams(&mut sink).is_ready());
+    assert_eq!(h.datagram_polls(), [5]);
+
+    sink.allowance = 4096;
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(h.datagram_polls(), [1, 5]);
+    assert_eq!(
+        sink.pushed,
+        [
+            Bytes::from_static(b"\x00a1"),
+            Bytes::from_static(b"\x00a2"),
+            Bytes::from_static(b"\x00a3"),
+            Bytes::from_static(b"\x01b1")
+        ]
+    );
+    assert_eq!(
+        h.app.0.borrow().push_errors,
+        [(1, DatagramPushError::Full), (5, DatagramPushError::Full)]
+    );
+}
+
+#[test]
+fn a_ready_exchange_that_did_not_push_is_polled_again_without_another_event() {
+    let mut h = datagram_harness();
+    h.app.0.borrow_mut().datagram_burst = Some(0);
+    let id = client_bidi(0);
+    h.send_datagrams(id, &[b"a1"]);
+    h.receive(id, &headers_frame(CONNECT_UDP), false);
+
+    // The exchange returns `Ready` without pushing. The driver polls again at once only after a
+    // push, so the poll wakes it and returns `Pending`.
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    let wakes = h.datagram_wakes();
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(h.datagram_polls(), [1]);
+    assert_eq!(h.datagram_wakes(), wakes + 1, "the poll wakes the driver");
+    assert_eq!(h.session.core.datagram_queue_len(), 1);
+
+    // The next poll, with no event in between, polls the exchange again.
+    h.app.0.borrow_mut().datagram_burst = None;
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(h.datagram_polls(), [1]);
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00a1")]);
+    assert_eq!(
+        h.datagram_wakes(),
+        wakes + 1,
+        "a poll that pushed does not wake"
+    );
+}
+
+#[test]
+fn an_exchange_that_keeps_returning_ready_without_pushing_is_polled_once_per_poll() {
+    let mut h = datagram_harness();
+    let (idle, busy) = (client_bidi(0), client_bidi(1));
+    h.app
+        .0
+        .borrow_mut()
+        .datagram_bursts
+        .insert(http_id(idle), 0);
+    h.send_datagrams(idle, &[b"a1"]);
+    h.send_datagrams(busy, &[b"b1", b"b2"]);
+    h.receive(idle, &headers_frame(CONNECT_UDP), false);
+    h.receive(busy, &headers_frame(CONNECT_UDP), false);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    let wakes = h.datagram_wakes();
+
+    // The other exchange pushes, so the driver polls again at once without a wake.
+    assert!(h.pull_datagrams(&mut sink).is_ready());
+    assert_eq!(h.datagram_polls(), [1, 5]);
+    assert_eq!(h.datagram_wakes(), wakes);
+
+    // Alone, the exchange is polled once per poll, and each poll wakes the driver once.
+    for poll in 1..=3 {
+        assert!(h.pull_datagrams(&mut sink).is_pending());
+        assert_eq!(h.datagram_polls(), [1], "poll {poll}");
+        assert_eq!(h.datagram_wakes(), wakes + poll, "poll {poll}");
+        assert_eq!(h.session.core.datagram_queue_len(), 1);
+    }
+    assert_eq!(
+        sink.pushed,
+        [Bytes::from_static(b"\x01b1"), Bytes::from_static(b"\x01b2")]
+    );
+}
+
+#[test]
+fn a_ready_exchange_whose_push_was_refused_wakes_the_driver() {
+    let mut h = datagram_harness();
+    h.app.0.borrow_mut().datagram_burst = Some(1);
+    let id = client_bidi(0);
+    h.send_datagrams(id, &[b"a1", b"a2"]);
+    h.receive(id, &headers_frame(CONNECT_UDP), false);
+
+    // The transport refuses the push, and the exchange returns `Ready` with a payload left. A
+    // refused push is not a push, so the poll wakes the driver and returns `Pending`.
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    sink.refusal = Some(DatagramError::TooLarge);
+    let wakes = h.datagram_wakes();
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(h.datagram_polls(), [1]);
+    assert!(sink.pushed.is_empty());
+    assert_eq!(
+        h.app.0.borrow().push_errors,
+        [(1, DatagramPushError::TooLarge)]
+    );
+    assert_eq!(h.datagram_wakes(), wakes + 1);
+    assert_eq!(h.session.core.datagram_queue_len(), 1);
+}
+
+#[test]
+fn a_poll_that_finds_the_sink_full_does_not_wake_the_driver() {
+    let mut h = datagram_harness();
+    let (idle, full) = (client_bidi(0), client_bidi(1));
+    h.app
+        .0
+        .borrow_mut()
+        .datagram_bursts
+        .insert(http_id(idle), 0);
+    h.send_datagrams(idle, &[b"a1"]);
+    h.send_datagrams(full, &[b"b1"]);
+    h.receive(idle, &headers_frame(CONNECT_UDP), false);
+    h.receive(full, &headers_frame(CONNECT_UDP), false);
+
+    // Room for less than one 5-byte frame: the first exchange returns `Ready` without pushing,
+    // and the second finds the sink full. The driver polls again once the sink has room, so the
+    // poll does not wake it.
+    let mut sink = FakeDatagramSink::new(1200, 4);
+    let wakes = h.datagram_wakes();
+    assert!(h.pull_datagrams(&mut sink).is_ready());
+    assert_eq!(h.datagram_polls(), [1, 5]);
+    assert!(sink.pushed.is_empty());
+    assert_eq!(h.datagram_wakes(), wakes);
+    assert_eq!(h.session.core.datagram_queue_len(), 2);
+
+    h.app.0.borrow_mut().datagram_bursts.clear();
+    sink.allowance = 4096;
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(h.datagram_polls(), [1, 5]);
+    assert_eq!(
+        sink.pushed,
+        [Bytes::from_static(b"\x00a1"), Bytes::from_static(b"\x01b1")]
+    );
+    assert_eq!(h.datagram_wakes(), wakes);
+}
+
+#[test]
+fn the_exchange_sink_takes_four_parts_and_maps_the_transport_refusals() {
+    const LONGEST: [u8; 1199] = [7; 1199];
+    const TOO_LONG: [u8; 1200] = [7; 1200];
+    let mut h = datagram_harness();
+    let id = client_bidi(0);
+    h.receive(id, &headers_frame(CONNECT_UDP), false);
+    let mut sink = FakeDatagramSink::new(1200, 1 << 20);
+
+    h.app.0.borrow_mut().datagram_parts = Some(4);
+    h.send_datagrams(id, &[b"abcdefgh"]);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00abcdefgh")]);
+    assert_eq!(sink.parts, [5]);
+
+    h.app.0.borrow_mut().datagram_parts = Some(5);
+    h.send_datagrams(id, &[b"abcde"]);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(
+        h.app.0.borrow().push_errors,
+        [(1, DatagramPushError::TooLarge)]
+    );
+
+    // The longest payload is the connection's longest datagram less the Quarter Stream ID.
+    h.app.0.borrow_mut().datagram_parts = None;
+    h.send_datagrams(id, &[&TOO_LONG, &LONGEST]);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(h.app.0.borrow().push_errors.len(), 2);
+    assert_eq!(sink.pushed.len(), 2);
+    assert_eq!(sink.pushed[1].len(), 1200);
+
+    for (refusal, error) in [
+        (DatagramError::OverAllowance, DatagramPushError::Full),
+        (DatagramError::TooLarge, DatagramPushError::TooLarge),
+        (DatagramError::TooManyParts, DatagramPushError::TooLarge),
+        (DatagramError::Unsupported, DatagramPushError::Closed),
+        (DatagramError::Closed, DatagramPushError::Closed),
+        (DatagramError::Expired, DatagramPushError::Closed),
+    ] {
+        sink.refusal = Some(refusal);
+        h.send_datagrams(id, &[b"x"]);
+        let _ = h.pull_datagrams(&mut sink);
+        assert_eq!(
+            h.app.0.borrow().push_errors.last(),
+            Some(&(1, error)),
+            "{refusal:?}"
+        );
+    }
+}
+
+#[test]
+fn a_quarter_stream_id_that_is_cut_short_or_out_of_range_is_a_datagram_error() {
+    for (datagram, closed) in [
+        // 2^60 - 1, the largest Quarter Stream ID, names a stream without an exchange.
+        (&b"\xcf\xff\xff\xff\xff\xff\xff\xff\x00"[..], None),
+        // 2^60.
+        (
+            &b"\xd0\x00\x00\x00\x00\x00\x00\x00\x00"[..],
+            Some(H3ErrorCode::DATAGRAM_ERROR.as_u64()),
+        ),
+        // A two-byte varint cut after its first byte, and an empty datagram.
+        (&b"\x40"[..], Some(H3ErrorCode::DATAGRAM_ERROR.as_u64())),
+        (&b""[..], Some(H3ErrorCode::DATAGRAM_ERROR.as_u64())),
+    ] {
+        let mut h = datagram_harness();
+        h.datagram(datagram);
+        assert_eq!(h.closed(), closed, "{datagram:02x?}");
+    }
 }

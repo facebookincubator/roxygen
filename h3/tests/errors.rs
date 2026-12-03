@@ -35,6 +35,11 @@ fn error_codes_match_the_rfc_9114_registry() {
 }
 
 #[test]
+fn the_datagram_error_code_matches_rfc_9297() {
+    assert_eq!(H3ErrorCode::DATAGRAM_ERROR.as_u64(), 0x33);
+}
+
+#[test]
 fn reserved_error_codes_follow_0x1f_n_plus_0x21() {
     // N runs from 0 to (2^62 - 1 - 0x21) / 0x1f, so there are that many plus one values.
     let count = (crate::codec::VARINT_MAX - 0x21) / 0x1f + 1;

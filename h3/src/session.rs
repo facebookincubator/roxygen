@@ -41,6 +41,7 @@ use bytes::Bytes;
 use bytes::BytesMut;
 use mvfstr_driver::Conn;
 use mvfstr_driver::ConnInfo;
+use mvfstr_driver::DatagramSink;
 use mvfstr_driver::QuicApplication;
 use mvfstr_driver::QuicSession;
 use mvfstr_driver::Refusal;
@@ -96,19 +97,25 @@ use crate::codec::UniStreamHeaderDecoder;
 use crate::codec::VARINT_MAX;
 use crate::codec::encode_frame_header;
 use crate::codec::frame_header_len;
+use crate::codec::varint::decode_varint;
 use crate::credit::CreditCell;
 use crate::credit::IngressSignals;
 use crate::credit::WorkQueue;
 use crate::fields;
 use crate::fields::ConnectForms;
 use crate::fields::FieldError;
+use crate::transport::DatagramPullSink;
 use crate::transport::PullSink;
 use crate::transport::StreamSink;
 use crate::transport::Transport;
 use crate::transport::TransportStream;
 
+mod datagrams;
 mod exchanges;
 
+use datagrams::DatagramQueue;
+use datagrams::ExchangeDatagrams;
+use datagrams::Pass;
 #[cfg(test)]
 pub(crate) use exchanges::Census;
 use exchanges::ExchangeTable;
@@ -175,6 +182,14 @@ pub enum H3ConfigError {
     /// The default transport settings were rejected.
     #[error("invalid transport settings: {0}")]
     Transport(ConfigError),
+    /// An option is on that needs another option on.
+    #[error("{option} requires {requires}")]
+    Requires {
+        /// The option that is on.
+        option: &'static str,
+        /// The option it needs.
+        requires: &'static str,
+    },
 }
 
 /// The limits of an HTTP/3 session.
@@ -185,6 +200,7 @@ struct Config {
     max_concurrent_exchanges: usize,
     request_body_buffer: u32,
     connect: ConnectForms,
+    datagrams: bool,
     transport: Arc<TransportConfig>,
 }
 
@@ -196,6 +212,7 @@ pub struct H3ApplicationBuilder {
     max_concurrent_exchanges: usize,
     request_body_buffer: u32,
     connect: ConnectForms,
+    datagrams: bool,
     transport: Option<Arc<TransportConfig>>,
 }
 
@@ -207,6 +224,7 @@ impl Default for H3ApplicationBuilder {
             max_concurrent_exchanges: 100,
             request_body_buffer: 64 << 10,
             connect: ConnectForms::default(),
+            datagrams: false,
             transport: None,
         }
     }
@@ -266,6 +284,18 @@ impl H3ApplicationBuilder {
     /// default, since RFC 9114 makes such a request malformed.
     pub fn allow_connect_with_scheme_and_path(mut self, allow: bool) -> Self {
         self.connect.scheme_and_path = allow;
+        self
+    }
+
+    /// Offers HTTP Datagrams (RFC 9297): the session advertises SETTINGS_H3_DATAGRAM, and each
+    /// Extended CONNECT request's exchange receives its datagrams through
+    /// [`OwnedExchange::datagram_received`] and sends them through
+    /// [`OwnedExchange::poll_datagrams`]. It requires
+    /// [`enable_extended_connect`](Self::enable_extended_connect). The transport must take
+    /// DATAGRAM frames (`max_datagram_frame_size` above 0); the default transport then takes
+    /// 65,535-byte frames. Off by default.
+    pub fn enable_datagrams(mut self, enable: bool) -> Self {
+        self.datagrams = enable;
         self
     }
 
@@ -330,15 +360,27 @@ impl H3ApplicationBuilder {
             (1..=i32::MAX as u32).contains(&self.request_body_buffer),
             "request_body_buffer",
         )?;
+        if self.datagrams && !self.connect.extended {
+            return Err(H3ConfigError::Requires {
+                option: "enable_datagrams",
+                requires: "enable_extended_connect",
+            });
+        }
         let transport = match self.transport {
             Some(transport) => transport,
             None => TransportConfig::builder()
                 .max_streams_bidi(100)
                 .max_streams_uni(8)
                 .max_stream_data_bidi_remote(u64::from(self.request_body_buffer))
+                .max_datagram_frame_size(if self.datagrams { 65_535 } else { 0 })
                 .build()
                 .map_err(H3ConfigError::Transport)?,
         };
+        // RFC 9297 datagrams need the transport to take DATAGRAM frames.
+        check(
+            !self.datagrams || transport.max_datagram_frame_size() > 0,
+            "transport.max_datagram_frame_size",
+        )?;
         // RFC 9114: the peer must be able to open its control and QPACK streams.
         check(
             transport.max_streams_uni() >= 3,
@@ -354,6 +396,7 @@ impl H3ApplicationBuilder {
             max_concurrent_exchanges: self.max_concurrent_exchanges,
             request_body_buffer: self.request_body_buffer,
             connect: self.connect,
+            datagrams: self.datagrams,
             transport,
         })
     }
@@ -432,6 +475,10 @@ impl<A: OwnedApplication> QuicSession for H3Session<A> {
         self.core.poll_send(cx, id, sink)
     }
 
+    fn poll_datagrams(&mut self, cx: &mut Context<'_>, sink: &mut DatagramSink<'_>) -> Poll<()> {
+        self.core.poll_datagrams(cx, sink)
+    }
+
     fn poll_session(&mut self, cx: &mut Context<'_>, conn: &mut Conn<'_>) -> Poll<()> {
         self.core.poll_session(cx, conn)
     }
@@ -471,6 +518,12 @@ struct State {
     peer_control: bool,
     /// Whether the peer's SETTINGS frame has arrived.
     peer_settings: bool,
+    /// Whether the peer advertised SETTINGS_H3_DATAGRAM = 1 and its transport takes DATAGRAM
+    /// frames.
+    peer_datagrams: bool,
+    /// The exchanges ready for a datagram poll, when the session offers datagrams.
+    datagrams: Option<Arc<DatagramQueue>>,
+    datagram_scratch: Vec<StreamId>,
     peer_encoder: bool,
     peer_decoder: bool,
     /// The peer's unidirectional streams still being read.
@@ -631,6 +684,8 @@ struct Exchange<E> {
     reset_owed: Option<H3ErrorCode>,
     /// Whether the application completed. The entry stays until the stream's `Closed` edge.
     retired: bool,
+    /// The datagram state of an Extended CONNECT delivered while the session offers datagrams.
+    datagrams: Option<ExchangeDatagrams>,
 }
 
 impl<E> Exchange<E> {
@@ -698,6 +753,7 @@ impl<A: OwnedApplication> Core<A> {
     fn new(application: A, config: Rc<Config>, host: Host) -> Self {
         let qpack_decoder =
             roxygen_qpack::Decoder::with_max_capacity(config.qpack_max_table_capacity);
+        let datagrams = config.datagrams.then(|| Arc::new(DatagramQueue::default()));
         Self {
             application,
             state: State {
@@ -711,6 +767,9 @@ impl<A: OwnedApplication> Core<A> {
                 shutdown_owed: false,
                 peer_control: false,
                 peer_settings: false,
+                peer_datagrams: false,
+                datagrams,
+                datagram_scratch: Vec::new(),
                 peer_encoder: false,
                 peer_decoder: false,
                 uni: Vec::new(),
@@ -747,6 +806,9 @@ impl<A: OwnedApplication> Core<A> {
                 if self.state.control_waiting {
                     self.open_control(t);
                 }
+            }
+            ConnEvent::DatagramsReadable => {
+                self.read_datagrams(t);
             }
             ConnEvent::Closed { initiator, .. } => {
                 self.state.closed = true;
@@ -859,14 +921,105 @@ impl<A: OwnedApplication> Core<A> {
         }
     }
 
-    /// At the first callback, installs the session waker, turns on coalesced data edges and opens
-    /// the control stream.
+    /// Hands each received datagram to the exchange of its Quarter Stream ID (RFC 9297). A
+    /// datagram is dropped unless its exchange carries datagrams, has not completed and still
+    /// receives its request. A datagram whose Quarter Stream ID does not decode or exceeds
+    /// 2^60 - 1 closes the connection with H3_DATAGRAM_ERROR.
+    fn read_datagrams<T: Transport>(&mut self, t: &mut T) {
+        while let Some(datagram) = t.read_datagram() {
+            if self.state.closed || self.state.datagrams.is_none() {
+                continue;
+            }
+            let Some((quarter, prefix)) = decode_varint(&datagram) else {
+                return self.connection_error(t, H3ErrorCode::DATAGRAM_ERROR);
+            };
+            let Some(id) = StreamId::new(Side::Client, Dir::Bi, quarter) else {
+                return self.connection_error(t, H3ErrorCode::DATAGRAM_ERROR);
+            };
+            let Some(mut entry) = self.exchanges.find_mut(id) else {
+                continue;
+            };
+            let exchange = &mut *entry;
+            // RFC 9297: a datagram that arrives after the receive side closed is dropped.
+            if exchange.retired || exchange.datagrams.is_none() || !exchange.ingress.open() {
+                continue;
+            }
+            if let Some(application) = exchange.application.as_mut() {
+                application.datagram_received(datagram.slice(prefix..));
+            }
+        }
+    }
+
+    /// Polls the exchanges queued for datagrams, oldest first and each at most once, until a
+    /// push finds the sink full. An exchange that returns `Ready` or finds the sink full is
+    /// queued again behind the exchanges queued since the poll began, and the exchanges the poll
+    /// did not reach stay in front. Returns `Ready` while any exchange is queued, except after a
+    /// poll in which an exchange returned `Ready` but that did not push or find the sink full.
+    /// After such a poll the driver might not poll again until other work on the connection runs,
+    /// so the poll wakes the driver's datagram waker and returns `Pending`.
+    pub(crate) fn poll_datagrams<S: DatagramPullSink>(
+        &mut self,
+        _cx: &mut Context<'_>,
+        sink: &mut S,
+    ) -> Poll<()> {
+        let state = &mut self.state;
+        let Some(queue) = &state.datagrams else {
+            return Poll::Pending;
+        };
+        if state.closed || !state.peer_datagrams || sink.max_size() == 0 {
+            return Poll::Pending;
+        }
+        let mut ids = mem::take(&mut state.datagram_scratch);
+        queue.take(&mut ids);
+        let mut polled = 0;
+        let mut pass = Pass::default();
+        for &id in &ids {
+            if sink.allowance() == 0 {
+                break;
+            }
+            polled += 1;
+            let Some(mut entry) = self.exchanges.find_mut(id) else {
+                continue;
+            };
+            let exchange = &mut *entry;
+            // RFC 9297: datagrams go only while the request stream's send side is open.
+            if exchange.retired || exchange.response_complete {
+                continue;
+            }
+            let (Some(application), Some(datagrams)) =
+                (exchange.application.as_mut(), &exchange.datagrams)
+            else {
+                continue;
+            };
+            datagrams.poll(application, sink, &mut pass);
+            if pass.full() {
+                break;
+            }
+        }
+        let queued = queue.restore(ids.drain(polled..));
+        ids.clear();
+        state.datagram_scratch = ids;
+        if pass.needs_wake() {
+            queue.wake_driver();
+            Poll::Pending
+        } else if queued {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    /// At the first callback, installs the session waker and the datagram waker, turns on
+    /// coalesced data edges and opens the control stream.
     fn start<T: Transport>(&mut self, t: &mut T) {
         if self.state.started {
             return;
         }
         self.state.started = true;
         self.state.work.set_handle(t.session_handle());
+        if let Some(queue) = &self.state.datagrams {
+            queue.set_driver(t.datagram_waker());
+        }
         t.coalesce_data_edges();
         self.open_control(t);
     }
@@ -1031,6 +1184,7 @@ impl<A: OwnedApplication> Core<A> {
             stop_owed: false,
             reset_owed: None,
             retired: false,
+            datagrams: None,
         });
         self.exchanges.insert(id, exchange);
     }
@@ -1183,6 +1337,11 @@ impl<A: OwnedApplication> Core<A> {
     }
 
     fn cancel_all(&mut self, error: &HttpError, peer_reset: bool) {
+        // A closed connection does not send datagrams, and the dropped exchanges find the queue
+        // empty.
+        if let Some(queue) = &self.state.datagrams {
+            queue.stop();
+        }
         for mut exchange in self.exchanges.drain() {
             if !exchange.retired {
                 cancel(&mut exchange, error, peer_reset);
@@ -1435,6 +1594,20 @@ impl<A: OwnedApplication> Core<A> {
     pub(crate) fn locked_work_takes(&self) -> usize {
         self.state.work.locked_takes()
     }
+
+    /// Returns the exchanges queued for a datagram poll.
+    pub(crate) fn datagram_queue_len(&self) -> usize {
+        self.state.datagrams.as_ref().map_or(0, |queue| queue.len())
+    }
+
+    /// Returns the datagram wakers alive: one for each exchange that carries datagrams, until
+    /// the exchange and every clone of its waker are gone.
+    pub(crate) fn datagram_wakers(&self) -> usize {
+        self.state
+            .datagrams
+            .as_ref()
+            .map_or(0, |queue| Arc::strong_count(queue) - 1)
+    }
 }
 
 impl State {
@@ -1460,7 +1633,8 @@ impl State {
             .connect
             .extended
             .then_some((SettingId::ENABLE_CONNECT_PROTOCOL, 1));
-        for (id, value) in entries.into_iter().chain(extended_connect) {
+        let datagrams = self.config.datagrams.then_some((SettingId::H3_DATAGRAM, 1));
+        for (id, value) in entries.into_iter().chain(extended_connect).chain(datagrams) {
             settings
                 .set(id, value)
                 .expect("the settings are defined and their values fit");
@@ -1581,6 +1755,7 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
     let mut used = 0usize;
     let mut verdict = Verdict::Continue;
     let mut retyped = false;
+    let mut datagram_offer = None;
     match &mut state.uni[index].kind {
         UniKind::Header(decoder) => {
             for segment in &state.segments {
@@ -1641,18 +1816,21 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
                             verdict = Verdict::Connection(H3ErrorCode::ID_ERROR);
                             break 'segments;
                         }
-                        // The decoder validated the frame. SETTINGS_ENABLE_CONNECT_PROTOCOL may
-                        // only be 0 or 1 (RFC 9220), and the client's settings otherwise do not
-                        // change what this server sends.
+                        // The decoder validated the frame. SETTINGS_ENABLE_CONNECT_PROTOCOL and
+                        // SETTINGS_H3_DATAGRAM may only be 0 or 1 (RFC 9220, RFC 9297). The
+                        // client's datagram offer gates datagram sending; its other settings do
+                        // not change what this server sends.
                         Ok(Some(Frame::Settings(settings))) => {
-                            if settings
-                                .get(SettingId::ENABLE_CONNECT_PROTOCOL)
-                                .is_some_and(|value| value > 1)
+                            let above_one =
+                                |id: SettingId| settings.get(id).is_some_and(|value| value > 1);
+                            if above_one(SettingId::ENABLE_CONNECT_PROTOCOL)
+                                || above_one(SettingId::H3_DATAGRAM)
                             {
                                 verdict = Verdict::Connection(H3ErrorCode::SETTINGS_ERROR);
                                 break 'segments;
                             }
                             state.peer_settings = true;
+                            datagram_offer = Some(settings.h3_datagram());
                         }
                         // A client's GOAWAY limits pushes, and MAX_PUSH_ID permits them; the
                         // server never pushes.
@@ -1694,6 +1872,18 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
         && let Ok(mut stream) = t.stream(id)
     {
         let _ = stream.consume(used);
+    }
+    if let Some(offer) = datagram_offer {
+        // RFC 9297: datagrams go only to a peer that sent SETTINGS_H3_DATAGRAM = 1, and only as
+        // DATAGRAM frames that its transport takes.
+        state.peer_datagrams = offer && t.max_datagram_size() > 0;
+        if let Some(queue) = &state.datagrams {
+            if state.peer_datagrams {
+                queue.wake_driver();
+            } else {
+                queue.stop();
+            }
+        }
     }
     (verdict, retyped)
 }
@@ -1972,11 +2162,16 @@ fn deliver<T: Transport, E: OwnedExchange>(
             HttpIngressBody::header_only()
         }
     };
+    let order = fields::request_order(&head);
     if let Ok(mut stream) = t.stream(id) {
-        stream.set_order(fields::request_order(&head));
+        stream.set_order(order);
     }
+    let carries_datagrams = exchange.connect && head.upgrade_protocol().is_some();
     exchange.delivered = true;
     application.request_body(head, body, eom);
+    if carries_datagrams && let Some(queue) = &state.datagrams {
+        exchange.datagrams = Some(ExchangeDatagrams::new(id, order, queue));
+    }
     if let Some(waker) = exchange.waker.take() {
         waker.wake();
     } else if !stage_fixed(t, state, id, exchange) {

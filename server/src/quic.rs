@@ -44,6 +44,7 @@ use std::time::Instant;
 
 use mvfstr_driver::Conn;
 use mvfstr_driver::ConnInfo;
+use mvfstr_driver::DatagramSink;
 use mvfstr_driver::EndpointDriver;
 use mvfstr_driver::EndpointHandle;
 use mvfstr_driver::EndpointStats;
@@ -728,6 +729,10 @@ impl QuicSession for ServerQuicSession {
         sink: &mut SendSink<'_>,
     ) -> Poll<()> {
         self.session.poll_send(cx, id, sink)
+    }
+
+    fn poll_datagrams(&mut self, cx: &mut Context<'_>, sink: &mut DatagramSink<'_>) -> Poll<()> {
+        self.session.poll_datagrams(cx, sink)
     }
 
     fn poll_session(&mut self, cx: &mut Context<'_>, conn: &mut Conn<'_>) -> Poll<()> {

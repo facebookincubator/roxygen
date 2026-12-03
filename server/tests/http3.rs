@@ -9,6 +9,7 @@
 //! client of `h3_client`.
 
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::net::Ipv4Addr;
@@ -17,6 +18,7 @@ use std::net::SocketAddr;
 use std::net::UdpSocket;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::slice;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -24,6 +26,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -51,7 +54,9 @@ use roxygen_core::source::HttpSource;
 use roxygen_core::source_holder::HttpSourceHolder;
 use roxygen_core::stream_source::HttpStreamSourceOwner;
 use roxygen_h3::H3ApplicationBuilder;
+use roxygen_session::owned::DatagramPushError;
 use roxygen_session::owned::OwnedApplication;
+use roxygen_session::owned::OwnedDatagramSink;
 use roxygen_session::owned::OwnedExchange;
 use roxygen_transport::tls::TlsAlpnMismatch;
 use roxygen_transport::tls::TlsServerOptions;
@@ -1126,6 +1131,138 @@ fn an_owned_application_without_attach_http3_refuses_quic_connections() {
     let server = HttpServer::start_owned(config, factory, None).expect("the server starts");
     let client = H3Client::new();
     client.connect(addr).await_seen(refused);
+    server.force_stop().expect("the server stops");
+    client.shutdown();
+}
+
+/// An owned application whose exchanges answer 200, keep their tunnel open and send back each
+/// datagram they receive.
+struct DatagramEcho;
+
+impl OwnedConnectionFactory for DatagramEcho {
+    fn attach(&self, _connection: OwnedConnectionAttach<'_>) -> Result<OwnedAttached, HttpError> {
+        Err(HttpError::with_message(
+            HttpErrorCode::INTERNAL_ERROR,
+            b"no TCP connection arrives in this test",
+        ))
+    }
+
+    fn attach_http3(
+        &self,
+        connection: Http3ConnectionAttach<'_>,
+    ) -> Result<Http3Attached, HttpError> {
+        Ok(connection.serve(DatagramEcho))
+    }
+}
+
+impl OwnedApplication for DatagramEcho {
+    type Exchange = EchoExchange;
+
+    fn new_exchange(&self, _stream: StreamId, _ingress: IngressCompletion) -> EchoExchange {
+        EchoExchange {
+            request: None,
+            received: VecDeque::new(),
+            waker: None,
+        }
+    }
+}
+
+struct EchoExchange {
+    request: Option<HttpStreamSourceOwner>,
+    /// Received payloads not yet sent back.
+    received: VecDeque<Bytes>,
+    /// The waker of the last datagram poll that did not have a datagram to send.
+    waker: Option<Waker>,
+}
+
+impl OwnedExchange for EchoExchange {
+    fn request(&mut self, _head: Box<HttpMessage>, body: HttpStreamSourceOwner, _eom: bool) {
+        self.request = Some(body);
+    }
+
+    fn poll_headers(
+        &mut self,
+        _context: &mut Context<'_>,
+    ) -> Poll<Result<HttpHeaderEvent, HttpError>> {
+        let mut message = HttpMessage::new();
+        message.set_status_code(200).map_err(internal)?;
+        message.set_http_version(1, 1);
+        Poll::Ready(HttpHeaderEvent::new(message, false).map_err(internal))
+    }
+
+    fn poll_body(
+        &mut self,
+        _context: &mut Context<'_>,
+        _maximum: u32,
+    ) -> Poll<Result<HttpBodyEvent, HttpError>> {
+        Poll::Pending
+    }
+
+    fn datagram_received(&mut self, payload: Bytes) {
+        self.received.push_back(payload);
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn poll_datagrams(
+        &mut self,
+        context: &mut Context<'_>,
+        sink: &mut dyn OwnedDatagramSink,
+    ) -> Poll<()> {
+        while let Some(payload) = self.received.front() {
+            match sink.push_parts(slice::from_ref(payload)) {
+                Ok(()) => {}
+                // The session polls again once the sink has room.
+                Err(DatagramPushError::Full) => return Poll::Pending,
+                Err(_) => {}
+            }
+            self.received.pop_front();
+        }
+        self.waker = Some(context.waker().clone());
+        Poll::Pending
+    }
+
+    fn cancel(&mut self, _error: &HttpError, _peer_reset: bool) {}
+
+    fn response_complete(&mut self) {}
+
+    fn complete(self) {}
+}
+
+#[test]
+fn an_owned_application_echoes_a_datagram_over_http3() {
+    let addr = free_udp_address();
+    let factory: OwnedApplicationFactory =
+        Arc::new(|_, _| Ok(Rc::new(DatagramEcho) as Rc<dyn OwnedConnectionFactory>));
+    let mut quic = quic_listener(vec![addr]);
+    quic.h3 = H3ApplicationBuilder::new()
+        .enable_extended_connect(true)
+        .enable_datagrams(true);
+    let config = ServerConfig {
+        session: ServerSessionConfig {
+            stream_read_timeout: Duration::ZERO,
+            connection_idle_timeout: Duration::ZERO,
+            write_timeout: Duration::ZERO,
+            owned_http1: true,
+            owned_http2: true,
+            ..ServerSessionConfig::default()
+        },
+        shutdown_on_signals: Vec::new(),
+        quic: Some(quic),
+        ..ServerConfig::default()
+    };
+    let server = HttpServer::start_owned(config, factory, None).expect("the server starts");
+    let client = H3Client::with_datagrams();
+    let conn = client.connect(addr);
+    let (request, _tail) =
+        Request::extended_connect("connect-udp", "/.well-known/masque/udp/192.0.2.6/443/");
+    let _response = conn.send(request);
+    conn.await_seen(|seen| *seen == Seen::Head(200));
+
+    // Quarter Stream ID 0 is the request's stream; the payload starts with context ID 0.
+    conn.send_datagram(0, b"\x00ping");
+    assert_eq!(conn.recv_datagram(), (0, Bytes::from_static(b"\x00ping")));
     server.force_stop().expect("the server stops");
     client.shutdown();
 }

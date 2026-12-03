@@ -10,6 +10,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -23,6 +24,7 @@ use mvfstr_driver::SinkError;
 use mvfstr_proto::AppCode;
 use mvfstr_proto::BufQueue;
 use mvfstr_proto::CreditDue;
+use mvfstr_proto::DatagramError;
 use mvfstr_proto::Dir;
 use mvfstr_proto::OpenError;
 use mvfstr_proto::SendError;
@@ -30,7 +32,9 @@ use mvfstr_proto::SendOrder;
 use mvfstr_proto::Side;
 use mvfstr_proto::StreamError;
 use mvfstr_proto::StreamId;
+use mvfstr_proto::datagram::datagram_frame_len;
 
+use crate::transport::DatagramPullSink;
 use crate::transport::PullSink;
 use crate::transport::SessionWake;
 use crate::transport::Transport;
@@ -141,6 +145,12 @@ pub(crate) struct FakeConn {
     pub(crate) stream_wakes: Arc<Mutex<Vec<StreamId>>>,
     /// The wakers `stream_waker` created.
     pub(crate) stream_wakers: Cell<usize>,
+    /// Received datagrams not yet read by the session.
+    pub(crate) datagrams: VecDeque<Bytes>,
+    /// The longest datagram the peer's transport takes.
+    pub(crate) max_datagram_size: usize,
+    /// Datagram waker firings.
+    pub(crate) datagram_wakes: Arc<AtomicUsize>,
 }
 
 impl FakeConn {
@@ -165,6 +175,9 @@ impl FakeConn {
             drop_wakes: Arc::new(AtomicUsize::new(0)),
             stream_wakes: Arc::new(Mutex::new(Vec::new())),
             stream_wakers: Cell::new(0),
+            datagrams: VecDeque::new(),
+            max_datagram_size: 1200,
+            datagram_wakes: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -311,6 +324,20 @@ impl Transport for FakeConn {
         self.coalesce_requests += 1;
     }
 
+    fn read_datagram(&mut self) -> Option<Bytes> {
+        self.datagrams.pop_front()
+    }
+
+    fn max_datagram_size(&self) -> usize {
+        self.max_datagram_size
+    }
+
+    fn datagram_waker(&self) -> Waker {
+        Waker::from(Arc::new(DatagramWake {
+            wakes: Arc::clone(&self.datagram_wakes),
+        }))
+    }
+
     fn close(&mut self, code: AppCode, _reason: Bytes) {
         if self.closed.is_none() {
             self.closed = Some(code.0.into_inner());
@@ -423,6 +450,82 @@ impl TransportStream for &mut FakeStream {
 
     fn set_order(&mut self, order: SendOrder) {
         self.order = Some(order);
+    }
+}
+
+struct DatagramWake {
+    wakes: Arc<AtomicUsize>,
+}
+
+impl Wake for DatagramWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A datagram sink with a set longest datagram and allowance. Like the driver's sink, it charges
+/// each datagram its DATAGRAM frame's length, and records the datagrams it took.
+#[derive(Debug)]
+pub(crate) struct FakeDatagramSink {
+    pub(crate) max_size: usize,
+    pub(crate) allowance: usize,
+    pub(crate) pushed: Vec<Bytes>,
+    /// The wire order of each datagram taken.
+    pub(crate) orders: Vec<SendOrder>,
+    /// The parts of each datagram taken.
+    pub(crate) parts: Vec<usize>,
+    /// The error every push fails with, if any.
+    pub(crate) refusal: Option<DatagramError>,
+}
+
+impl FakeDatagramSink {
+    pub(crate) fn new(max_size: usize, allowance: usize) -> Self {
+        Self {
+            max_size,
+            allowance,
+            pushed: Vec::new(),
+            orders: Vec::new(),
+            parts: Vec::new(),
+            refusal: None,
+        }
+    }
+}
+
+impl DatagramPullSink for FakeDatagramSink {
+    fn max_size(&self) -> usize {
+        self.max_size
+    }
+
+    fn allowance(&self) -> usize {
+        self.allowance
+    }
+
+    fn push_parts(
+        &mut self,
+        parts: &[Bytes],
+        order: SendOrder,
+        _expiry: Option<Instant>,
+    ) -> Result<(), DatagramError> {
+        if let Some(error) = self.refusal {
+            return Err(error);
+        }
+        let len: usize = parts.iter().map(Bytes::len).sum();
+        let frame = datagram_frame_len(len);
+        if frame > self.allowance {
+            return Err(DatagramError::OverAllowance);
+        }
+        if len > self.max_size {
+            return Err(DatagramError::TooLarge);
+        }
+        self.allowance -= frame;
+        self.pushed.push(Bytes::from(parts.concat()));
+        self.orders.push(order);
+        self.parts.push(parts.len());
+        Ok(())
     }
 }
 

@@ -40,6 +40,7 @@ impl H3ErrorCode {
     pub const MESSAGE_ERROR: Self = Self(0x010e);
     pub const CONNECT_ERROR: Self = Self(0x010f);
     pub const VERSION_FALLBACK: Self = Self(0x0110);
+    pub const DATAGRAM_ERROR: Self = Self(0x33);
 
     /// Returns the code `value`, or `None` if it does not fit a QUIC variable-length integer.
     pub const fn new(value: u64) -> Option<Self> {

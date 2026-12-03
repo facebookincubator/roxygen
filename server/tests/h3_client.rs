@@ -8,12 +8,14 @@
 //! A minimal HTTP/3 client for the server's tests: an mvfstr client driver on its own worker,
 //! whose connections frame requests with `roxygen_h3::codec` and encode field sections with
 //! `roxygen_qpack`. It sends requests whole, buffers responses whole and reports what arrived on
-//! the server's control stream and what happened to the connection.
+//! the server's control stream and what happened to the connection. A client made with
+//! [`H3Client::with_datagrams`] also sends and receives HTTP Datagrams (RFC 9297).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::slice;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -27,6 +29,7 @@ use bytes::BytesMut;
 use mvfstr_driver::Conn;
 use mvfstr_driver::ConnHandle;
 use mvfstr_driver::ConnInfo;
+use mvfstr_driver::DatagramSink;
 use mvfstr_driver::EndpointDriver;
 use mvfstr_driver::EndpointHandle;
 use mvfstr_driver::QuicApplication;
@@ -45,6 +48,8 @@ use mvfstr_proto::SendOrder;
 use mvfstr_proto::Side;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
+use mvfstr_proto::TransportConfig;
+use mvfstr_proto::VarInt;
 use mvfstr_tls::ManualTimeProvider;
 use mvfstr_tls::ServerVerification;
 use roxygen_h3::codec::Frame;
@@ -52,6 +57,7 @@ use roxygen_h3::codec::FrameDecoder;
 use roxygen_h3::codec::FrameLimits;
 use roxygen_h3::codec::FrameType;
 use roxygen_h3::codec::Role;
+use roxygen_h3::codec::SettingId;
 use roxygen_h3::codec::Settings;
 use roxygen_h3::codec::StreamKind;
 use roxygen_h3::codec::UniStreamHeader;
@@ -109,6 +115,8 @@ pub(crate) struct Request {
     fields: Vec<(String, String)>,
     /// Where the rest of the body comes from, if the request waits for it before its FIN.
     tail: Option<BodyTail>,
+    /// Whether the arrival of the response head is reported as [`Seen::Head`].
+    report_head: bool,
 }
 
 /// The rest of a request's body, which the test hands over with [`H3Conn::finish_body`].
@@ -123,6 +131,7 @@ impl Request {
             body: Bytes::new(),
             fields: Vec::new(),
             tail: None,
+            report_head: false,
         }
     }
 
@@ -133,7 +142,23 @@ impl Request {
             body: body.into(),
             fields: Vec::new(),
             tail: None,
+            report_head: false,
         }
+    }
+
+    /// Creates an Extended CONNECT (RFC 9220) for `protocol` at `path`, whose response head is
+    /// reported as [`Seen::Head`]. Its stream stays open until the test passes the returned tail
+    /// to [`H3Conn::finish_body`].
+    pub(crate) fn extended_connect(protocol: &str, path: &str) -> (Self, BodyTail) {
+        let tail = BodyTail::default();
+        let request = Self {
+            method: "CONNECT",
+            tail: Some(tail.clone()),
+            report_head: true,
+            ..Self::get(path)
+        }
+        .with_field(":protocol", protocol);
+        (request, tail)
     }
 
     /// Returns the request with the field `name: value` added.
@@ -206,6 +231,8 @@ pub(crate) enum Seen {
     Settings,
     /// The server's GOAWAY with this stream ID arrived.
     Goaway(u64),
+    /// The response head, with this status, of a request that reports it.
+    Head(u16),
     Closed(CloseReason),
     Drained,
 }
@@ -216,6 +243,8 @@ type Reply = mpsc::Sender<Result<Response, String>>;
 pub(crate) struct H3Client {
     worker: ManagedWorker,
     config: Arc<ClientConfig>,
+    /// Whether connections offer HTTP Datagrams.
+    datagrams: bool,
 }
 
 thread_local! {
@@ -239,6 +268,16 @@ impl H3Client {
 
     /// Creates a client that offers the ALPN protocols `alpn`.
     pub(crate) fn with_alpn(alpn: &[&[u8]]) -> Self {
+        Self::build(alpn, false)
+    }
+
+    /// Creates a client whose connections offer HTTP Datagrams: their SETTINGS carry
+    /// SETTINGS_H3_DATAGRAM = 1 and their transport takes DATAGRAM frames.
+    pub(crate) fn with_datagrams() -> Self {
+        Self::build(&[b"h3"], true)
+    }
+
+    fn build(alpn: &[&[u8]], datagrams: bool) -> Self {
         let worker = ManagedWorker::new(64).expect("a client worker");
         let (tx, rx) = mpsc::channel();
         worker
@@ -266,19 +305,34 @@ impl H3Client {
             alpn,
         )
         .expect("a client TLS config");
-        let config = ClientConfig::builder(Arc::new(tls))
-            .build()
-            .expect("a client config");
-        Self { worker, config }
+        let mut config = ClientConfig::builder(Arc::new(tls));
+        if datagrams {
+            let transport = TransportConfig::builder()
+                .max_datagram_frame_size(65_535)
+                .build()
+                .expect("a transport config");
+            config = config.transport(transport);
+        }
+        let config = config.build().expect("a client config");
+        Self {
+            worker,
+            config,
+            datagrams,
+        }
     }
 
     /// Opens a connection to `addr`.
     pub(crate) fn connect(&self, addr: SocketAddr) -> H3Conn {
         let shared = Arc::new(Shared::default());
         let (seen_tx, seen) = mpsc::channel();
+        let (datagram_tx, datagrams) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
         let config = Arc::clone(&self.config);
-        let session = ClientSession::new(Arc::clone(&shared), seen_tx);
+        let session = ClientSession::new(
+            Arc::clone(&shared),
+            seen_tx,
+            self.datagrams.then_some(datagram_tx),
+        );
         self.worker
             .handle()
             .submit(move |_| {
@@ -307,6 +361,7 @@ impl H3Client {
             handle,
             shared,
             seen,
+            datagrams,
         }
     }
 
@@ -317,10 +372,13 @@ impl H3Client {
     }
 }
 
-/// The requests a connection has not opened yet, shared with the test thread.
+/// The requests a connection has not opened yet and the datagrams it has not sent, shared with
+/// the test thread.
 #[derive(Default)]
 struct Shared {
     queue: Mutex<VecDeque<(Request, Reply)>>,
+    /// Datagrams to send, each with its Quarter Stream ID in front.
+    datagrams: Mutex<VecDeque<Bytes>>,
 }
 
 /// One client connection, driven from the test thread.
@@ -328,6 +386,8 @@ pub(crate) struct H3Conn {
     handle: ConnHandle,
     shared: Arc<Shared>,
     seen: mpsc::Receiver<Seen>,
+    /// The datagrams received, each with its Quarter Stream ID.
+    datagrams: mpsc::Receiver<(u64, Bytes)>,
 }
 
 impl H3Conn {
@@ -379,6 +439,28 @@ impl H3Conn {
         let _ = self.handle.wake();
     }
 
+    /// Sends an HTTP Datagram with Quarter Stream ID `qsid` and `payload`.
+    pub(crate) fn send_datagram(&self, qsid: u64, payload: &[u8]) {
+        let qsid = VarInt::from_u64(qsid).expect("a Quarter Stream ID fits a varint");
+        let mut datagram = vec![0; qsid.encoded_size()];
+        qsid.encode(&mut datagram)
+            .expect("the buffer holds the Quarter Stream ID");
+        datagram.extend_from_slice(payload);
+        self.shared
+            .datagrams
+            .lock()
+            .expect("the datagram lock is sound")
+            .push_back(datagram.into());
+        let _ = self.handle.wake();
+    }
+
+    /// Waits for an HTTP Datagram and returns its Quarter Stream ID and payload.
+    pub(crate) fn recv_datagram(&self) -> (u64, Bytes) {
+        self.datagrams
+            .recv_timeout(WAIT)
+            .expect("a datagram arrives")
+    }
+
     /// Closes the connection with H3_NO_ERROR.
     pub(crate) fn close(&self) {
         let _ = self
@@ -403,6 +485,7 @@ struct Exchange {
     out: Bytes,
     /// The rest of the body, until the test hands it over; the FIN waits for it.
     tail: Option<BodyTail>,
+    report_head: bool,
     fin_sent: bool,
     decoder: FrameDecoder,
     response: Option<Response>,
@@ -419,6 +502,8 @@ enum PeerUni {
 struct ClientSession {
     shared: Arc<Shared>,
     seen: mpsc::Sender<Seen>,
+    /// Where received datagrams go, if the connection offers datagrams.
+    datagrams: Option<mpsc::Sender<(u64, Bytes)>>,
     connected: bool,
     control: Option<StreamId>,
     control_out: Bytes,
@@ -427,17 +512,28 @@ struct ClientSession {
 }
 
 impl ClientSession {
-    fn new(shared: Arc<Shared>, seen: mpsc::Sender<Seen>) -> Self {
+    fn new(
+        shared: Arc<Shared>,
+        seen: mpsc::Sender<Seen>,
+        datagrams: Option<mpsc::Sender<(u64, Bytes)>>,
+    ) -> Self {
         let mut control_out = BytesMut::new();
         UniStreamHeader::Control
             .encode(&mut control_out)
             .expect("the control stream header encodes");
-        Frame::Settings(Settings::new())
+        let mut settings = Settings::new();
+        if datagrams.is_some() {
+            settings
+                .set(SettingId::H3_DATAGRAM, 1)
+                .expect("SETTINGS_H3_DATAGRAM is defined");
+        }
+        Frame::Settings(settings)
             .encode(&mut control_out)
             .expect("SETTINGS encodes");
         Self {
             shared,
             seen,
+            datagrams,
             connected: false,
             control: None,
             control_out: control_out.freeze(),
@@ -479,6 +575,7 @@ impl ClientSession {
                         Exchange {
                             out: request.encode(),
                             tail: request.tail,
+                            report_head: request.report_head,
                             fin_sent: false,
                             decoder: FrameDecoder::new(
                                 StreamKind::Request,
@@ -607,8 +704,12 @@ impl ClientSession {
                             return;
                         }
                         if exchange.response.is_none() {
+                            let status = status.unwrap_or(0);
+                            if exchange.report_head {
+                                let _ = self.seen.send(Seen::Head(status));
+                            }
                             exchange.response = Some(Response {
-                                status: status.unwrap_or(0),
+                                status,
                                 headers,
                                 body: Vec::new(),
                             });
@@ -635,6 +736,18 @@ impl ClientSession {
                     .response
                     .ok_or_else(|| "the stream ended without a response".to_owned()),
             );
+        }
+    }
+
+    /// Hands each received datagram to the test with its Quarter Stream ID.
+    fn read_datagrams(&mut self, conn: &mut Conn<'_>) {
+        while let Some(datagram) = conn.read_datagram() {
+            let Some(datagrams) = &self.datagrams else {
+                continue;
+            };
+            if let Ok((qsid, len)) = VarInt::decode(&datagram) {
+                let _ = datagrams.send((qsid.into_inner(), datagram.slice(len..)));
+            }
         }
     }
 
@@ -699,6 +812,7 @@ impl QuicSession for ClientSession {
                 self.report(Seen::Closed(reason));
             }
             ConnEvent::Drained => self.report(Seen::Drained),
+            ConnEvent::DatagramsReadable => self.read_datagrams(conn),
             _ => {}
         }
     }
@@ -727,9 +841,40 @@ impl QuicSession for ClientSession {
         Poll::Pending
     }
 
+    fn poll_datagrams(&mut self, _: &mut Context<'_>, sink: &mut DatagramSink<'_>) -> Poll<()> {
+        let mut queue = self
+            .shared
+            .datagrams
+            .lock()
+            .expect("the datagram lock is sound");
+        let Some(datagram) = queue.pop_front() else {
+            return Poll::Pending;
+        };
+        if sink
+            .push_parts(slice::from_ref(&datagram), REQUEST_ORDER, None)
+            .is_err()
+        {
+            queue.push_front(datagram);
+        }
+        if queue.is_empty() {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    }
+
     fn poll_session(&mut self, _: &mut Context<'_>, conn: &mut Conn<'_>) -> Poll<()> {
         self.take_tails(conn);
         self.open_streams(conn);
+        let datagrams = !self
+            .shared
+            .datagrams
+            .lock()
+            .expect("the datagram lock is sound")
+            .is_empty();
+        if datagrams {
+            conn.datagram_waker().wake();
+        }
         Poll::Pending
     }
 }

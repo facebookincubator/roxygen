@@ -70,6 +70,7 @@ fn settings_report_defaults_values_and_unknown_identifiers() {
     assert_eq!(defaults.qpack_max_table_capacity(), 0);
     assert_eq!(defaults.qpack_blocked_streams(), 0);
     assert!(!defaults.enable_connect_protocol());
+    assert!(!defaults.h3_datagram());
     assert!(defaults.is_empty());
 
     // Unknown and reserved identifiers are kept but do not change the defined values.
@@ -107,6 +108,16 @@ fn settings_report_defaults_values_and_unknown_identifiers() {
             enabled,
             "{payload:02x?}"
         );
+    }
+
+    // SETTINGS_H3_DATAGRAM offers HTTP Datagrams only at 1.
+    for (payload, offered) in [
+        (b"\x33\x01", true),
+        (b"\x33\x00", false),
+        (b"\x33\x02", false),
+    ] {
+        let settings = Settings::decode(payload).unwrap();
+        assert_eq!(settings.h3_datagram(), offered, "{payload:02x?}");
     }
 }
 

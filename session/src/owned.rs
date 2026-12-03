@@ -21,6 +21,7 @@ use std::task::ready;
 use std::time::Duration;
 use std::time::Instant;
 
+use bytes::Bytes;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpBodyEvent;
@@ -37,6 +38,7 @@ use roxygen_runtime::host::timer::Timeout;
 use roxygen_runtime::worker::ContainedPanicScope;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_transport::byte_stream::LocalTransportFuture;
+use thiserror::Error;
 
 use crate::uniplex::UniplexRead;
 use crate::uniplex::UniplexReader;
@@ -76,6 +78,33 @@ pub trait OwnedExchange: 'static {
         context: &mut Context<'_>,
         maximum: u32,
     ) -> Poll<Result<HttpBodyEvent, HttpError>>;
+    /// Receives the payload of one datagram for this exchange, such as an HTTP Datagram (RFC
+    /// 9297), without the driver's own prefix. Datagrams are unreliable and unordered. A driver
+    /// whose transport carries datagrams decides, when it delivers the request, whether the
+    /// exchange can carry them. It calls this only for such an exchange, from its request's
+    /// delivery until the exchange completes or its request stream's receive side closes, and
+    /// drops the datagrams that arrive outside that span. A received datagram does not cause a
+    /// datagram poll. The default drops the datagram.
+    fn datagram_received(&mut self, _payload: Bytes) {}
+    /// Pushes the datagrams this exchange sends into `sink`. A driver polls only an exchange
+    /// that can carry datagrams, first right after its request is delivered and later whenever
+    /// the supplied context's waker fires, and only while the peer takes datagrams.
+    /// `Ready` means the exchange may have more to send: the driver polls it again without the
+    /// context's waker firing, after the exchanges that were ready when it returned, whether or
+    /// not it pushed. If the driver's pass over the ready exchanges did not push a datagram or
+    /// find the sink full, the driver makes that poll after the transport's other work, so an
+    /// exchange that keeps returning `Ready` without pushing does not hold up that work, but it
+    /// keeps the driver from going idle. `Pending` means the exchange waits for the context's
+    /// waker. After a push fails with [`DatagramPushError::Full`], the driver polls the exchange
+    /// again once the sink has room, whatever the poll returned, so the exchange keeps the
+    /// datagram that did not fit. The default does not send datagrams.
+    fn poll_datagrams(
+        &mut self,
+        _context: &mut Context<'_>,
+        _sink: &mut dyn OwnedDatagramSink,
+    ) -> Poll<()> {
+        Poll::Pending
+    }
     /// Whether the exchange's handler is still running and has not returned its response.
     ///
     /// When a request body read times out before the final response head, the driver waits for
@@ -103,6 +132,37 @@ pub trait OwnedExchange: 'static {
     /// its writes under the early-retirement exception described there. The application
     /// determines success.
     fn complete(self);
+}
+
+/// The most parts of one datagram pushed into an [`OwnedDatagramSink`]. It is mvfstr's limit of
+/// five less one, for the prefix that an HTTP/3 driver adds.
+pub const MAX_DATAGRAM_PARTS: usize = 4;
+
+/// Why an [`OwnedDatagramSink`] did not take a datagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum DatagramPushError {
+    /// The sink does not have room for the datagram now. The driver polls the exchange again once it
+    /// has room.
+    #[error("the datagram sink is full")]
+    Full,
+    /// The datagram is longer than [`OwnedDatagramSink::max_size`], or has more than
+    /// [`MAX_DATAGRAM_PARTS`] parts.
+    #[error("the datagram is too large")]
+    TooLarge,
+    /// The connection does not send datagrams now, or is closing.
+    #[error("the connection does not send datagrams")]
+    Closed,
+}
+
+/// The sink an exchange's [`OwnedExchange::poll_datagrams`] pushes its datagrams into.
+pub trait OwnedDatagramSink {
+    /// Returns the longest datagram payload the sink takes, the driver's prefix already
+    /// deducted, or 0 while the peer does not take datagrams.
+    fn max_size(&self) -> usize;
+    /// Queues one datagram whose payload is `parts` in order, without copying them. It queues
+    /// the whole datagram or fails without queueing any of it.
+    fn push_parts(&mut self, parts: &[Bytes]) -> Result<(), DatagramPushError>;
 }
 
 /// Creates the application's exchange for each admitted stream.

@@ -30,6 +30,8 @@ impl SettingId {
     pub const QPACK_BLOCKED_STREAMS: Self = Self(0x07);
     /// Whether the sender accepts Extended CONNECT requests (RFC 9220). Defaults to 0.
     pub const ENABLE_CONNECT_PROTOCOL: Self = Self(0x08);
+    /// Whether the sender accepts HTTP Datagrams (RFC 9297). Defaults to 0.
+    pub const H3_DATAGRAM: Self = Self(0x33);
 
     /// Returns whether this is one of the HTTP/2 settings that HTTP/3 reserves: ENABLE_PUSH,
     /// MAX_CONCURRENT_STREAMS, INITIAL_WINDOW_SIZE or MAX_FRAME_SIZE.
@@ -100,6 +102,11 @@ impl Settings {
     /// Returns whether [`SettingId::ENABLE_CONNECT_PROTOCOL`] is 1.
     pub fn enable_connect_protocol(&self) -> bool {
         self.get(SettingId::ENABLE_CONNECT_PROTOCOL) == Some(1)
+    }
+
+    /// Returns whether [`SettingId::H3_DATAGRAM`] is 1.
+    pub fn h3_datagram(&self) -> bool {
+        self.get(SettingId::H3_DATAGRAM) == Some(1)
     }
 
     pub fn len(&self) -> usize {

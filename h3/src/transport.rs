@@ -20,12 +20,14 @@ use std::time::Instant;
 use bytes::Bytes;
 use mvfstr_driver::Conn;
 use mvfstr_driver::ConnHandle;
+use mvfstr_driver::DatagramSink;
 use mvfstr_driver::SendSink;
 use mvfstr_driver::SinkError;
 use mvfstr_proto::AppCode;
 use mvfstr_proto::BufQueue;
 use mvfstr_proto::Connection;
 use mvfstr_proto::CreditDue;
+use mvfstr_proto::DatagramError;
 use mvfstr_proto::Dir;
 use mvfstr_proto::OpenError;
 use mvfstr_proto::SendError;
@@ -71,6 +73,16 @@ pub(crate) trait Transport {
 
     /// Makes the connection take each stream's pending data edges as one, from the next edge on.
     fn coalesce_data_edges(&mut self);
+
+    /// Takes the oldest received datagram not yet read, if any.
+    fn read_datagram(&mut self) -> Option<Bytes>;
+
+    /// Returns the longest datagram the connection takes, or 0 while the peer does not take
+    /// DATAGRAM frames with data.
+    fn max_datagram_size(&self) -> usize;
+
+    /// Returns a waker that makes the driver poll the session's datagrams.
+    fn datagram_waker(&self) -> Waker;
 
     /// Closes the connection with an application CONNECTION_CLOSE.
     fn close(&mut self, code: AppCode, reason: Bytes);
@@ -147,6 +159,26 @@ pub(crate) trait PullSink {
 
     /// Ends the stream after the staged bytes.
     fn finish(&mut self) -> Result<(), SinkError>;
+}
+
+/// The sink a session's datagram poll queues datagrams through.
+pub(crate) trait DatagramPullSink {
+    /// Returns the longest datagram the connection takes now, or 0 while the peer does not take
+    /// datagrams.
+    fn max_size(&self) -> usize;
+
+    /// Returns how many bytes of datagrams the sink takes now, each counted with its frame's type
+    /// and Length.
+    fn allowance(&self) -> usize;
+
+    /// Queues one datagram made of `parts` in order, storing it whole or failing without
+    /// storing any of it.
+    fn push_parts(
+        &mut self,
+        parts: &[Bytes],
+        order: SendOrder,
+        expiry: Option<Instant>,
+    ) -> Result<(), DatagramError>;
 }
 
 /// A pull sink over a stream, for a response produced outside the driver's pull step. It counts
@@ -253,6 +285,18 @@ impl Transport for Conn<'_> {
         Connection::coalesce_data_edges(self, true);
     }
 
+    fn read_datagram(&mut self) -> Option<Bytes> {
+        Connection::read_datagram(self)
+    }
+
+    fn max_datagram_size(&self) -> usize {
+        Connection::max_datagram_size(self)
+    }
+
+    fn datagram_waker(&self) -> Waker {
+        Conn::datagram_waker(self)
+    }
+
     fn close(&mut self, code: AppCode, reason: Bytes) {
         let now = Conn::now(self);
         Connection::close(self, now, code, reason);
@@ -318,6 +362,25 @@ impl TransportStream for StreamMut<'_> {
 
     fn set_order(&mut self, order: SendOrder) {
         StreamMut::set_order(self, order);
+    }
+}
+
+impl DatagramPullSink for DatagramSink<'_> {
+    fn max_size(&self) -> usize {
+        DatagramSink::max_size(self)
+    }
+
+    fn allowance(&self) -> usize {
+        DatagramSink::allowance(self)
+    }
+
+    fn push_parts(
+        &mut self,
+        parts: &[Bytes],
+        order: SendOrder,
+        expiry: Option<Instant>,
+    ) -> Result<(), DatagramError> {
+        DatagramSink::push_parts(self, parts, order, expiry)
     }
 }
 

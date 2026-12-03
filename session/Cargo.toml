@@ -24,6 +24,7 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 name = "roxygen_session"
 
 [dependencies]
+bytes = "1.12.1"
 ferroxygen_codec = { version = "0.1.0", path = "../codec" }
 ferroxygen_core = { version = "0.1.0", path = "../core" }
 ferroxygen_http1 = { version = "0.1.0", path = "../codec/http1" }
@@ -38,7 +39,6 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
-bytes = "1.12.1"
 ferroxygen_server = { path = "../server", default-features = false }
 libc = "0.2.186"
 rcgen = "0.14.10"
