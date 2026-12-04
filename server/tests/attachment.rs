@@ -1996,7 +1996,9 @@ fn a_connection_task_holds_its_accept_and_run_boxed() {
     drop(server);
     let size = crate::server::SESSION_TASK_SIZE.load(Ordering::Relaxed);
     assert!(size > 0, "the worker records its session task's size");
-    assert!(size <= 640, "the session task's future is {size} bytes");
+    // Cargo's debug build lays this future out 24 bytes larger than Buck's.
+    let bound = if cfg!(fbcode_build) { 640 } else { 664 };
+    assert!(size <= bound, "the session task's future is {size} bytes");
 }
 
 #[test]

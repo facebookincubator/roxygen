@@ -290,6 +290,22 @@ fn reserve(address: SocketAddr, reuse_address: bool) -> tokio::net::TcpSocket {
     socket
 }
 
+/// Closes `listener` so that dials to its port are refused from now on. A child process that
+/// another test of this binary forks holds a copy of the listener until it execs, and that copy
+/// would keep the port listening after a drop. On Linux, a shutdown stops the socket listening
+/// in every process that holds it.
+pub(super) fn close_listener(listener: TcpListener) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `listener` owns the descriptor and keeps it open for the call.
+        if unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) } != 0 {
+            panic!("listener shutdown: {}", std::io::Error::last_os_error());
+        }
+    }
+    drop(listener);
+}
+
 /// An owned pool to `address` with `params`, a 5 s connect timeout unless
 /// `params` sets another, no maximum age unless `params` sets one, and
 /// `session`'s parameters.
@@ -886,7 +902,7 @@ impl OneConnectionHttp2Origin {
             let closed = Arc::clone(&closed);
             std::thread::spawn(move || {
                 let (stream, _) = listener.accept().expect("origin accepts");
-                drop(listener);
+                close_listener(listener);
                 closed.store(1, Ordering::SeqCst);
                 stream
                     .set_nonblocking(true)
@@ -3143,7 +3159,7 @@ impl OneConnectionOrigin {
         let address = listener.local_addr().expect("origin address");
         let thread = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("origin accepts");
-            drop(listener);
+            close_listener(listener);
             let reserved = reserve(address, true);
             let mut pending = Vec::new();
             let mut buffer = [0; 4096];

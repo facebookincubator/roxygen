@@ -67,6 +67,7 @@ use crate::experimental::owned::OwnedClientReservation;
 use crate::experimental::owned::OwnedClientSession;
 use crate::experimental::owned::OwnedGetSessionResult;
 use crate::experimental::owned::OwnedHttpSessionPool;
+use crate::experimental::owned_pool_tests::close_listener;
 use crate::pool::IdleSweep;
 use crate::pool::PoolError;
 use crate::pool::PoolParams;
@@ -1410,7 +1411,7 @@ impl OneConnectionPeer {
             let closed = Arc::clone(&closed);
             std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().expect("peer accepts");
-                drop(listener);
+                close_listener(listener);
                 closed.store(true, Ordering::SeqCst);
                 serve_blocking(&mut stream, usize::MAX);
             })
