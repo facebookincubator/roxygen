@@ -16221,6 +16221,8 @@ mod tcp_tls {
         server_resumed: bool,
         /// The protocol ALPN selected, as the accepted transport reports it.
         server_protocol: Option<Vec<u8>>,
+        /// The negotiated key exchange group reported by the accepted transport.
+        server_key_exchange_group: Option<String>,
         /// The client's handshake result, with the protocol ALPN selected.
         client_handshake: Result<Option<Vec<u8>>, io::Error>,
         /// What the client read after sending `ping`.
@@ -16290,6 +16292,10 @@ mod tcp_tls {
                             .connection_info()
                             .application_protocol()
                             .map(<[u8]>::to_vec);
+                        let group = transport
+                            .connection_info()
+                            .key_exchange_group()
+                            .map(str::to_owned);
                         let stream = transport.into_byte_stream();
                         let request = stream
                             .read(
@@ -16312,7 +16318,7 @@ mod tcp_tls {
                             .await
                             .unwrap();
                         stream.close(&context).unwrap();
-                        Ok((identity, resumed, protocol))
+                        Ok((identity, resumed, protocol, group))
                     })
                     .unwrap();
                 let driver_task = tokio::task::spawn_local(driver);
@@ -16330,14 +16336,17 @@ mod tcp_tls {
                     .await
                     .expect("worker shutdown must remain bounded")
                     .unwrap();
-                let (server_resumed, server_protocol) = match &server {
-                    Ok((_, resumed, protocol)) => (*resumed, protocol.clone()),
-                    Err(_) => (false, None),
+                let (server_resumed, server_protocol, server_key_exchange_group) = match &server {
+                    Ok((_, resumed, protocol, group)) => {
+                        (*resumed, protocol.clone(), group.clone())
+                    }
+                    Err(_) => (false, None, None),
                 };
                 ClientAuthOutcome {
                     server_resumed,
                     server_protocol,
-                    server: server.map(|(identity, _, _)| identity),
+                    server_key_exchange_group,
+                    server: server.map(|(identity, _, _, _)| identity),
                     client_handshake,
                     client_received,
                 }
@@ -16989,6 +16998,54 @@ mod tcp_tls {
             Some(&b"http/1.1"[..]),
             "the server selects its only protocol"
         );
+    }
+
+    #[cfg(feature = "aws-lc-rs")]
+    #[test]
+    fn builtin_provider_negotiates_post_quantum_key_exchange() {
+        let server = ServerIdentity::new();
+        let options = TlsServerOptions::from_settings(
+            server
+                .settings()
+                .with_crypto_provider(Arc::new(builtin_crypto_provider())),
+        )
+        .unwrap();
+        let client = server.client(None, &[&rustls::version::TLS13]);
+
+        let outcome = accept_with_client_auth(options, client);
+
+        assert_eq!(outcome.server.unwrap(), None);
+        assert!(outcome.client_handshake.is_ok());
+        assert_eq!(
+            outcome.server_key_exchange_group.as_deref(),
+            Some("X25519MLKEM768"),
+        );
+        assert_eq!(outcome.client_received, b"pong");
+    }
+
+    #[test]
+    fn builtin_provider_falls_back_to_classical_key_exchange() {
+        let server = ServerIdentity::new();
+        let options = TlsServerOptions::from_settings(
+            server
+                .settings()
+                .with_crypto_provider(Arc::new(builtin_x25519_only())),
+        )
+        .unwrap();
+        let client = server.client(None, &[&rustls::version::TLS13]);
+        #[cfg(feature = "aws-lc-rs")]
+        assert_eq!(
+            client.crypto_provider().kx_groups[0].name(),
+            NamedGroup::X25519MLKEM768,
+            "the client prefers post-quantum key exchange",
+        );
+
+        let outcome = accept_with_client_auth(options, client);
+
+        assert_eq!(outcome.server.unwrap(), None);
+        assert!(outcome.client_handshake.is_ok());
+        assert_eq!(outcome.server_key_exchange_group.as_deref(), Some("X25519"));
+        assert_eq!(outcome.client_received, b"pong");
     }
 
     #[test]
