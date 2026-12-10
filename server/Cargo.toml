@@ -32,7 +32,7 @@ ferroxygen_core = { version = "0.1.0", path = "../core" }
 ferroxygen_runtime = { version = "0.1.0", path = "../runtime" }
 ferroxygen_session = { version = "0.1.0", path = "../session", default-features = false }
 ferroxygen_transport = { version = "0.1.0", path = "../transport", default-features = false }
-libc = "0.2.186"
+libc = "0.2.191"
 slab = "0.4.12"
 socket2 = "0.6.5"
 thiserror = "2.0.21"

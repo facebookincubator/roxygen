@@ -26,11 +26,11 @@ name = "roxygen_runtime"
 [dependencies]
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
-tracing = { version = "0.1.41", features = ["std"], optional = true, default-features = false }
+tracing = { version = "0.1.44", features = ["std"], optional = true, default-features = false }
 
 [dev-dependencies]
 futures = "0.3.34"
-libc = "0.2.186"
+libc = "0.2.191"
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tracing-core = "0.1.33"
 

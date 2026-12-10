@@ -27,7 +27,7 @@ name = "roxygen_transport"
 bytes = "1.12.2"
 ferroxygen_core = { version = "0.1.0", path = "../core" }
 ferroxygen_runtime = { version = "0.1.0", path = "../runtime" }
-libc = "0.2.186"
+libc = "0.2.191"
 rustls = { version = "0.23.46", features = ["std", "tls12"], default-features = false }
 rustls-native-certs = "0.8.3"
 rustls-pemfile = "2.2.0"
