@@ -1598,10 +1598,13 @@ impl ExchangeHooks {
     /// withhold confirmation, as a failed `wait_retired` does.
     pub(crate) fn confirms_retirement(&self) -> bool {
         #[cfg(test)]
-        if self.unconfirmed_retirement {
-            return false;
+        {
+            !self.unconfirmed_retirement
         }
-        true
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 }
 
