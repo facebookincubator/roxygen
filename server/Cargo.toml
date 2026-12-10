@@ -42,7 +42,7 @@ tokio = { version = "1.54.1", features = ["macros", "net", "rt", "signal", "sync
 ferroxygen_client = { path = "../client", default-features = false }
 ferroxygen_qpack = { version = "0.1.0", path = "../qpack" }
 h2 = "0.4.20"
-http = "1.5.0"
+http = "1.6.0"
 http-body = "1.1.0"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "http2", "server-auto", "service", "tokio"] }

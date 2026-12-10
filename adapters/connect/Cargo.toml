@@ -37,7 +37,7 @@ ferroxygen_runtime = { version = "0.1.0", path = "../../runtime" }
 ferroxygen_session = { version = "0.1.0", path = "../../session", default-features = false }
 ferroxygen_transport = { version = "0.1.0", path = "../../transport", default-features = false }
 futures = "0.3.34"
-http = "1.5.0"
+http = "1.6.0"
 rustls = { version = "0.23.46", features = ["std", "tls12"], default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

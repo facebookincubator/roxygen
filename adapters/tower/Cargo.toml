@@ -33,7 +33,7 @@ ferroxygen_runtime = { version = "0.1.0", path = "../../runtime" }
 ferroxygen_server = { version = "0.1.0", path = "../../server", default-features = false }
 ferroxygen_transport = { version = "0.1.0", path = "../../transport", default-features = false }
 futures = "0.3.34"
-http = "1.5.0"
+http = "1.6.0"
 http-body = "1.1.0"
 hyper = "1"
 hyper-util = { version = "0.1.21", features = ["client-legacy", "tokio"] }

@@ -9,6 +9,7 @@
 
 mod tunnel {
     use std::collections::VecDeque;
+    use std::fmt::Debug;
     use std::io;
     use std::io::Read;
     use std::io::Write;
@@ -80,6 +81,7 @@ mod tunnel {
     use crate::tunnel::ConnectHead;
     use crate::tunnel::Tunnel;
     use crate::tunnel::TunnelHandoff;
+    use crate::tunnel::validate_complete_authority;
 
     /// The request authority. It is not resolved, because the proxy dials the origin it was given.
     const DESTINATION: &str = "destination.does-not-exist.invalid";
@@ -1148,9 +1150,8 @@ mod tunnel {
         assert_eq!(inner.values("host").len(), 1, "{inner:?}");
     }
 
-    /// A rejected `Tunnel` never reaches a send, so the proxy never gets a connection. Only `Ok`
-    /// yields the `Tunnel` that `Security::Tunnel` needs, so a runtime check cannot observe it.
-    fn assert_refused(result: Result<Tunnel, ExplicitError>, phase: Phase, what: &str) {
+    /// A rejected tunnel never reaches a send, so the proxy never gets a connection.
+    fn assert_refused(result: Result<impl Debug, ExplicitError>, phase: Phase, what: &str) {
         let error = result.expect_err(what);
         assert_eq!(
             (error.phase, error.kind, error.reached_wire),
@@ -1231,29 +1232,16 @@ mod tunnel {
 
     #[test]
     fn authority_with_bytes_past_its_end_is_refused() {
-        let identity = localhost();
-        let injected = Authority::from_static("example.com:443/ HTTP/1.1\r\nX-Injected:443");
-        assert_eq!(
-            injected.as_str(),
-            "example.com:443/ HTTP/1.1\r\nX-Injected:443"
-        );
-        let authorities = [
-            injected,
-            Authority::from_static("example.com:443/path"),
-            Authority::from_static("example.com:443?query"),
-            Authority::from_static("example.com:443#fragment"),
-        ];
-        for authority in authorities {
-            let shown = authority.as_str().to_owned();
+        for authority in [
+            "example.com:443/ HTTP/1.1\r\nX-Injected:443",
+            "example.com:443/path",
+            "example.com:443?query",
+            "example.com:443#fragment",
+        ] {
             assert_refused(
-                Tunnel::new(
-                    authority,
-                    Vec::new(),
-                    Arc::clone(&identity.client),
-                    "localhost",
-                ),
+                validate_complete_authority(authority),
                 Phase::Submit,
-                &shown,
+                authority,
             );
         }
     }

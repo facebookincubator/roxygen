@@ -42,7 +42,7 @@ ferroxygen_hyper_adapter = { version = "0.1.0", path = "../../hyper" }
 ferroxygen_runtime = { version = "0.1.0", path = "../../../runtime" }
 ferroxygen_tower_adapter = { version = "0.1.0", path = "..", default-features = false }
 ferroxygen_transport = { version = "0.1.0", path = "../../../transport", default-features = false }
-http = "1.5.0"
+http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

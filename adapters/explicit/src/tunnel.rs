@@ -66,14 +66,8 @@ impl Tunnel {
     ) -> Result<Self, ExplicitError> {
         let refuse =
             |detail: String| ExplicitError::new(Phase::Submit, ErrorKind::Protocol, detail);
-        // `Authority::from_static` checks bytes only up to the first `/`, `?`, or `#` and keeps
-        // the rest, which the CONNECT request line would carry verbatim.
-        if Authority::try_from(authority.as_str()).is_err() {
-            return Err(refuse(format!(
-                "CONNECT authority {:?} does not parse as a whole",
-                authority.as_str()
-            )));
-        }
+        // Reparse before writing the authority verbatim into the CONNECT request.
+        validate_complete_authority(authority.as_str())?;
         if authority.as_str().contains('@') {
             return Err(refuse("CONNECT authority carries userinfo".to_owned()));
         }
@@ -129,6 +123,17 @@ impl Tunnel {
     pub(crate) fn server_name(&self) -> &ServerName<'static> {
         &self.server_name
     }
+}
+
+pub(crate) fn validate_complete_authority(authority: &str) -> Result<(), ExplicitError> {
+    Authority::try_from(authority).map_err(|_| {
+        ExplicitError::new(
+            Phase::Submit,
+            ErrorKind::Protocol,
+            format!("CONNECT authority {authority:?} does not parse as a whole"),
+        )
+    })?;
+    Ok(())
 }
 
 /// The TLS server name for `host`: a DNS name, or an IPv4 or IPv6 literal with or without one
