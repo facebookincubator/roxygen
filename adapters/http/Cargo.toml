@@ -29,7 +29,7 @@ http = "1.6.0"
 thiserror = "2.0.21"
 
 [dev-dependencies]
-bytes = "1.12.1"
+bytes = "1.12.2"
 ferroxygen_codec = { path = "../../codec", default-features = false }
 ferroxygen_http1 = { path = "../../codec/http1", default-features = false }
 ferroxygen_http2 = { path = "../../codec/http2", default-features = false }

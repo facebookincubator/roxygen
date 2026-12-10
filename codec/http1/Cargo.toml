@@ -25,7 +25,7 @@ name = "roxygen_http1"
 
 [dependencies]
 base64 = { version = "0.23.1", features = ["alloc"] }
-bytes = "1.12.1"
+bytes = "1.12.2"
 ferroxygen_codec = { version = "0.1.0", path = ".." }
 ferroxygen_core = { version = "0.1.0", path = "../../core" }
 rand = "0.10.3"

@@ -25,7 +25,7 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 name = "roxygen_client"
 
 [dependencies]
-bytes = "1.12.1"
+bytes = "1.12.2"
 ferroxygen_codec = { version = "0.1.0", path = "../codec" }
 ferroxygen_connect = { version = "0.1.0", path = "../connect", default-features = false }
 ferroxygen_core = { version = "0.1.0", path = "../core" }

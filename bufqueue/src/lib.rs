@@ -1767,24 +1767,31 @@ mod tests {
     }
 
     /// A segment owner that records when it is released.
-    struct ReleaseFlag(Arc<AtomicBool>);
+    struct ReleaseFlag {
+        bytes: &'static [u8],
+        released: Arc<AtomicBool>,
+    }
 
     impl AsRef<[u8]> for ReleaseFlag {
         fn as_ref(&self) -> &[u8] {
-            b"flagged"
+            self.bytes
         }
     }
 
     impl Drop for ReleaseFlag {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
+            self.released.store(true, Ordering::SeqCst);
         }
     }
 
     /// A segment that holds a [`ReleaseFlag`] owner, with its flag.
-    fn flagged_segment() -> (Bytes, Arc<AtomicBool>) {
+    fn flagged_segment(bytes: &'static [u8]) -> (Bytes, Arc<AtomicBool>) {
         let released = Arc::new(AtomicBool::new(false));
-        (Bytes::from_owner(ReleaseFlag(released.clone())), released)
+        let owner = ReleaseFlag {
+            bytes,
+            released: released.clone(),
+        };
+        (Bytes::from_owner(owner), released)
     }
 
     #[test]
@@ -1844,8 +1851,7 @@ mod tests {
 
     #[test]
     fn from_bytes_releases_an_empty_or_rejected_segment_at_once() {
-        let (mut empty, released) = flagged_segment();
-        empty.truncate(0);
+        let (empty, released) = flagged_segment(b"");
         assert!(
             !released.load(Ordering::SeqCst),
             "the empty view holds its owner"
@@ -1857,7 +1863,7 @@ mod tests {
         );
         assert_eq!(observe(&queue), observe(&BufQueue::new(8)));
 
-        let (rejected, released) = flagged_segment();
+        let (rejected, released) = flagged_segment(b"flagged");
         let error = BufQueue::from_bytes(rejected, 6).expect_err("7 bytes exceed 6");
         assert_eq!(
             error,
@@ -2055,7 +2061,8 @@ mod tests {
     #[test]
     fn whole_trims_release_every_segment_in_order() {
         for count in [1, 2, 5] {
-            let (segments, flags): (Vec<_>, Vec<_>) = (0..count).map(|_| flagged_segment()).unzip();
+            let (segments, flags): (Vec<_>, Vec<_>) =
+                (0..count).map(|_| flagged_segment(b"flagged")).unzip();
             let mut queue = BufQueue::new(1 << 10);
             segments
                 .into_iter()
@@ -2100,7 +2107,7 @@ mod tests {
                         Arc::new(AtomicBool::new(false)),
                     )
                 } else {
-                    flagged_segment()
+                    flagged_segment(b"flagged")
                 };
                 queue.push_bytes(segment).unwrap();
                 released

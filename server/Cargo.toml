@@ -26,7 +26,7 @@ name = "roxygen_server"
 
 [dependencies]
 arc-swap = "1.9.4"
-bytes = "1.12.1"
+bytes = "1.12.2"
 ferroxygen_codec = { version = "0.1.0", path = "../codec" }
 ferroxygen_core = { version = "0.1.0", path = "../core" }
 ferroxygen_runtime = { version = "0.1.0", path = "../runtime" }

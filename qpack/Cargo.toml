@@ -24,7 +24,7 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 name = "roxygen_qpack"
 
 [dependencies]
-bytes = "1.12.1"
+bytes = "1.12.2"
 ferroxygen_huffman = { version = "0.1.0", path = "../codec/huffman" }
 thiserror = "2.0.21"
 
