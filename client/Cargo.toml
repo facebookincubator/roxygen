@@ -48,14 +48,14 @@ hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "http2", "server-auto", "service", "tokio"] }
 libc = "0.2.191"
 rcgen = "0.14.10"
-rustls = { version = "0.23.46", features = ["std", "tls12"], default-features = false }
+rustls = { version = "0.23.48", features = ["std", "tls12"], default-features = false }
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ferroxygen_h3 = { version = "0.1.0", path = "../h3", optional = true, default-features = false }
 mvfstr_proto = { version = "0.1.0", git = "https://github.com/meta/mvfst.git", branch = "main", optional = true, default-features = false }
-rustls = { version = "0.23.46", features = ["std", "tls12"], optional = true, default-features = false }
+rustls = { version = "0.23.48", features = ["std", "tls12"], optional = true, default-features = false }
 
 [features]
 aws-lc-rs = ["ferroxygen_connect/aws-lc-rs", "ferroxygen_h3?/aws-lc-rs", "ferroxygen_session/aws-lc-rs", "ferroxygen_transport/aws-lc-rs", "mvfstr_proto?/aws-lc-rs"]

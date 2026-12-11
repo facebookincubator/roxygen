@@ -35,7 +35,7 @@ thiserror = "2.0.21"
 mvfstr_driver = { version = "0.1.0", git = "https://github.com/meta/mvfst.git", branch = "main", default-features = false }
 mvfstr_io = { version = "0.1.0", git = "https://github.com/meta/mvfst.git", branch = "main", default-features = false }
 mvfstr_proto = { version = "0.1.0", git = "https://github.com/meta/mvfst.git", branch = "main", default-features = false }
-rustls = { version = "0.23.46", features = ["std", "tls12"], default-features = false }
+rustls = { version = "0.23.48", features = ["std", "tls12"], default-features = false }
 
 [features]
 aws-lc-rs = ["ferroxygen_session/aws-lc-rs", "mvfstr_driver/aws-lc-rs", "mvfstr_io/aws-lc-rs", "mvfstr_proto/aws-lc-rs"]

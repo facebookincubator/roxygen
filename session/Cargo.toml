@@ -42,7 +42,7 @@ tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
 ferroxygen_server = { path = "../server", default-features = false }
 libc = "0.2.191"
 rcgen = "0.14.10"
-rustls = { version = "0.23.46", features = ["std", "tls12"], default-features = false }
+rustls = { version = "0.23.48", features = ["std", "tls12"], default-features = false }
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = false }
 
