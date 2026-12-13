@@ -3917,10 +3917,10 @@ fn owned_http1_serves_requests_through_the_handler() {
         String::from_utf8_lossy(&owned_wire),
         String::from_utf8_lossy(&default_wire)
     );
-    // The owned driver does not give the handler an exchange completion or a response
+    // The owned driver gives the handler an exchange completion but does not give it a response
     // proposer.
     assert_eq!(default_receipts, [(true, true); 3]);
-    assert_eq!(owned_receipts, [(false, false); 3]);
+    assert_eq!(owned_receipts, [(true, false); 3]);
 }
 
 fn start_error(session: crate::acceptor::ServerSessionConfig) -> &'static str {

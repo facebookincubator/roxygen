@@ -18,6 +18,7 @@
 //! aborts their open streams on both drivers.
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::future::Future;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -394,24 +395,81 @@ impl HttpSource for FinalBatchBody {
     }
 }
 
-struct FinalBatchHandler(Rc<SourceProbe>);
+/// Serves a `FinalBatchBody`. A held request stays in its slot after the
+/// response source is dropped at the response's end, so its upload remains
+/// open until the test drops it.
+struct FinalBatchHandler {
+    probe: Rc<SourceProbe>,
+    held_request: Option<Rc<RefCell<Option<HttpSourceHolder>>>>,
+}
+
+impl FinalBatchHandler {
+    fn new(probe: &Rc<SourceProbe>) -> Rc<Self> {
+        Rc::new(Self {
+            probe: Rc::clone(probe),
+            held_request: None,
+        })
+    }
+
+    fn holding(
+        probe: &Rc<SourceProbe>,
+        held_request: &Rc<RefCell<Option<HttpSourceHolder>>>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            probe: Rc::clone(probe),
+            held_request: Some(Rc::clone(held_request)),
+        })
+    }
+}
 
 impl HttpHandler for FinalBatchHandler {
     fn handle_request(
         &self,
         _context: HandlerSessionContext,
-        _request: HttpSourceHolder,
+        mut request: HttpSourceHolder,
     ) -> LocalHandlerFuture {
         let mut message = HttpMessage::new();
         message.set_status_code(200).expect("status");
         message.set_http_version(1, 1);
         let source = FinalBatchBody {
             header: Some(HttpHeaderEvent::new(message, false).expect("response head")),
-            probe: Rc::clone(&self.0),
+            probe: Rc::clone(&self.probe),
         };
-        Box::pin(std::future::ready(Ok(HttpSourceHolder::new(Box::new(
-            source,
-        )))))
+        let response = HttpSourceHolder::new(Box::new(source));
+        let Some(held) = &self.held_request else {
+            return Box::pin(std::future::ready(Ok(response)));
+        };
+        let held = Rc::clone(held);
+        Box::pin(async move {
+            request.read_header_event().await?;
+            *held.borrow_mut() = Some(request);
+            Ok(response)
+        })
+    }
+}
+
+/// Reads each request head, drops the request body unread, and answers
+/// `first`, then `second`.
+struct DroppingHandler(Rc<Cell<usize>>);
+
+impl HttpHandler for DroppingHandler {
+    fn handle_request(
+        &self,
+        _context: HandlerSessionContext,
+        mut request: HttpSourceHolder,
+    ) -> LocalHandlerFuture {
+        let requests = Rc::clone(&self.0);
+        Box::pin(async move {
+            request.read_header_event().await?;
+            drop(request);
+            let ordinal = requests.get();
+            requests.set(ordinal + 1);
+            let bytes: &'static [u8] = if ordinal == 0 { b"first" } else { b"second" };
+            let body = BufQueue::from_bytes(Bytes::from_static(bytes), bytes.len()).expect("body");
+            Ok(HttpSourceHolder::new(Box::new(
+                HttpFixedSource::make_fixed_response(200, Some(body)).expect("response"),
+            )))
+        })
     }
 }
 
@@ -1317,7 +1375,7 @@ fn http1_eof_keeps_flushing_a_serialized_response(request: &'static [u8]) {
             &context,
             CodecProtocol::Http11,
             session(owned, true),
-            Rc::new(FinalBatchHandler(Rc::clone(&probe))),
+            FinalBatchHandler::new(&probe),
             Some(SMALL_SOCKET_BUFFER),
         )
         .await;
@@ -1460,18 +1518,26 @@ fn http1_eof_mid_upload_aborts_without_the_codec_response() {
 }
 
 /// A mid-upload EOF leaves a response whose end is serialized to be written.
-/// The reset can discard bytes the kernel has not yet sent; the abort policy
-/// leaves this completed response alone.
+/// The handler holds the request or drops its body to drain, so the upload
+/// is still open at the EOF either way. The reset can discard bytes the
+/// kernel has not yet sent; the abort policy leaves this completed response
+/// alone.
 #[test]
 fn http1_eof_mid_upload_with_an_early_response_is_unchanged_when_enabled() {
     for &owned in HTTP1_MODES {
-        assert_writes_the_response_then_resets(&http1_eof_mid_upload_with_an_early_response(
-            owned, false,
-        ));
+        for hold_request in [true, false] {
+            assert_writes_the_response_then_resets(
+                owned,
+                &http1_eof_mid_upload_with_an_early_response(owned, false, hold_request),
+            );
+        }
     }
 }
 
-fn assert_writes_the_response_then_resets(outcomes: &[(bool, usize, bool, Option<HttpErrorCode>)]) {
+fn assert_writes_the_response_then_resets(
+    owned: bool,
+    outcomes: &[(bool, usize, bool, Option<HttpErrorCode>)],
+) {
     assert!(
         outcomes
             .iter()
@@ -1479,33 +1545,89 @@ fn assert_writes_the_response_then_resets(outcomes: &[(bool, usize, bool, Option
                 && *body_written <= FINAL_BATCH
                 && *reset
                 && *error == Some(HttpErrorCode::TRANSPORT_EOF)),
-        "the half-closed session writes the response, then resets: {outcomes:?}"
+        "owned_http1 {owned}: the half-closed session writes the response, then resets: \
+         {outcomes:?}"
     );
 }
 
 /// With `non_abortive_close`, the close that follows a mid-upload EOF does not
-/// discard the response's tail. The session writes the whole response, and the
-/// client reads all of it, then EOF, since the session read every byte that the
-/// client sent.
+/// discard the response's tail. The handler holds the request or drops its
+/// body to drain, so the upload is still open at the EOF either way. The
+/// session writes the whole response, and the client reads all of it, then
+/// EOF, since the session read every byte that the client sent.
 #[test]
 fn http1_eof_mid_upload_with_an_early_response_arrives_whole_when_non_abortive() {
     for &owned in HTTP1_MODES {
-        let outcomes = http1_eof_mid_upload_with_an_early_response(owned, true);
-        assert!(
-            outcomes.iter().all(|outcome| *outcome
-                == (true, FINAL_BATCH, false, Some(HttpErrorCode::TRANSPORT_EOF))),
-            "owned_http1 {owned}: the whole response, then EOF: {outcomes:?}"
-        );
+        for hold_request in [true, false] {
+            let outcomes = http1_eof_mid_upload_with_an_early_response(owned, true, hold_request);
+            assert!(
+                outcomes.iter().all(|outcome| *outcome
+                    == (true, FINAL_BATCH, false, Some(HttpErrorCode::TRANSPORT_EOF))),
+                "owned_http1 {owned} hold_request {hold_request}: the whole response, \
+                 then EOF: {outcomes:?}"
+            );
+        }
     }
+}
+
+/// A handler that drops a partially received POST body does not close the
+/// connection. The rest of the upload drains through its end, and the next
+/// request is served on the same connection.
+#[test]
+fn http1_a_dropped_upload_drains_and_keeps_the_connection() {
+    in_both_modes(|context, owned| async move {
+        let requests = Rc::new(Cell::new(0));
+        let (connection, mut client) = serve_loopback(
+            &context,
+            CodecProtocol::Http11,
+            session(owned, false),
+            Rc::new(DroppingHandler(Rc::clone(&requests))),
+        )
+        .await;
+        client
+            .write_all(b"POST /u HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nabc")
+            .await
+            .expect("partial upload written");
+        let mut first = Vec::new();
+        while !first.windows(5).any(|window| window == b"first") {
+            let mut chunk = [0; 512];
+            let read = client.read(&mut chunk).await.expect("first response read");
+            assert_ne!(read, 0, "the first response arrives before close");
+            first.extend_from_slice(&chunk[..read]);
+        }
+        let first = String::from_utf8_lossy(&first).into_owned();
+        assert!(first.starts_with("HTTP/1.1 200 "), "{first:?}");
+        assert!(
+            !first.contains("Connection: close"),
+            "the dropped upload keeps the connection: {first:?}"
+        );
+        client
+            .write_all(b"defghijGET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("upload end and next request written");
+        let (wire, reset) = read_until_closed(&mut client).await;
+        let wire = String::from_utf8_lossy(&wire).into_owned();
+        assert!(!reset, "{wire:?}");
+        assert!(
+            wire.contains("second"),
+            "the next request is served: {wire:?}"
+        );
+        assert_eq!(requests.get(), 2);
+        connection.wait_closed().await.expect("clean close");
+    });
 }
 
 /// Whether the session stayed open after a mid-upload EOF, the response body
 /// bytes the client read, whether the connection was reset and the session's
 /// error, for each `abort_exchanges_on_eof` setting on each executor, with
-/// HTTP/1.1 on the owned driver when `owned_http1`.
+/// HTTP/1.1 on the owned driver when `owned_http1`. With `hold_request`, the
+/// handler keeps the request through the EOF and the settle that follows it,
+/// so the upload is open at the EOF, and the test then drops it before it
+/// reads the response's tail; without it, the handler drops the request body.
 fn http1_eof_mid_upload_with_an_early_response(
     owned_http1: bool,
     non_abortive_close: bool,
+    hold_request: bool,
 ) -> Vec<(bool, usize, bool, Option<HttpErrorCode>)> {
     let outcomes: Vec<_> = [false, true]
         .into_iter()
@@ -1517,11 +1639,17 @@ fn http1_eof_mid_upload_with_an_early_response(
                     non_abortive_close,
                     ..session(owned_http1, abort_exchanges_on_eof)
                 };
+                let held_request = Rc::new(RefCell::new(None));
+                let handler = if hold_request {
+                    FinalBatchHandler::holding(&probe, &held_request)
+                } else {
+                    FinalBatchHandler::new(&probe)
+                };
                 let (connection, mut client) = serve_loopback_with_buffers(
                     &context,
                     CodecProtocol::Http11,
                     session,
-                    Rc::new(FinalBatchHandler(Rc::clone(&probe))),
+                    handler,
                     Some(SMALL_SOCKET_BUFFER),
                 )
                 .await;
@@ -1536,6 +1664,9 @@ fn http1_eof_mid_upload_with_an_early_response(
                 let open = tokio::time::timeout(SETTLE, connection.wait_closed())
                     .await
                     .is_err();
+                // The EOF met an open upload. Dropping the request now lets a
+                // session that waits for its consumer finish the close.
+                drop(held_request.borrow_mut().take());
                 let (wire, reset) = read_until_closed(&mut client).await;
                 let body_written = wire.iter().filter(|byte| **byte == b'x').count();
                 let error = connection.wait_closed().await.err().map(|error| error.code());
@@ -1986,7 +2117,7 @@ fn http2_eof_keeps_flushing_a_serialized_response_when_enabled() {
             &context,
             CodecProtocol::Http2,
             h2_session(owned, true),
-            Rc::new(FinalBatchHandler(Rc::clone(&probe))),
+            FinalBatchHandler::new(&probe),
             Some(SMALL_SOCKET_BUFFER),
         )
         .await;
@@ -2027,10 +2158,7 @@ fn http2_eof_with_a_serialized_response_and_a_held_stream_writes_the_first_and_a
         let probe = Rc::new(SourceProbe::default());
         let held = Rc::new(Held::default());
         let handler = Rc::new(RouteHandler(vec![
-            (
-                b"/final",
-                Rc::new(FinalBatchHandler(Rc::clone(&probe))) as HttpHandlerRef,
-            ),
+            (b"/final", FinalBatchHandler::new(&probe) as HttpHandlerRef),
             (b"/held", Rc::new(HeldHandler(Rc::clone(&held)))),
         ]));
         let session = ServerSessionConfig {

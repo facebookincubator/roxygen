@@ -133,6 +133,7 @@ struct CallbackLog {
     processed: Vec<(StreamId, usize, usize)>,
     opened: Vec<StreamId>,
     completions: Vec<Option<HttpErrorCode>>,
+    stops: Vec<HttpErrorCode>,
 }
 
 struct RecordingCallback(Rc<RefCell<CallbackLog>>);
@@ -147,6 +148,10 @@ impl HttpStreamSourceCallback for RecordingCallback {
 
     fn window_open(&mut self, id: StreamId) {
         self.0.borrow_mut().opened.push(id);
+    }
+
+    fn reading_stopped(&mut self, _id: StreamId, error: &HttpError) {
+        self.0.borrow_mut().stops.push(error.code());
     }
 
     fn source_complete(&mut self, _id: StreamId, error: Option<HttpError>) {
@@ -213,6 +218,138 @@ fn drain_owner_preserves_late_ingress_credit_and_producer_completion() {
     assert_eq!(log.borrow().completions, [None]);
     drop(drain);
     assert!(!producer.is_live());
+}
+
+#[test]
+fn retention_discards_late_ingress_without_draining_or_stream_credit() {
+    let (mut source, producer, log) = session_source(4);
+    let retention = source.retain_ingress();
+    let completion = source.ingress_completion().unwrap();
+    assert!(producer.headers(request(Some(b"8")), false));
+    ready(source.read_header_event()).unwrap();
+    assert_eq!(
+        producer.body(body(b"abc"), 0, false),
+        FlowControlState::Open
+    );
+    drop(source);
+    // The stop completed the source at the drop, as a drain would not.
+    assert_eq!(log.borrow().completions, [Some(HttpErrorCode::NO_ERROR)]);
+    assert!(producer.is_live());
+    assert_eq!(
+        producer.body(body(b"def"), 0, false),
+        FlowControlState::Open
+    );
+    assert_eq!(producer.body(body(b"gh"), 0, false), FlowControlState::Open);
+    let mut trailers = HttpHeaders::new();
+    trailers.set(b"x-check", b"discarded");
+    assert!(producer.trailers(trailers));
+    assert!(producer.eom());
+    assert_eq!(completion.body_bytes_received(), 8);
+    assert_eq!(
+        log.borrow().processed,
+        [
+            (StreamId::new(7), 3, 0),
+            (StreamId::new(7), 3, 0),
+            (StreamId::new(7), 2, 0)
+        ],
+        "discarded bytes are processed and do not earn stream credit"
+    );
+    assert_eq!(log.borrow().completions, [Some(HttpErrorCode::NO_ERROR)]);
+    drop(retention);
+    assert!(!producer.is_live());
+
+    // Validation still runs on discarded input: one body past the window fails.
+    let (source, producer, _log) = session_source(4);
+    let _retention = source.retain_ingress();
+    assert!(producer.headers(request(Some(b"5")), false));
+    drop(source);
+    assert_eq!(
+        producer.body(body(b"abcde"), 0, false),
+        FlowControlState::Error
+    );
+}
+
+#[test]
+fn stop_draining_completes_an_active_drain_without_error() {
+    let (mut source, producer, log) = session_source(4);
+    let drain = source.drain_on_drop();
+    let retention = source.retain_ingress();
+    assert!(!drain.stop_draining(), "a drain is not active yet");
+    assert!(producer.headers(request(Some(b"8")), false));
+    ready(source.read_header_event()).unwrap();
+    drop(source);
+    assert!(log.borrow().completions.is_empty());
+    assert!(drain.stop_draining());
+    assert_eq!(log.borrow().completions, [Some(HttpErrorCode::NO_ERROR)]);
+    assert!(!drain.stop_draining(), "the source has completed");
+    drop(drain);
+    assert_eq!(
+        producer.body(body(b"abc"), 0, false),
+        FlowControlState::Open
+    );
+    assert_eq!(log.borrow().completions, [Some(HttpErrorCode::NO_ERROR)]);
+    drop(retention);
+    assert!(!producer.is_live());
+}
+
+/// A pending read defers a drain's completion. Stopping that drain still
+/// reports the stop once, and a drain whose producer already ended cleanly
+/// keeps that end instead of taking a stop without error.
+#[test]
+fn stop_draining_with_a_pending_read_is_idempotent_and_keeps_a_clean_end() {
+    let (mut source, producer, log) = session_source(4);
+    let drain = source.drain_on_drop();
+    let _retention = source.retain_ingress();
+    assert!(producer.headers(request(Some(b"8")), false));
+    ready(source.read_header_event()).unwrap();
+    drop(ready(source.read_body_event(4)).unwrap());
+    let mut read = source.read_body_event(4);
+    assert!(poll_once(read.as_mut()).is_pending());
+    drop(source);
+    assert!(drain.stop_draining());
+    assert!(
+        !drain.stop_draining(),
+        "the pending read has not retired, but the drain already stopped"
+    );
+    assert!(log.borrow().completions.is_empty());
+    assert_eq!(
+        log.borrow().stops,
+        [HttpErrorCode::NO_ERROR],
+        "the deferred stop is reported in the call that installed it"
+    );
+    assert_eq!(
+        ready(read).err().expect("consumer stopped").code(),
+        HttpErrorCode::NO_ERROR
+    );
+    assert_eq!(log.borrow().completions, [Some(HttpErrorCode::NO_ERROR)]);
+
+    let (mut source, producer, log) = session_source(4);
+    let drain = source.drain_on_drop();
+    let _retention = source.retain_ingress();
+    let completion = source.ingress_completion().unwrap();
+    assert!(producer.headers(request(Some(b"3")), false));
+    ready(source.read_header_event()).unwrap();
+    drop(ready(source.read_body_event(4)).unwrap());
+    let mut read = source.read_body_event(4);
+    assert!(poll_once(read.as_mut()).is_pending());
+    drop(source);
+    assert_eq!(
+        producer.body(body(b"abc"), 0, false),
+        FlowControlState::Open
+    );
+    assert!(producer.eom());
+    assert!(log.borrow().completions.is_empty());
+    assert!(
+        !drain.stop_draining(),
+        "the producer ended cleanly behind the pending read"
+    );
+    assert_eq!(
+        ready(read).err().expect("consumer stopped").code(),
+        HttpErrorCode::NO_ERROR
+    );
+    assert!(completion.snapshot().unwrap().is_ok());
+    assert_eq!(log.borrow().completions, [None]);
+    assert!(log.borrow().stops.is_empty());
 }
 
 #[test]

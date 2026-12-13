@@ -3253,6 +3253,7 @@ impl UpstreamDriver {
         let signals = Rc::new(IngressSignals {
             source_complete: Cell::new(false),
             completed: Cell::new(None),
+            deferred_stop: RefCell::new(None),
             read_timed_out: Cell::new(false),
             stream: Arc::clone(&self.stream_wake),
             owner: Rc::clone(&self.shared.owner),

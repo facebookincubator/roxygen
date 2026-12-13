@@ -2272,6 +2272,53 @@ fn downstream_immediate_goaway() {
     assert!(!codec.is_reusable());
 }
 
+/// A peer EOF makes the connection non-reusable and closes a response
+/// generated after it, without hiding whether a request or a response also
+/// ended reuse.
+#[test]
+fn peer_eof_keeps_reuse_apart_from_the_eof() {
+    for (label, request, close_response, reusable) in [
+        (
+            "ordinary",
+            b"GET / HTTP/1.1\r\n\r\n".as_slice(),
+            false,
+            true,
+        ),
+        (
+            "closing request",
+            b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n",
+            false,
+            false,
+        ),
+        ("closing response", b"GET / HTTP/1.1\r\n\r\n", true, false),
+    ] {
+        let mut codec = Http1xCodec::new(TransportDirection::Downstream);
+        let mut callback = Recorder::default();
+        codec.note_peer_eof();
+        parse(&mut codec, &mut callback, request);
+        let mut head = response(200, (1, 1));
+        head.headers_mut().set(HttpHeaderCode::ContentLength, b"0");
+        if close_response {
+            head.headers_mut().set(HttpHeaderCode::Connection, b"close");
+        }
+        let wire = generate(
+            &mut codec,
+            EgressFrame::Headers {
+                stream: StreamId::new(1),
+                message: &head,
+                end_stream: true,
+                extra_headers: None,
+            },
+        );
+        assert!(
+            find_bytes(&wire, b"Connection: close").is_some(),
+            "{label}: {wire:?}"
+        );
+        assert!(!codec.is_reusable(), "{label}");
+        assert_eq!(codec.is_reusable_apart_from_peer_eof(), reusable, "{label}");
+    }
+}
+
 #[test]
 fn downstream_error_goaway() {
     let mut codec = Http1xCodec::new(TransportDirection::Downstream);

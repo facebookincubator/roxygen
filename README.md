@@ -171,8 +171,7 @@ Current limits of the owned drivers:
   also cancel byte events instead of firing them.
 - The owned server modes do not record statistics, so `stats_factory` must be
   `None`, and `owned_http1` does not support lifecycle observers. The Tower
-  adapter rejects both modes, because the owned drivers do not yet report when
-  an exchange's cleanup finishes.
+  adapter's server uses these drivers by default.
 - `OwnedClientSession::connect` and the pool dial plaintext TCP only. For TLS,
   set up the connection yourself and pass it to `OwnedClientSession::attach`,
   as the example does. Owned client sessions do not support lifecycle

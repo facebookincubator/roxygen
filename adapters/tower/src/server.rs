@@ -150,9 +150,9 @@ pub struct ServerOptions {
     pub protocol: CodecProtocol,
     pub security: TransportSecurity,
     pub upstream_origin: Option<UpstreamOrigin>,
-    /// The connection's session settings. The adapter waits for each exchange's native
-    /// cleanup, which the owned drivers do not report yet, so `prepare_connection` rejects
-    /// `owned_http1` and `owned_http2` with `ServerFailure::InvalidOptions`.
+    /// The connection's session settings. `ServerOptions::new` enables the owned
+    /// driver for the connection's protocol, `owned_http1` or `owned_http2`, so the
+    /// owned modes' limits on `stats_factory` and `lifecycle_observer_factory` apply.
     pub session: ServerSessionConfig,
     pub max_exchanges: NonZeroUsize,
     pub dispatch_capacity: NonZeroUsize,
@@ -173,7 +173,11 @@ impl ServerOptions {
             protocol,
             security,
             upstream_origin: None,
-            session: ServerSessionConfig::default(),
+            session: ServerSessionConfig {
+                owned_http1: protocol == CodecProtocol::Http11,
+                owned_http2: protocol == CodecProtocol::Http2,
+                ..ServerSessionConfig::default()
+            },
             max_exchanges: NonZeroUsize::new(100).expect("fixed nonzero capacity"),
             dispatch_capacity: NonZeroUsize::new(100).expect("fixed nonzero capacity"),
             request_body: LocalBodyOptions::default(),
@@ -188,7 +192,7 @@ impl ServerOptions {
 pub enum ServerFailure {
     #[error("prepare/run requires the same live application Tokio runtime")]
     ApplicationRuntime,
-    #[error("invalid server bounds, unsupported protocol, or an owned session driver")]
+    #[error("invalid server bounds or unsupported protocol")]
     InvalidOptions,
     #[error("connection or exchange cancelled")]
     Cancelled,
@@ -1021,8 +1025,6 @@ where
         .id();
     if options.dispatch_capacity > options.max_exchanges
         || options.request_body.command_capacity == 0
-        || options.session.owned_http1
-        || options.session.owned_http2
         || !matches!(
             options.protocol,
             CodecProtocol::Http11 | CodecProtocol::Http2

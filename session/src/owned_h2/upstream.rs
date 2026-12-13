@@ -1563,6 +1563,7 @@ where
             wake: Arc::clone(&wake),
             acknowledge: Cell::new(0),
             completed: Cell::new(None),
+            deferred_stop: Cell::new(None),
             read_timed_out: Cell::new(false),
             wake_on_completion: Cell::new(false),
         });
@@ -1638,6 +1639,7 @@ where
                 source: Some(IngressSource::Response(source)),
                 producer,
                 drain: None,
+                retention: None,
                 head: None,
                 started: true,
                 wire_ingress_complete: false,

@@ -87,6 +87,8 @@ struct Response {
     tunnel: bool,
     /// The head accepts a WebSocket upgrade.
     websocket: bool,
+    /// The head carries `Connection: close`.
+    close: bool,
     /// A suspension precedes the body, and resumes with this status on its second poll.
     suspend: Option<ResumeStatus>,
 }
@@ -102,6 +104,7 @@ impl Response {
             interim: Vec::new(),
             tunnel: false,
             websocket: false,
+            close: false,
             suspend: None,
         }
     }
@@ -151,6 +154,11 @@ impl Response {
             );
         }
         message.headers_mut().set(HttpHeaderCode::Date, DATE);
+        if self.close {
+            message
+                .headers_mut()
+                .set(HttpHeaderCode::Connection, b"close");
+        }
         if self.websocket {
             message.set_egress_websocket_upgrade();
         }
@@ -314,6 +322,9 @@ fn take_events() -> Vec<(&'static str, usize)> {
     H1_EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()))
 }
 
+/// A request body read that a test polls again after the driver has run.
+type PendingRequestRead = Rc<RefCell<Option<LocalSourceFuture<Result<HttpBodyEvent, HttpError>>>>>;
+
 struct H1App {
     responses: Vec<Response>,
     probes: Rc<RefCell<Vec<Rc<H1Probe>>>>,
@@ -341,6 +352,9 @@ struct H1App {
     stop_request: Option<(HttpErrorCode, StopAt)>,
     /// Where each exchange keeps its request body for `StopAt::Script`.
     script_held: Rc<RefCell<Option<HttpSourceHolder>>>,
+    /// Each exchange starts a request body read, polls it once to `Pending`, and
+    /// keeps it here, apart from the holder that the exchange then drops or holds.
+    pending_read: Option<PendingRequestRead>,
     /// Each response body starts with a suspension that this probe releases.
     response_resume: Option<Rc<ResumeProbe>>,
     /// The handle of the session serving this application, which `new_with` supplies.
@@ -523,6 +537,7 @@ impl H1App {
                 panic_in: None,
                 stop_request: None,
                 script_held: Rc::default(),
+                pending_read: None,
                 response_resume: None,
                 session: None,
                 skip_receipt: false,
@@ -548,6 +563,7 @@ struct H1Exchange {
     refusal: Option<Rc<StopOnRefusal>>,
     /// Holds the request body instead of `held` for `StopAt::Script`.
     script_held: Rc<RefCell<Option<HttpSourceHolder>>>,
+    pending_read: Option<PendingRequestRead>,
     probe: Rc<H1Probe>,
     upload: Option<LocalSourceFuture<Result<(), HttpError>>>,
     interim: VecDeque<HttpHeaderEvent>,
@@ -641,6 +657,7 @@ impl H1App {
             held: None,
             refusal,
             script_held: Rc::clone(&self.script_held),
+            pending_read: self.pending_read.clone(),
             probe,
             upload: None,
             interim: response.interim_events(),
@@ -681,6 +698,23 @@ impl OwnedExchange for H1Exchange {
         cancel_from(&self.cancel_in, "request");
         drain_from(&self.drain_in, "request");
         let mut body = body.into_source_holder();
+        if let Some(pending) = &self.pending_read {
+            // Read what has arrived, and the suspend that follows it, until
+            // a read waits for input that has not arrived.
+            let mut read = body.read_body_event(u32::MAX);
+            loop {
+                match read.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Pending => break,
+                    Poll::Ready(Ok(event)) => {
+                        assert!(!event.eom(), "the upload is unfinished");
+                        drop(event);
+                        read = body.read_body_event(u32::MAX);
+                    }
+                    Poll::Ready(Err(error)) => panic!("the pending read failed: {error}"),
+                }
+            }
+            *pending.borrow_mut() = Some(read);
+        }
         if eom || self.respond_early {
             return;
         }
@@ -2851,12 +2885,7 @@ fn cancel_tears_down_cleanly() {
 #[test]
 fn owned_h1_rejects_unsupported_config() {
     type Change = fn(&mut SessionConfig);
-    let cases: [(&str, Change, ByteEventCapability); 6] = [
-        (
-            "drain_request_body_on_drop",
-            |io| io.drain_request_body_on_drop = false,
-            ByteEventCapability::Unsupported,
-        ),
+    let cases: [(&str, Change, ByteEventCapability); 5] = [
         (
             "deliver_ingress_before_abort",
             |io| io.deliver_ingress_before_abort = true,
@@ -6202,13 +6231,25 @@ async fn settle_unless_done(context: &WorkerContext, done: &Cell<bool>) {
 /// written something. `StopAt::Script` releases the response, lets the connection go idle, and
 /// then stops the request.
 fn stop_run(case: StopCase) -> StopRun {
+    stop_run_draining(case, true, false)
+}
+
+/// As `stop_run`, with `drain_request_body_on_drop` set to `drain`. With
+/// `eof_after_settle`, the peer EOF waits until the script has released any held
+/// write and the connection has gone idle again.
+fn stop_run_draining(case: StopCase, drain: bool, eof_after_settle: bool) -> StopRun {
     run_on_host(move |context| {
         Box::pin(async move {
             let offer = Arc::new(tokio::sync::Notify::new());
+            let send_eof = Arc::new(tokio::sync::Notify::new());
             let (transport, state) = ScriptedTransport::new([
                 ReadAction::Data(case.first),
                 ReadAction::WaitDataOrCancellation(Arc::clone(&offer), case.rest),
-                ReadAction::Eof,
+                if eof_after_settle {
+                    ReadAction::WaitEof(Arc::clone(&send_eof))
+                } else {
+                    ReadAction::Eof
+                },
             ]);
             let release = Rc::new(tokio::sync::Notify::new());
             if let Some(held) = case.hold {
@@ -6219,9 +6260,9 @@ fn stop_run(case: StopCase) -> StopRun {
             application.stop_request = Some(case.stop);
             application.body_gate = Some(Rc::clone(&gate));
             let script_held = Rc::clone(&application.script_held);
-            let (session, _handle) =
-                OwnedH1Session::new(application, owned_options(context.clone(), transport))
-                    .unwrap();
+            let mut options = owned_options(context.clone(), transport);
+            options.io.drain_request_body_on_drop = drain;
+            let (session, _handle) = OwnedH1Session::new(application, options).unwrap();
             let done = Cell::new(false);
             let run = async {
                 let result = session.run().await;
@@ -6253,10 +6294,16 @@ fn stop_run(case: StopCase) -> StopRun {
                     }
                     offer.notify_one();
                     settle_unless_done(&context, &done).await;
+                    // Later writes are not held, even when they carry the same bytes.
+                    state.borrow_mut().write_gate = None;
                     release.notify_one();
                 } else {
                     settle_unless_done(&context, &done).await;
                     offer.notify_one();
+                }
+                if eof_after_settle {
+                    settle_unless_done(&context, &done).await;
+                    send_eof.notify_one();
                 }
                 before_stop
             };
@@ -6406,6 +6453,402 @@ fn a_tunnel_stopped_without_error_still_fails_the_connection() {
             [(HttpErrorCode::NO_ERROR, false)],
             "{label}"
         );
+    }
+}
+
+/// A CONNECT whose reader stops its request body without error and whose final
+/// head rejects the upgrade gets that response and a staged close. Only a head
+/// that accepts the tunnel fails the connection for the stop.
+#[test]
+fn a_rejected_upgrade_stopped_without_error_closes_after_its_response() {
+    let run = stop_run(StopCase {
+        stop: (HttpErrorCode::NO_ERROR, StopAt::Head),
+        first: [CONNECT_HEAD, b"up"].concat(),
+        rest: NEXT_GET.to_vec(),
+        response: Response::fixed(403, b"no"),
+        hold: None,
+    });
+    assert_eq!(run.wire.error, None);
+    assert_eq!(run.wire.close, CloseKind::ShutdownWrite);
+    let output = String::from_utf8_lossy(&run.wire.output);
+    assert!(output.starts_with("HTTP/1.1 403 "), "{output:?}");
+    assert!(output.contains("\r\nConnection: close\r\n"), "{output:?}");
+    assert!(output.ends_with("\r\n\r\nno"), "{output:?}");
+    assert_eq!(
+        run.observed.len(),
+        1,
+        "what follows is not read as a request"
+    );
+    assert_eq!(run.observed[0].completed, 1);
+    assert!(run.observed[0].cancelled.is_empty());
+}
+
+/// A CONNECT whose reader drops its request body in the turn that polls the
+/// response head is judged by that head. A head that rejects the upgrade
+/// stops the upload even with `drain_request_body_on_drop`, and gets its
+/// whole response and a staged close, whether it ends the response or a
+/// small write limit carries it out in pieces. Without draining, a head
+/// that accepts the tunnel fails the connection before any
+/// of it is written, including a head that ends the response and one whose
+/// bytes reach the write limit in that turn. An interim head before the final
+/// head does not resolve the stop.
+#[test]
+fn a_dropped_upgrade_body_is_judged_by_the_response_head() {
+    for (label, response, maximum_write_size, accepted, interim, end) in [
+        (
+            "rejected",
+            Response::fixed(403, b"no"),
+            None,
+            false,
+            false,
+            "\r\n\r\nno",
+        ),
+        (
+            "rejected at the end of the response",
+            Response::fixed(403, b""),
+            None,
+            false,
+            false,
+            "\r\n\r\n",
+        ),
+        (
+            "rejected over the write limit",
+            Response::fixed(403, b"no"),
+            Some(32),
+            false,
+            false,
+            "\r\n\r\nno",
+        ),
+        (
+            "accepted",
+            Response::tunnel(200, b"down", false),
+            None,
+            true,
+            false,
+            "",
+        ),
+        (
+            "accepted over the write limit",
+            Response::tunnel(200, b"down", false),
+            Some(32),
+            true,
+            false,
+            "",
+        ),
+        (
+            "accepted at the end of the response",
+            Response::tunnel(200, b"", false),
+            None,
+            true,
+            false,
+            "",
+        ),
+        (
+            "rejected after an interim head",
+            Response {
+                interim: vec![100],
+                ..Response::fixed(403, b"no")
+            },
+            None,
+            false,
+            true,
+            "\r\n\r\nno",
+        ),
+        (
+            "accepted after an interim head",
+            Response {
+                interim: vec![100],
+                ..Response::tunnel(200, b"", false)
+            },
+            None,
+            true,
+            true,
+            "",
+        ),
+    ] {
+        let (wire, observed) = run_on_host(move |context| {
+            Box::pin(async move {
+                let (transport, state) = ScriptedTransport::new([
+                    ReadAction::Data([CONNECT_HEAD, b"up"].concat()),
+                    ReadAction::Eof,
+                ]);
+                let (mut application, probes) = H1App::new(vec![response]);
+                application.respond_early = true;
+                let mut options = owned_options(context, transport);
+                options.io.drain_request_body_on_drop = !accepted;
+                if let Some(maximum) = maximum_write_size {
+                    options.io.maximum_write_size = maximum;
+                }
+                let (session, _handle) = OwnedH1Session::new(application, options).unwrap();
+                let result = session.run().await;
+                let observed = probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.observed())
+                    .collect::<Vec<_>>();
+                (wire_of(&state, result), observed)
+            })
+        });
+        let output = String::from_utf8_lossy(&wire.output);
+        if accepted {
+            assert_eq!(
+                wire.error,
+                Some(HttpErrorCode::NO_ERROR),
+                "{label}: {output:?}"
+            );
+            assert_eq!(wire.close, CloseKind::Reset, "{label}");
+            // An interim head serialized in the turn before the final head
+            // is still queued when the final head fails, so it goes with it.
+            assert!(
+                output.is_empty(),
+                "{label}: the driver does not write further bytes: {output:?}"
+            );
+            assert_eq!(observed[0].response_complete, 0, "{label}");
+            assert_eq!(observed[0].completed, 0, "{label}");
+            assert_eq!(
+                observed[0].cancelled,
+                [(HttpErrorCode::NO_ERROR, false)],
+                "{label}"
+            );
+        } else {
+            assert_eq!(wire.error, None, "{label}: {output:?}");
+            assert_eq!(wire.close, CloseKind::ShutdownWrite, "{label}");
+            assert!(
+                output.starts_with(if interim {
+                    "HTTP/1.1 100 "
+                } else {
+                    "HTTP/1.1 403 "
+                }) && output.contains("HTTP/1.1 403 "),
+                "{label}: {output:?}"
+            );
+            assert!(
+                output.contains("\r\nConnection: close\r\n"),
+                "{label}: {output:?}"
+            );
+            assert!(output.ends_with(end), "{label}: {output:?}");
+            assert_eq!(observed[0].completed, 1, "{label}");
+            assert!(observed[0].cancelled.is_empty(), "{label}");
+        }
+        assert_eq!(observed.len(), 1, "{label}");
+    }
+}
+
+/// A WebSocket upgrade whose reader drops its unfinished upload, with
+/// `drain_request_body_on_drop`, is rejected with `Connection: close` and a
+/// staged close. The rejection does not drain the upload or fail on its EOF.
+#[test]
+fn a_rejected_websocket_upgrade_stops_its_dropped_upload() {
+    let (wire, observed) = run_on_host(move |context| {
+        Box::pin(async move {
+            let head = b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\n\
+                         Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                         Sec-WebSocket-Version: 13\r\nContent-Length: 10\r\n\r\nabc";
+            let (transport, state) =
+                ScriptedTransport::new([ReadAction::Data(head.to_vec()), ReadAction::Eof]);
+            let (mut application, probes) = H1App::new(vec![Response::fixed(403, b"no")]);
+            application.respond_early = true;
+            let mut options = owned_options(context, transport);
+            options.io.drain_request_body_on_drop = true;
+            let (session, _handle) = OwnedH1Session::new(application, options).unwrap();
+            let result = session.run().await;
+            let observed = probes
+                .borrow()
+                .iter()
+                .map(|probe| probe.observed())
+                .collect::<Vec<_>>();
+            (wire_of(&state, result), observed)
+        })
+    });
+    let output = String::from_utf8_lossy(&wire.output);
+    assert_eq!(wire.error, None, "{output:?}");
+    assert_eq!(wire.close, CloseKind::ShutdownWrite);
+    assert!(output.starts_with("HTTP/1.1 403 "), "{output:?}");
+    assert!(output.contains("\r\nConnection: close\r\n"), "{output:?}");
+    assert!(output.ends_with("\r\n\r\nno"), "{output:?}");
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].completed, 1);
+    assert!(observed[0].cancelled.is_empty());
+}
+
+/// A CONNECT whose reader stops its request body without error while the
+/// final head is still pending, after an interim head, is judged by the
+/// final head when it arrives. Only that head resolves the stop: a final
+/// head that accepts the tunnel does not write further bytes and fails the
+/// connection, and one that rejects it gets its response and a staged close.
+#[test]
+fn a_stop_while_the_final_head_is_pending_is_judged_by_that_head() {
+    for (label, response, accepted) in [
+        (
+            "rejected",
+            Response {
+                interim: vec![100],
+                ..Response::fixed(403, b"no")
+            },
+            false,
+        ),
+        (
+            "accepted",
+            Response {
+                interim: vec![100],
+                // The final head waits for the gate that holds the upload.
+                tunnel: false,
+                ..Response::tunnel(200, b"down", false)
+            },
+            true,
+        ),
+    ] {
+        let (wire, observed, before_stop) = run_on_host(move |context| {
+            Box::pin(async move {
+                let (transport, state) = ScriptedTransport::new([
+                    ReadAction::Data([CONNECT_HEAD, b"up"].concat()),
+                    ReadAction::Eof,
+                ]);
+                let gate = Rc::new(tokio::sync::Notify::new());
+                let (mut application, probes) = H1App::new(vec![response]);
+                application.stop_request = Some((HttpErrorCode::NO_ERROR, StopAt::Script));
+                application.body_gate = Some(Rc::clone(&gate));
+                let script_held = Rc::clone(&application.script_held);
+                let mut options = owned_options(context.clone(), transport);
+                options.io.drain_request_body_on_drop = false;
+                let (session, _handle) = OwnedH1Session::new(application, options).unwrap();
+                let done = Cell::new(false);
+                let run = async {
+                    let result = session.run().await;
+                    done.set(true);
+                    result
+                };
+                let script = async {
+                    for _ in 0..STOP_SETTLE {
+                        if script_held.borrow().is_some() {
+                            break;
+                        }
+                        context.host().yield_to_io().await;
+                    }
+                    settle_unless_done(&context, &done).await;
+                    let before_stop = state.borrow().writes.concat();
+                    let held = script_held.borrow_mut().take();
+                    let mut body = held.expect("the exchange holds its request body");
+                    body.stop_reading(Some(HttpErrorCode::NO_ERROR));
+                    drop(body);
+                    // The driver takes the stop while the final head is pending.
+                    settle_unless_done(&context, &done).await;
+                    gate.notify_one();
+                    before_stop
+                };
+                let (result, before_stop) = futures::join!(run, script);
+                let observed = probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.observed())
+                    .collect::<Vec<_>>();
+                (wire_of(&state, result), observed, before_stop)
+            })
+        });
+        let before_stop = String::from_utf8_lossy(&before_stop).into_owned();
+        assert!(
+            before_stop.starts_with("HTTP/1.1 100 "),
+            "{label}: the interim head went out first: {before_stop:?}"
+        );
+        assert!(
+            !before_stop.contains("HTTP/1.1 200 ") && !before_stop.contains("HTTP/1.1 403 "),
+            "{label}: the final head was pending at the stop: {before_stop:?}"
+        );
+        let output = String::from_utf8_lossy(&wire.output);
+        if accepted {
+            assert_eq!(
+                wire.error,
+                Some(HttpErrorCode::NO_ERROR),
+                "{label}: {output:?}"
+            );
+            assert_eq!(wire.close, CloseKind::Reset, "{label}");
+            assert_eq!(
+                output, before_stop,
+                "{label}: the driver does not write past the interim head"
+            );
+            assert_eq!(observed[0].response_complete, 0, "{label}");
+            assert_eq!(observed[0].completed, 0, "{label}");
+            assert_eq!(
+                observed[0].cancelled,
+                [(HttpErrorCode::NO_ERROR, false)],
+                "{label}"
+            );
+        } else {
+            assert_eq!(wire.error, None, "{label}: {output:?}");
+            assert_eq!(wire.close, CloseKind::ShutdownWrite, "{label}");
+            assert!(
+                output.starts_with(&before_stop),
+                "{label}: the interim head first: {output:?}"
+            );
+            assert!(output.contains("HTTP/1.1 403 "), "{label}: {output:?}");
+            assert!(
+                output.contains("\r\nConnection: close\r\n"),
+                "{label}: {output:?}"
+            );
+            assert!(output.ends_with("\r\n\r\nno"), "{label}: {output:?}");
+            assert_eq!(observed[0].completed, 1, "{label}");
+            assert!(observed[0].cancelled.is_empty(), "{label}");
+        }
+        assert_eq!(observed.len(), 1, "{label}");
+    }
+}
+
+/// Without `drain_request_body_on_drop`, a request body that its reader drops unread
+/// stops the upload: the response closes the connection and what follows is not
+/// read as a request. With it, the upload drains through its end and the next
+/// request is served.
+#[test]
+fn a_dropped_request_body_drains_only_when_configured() {
+    for drain in [false, true] {
+        let (wire, observed) = run_on_host(move |context| {
+            Box::pin(async move {
+                let release = Arc::new(tokio::sync::Notify::new());
+                let mut reads = vec![
+                    ReadAction::Data(
+                        b"POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc".to_vec(),
+                    ),
+                    ReadAction::WaitData(Arc::clone(&release), b"defghij".to_vec()),
+                    ReadAction::Data(
+                        b"GET /next HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".to_vec(),
+                    ),
+                ];
+                if !drain {
+                    // The staged close reads to the peer's EOF.
+                    reads.push(ReadAction::Eof);
+                }
+                let (transport, state) = ScriptedTransport::new(reads);
+                let (mut application, probes) = H1App::new(vec![
+                    Response::fixed(200, b"first"),
+                    Response::fixed(200, b"second"),
+                ]);
+                application.respond_early = true;
+                let mut options = owned_options(context.clone(), transport);
+                options.io.drain_request_body_on_drop = drain;
+                let (session, _handle) = OwnedH1Session::new(application, options).unwrap();
+                let releaser = async {
+                    first_writes(&context, &state).await;
+                    release.notify_one();
+                };
+                let (result, ()) = futures::join!(session.run(), releaser);
+                let observed = probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.observed())
+                    .collect::<Vec<_>>();
+                (wire_of(&state, result), observed)
+            })
+        });
+        assert_eq!(wire.error, None, "drain={drain}");
+        let output = String::from_utf8_lossy(&wire.output);
+        assert!(output.contains("first"), "drain={drain}: {output:?}");
+        assert_eq!(observed.len(), if drain { 2 } else { 1 }, "drain={drain}");
+        assert_eq!(
+            output.contains("second"),
+            drain,
+            "drain={drain}: {output:?}"
+        );
+        if !drain {
+            assert!(output.contains("\r\nConnection: close\r\n"), "{output:?}");
+        }
     }
 }
 
@@ -6584,33 +7027,803 @@ fn a_whole_request_stopped_without_error_keeps_the_connection_alive() {
     assert_eq!(run.wire.close, CloseKind::ShutdownWrite);
 }
 
-/// A request whose reader stops it without error only once its whole response was written,
-/// with its upload still open, keeps the connection. The rest of the upload is read and
-/// discarded, and the next request is served.
+/// A request whose reader stops it without error only once its response has
+/// ended, with its upload still open, keeps the connection. That holds once
+/// the whole response was written, when the exchange can retire at the stop,
+/// and while the serialized response's write is still held, when the rest of
+/// the upload is read and discarded while the exchange is live. The next
+/// request is served whether or not a dropped request body drains: the stop
+/// takes the reader away in both cases.
 #[test]
 fn a_request_stopped_after_its_response_ended_keeps_the_connection() {
-    let run = stop_run(StopCase {
-        stop: (HttpErrorCode::NO_ERROR, StopAt::Script),
-        first: OPEN_UPLOAD.to_vec(),
-        rest: [UPLOAD_END, NEXT_GET].concat(),
-        response: trailered_response(),
-        hold: None,
-    });
+    for drain in [true, false] {
+        for write_held in [false, true] {
+            a_request_stopped_after_its_response_ended(drain, write_held);
+        }
+    }
+}
+
+fn a_request_stopped_after_its_response_ended(drain: bool, write_held: bool) {
+    let run = stop_run_draining(
+        StopCase {
+            stop: (HttpErrorCode::NO_ERROR, StopAt::Script),
+            first: OPEN_UPLOAD.to_vec(),
+            rest: [UPLOAD_END, NEXT_GET].concat(),
+            response: trailered_response(),
+            hold: write_held.then_some(b"x-trailer".as_slice()),
+        },
+        drain,
+        write_held,
+    );
     assert!(
         run.before_stop.contains("\r\nConnection: keep-alive\r\n")
             && run.before_stop.ends_with(TRAILERED_END),
-        "the whole response was written before the stop: {:?}",
+        "the whole response had reached the transport before the stop: {:?}",
         run.before_stop
     );
     let output = String::from_utf8_lossy(&run.wire.output);
-    assert_eq!(run.wire.error, None, "{output:?}");
+    assert_eq!(
+        run.wire.error, None,
+        "drain={drain} write_held={write_held}: {output:?}"
+    );
     let urls: Vec<_> = run.observed.iter().map(|probe| probe.url.clone()).collect();
-    assert_eq!(urls, [b"/u".to_vec(), b"/2".to_vec()], "{output:?}");
+    assert_eq!(
+        urls,
+        [b"/u".to_vec(), b"/2".to_vec()],
+        "drain={drain} write_held={write_held}: {output:?}"
+    );
     for probe in &run.observed {
         assert_completed_once(probe, "each request");
     }
     assert_eq!(output.matches("HTTP/1.1 200 ").count(), 2, "{output:?}");
     assert_eq!(run.wire.close, CloseKind::ShutdownWrite);
+}
+
+/// A body read that is still pending apart from its holder defers the
+/// source's completion, but it does not hide a stop from the driver poll that
+/// produces the response head. An ordinary holder drop, a closing response
+/// that stops its drain, and a rejected upgrade all stop ingress before later turns can
+/// parse the peer EOF, so the response closes in stages once the read runs.
+#[test]
+fn a_pending_read_does_not_hide_a_stop_in_the_head_poll() {
+    for (label, request, drain, response) in [
+        (
+            "ordinary",
+            b"POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc".to_vec(),
+            false,
+            Response::fixed(200, b"no"),
+        ),
+        (
+            "rejected upgrade",
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\n\
+              Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\nContent-Length: 10\r\n\r\nabc"
+                .to_vec(),
+            true,
+            Response::fixed(403, b"no"),
+        ),
+        (
+            "closing response",
+            b"POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc".to_vec(),
+            true,
+            Response {
+                close: true,
+                ..Response::fixed(200, b"no")
+            },
+        ),
+    ] {
+        let (wire, observed, before_read, completed_before, read_ready) =
+            run_on_host(move |context| {
+                Box::pin(async move {
+                    let send_eof = Arc::new(tokio::sync::Notify::new());
+                    let (transport, state) = ScriptedTransport::new([
+                        ReadAction::Data(request),
+                        ReadAction::WaitEof(Arc::clone(&send_eof)),
+                    ]);
+                    let pending: PendingRequestRead = Rc::default();
+                    let (mut application, probes) = H1App::new(vec![response]);
+                    application.respond_early = true;
+                    application.pending_read = Some(Rc::clone(&pending));
+                    let mut options = owned_options(context.clone(), transport);
+                    options.io.drain_request_body_on_drop = drain;
+                    let (session, _handle) = OwnedH1Session::new(application, options).unwrap();
+                    let done = Cell::new(false);
+                    let run = async {
+                        let result = session.run().await;
+                        done.set(true);
+                        result
+                    };
+                    let script = async {
+                        settle_unless_done(&context, &done).await;
+                        send_eof.notify_one();
+                        settle_unless_done(&context, &done).await;
+                        let before_read = state.borrow().writes.concat();
+                        let completed_before = probes.borrow()[0].completed.get();
+                        let mut read = pending
+                            .borrow_mut()
+                            .take()
+                            .expect("the exchange started its pending read");
+                        let read_ready = read
+                            .as_mut()
+                            .poll(&mut Context::from_waker(Waker::noop()))
+                            .is_ready();
+                        drop(read);
+                        (before_read, completed_before, read_ready)
+                    };
+                    let (result, (before_read, completed_before, read_ready)) =
+                        futures::join!(run, script);
+                    let observed = probes
+                        .borrow()
+                        .iter()
+                        .map(|probe| probe.observed())
+                        .collect::<Vec<_>>();
+                    (
+                        wire_of(&state, result),
+                        observed,
+                        before_read,
+                        completed_before,
+                        read_ready,
+                    )
+                })
+            });
+        let before_read = String::from_utf8_lossy(&before_read).into_owned();
+        assert!(
+            before_read.contains("\r\nConnection: close\r\n") && before_read.ends_with("no"),
+            "{label}: the stop reached the response before the read ran: {before_read:?}"
+        );
+        assert_eq!(
+            completed_before, 0,
+            "{label}: retirement waits for the read"
+        );
+        assert!(read_ready, "{label}: the stop woke the pending read");
+        assert_eq!(wire.error, None, "{label}: {before_read:?}");
+        assert_eq!(wire.close, CloseKind::ShutdownWrite, "{label}");
+        assert_eq!(observed.len(), 1, "{label}");
+        assert_completed_once(&observed[0], label);
+    }
+}
+
+/// A reader that drops an unfinished upload only after a bodiless final
+/// head ended a response that closes the connection still gets a staged
+/// close. The write is held at the drop, and the peer EOF that follows does
+/// not reset the connection. A rejected upgrade and an ordinary request
+/// with `Connection: close` take the same path; a reusable connection keeps
+/// discarding its upload instead, as the keep-alive cases above show.
+#[test]
+fn a_late_drop_on_a_closing_connection_still_closes_in_stages() {
+    for (label, request, response, marker) in [
+        (
+            "rejected upgrade",
+            b"GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\n\
+              Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+              Sec-WebSocket-Version: 13\r\nContent-Length: 10\r\n\r\nabc"
+                .to_vec(),
+            Response::fixed(403, b""),
+            b"403".to_vec(),
+        ),
+        (
+            "ordinary close",
+            b"POST /u HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\
+              Content-Length: 10\r\n\r\nabc"
+                .to_vec(),
+            Response::fixed(200, b""),
+            b"200".to_vec(),
+        ),
+    ] {
+        let (wire, observed, before_drop) = run_on_host(move |context| {
+            Box::pin(async move {
+                let send_eof = Arc::new(tokio::sync::Notify::new());
+                let (transport, state) = ScriptedTransport::new([
+                    ReadAction::Data(request),
+                    ReadAction::WaitEof(Arc::clone(&send_eof)),
+                ]);
+                let release = Rc::new(tokio::sync::Notify::new());
+                state.borrow_mut().write_gate = Some((marker.clone(), Rc::clone(&release)));
+                let gate = Rc::new(tokio::sync::Notify::new());
+                let (mut application, probes) = H1App::new(vec![response]);
+                application.stop_request = Some((HttpErrorCode::NO_ERROR, StopAt::Script));
+                application.body_gate = Some(Rc::clone(&gate));
+                let script_held = Rc::clone(&application.script_held);
+                let mut options = owned_options(context.clone(), transport);
+                options.io.drain_request_body_on_drop = true;
+                let (session, _handle) = OwnedH1Session::new(application, options).unwrap();
+                let done = Cell::new(false);
+                let run = async {
+                    let result = session.run().await;
+                    done.set(true);
+                    result
+                };
+                let script = async {
+                    for _ in 0..STOP_SETTLE {
+                        if script_held.borrow().is_some() {
+                            break;
+                        }
+                        context.host().yield_to_io().await;
+                    }
+                    gate.notify_one();
+                    for _ in 0..STOP_SETTLE {
+                        let written = state.borrow().writes.concat();
+                        if done.get() || written.windows(marker.len()).any(|part| part == marker) {
+                            break;
+                        }
+                        context.host().yield_to_io().await;
+                    }
+                    settle_unless_done(&context, &done).await;
+                    let before_drop = state.borrow().writes.concat();
+                    let held = script_held.borrow_mut().take();
+                    drop(held.expect("the exchange holds its request body"));
+                    settle_unless_done(&context, &done).await;
+                    send_eof.notify_one();
+                    settle_unless_done(&context, &done).await;
+                    state.borrow_mut().write_gate = None;
+                    release.notify_one();
+                    before_drop
+                };
+                let (result, before_drop) = futures::join!(run, script);
+                let observed = probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.observed())
+                    .collect::<Vec<_>>();
+                (wire_of(&state, result), observed, before_drop)
+            })
+        });
+        let before_drop = String::from_utf8_lossy(&before_drop).into_owned();
+        assert!(
+            before_drop.contains("\r\nContent-Length: 0\r\n")
+                && before_drop.contains("\r\nConnection: close\r\n"),
+            "{label}: the bodiless closing head went out first: {before_drop:?}"
+        );
+        assert_eq!(wire.error, None, "{label}: {before_drop:?}");
+        assert_eq!(wire.close, CloseKind::ShutdownWrite, "{label}");
+        assert_eq!(observed.len(), 1, "{label}");
+        assert_completed_once(&observed[0], label);
+    }
+}
+
+/// With `drain_request_body_on_drop`, a dropped unfinished upload is not
+/// drained on a connection that will not carry another request: the request
+/// or the response selects `Connection: close`, HTTP/1.0 does not keep the
+/// connection alive, an upgrade that the codec does not hand over as one
+/// ends reuse, or a local drain begins before the final head, waiting for
+/// that response or not. Whether the body is dropped before the final head
+/// or after the whole response, the exchange completes and the write side
+/// shuts down while the peer stays open with the upload unfinished.
+#[test]
+fn a_dropped_upload_on_a_closing_connection_is_not_drained() {
+    let reply = Response::fixed(200, b"reply");
+    let ordinary = b"POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc".to_vec();
+    let cases = [
+        (
+            "request close",
+            b"POST /u HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\
+              Content-Length: 10\r\n\r\nabc"
+                .to_vec(),
+            reply.clone(),
+            None,
+        ),
+        (
+            "HTTP/1.0",
+            b"POST /u HTTP/1.0\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc".to_vec(),
+            reply.clone(),
+            None,
+        ),
+        (
+            "other upgrade",
+            b"GET /upgrade HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\n\
+              Upgrade: future-protocol\r\nContent-Length: 10\r\n\r\nabc"
+                .to_vec(),
+            reply.clone(),
+            None,
+        ),
+        (
+            "other upgrade without Connection",
+            b"GET /upgrade HTTP/1.1\r\nHost: a\r\nUpgrade: future-protocol\r\n\
+              Content-Length: 10\r\n\r\nabc"
+                .to_vec(),
+            reply.clone(),
+            None,
+        ),
+        (
+            "websocket without Connection",
+            b"GET /upgrade HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n\
+              Content-Length: 10\r\n\r\nabc"
+                .to_vec(),
+            reply.clone(),
+            None,
+        ),
+        (
+            "websocket over HTTP/1.0",
+            b"GET /upgrade HTTP/1.0\r\nHost: a\r\n\
+              Upgrade: websocket\r\nContent-Length: 10\r\n\r\nabc"
+                .to_vec(),
+            reply.clone(),
+            None,
+        ),
+        (
+            "response close",
+            ordinary.clone(),
+            Response {
+                close: true,
+                ..reply.clone()
+            },
+            None,
+        ),
+        ("local drain", ordinary.clone(), reply.clone(), Some(false)),
+        ("waiting local drain", ordinary, reply, Some(true)),
+    ];
+    for (label, request, response, local_drain) in cases {
+        for drop_after in [false, true] {
+            let label = format!("{label}, drop_after={drop_after}");
+            let (request, response) = (request.clone(), response.clone());
+            let (wire, observed, staged, before_drop) = run_on_host(move |context| {
+                Box::pin(async move {
+                    let send_eof = Arc::new(tokio::sync::Notify::new());
+                    let (transport, state) = ScriptedTransport::new([
+                        ReadAction::Data(request),
+                        ReadAction::WaitEof(Arc::clone(&send_eof)),
+                    ]);
+                    let gate = Rc::new(tokio::sync::Notify::new());
+                    let (mut application, probes) = H1App::new(vec![response]);
+                    if drop_after {
+                        application.stop_request = Some((HttpErrorCode::NO_ERROR, StopAt::Script));
+                        application.body_gate = Some(Rc::clone(&gate));
+                    } else {
+                        application.respond_early = true;
+                    }
+                    let script_held = Rc::clone(&application.script_held);
+                    let drain_in = Rc::clone(&application.drain_in);
+                    let mut options = owned_options(context.clone(), transport);
+                    options.io.drain_request_body_on_drop = true;
+                    options.io.wait_for_http1_response_on_drain = local_drain.unwrap_or(false);
+                    let (session, handle) = OwnedH1Session::new(application, options).unwrap();
+                    if local_drain.is_some() && !drop_after {
+                        *drain_in.borrow_mut() = Some(("request", handle.clone()));
+                    }
+                    let done = Cell::new(false);
+                    let run = async {
+                        let result = session.run().await;
+                        done.set(true);
+                        result
+                    };
+                    let script = async {
+                        let mut before_drop = Vec::new();
+                        if drop_after {
+                            for _ in 0..STOP_SETTLE {
+                                if script_held.borrow().is_some() {
+                                    break;
+                                }
+                                context.host().yield_to_io().await;
+                            }
+                            if local_drain.is_some() {
+                                assert!(handle.initiate_drain().unwrap());
+                                settle_unless_done(&context, &done).await;
+                            }
+                            gate.notify_one();
+                            settle_unless_done(&context, &done).await;
+                            before_drop = state.borrow().writes.concat();
+                            let held = script_held.borrow_mut().take();
+                            drop(held.expect("the exchange holds its request body"));
+                        }
+                        settle_unless_done(&context, &done).await;
+                        let staged = (
+                            state.borrow().writes.concat(),
+                            state.borrow().close,
+                            probes.borrow()[0].completed.get(),
+                            done.get(),
+                        );
+                        send_eof.notify_one();
+                        (staged, before_drop)
+                    };
+                    let (result, (staged, before_drop)) = futures::join!(run, script);
+                    let observed = probes
+                        .borrow()
+                        .iter()
+                        .map(|probe| probe.observed())
+                        .collect::<Vec<_>>();
+                    (wire_of(&state, result), observed, staged, before_drop)
+                })
+            });
+            if drop_after {
+                assert!(
+                    before_drop.ends_with(b"\r\n\r\nreply"),
+                    "{label}: the whole response went out before the drop: {:?}",
+                    String::from_utf8_lossy(&before_drop)
+                );
+            }
+            let (output, close, completed, done) = staged;
+            let output = String::from_utf8_lossy(&output).into_owned();
+            assert_eq!(output.matches("HTTP/1.").count(), 1, "{label}: {output:?}");
+            assert!(
+                output.contains("\r\nConnection: close\r\n"),
+                "{label}: {output:?}"
+            );
+            assert!(output.ends_with("\r\n\r\nreply"), "{label}: {output:?}");
+            assert_eq!(completed, 1, "{label}: completion before peer EOF");
+            assert_eq!(
+                close,
+                CloseKind::ShutdownWrite,
+                "{label}: the write side shuts down before peer EOF"
+            );
+            assert!(!done, "{label}: the staged close still reads");
+            assert_eq!(wire.error, None, "{label}: {output:?}");
+            assert_eq!(observed.len(), 1, "{label}");
+            assert_completed_once(&observed[0], &label);
+        }
+    }
+}
+
+/// Stopping a closing connection's drain does not stop a reader that is
+/// still reading. The head goes out first, the rest of the upload reaches
+/// the reader, and the response body follows.
+#[test]
+fn a_closing_connection_keeps_an_active_reader_reading() {
+    for (label, request, close) in [
+        (
+            "request close",
+            b"POST /u HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\
+              Content-Length: 10\r\n\r\nabc"
+                .to_vec(),
+            false,
+        ),
+        (
+            "response close",
+            b"POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc".to_vec(),
+            true,
+        ),
+    ] {
+        let (wire, observed, head) = run_on_host(move |context| {
+            Box::pin(async move {
+                let release = Arc::new(tokio::sync::Notify::new());
+                let (transport, state) = ScriptedTransport::new([
+                    ReadAction::Data(request),
+                    ReadAction::WaitData(Arc::clone(&release), b"defghij".to_vec()),
+                ]);
+                let (application, probes) = H1App::new(vec![Response {
+                    tunnel: true,
+                    close,
+                    ..Response::fixed(200, b"reply")
+                }]);
+                let mut options = owned_options(context.clone(), transport);
+                options.io.drain_request_body_on_drop = true;
+                let (session, _handle) = OwnedH1Session::new(application, options).unwrap();
+                let done = Cell::new(false);
+                let run = async {
+                    let result = session.run().await;
+                    done.set(true);
+                    result
+                };
+                let script = async {
+                    settle_unless_done(&context, &done).await;
+                    let head = state.borrow().writes.concat();
+                    release.notify_one();
+                    head
+                };
+                let (result, head) = futures::join!(run, script);
+                let observed = probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.observed())
+                    .collect::<Vec<_>>();
+                (wire_of(&state, result), observed, head)
+            })
+        });
+        let head = String::from_utf8_lossy(&head).into_owned();
+        assert!(
+            head.contains("\r\nConnection: close\r\n") && head.ends_with("\r\n\r\n"),
+            "{label}: the closing head alone went out first: {head:?}"
+        );
+        assert_eq!(wire.error, None, "{label}");
+        assert_eq!(observed[0].request_body, b"abcdefghij", "{label}");
+        assert!(
+            wire.output.ends_with(b"\r\n\r\nreply"),
+            "{label}: {:?}",
+            String::from_utf8_lossy(&wire.output)
+        );
+        assert_completed_once(&observed[0], label);
+    }
+}
+
+/// A local drain after the final head stops a dropped upload that is still
+/// draining, unless it waits for the next response. A waiting drain keeps
+/// the discard, serves that request, and closes after its response.
+#[test]
+fn a_local_drain_after_the_final_head_waits_only_when_configured() {
+    for wait in [false, true] {
+        let (wire, observed, at_drain) = run_on_host(move |context| {
+            Box::pin(async move {
+                let release = Arc::new(tokio::sync::Notify::new());
+                let send_eof = Arc::new(tokio::sync::Notify::new());
+                let (transport, state) = ScriptedTransport::new([
+                    ReadAction::Data(
+                        b"POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc".to_vec(),
+                    ),
+                    ReadAction::WaitData(
+                        Arc::clone(&release),
+                        [b"defghij".as_slice(), NEXT_GET].concat(),
+                    ),
+                    ReadAction::WaitEof(Arc::clone(&send_eof)),
+                ]);
+                let (mut application, probes) = H1App::new(vec![
+                    Response::fixed(200, b"first"),
+                    Response::fixed(200, b"second"),
+                ]);
+                application.respond_early = true;
+                let mut options = owned_options(context.clone(), transport);
+                options.io.drain_request_body_on_drop = true;
+                options.io.wait_for_http1_response_on_drain = wait;
+                let (session, handle) = OwnedH1Session::new(application, options).unwrap();
+                let done = Cell::new(false);
+                let run = async {
+                    let result = session.run().await;
+                    done.set(true);
+                    result
+                };
+                let script = async {
+                    settle_unless_done(&context, &done).await;
+                    assert!(handle.initiate_drain().unwrap());
+                    settle_unless_done(&context, &done).await;
+                    let at_drain = (
+                        state.borrow().writes.concat(),
+                        state.borrow().close,
+                        probes.borrow()[0].completed.get(),
+                    );
+                    release.notify_one();
+                    settle_unless_done(&context, &done).await;
+                    send_eof.notify_one();
+                    at_drain
+                };
+                let (result, at_drain) = futures::join!(run, script);
+                let observed = probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.observed())
+                    .collect::<Vec<_>>();
+                (wire_of(&state, result), observed, at_drain)
+            })
+        });
+        let (output, close, completed) = at_drain;
+        let output = String::from_utf8_lossy(&output).into_owned();
+        assert!(
+            output.contains("\r\nConnection: keep-alive\r\n") && output.ends_with("first"),
+            "wait={wait}: the head went out before the drain: {output:?}"
+        );
+        assert_eq!(wire.error, None, "wait={wait}");
+        let whole = String::from_utf8_lossy(&wire.output).into_owned();
+        if wait {
+            assert_eq!(
+                close,
+                CloseKind::Open,
+                "the drain waits for the next request"
+            );
+            assert_eq!(completed, 0, "the upload still drains toward reuse");
+            assert_eq!(observed.len(), 2, "{whole:?}");
+            assert!(whole.ends_with("\r\n\r\nsecond"), "{whole:?}");
+            assert_eq!(
+                whole.matches("\r\nConnection: close\r\n").count(),
+                1,
+                "{whole:?}"
+            );
+        } else {
+            assert_eq!(close, CloseKind::ShutdownWrite);
+            assert_eq!(completed, 1, "completion before the upload ends");
+            assert_eq!(observed.len(), 1, "what follows is not parsed: {whole:?}");
+            assert_eq!(whole, output, "no second response");
+        }
+        for probe in &observed {
+            assert_completed_once(probe, "each served request");
+        }
+    }
+}
+
+/// An accepted CONNECT or WebSocket tunnel keeps its drain through EOF: a
+/// dropped tunnel body does not complete the exchange while the peer stays
+/// open, and the staged close for a closing ordinary request does not apply.
+#[test]
+fn an_accepted_tunnel_still_drains_through_eof() {
+    for (label, head, response) in [
+        (
+            "CONNECT",
+            CONNECT_HEAD,
+            Response::tunnel(200, b"down", false),
+        ),
+        (
+            "WebSocket",
+            WEBSOCKET_HEAD,
+            Response::tunnel(200, b"down", true),
+        ),
+    ] {
+        let (wire, observed, open) = run_on_host(move |context| {
+            Box::pin(async move {
+                let release = Arc::new(tokio::sync::Notify::new());
+                let (transport, state) = ScriptedTransport::new([
+                    ReadAction::Data([head, b"up"].concat()),
+                    ReadAction::WaitData(Arc::clone(&release), b"more".to_vec()),
+                    ReadAction::Eof,
+                ]);
+                let (mut application, probes) = H1App::new(vec![response]);
+                application.respond_early = true;
+                let mut options = owned_options(context.clone(), transport);
+                options.io.drain_request_body_on_drop = true;
+                let (session, _handle) = OwnedH1Session::new(application, options).unwrap();
+                let done = Cell::new(false);
+                let run = async {
+                    let result = session.run().await;
+                    done.set(true);
+                    result
+                };
+                let script = async {
+                    settle_unless_done(&context, &done).await;
+                    let open = (
+                        state.borrow().writes.concat(),
+                        state.borrow().close,
+                        probes.borrow()[0].completed.get(),
+                        done.get(),
+                    );
+                    release.notify_one();
+                    open
+                };
+                let (result, open) = futures::join!(run, script);
+                let observed = probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.observed())
+                    .collect::<Vec<_>>();
+                (wire_of(&state, result), observed, open)
+            })
+        });
+        let (output, close, completed, done) = open;
+        assert!(output.ends_with(b"down"), "{label}: {output:?}");
+        assert_eq!(close, CloseKind::Open, "{label}");
+        assert_eq!(completed, 0, "{label}: the tunnel drains until EOF");
+        assert!(!done, "{label}");
+        assert_eq!(wire.error, None, "{label}");
+        assert_completed_once(&observed[0], label);
+    }
+}
+
+/// A local drain that begins while the request head is still arriving stops
+/// the dropped upload once that head arrives, whether the drain waits for
+/// the response or not.
+#[test]
+fn a_local_drain_before_the_request_head_stops_the_dropped_upload() {
+    for wait in [false, true] {
+        let (wire, observed, staged) = run_on_host(move |context| {
+            Box::pin(async move {
+                let release = Arc::new(tokio::sync::Notify::new());
+                let send_eof = Arc::new(tokio::sync::Notify::new());
+                let (transport, state) = ScriptedTransport::new([
+                    ReadAction::Data(b"POST /u HTTP/1.1\r\n".to_vec()),
+                    ReadAction::WaitData(
+                        Arc::clone(&release),
+                        b"Host: a\r\nContent-Length: 10\r\n\r\nabc".to_vec(),
+                    ),
+                    ReadAction::WaitEof(Arc::clone(&send_eof)),
+                ]);
+                let (mut application, probes) = H1App::new(vec![Response::fixed(200, b"reply")]);
+                application.respond_early = true;
+                let mut options = owned_options(context.clone(), transport);
+                options.io.drain_request_body_on_drop = true;
+                options.io.wait_for_http1_response_on_drain = wait;
+                let (session, handle) = OwnedH1Session::new(application, options).unwrap();
+                let done = Cell::new(false);
+                let run = async {
+                    let result = session.run().await;
+                    done.set(true);
+                    result
+                };
+                let script = async {
+                    settle_unless_done(&context, &done).await;
+                    assert!(handle.initiate_drain().unwrap());
+                    settle_unless_done(&context, &done).await;
+                    release.notify_one();
+                    settle_unless_done(&context, &done).await;
+                    let staged = (
+                        state.borrow().writes.concat(),
+                        state.borrow().close,
+                        probes.borrow()[0].completed.get(),
+                        done.get(),
+                    );
+                    send_eof.notify_one();
+                    staged
+                };
+                let (result, staged) = futures::join!(run, script);
+                let observed = probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.observed())
+                    .collect::<Vec<_>>();
+                (wire_of(&state, result), observed, staged)
+            })
+        });
+        let (output, close, completed, done) = staged;
+        let output = String::from_utf8_lossy(&output).into_owned();
+        assert!(
+            output.contains("\r\nConnection: close\r\n") && output.ends_with("\r\n\r\nreply"),
+            "wait={wait}: {output:?}"
+        );
+        assert_eq!(close, CloseKind::ShutdownWrite, "wait={wait}");
+        assert_eq!(completed, 1, "wait={wait}");
+        assert!(!done, "wait={wait}: the staged close still reads");
+        assert_eq!(wire.error, None, "wait={wait}");
+        assert_completed_once(&observed[0], "the drained request");
+    }
+}
+
+/// Under `AsOrdinaryRequest`, an upgrade request stays reusable, so a dropped
+/// upload still drains through its end and the next request is served.
+#[test]
+fn an_ordinary_upgrade_request_still_drains_toward_reuse() {
+    let (wire, observed, open) = run_on_host(move |context| {
+        Box::pin(async move {
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([
+                ReadAction::Data(
+                    b"GET /upgrade HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\n\
+                      Upgrade: future-protocol\r\nContent-Length: 10\r\n\r\nabc"
+                        .to_vec(),
+                ),
+                ReadAction::WaitData(
+                    Arc::clone(&release),
+                    [
+                        b"defghij".as_slice(),
+                        b"GET /2 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+                    ]
+                    .concat(),
+                ),
+            ]);
+            let (mut application, probes) = H1App::new(vec![
+                Response::fixed(200, b"first"),
+                Response::fixed(200, b"second"),
+            ]);
+            application.respond_early = true;
+            let mut options = owned_options(context.clone(), transport);
+            options.io.drain_request_body_on_drop = true;
+            options.http1 = ordinary_request_policy();
+            let (session, _handle) = OwnedH1Session::new(application, options).unwrap();
+            let done = Cell::new(false);
+            let run = async {
+                let result = session.run().await;
+                done.set(true);
+                result
+            };
+            let script = async {
+                settle_unless_done(&context, &done).await;
+                let open = (
+                    state.borrow().writes.concat(),
+                    state.borrow().close,
+                    probes.borrow()[0].completed.get(),
+                );
+                release.notify_one();
+                open
+            };
+            let (result, open) = futures::join!(run, script);
+            let observed = probes
+                .borrow()
+                .iter()
+                .map(|probe| probe.observed())
+                .collect::<Vec<_>>();
+            (wire_of(&state, result), observed, open)
+        })
+    });
+    let (output, close, completed) = open;
+    let output = String::from_utf8_lossy(&output).into_owned();
+    assert!(
+        output.contains("\r\nConnection: keep-alive\r\n") && output.ends_with("first"),
+        "{output:?}"
+    );
+    assert_eq!(close, CloseKind::Open);
+    assert_eq!(completed, 0, "the upload still drains");
+    assert_eq!(wire.error, None);
+    assert_eq!(observed.len(), 2);
+    assert!(
+        wire.output.ends_with(b"\r\n\r\nsecond"),
+        "{:?}",
+        String::from_utf8_lossy(&wire.output)
+    );
+    for probe in &observed {
+        assert_completed_once(probe, "each served request");
+    }
 }
 
 /// One `staged_close_run`.
@@ -10143,6 +11356,51 @@ fn h1_read_timeout_drains_idle_and_active_connections() {
             assert!(text.contains("Connection: close"), "{text:?}");
             assert_eq!(*probes.borrow()[0].request_body.borrow(), b"abc");
             assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+        })
+    });
+}
+
+/// A read timeout that drains a connection whose dropped upload is still
+/// draining stops that drain. The exchange completes and the write side
+/// shuts down while the peer stays open with the upload unfinished.
+#[test]
+fn h1_read_timeout_stops_a_dropped_uploads_drain() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let send_eof = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([
+                ReadAction::Data(
+                    b"POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc".to_vec(),
+                ),
+                ReadAction::WaitEof(Arc::clone(&send_eof)),
+            ]);
+            let (mut application, probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            application.respond_early = true;
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| {
+                    io.read_timeout = TIMER;
+                    io.drain_request_body_on_drop = true;
+                }),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert!(state.borrow().writes.concat().ends_with(b"hello"));
+                assert_eq!(probes.borrow()[0].completed.get(), 0);
+                host.advance(TIMER);
+                settle().await;
+                assert_eq!(
+                    probes.borrow()[0].completed.get(),
+                    1,
+                    "the expiry completes the exchange before peer EOF"
+                );
+                assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+                send_eof.notify_one();
+            });
+            result.expect("the staged close ends at peer EOF");
+            assert_eq!(probes.borrow().len(), 1);
+            assert!(probes.borrow()[0].cancelled.borrow().is_empty());
         })
     });
 }

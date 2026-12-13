@@ -15,10 +15,19 @@
 //!
 //! The exchanges of one connection share its handler and base context, and an
 //! exchange clones the context only for a request it passes to `handle_request`.
+//! That context carries the exchange's `ExchangeCompletion`, which retirement
+//! signals after it clears the response or drops the handler future. A driver
+//! that retires an exchange without waiting for its writes completes it then.
+//! A panic in the cleanup, from the response source or its reads, or in a
+//! finished handler future's destructor leaves the completion unconfirmed, as
+//! does retirement that begins during an unwind.
 
+use std::any::Any;
+use std::cell::RefCell;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::panic::resume_unwind;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Context;
@@ -29,6 +38,10 @@ use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpBodyEvent;
 use roxygen_core::events::HttpHeaderEvent;
+use roxygen_core::exchange::ExchangeCompletion;
+use roxygen_core::exchange::ExchangeCompletionError;
+use roxygen_core::exchange::ExchangeCompletionObserver;
+use roxygen_core::exchange::LocalExchangeCompletionFuture;
 use roxygen_core::fixed_source::get_error_response;
 use roxygen_core::handler::HandlerSessionContext;
 use roxygen_core::handler::HttpHandlerRef;
@@ -45,6 +58,7 @@ use roxygen_core::stream_source::HttpStreamSourceOwner;
 use roxygen_runtime::panic::discard_panic;
 use roxygen_session::owned::OwnedApplication;
 use roxygen_session::owned::OwnedExchange;
+use tokio::sync::watch;
 
 /// Turns a handler failure into an error response that closes the connection, as
 /// `UniplexSession` does: `408` for a read timeout, `500` otherwise.
@@ -74,6 +88,109 @@ fn failed_handler(error: HttpError) -> LocalHandlerFuture {
     Box::pin(std::future::ready(Err(error)))
 }
 
+type CompletionResult = Result<(), ExchangeCompletionError>;
+
+enum CompletionObservation {
+    Pending,
+    Waiting(watch::Sender<Option<CompletionResult>>),
+    Complete(CompletionResult),
+}
+
+/// One handled exchange's completion, shared by the exchange and every
+/// completion its handler context hands out. The watch channel is built only
+/// when a waiter arrives before retirement.
+struct CompletionState(RefCell<CompletionObservation>);
+
+impl CompletionState {
+    fn new() -> Self {
+        Self(RefCell::new(CompletionObservation::Pending))
+    }
+
+    fn signal(&self, result: CompletionResult) {
+        let publisher = {
+            let mut state = self.0.borrow_mut();
+            if matches!(*state, CompletionObservation::Complete(_)) {
+                return;
+            }
+            // The result is stored before any waiter wakes, so a waker that
+            // observes the completion while it wakes sees it.
+            match std::mem::replace(&mut *state, CompletionObservation::Complete(result)) {
+                CompletionObservation::Waiting(publisher) => Some(publisher),
+                _ => None,
+            }
+        };
+        if let Some(publisher) = publisher {
+            publisher.send_replace(Some(result));
+        }
+    }
+}
+
+impl ExchangeCompletionObserver for CompletionState {
+    fn wait(&self) -> LocalExchangeCompletionFuture {
+        let mut receiver = match &mut *self.0.borrow_mut() {
+            CompletionObservation::Complete(result) => {
+                return Box::pin(std::future::ready(*result));
+            }
+            CompletionObservation::Waiting(publisher) => publisher.subscribe(),
+            state @ CompletionObservation::Pending => {
+                let (publisher, receiver) = watch::channel(None);
+                *state = CompletionObservation::Waiting(publisher);
+                receiver
+            }
+        };
+        Box::pin(async move {
+            loop {
+                if let Some(result) = *receiver.borrow_and_update() {
+                    return result;
+                }
+                if receiver.changed().await.is_err() {
+                    return Err(ExchangeCompletionError::CleanupUnconfirmed);
+                }
+            }
+        })
+    }
+}
+
+type PanicPayload = Box<dyn Any + Send>;
+
+/// Runs an operation on the response source or one of its reads. A panic
+/// leaves the exchange's cleanup unconfirmed and resumes, whether the holder
+/// retired the source or the read during the unwind and discarded a
+/// secondary cleanup panic, or a read's destructor panicked itself.
+fn unconfirmed_on_panic<T>(unconfirmed: &mut bool, operation: impl FnOnce() -> T) -> T {
+    struct Guard<'a> {
+        unconfirmed: &'a mut bool,
+        armed: bool,
+    }
+
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if self.armed && std::thread::panicking() {
+                *self.unconfirmed = true;
+            }
+        }
+    }
+
+    let mut guard = Guard {
+        unconfirmed,
+        armed: true,
+    };
+    let result = operation();
+    guard.armed = false;
+    result
+}
+
+/// Runs one cleanup step, keeping the first panic any step reports.
+fn capture_panic(first: &mut Option<PanicPayload>, cleanup: impl FnOnce()) {
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(cleanup)) {
+        if first.is_none() {
+            *first = Some(panic);
+        } else {
+            discard_panic(panic);
+        }
+    }
+}
+
 /// The handler and base context that the exchanges of one connection share.
 struct Shared {
     handler: HttpHandlerRef,
@@ -96,6 +213,8 @@ impl HandlerApplication {
         HandlerExchange {
             shared: Rc::clone(&self.shared),
             state: ExchangeState::AwaitingRequest,
+            completion: None,
+            cleanup_unconfirmed: false,
         }
     }
 }
@@ -145,6 +264,8 @@ enum ExchangeState {
 pub(crate) struct HandlerExchange {
     shared: Rc<Shared>,
     state: ExchangeState,
+    completion: Option<Rc<CompletionState>>,
+    cleanup_unconfirmed: bool,
 }
 
 impl HandlerExchange {
@@ -165,12 +286,14 @@ impl HandlerExchange {
                     let handler = std::mem::replace(&mut self.state, ExchangeState::Retired);
                     let drop_result = catch_unwind(AssertUnwindSafe(|| drop(handler)));
                     let drop_panicked = drop_result.is_err();
+                    self.cleanup_unconfirmed |= drop_panicked;
                     if let Err(panic) = drop_result {
                         discard_panic(panic);
                     }
                     let result = match result {
                         Ok(response) if drop_panicked => {
                             if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(response))) {
+                                self.cleanup_unconfirmed = true;
                                 discard_panic(panic);
                             }
                             Err(handler_panic_error())
@@ -196,32 +319,54 @@ impl HandlerExchange {
         }
     }
 
+    /// Clears the response or drops the handler future, then signals the
+    /// exchange's completion. Each cleanup step runs even when an earlier
+    /// one panics. A handler future's destructor panic is contained and a
+    /// response cleanup panic reaches the driver, and either leaves the
+    /// completion unconfirmed. Retirement that begins during an unwind does
+    /// the same, because the holder discards a cleanup panic then.
     fn retire(&mut self, error: Option<HttpErrorCode>) {
-        if !matches!(
-            self.state,
-            ExchangeState::Responding { .. } | ExchangeState::Handling(_)
-        ) {
-            self.state = ExchangeState::Retired;
-            return;
-        }
+        let mut panic = None;
+        let mut unconfirmed = self.cleanup_unconfirmed || std::thread::panicking();
         match std::mem::replace(&mut self.state, ExchangeState::Retired) {
             ExchangeState::Responding {
                 mut response,
                 header_read,
                 body_read,
             } => {
-                drop(header_read);
-                drop(body_read);
-                response.clear(error);
+                capture_panic(&mut panic, || drop(header_read));
+                capture_panic(&mut panic, || drop(body_read));
+                capture_panic(&mut panic, || response.clear(error));
+                capture_panic(&mut panic, || drop(response));
+                unconfirmed |= panic.is_some();
             }
             ExchangeState::Handling(future) => {
-                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(future))) {
-                    discard_panic(panic);
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(future))) {
+                    unconfirmed = true;
+                    discard_panic(payload);
                 }
             }
-            ExchangeState::Fixed { .. }
+            state @ (ExchangeState::Fixed { .. }
             | ExchangeState::AwaitingRequest
-            | ExchangeState::Retired => {}
+            | ExchangeState::Retired) => {
+                capture_panic(&mut panic, || drop(state));
+                unconfirmed |= panic.is_some();
+            }
+        }
+        if let Some(completion) = self.completion.take() {
+            let result = if unconfirmed {
+                Err(ExchangeCompletionError::CleanupUnconfirmed)
+            } else {
+                Ok(())
+            };
+            capture_panic(&mut panic, || completion.signal(result));
+        }
+        if let Some(panic) = panic {
+            if std::thread::panicking() {
+                discard_panic(panic);
+            } else {
+                resume_unwind(panic);
+            }
         }
     }
 
@@ -250,6 +395,14 @@ impl HandlerExchange {
             Err(error) => ExchangeState::Handling(failed_handler(error)),
         };
         None
+    }
+}
+
+impl Drop for HandlerExchange {
+    fn drop(&mut self) {
+        if self.completion.is_some() {
+            self.retire(None);
+        }
     }
 }
 
@@ -304,14 +457,22 @@ impl OwnedExchange for HandlerExchange {
                     HttpHybridSource::from_header_event_only(head)
                 };
                 let request = HttpSourceHolder::new(Box::new(source));
+                let completion = Rc::new(CompletionState::new());
+                self.completion = Some(Rc::clone(&completion));
                 let Shared { handler, base } = &*self.shared;
-                catch_unwind(AssertUnwindSafe(|| {
-                    handler.handle_request(base.clone(), request)
-                }))
-                .unwrap_or_else(|panic| {
-                    discard_panic(panic);
-                    failed_handler(handler_panic_error())
-                })
+                match base
+                    .clone()
+                    .with_exchange_completion(ExchangeCompletion::new(completion))
+                {
+                    Ok(context) => catch_unwind(AssertUnwindSafe(|| {
+                        handler.handle_request(context, request)
+                    }))
+                    .unwrap_or_else(|panic| {
+                        discard_panic(panic);
+                        failed_handler(handler_panic_error())
+                    }),
+                    Err(error) => failed_handler(error),
+                }
             }
             Err(error) => failed_handler(failure(error.to_string().as_bytes())),
         };
@@ -326,17 +487,29 @@ impl OwnedExchange for HandlerExchange {
             return Poll::Ready(fixed_header(head.take(), body));
         }
         std::task::ready!(self.poll_handler(context))?;
+        let HandlerExchange {
+            state,
+            cleanup_unconfirmed,
+            ..
+        } = self;
         let ExchangeState::Responding {
             response,
             header_read,
             ..
-        } = &mut self.state
+        } = state
         else {
             unreachable!("a polled handler leaves a response");
         };
-        let read = header_read.get_or_insert_with(|| response.read_header_event_unboxed());
-        let result = std::task::ready!(Pin::new(read).poll(context));
-        *header_read = None;
+        if header_read.is_none() {
+            *header_read = Some(unconfirmed_on_panic(cleanup_unconfirmed, || {
+                response.read_header_event_unboxed()
+            }));
+        }
+        let read = header_read.as_mut().expect("the header read was started");
+        let poll = unconfirmed_on_panic(cleanup_unconfirmed, || Pin::new(read).poll(context));
+        let result = std::task::ready!(poll);
+        let read = header_read.take();
+        unconfirmed_on_panic(cleanup_unconfirmed, || drop(read));
         Poll::Ready(result)
     }
 
@@ -345,7 +518,12 @@ impl OwnedExchange for HandlerExchange {
         context: &mut Context<'_>,
         maximum: u32,
     ) -> Poll<Result<HttpBodyEvent, HttpError>> {
-        let (response, body_read) = match &mut self.state {
+        let HandlerExchange {
+            state,
+            cleanup_unconfirmed,
+            ..
+        } = self;
+        let (response, body_read) = match state {
             ExchangeState::Responding {
                 response,
                 body_read,
@@ -362,18 +540,23 @@ impl OwnedExchange for HandlerExchange {
         // A pending read keeps the allowance it started with. While it waits, the
         // driver serializes no more output for this exchange, so the allowance can
         // only grow.
-        let read = body_read.get_or_insert_with(|| {
-            if response.polls_body_events() {
-                BodyRead::InPlace(maximum)
-            } else {
-                BodyRead::Future(response.read_body_event_unboxed(maximum))
-            }
-        });
-        let result = std::task::ready!(match read {
+        if body_read.is_none() {
+            *body_read = Some(unconfirmed_on_panic(cleanup_unconfirmed, || {
+                if response.polls_body_events() {
+                    BodyRead::InPlace(maximum)
+                } else {
+                    BodyRead::Future(response.read_body_event_unboxed(maximum))
+                }
+            }));
+        }
+        let read = body_read.as_mut().expect("the body read was started");
+        let poll = unconfirmed_on_panic(cleanup_unconfirmed, || match read {
             BodyRead::InPlace(maximum) => response.poll_body_event_exclusive(context, *maximum),
             BodyRead::Future(read) => Pin::new(read).poll(context),
         });
-        *body_read = None;
+        let result = std::task::ready!(poll);
+        let read = body_read.take();
+        unconfirmed_on_panic(cleanup_unconfirmed, || drop(read));
         Poll::Ready(result)
     }
 
@@ -409,9 +592,13 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::task::Wake;
+    use std::task::Waker;
 
     use bytes::Bytes;
     use roxygen_core::buf_queue::BufQueue;
+    use roxygen_core::exchange::ExchangeCompletion;
+    use roxygen_core::exchange::ExchangeCompletionError;
     use roxygen_core::handler::FixedResponse;
     use roxygen_core::handler::HttpHandler;
     use roxygen_core::source::LocalSourceFuture;
@@ -516,6 +703,8 @@ mod tests {
                 base: HandlerSessionContext::acquire(owner).expect("the owner accepts work"),
             }),
             state,
+            completion: None,
+            cleanup_unconfirmed: false,
         }
     }
 
@@ -886,6 +1075,639 @@ mod tests {
         assert_eq!(references(&owner), 1, "an exchange keeps the base");
         drop(unrequested);
         assert_eq!(references(&owner), 0);
+        finalize(owner);
+    }
+
+    /// What a completion test's handler does with its request.
+    #[derive(Clone, Copy)]
+    enum CompletionBehavior {
+        /// Returns a response whose head is ready and whose body never arrives.
+        Respond,
+        /// Never returns a response.
+        Pending,
+        /// Panics in the handler call itself.
+        PanicCall,
+        /// Panics when its future is polled.
+        PanicPoll,
+        /// Never returns, from a future whose destructor panics.
+        PendingDropPanic,
+        /// Returns a response whose `stop_reading` panics.
+        StopPanic,
+        /// Returns a response from a future whose destructor panics. The
+        /// discarded response panics in `stop_reading` as well.
+        ReadyOkDropPanic,
+        /// Fails from a future whose destructor panics.
+        ReadyErrDropPanic,
+        /// Returns a response source that panics at one point.
+        Source(SourcePanic),
+    }
+
+    /// Where a `CompletionSource` panics.
+    #[derive(Clone, Copy, Debug)]
+    enum SourcePanic {
+        None,
+        Stop,
+        HeaderStart,
+        HeaderPoll,
+        HeaderReadDrop,
+        PollsBody,
+        BodyStart,
+        BodyFuturePoll,
+        BodyReadDrop,
+        BodyPoll,
+    }
+
+    /// A future that is ready with its result and panics when it is dropped.
+    struct DropPanicFuture<T>(Option<T>);
+
+    impl<T: Unpin> Future for DropPanicFuture<T> {
+        type Output = T;
+
+        fn poll(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<T> {
+            Poll::Ready(self.get_mut().0.take().expect("polled once"))
+        }
+    }
+
+    impl<T> Drop for DropPanicFuture<T> {
+        fn drop(&mut self) {
+            panic!("future destructor panicked");
+        }
+    }
+
+    #[derive(Default)]
+    struct CompletionProbe {
+        future_drops: AtomicUsize,
+        source_stops: AtomicUsize,
+        source_drops: AtomicUsize,
+    }
+
+    struct CompletionSource {
+        probe: Arc<CompletionProbe>,
+        panic: SourcePanic,
+    }
+
+    impl HttpSource for CompletionSource {
+        fn read_header_event(&mut self) -> LocalSourceFuture<Result<HttpHeaderEvent, HttpError>> {
+            assert!(
+                !matches!(self.panic, SourcePanic::HeaderStart),
+                "response source header read panicked"
+            );
+            if matches!(self.panic, SourcePanic::HeaderPoll) {
+                return Box::pin(async { panic!("response header read poll panicked") });
+            }
+            let mut head = HttpMessage::new();
+            head.set_status_code(200).expect("a response head");
+            let head = Ok(HttpHeaderEvent::new(head, false).expect("a final head"));
+            if matches!(self.panic, SourcePanic::HeaderReadDrop) {
+                Box::pin(DropPanicFuture(Some(head)))
+            } else {
+                Box::pin(std::future::ready(head))
+            }
+        }
+
+        fn read_body_event(
+            &mut self,
+            _maximum: u32,
+        ) -> LocalSourceFuture<Result<HttpBodyEvent, HttpError>> {
+            assert!(
+                !matches!(self.panic, SourcePanic::BodyStart),
+                "response source body read panicked"
+            );
+            if matches!(self.panic, SourcePanic::BodyFuturePoll) {
+                Box::pin(async { panic!("response body read poll panicked") })
+            } else if matches!(self.panic, SourcePanic::BodyReadDrop) {
+                Box::pin(DropPanicFuture(Some(Ok(HttpBodyEvent::body(
+                    BufQueue::new(0),
+                    false,
+                )))))
+            } else {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        fn stop_reading(&mut self, _error: Option<HttpErrorCode>) {
+            self.probe.source_stops.fetch_add(1, Ordering::Relaxed);
+            assert!(
+                !matches!(self.panic, SourcePanic::Stop),
+                "response source stop panicked"
+            );
+        }
+
+        fn polls_body_events(&self) -> bool {
+            assert!(
+                !matches!(self.panic, SourcePanic::PollsBody),
+                "response source polls_body_events panicked"
+            );
+            matches!(self.panic, SourcePanic::BodyPoll)
+        }
+
+        fn poll_body_event(
+            &mut self,
+            _context: &mut Context<'_>,
+            _maximum: u32,
+        ) -> Poll<Result<HttpBodyEvent, HttpError>> {
+            panic!("response source body poll panicked")
+        }
+    }
+
+    impl Drop for CompletionSource {
+        fn drop(&mut self) {
+            self.probe.source_drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A handler future that never finishes and records its drop.
+    struct PendingHandler {
+        probe: Arc<CompletionProbe>,
+        drop_panic: bool,
+    }
+
+    impl Future for PendingHandler {
+        type Output = Result<HttpSourceHolder, HttpError>;
+
+        fn poll(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Self::Output> {
+            Poll::Pending
+        }
+    }
+
+    impl Drop for PendingHandler {
+        fn drop(&mut self) {
+            self.probe.future_drops.fetch_add(1, Ordering::Relaxed);
+            assert!(!self.drop_panic, "handler future destructor panicked");
+        }
+    }
+
+    /// Keeps each context's exchange completion and answers in the way that `behavior` selects.
+    struct CompletionHandler {
+        behavior: CompletionBehavior,
+        completions: Rc<RefCell<Vec<ExchangeCompletion>>>,
+        probe: Arc<CompletionProbe>,
+    }
+
+    impl HttpHandler for CompletionHandler {
+        fn handle_request(
+            &self,
+            context: HandlerSessionContext,
+            _request: HttpSourceHolder,
+        ) -> LocalHandlerFuture {
+            self.completions.borrow_mut().push(
+                context
+                    .exchange_completion()
+                    .expect("the bridge attaches an exchange completion")
+                    .clone(),
+            );
+            let probe = Arc::clone(&self.probe);
+            let source = |panic| {
+                HttpSourceHolder::new(Box::new(CompletionSource {
+                    probe: Arc::clone(&probe),
+                    panic,
+                }))
+            };
+            match self.behavior {
+                CompletionBehavior::Respond
+                | CompletionBehavior::StopPanic
+                | CompletionBehavior::Source(_) => {
+                    let panic = match self.behavior {
+                        CompletionBehavior::StopPanic => SourcePanic::Stop,
+                        CompletionBehavior::Source(panic) => panic,
+                        _ => SourcePanic::None,
+                    };
+                    Box::pin(std::future::ready(Ok(source(panic))))
+                }
+                CompletionBehavior::ReadyOkDropPanic => {
+                    Box::pin(DropPanicFuture(Some(Ok(source(SourcePanic::Stop)))))
+                }
+                CompletionBehavior::ReadyErrDropPanic => {
+                    Box::pin(DropPanicFuture(Some(Err(failure(b"handler failed")))))
+                }
+                CompletionBehavior::Pending | CompletionBehavior::PendingDropPanic => {
+                    Box::pin(PendingHandler {
+                        probe,
+                        drop_panic: matches!(self.behavior, CompletionBehavior::PendingDropPanic),
+                    })
+                }
+                CompletionBehavior::PanicCall => panic!("handler call panicked"),
+                CompletionBehavior::PanicPoll => {
+                    Box::pin(async { panic!("handler future panicked") })
+                }
+            }
+        }
+    }
+
+    /// An application whose handler answers in the way that `behavior`
+    /// selects, with the completions it keeps and its probe.
+    fn completion_application(
+        owner: &KeepAliveOwner<()>,
+        behavior: CompletionBehavior,
+    ) -> (
+        HandlerApplication,
+        Rc<RefCell<Vec<ExchangeCompletion>>>,
+        Arc<CompletionProbe>,
+    ) {
+        let completions = Rc::new(RefCell::new(Vec::new()));
+        let probe = Arc::new(CompletionProbe::default());
+        let handler = Rc::new(CompletionHandler {
+            behavior,
+            completions: Rc::clone(&completions),
+            probe: Arc::clone(&probe),
+        });
+        let base = HandlerSessionContext::acquire(owner).expect("the owner accepts work");
+        (HandlerApplication::new(handler, base), completions, probe)
+    }
+
+    fn completion_result(
+        completion: &ExchangeCompletion,
+    ) -> Poll<Result<(), ExchangeCompletionError>> {
+        let mut wait = completion.wait();
+        wait.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// Records how many response sources had been dropped when it was woken.
+    struct WakeProbe {
+        probe: Arc<CompletionProbe>,
+        source_drops: AtomicUsize,
+        wakes: AtomicUsize,
+    }
+
+    impl Wake for WakeProbe {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.source_drops.store(
+                self.probe.source_drops.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            self.wakes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A handled request's completion stays pending while its response is
+    /// live, and retirement clears the response before it wakes a waiter.
+    /// Every waiter, including one that starts later, sees the same result,
+    /// and retiring a second exchange does not complete the first again.
+    #[test]
+    fn completion_waits_for_the_response_to_clear() {
+        let owner = KeepAliveOwner::new(());
+        let (application, completions, probe) =
+            completion_application(&owner, CompletionBehavior::Respond);
+        let mut exchange = application.exchange();
+        request_without_body(&mut exchange);
+        let completion = completions.borrow()[0].clone();
+        assert_eq!(completion_result(&completion), Poll::Pending);
+
+        let wake = Arc::new(WakeProbe {
+            probe: Arc::clone(&probe),
+            source_drops: AtomicUsize::new(0),
+            wakes: AtomicUsize::new(0),
+        });
+        let mut first = completion.wait();
+        let mut second = completion.wait();
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&Waker::from(Arc::clone(&wake))))
+                .is_pending()
+        );
+        assert!(
+            second
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(head)) = exchange.poll_headers(&mut context) else {
+            panic!("the response head is ready");
+        };
+        assert_eq!(head.headers().response_status(), Some(200));
+        assert!(exchange.poll_body(&mut context, 8).is_pending());
+        assert_eq!(completion_result(&completion), Poll::Pending);
+        assert_eq!(probe.source_drops.load(Ordering::Relaxed), 0);
+
+        // As a driver retiring the exchange without waiting for its writes
+        // does: the unread rest of the response is cleared, not flushed.
+        exchange.complete();
+        assert_eq!(probe.source_stops.load(Ordering::Relaxed), 1);
+        assert_eq!(probe.source_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            wake.source_drops.load(Ordering::Relaxed),
+            1,
+            "the response cleared before the waiter woke"
+        );
+        assert!(wake.wakes.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            first.as_mut().poll(&mut context),
+            Poll::Ready(Ok(())),
+            "a waiter from before retirement"
+        );
+        assert_eq!(second.as_mut().poll(&mut context), Poll::Ready(Ok(())));
+        assert_eq!(completion_result(&completion), Poll::Ready(Ok(())));
+
+        let mut next = application.exchange();
+        request_without_body(&mut next);
+        let next_completion = completions.borrow()[1].clone();
+        assert_eq!(completion_result(&next_completion), Poll::Pending);
+        next.complete();
+        assert_eq!(completion_result(&next_completion), Poll::Ready(Ok(())));
+        drop(application);
+        finalize(owner);
+    }
+
+    /// A waker that observes the completion while retirement wakes it sees the
+    /// stored result at once, confirmed or unconfirmed, and the observation
+    /// does not panic on the publisher's borrow.
+    #[test]
+    fn completion_can_be_observed_during_notification() {
+        thread_local! {
+            static RECEIPT: RefCell<Option<ExchangeCompletion>> = const { RefCell::new(None) };
+            static OBSERVED: Cell<Option<Result<(), ExchangeCompletionError>>> =
+                const { Cell::new(None) };
+            static PANICKED: Cell<bool> = const { Cell::new(false) };
+        }
+
+        struct ReentrantWake;
+
+        impl Wake for ReentrantWake {
+            fn wake(self: Arc<Self>) {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let receipt =
+                        RECEIPT.with(|slot| slot.borrow().as_ref().expect("test receipt").clone());
+                    let Poll::Ready(result) = completion_result(&receipt) else {
+                        panic!("the stored result is visible while a waiter wakes");
+                    };
+                    OBSERVED.with(|observed| observed.set(Some(result)));
+                }));
+                PANICKED.with(|panicked| panicked.set(panicked.get() || result.is_err()));
+            }
+        }
+
+        for (behavior, expected) in [
+            (CompletionBehavior::Respond, Ok(())),
+            (
+                CompletionBehavior::PendingDropPanic,
+                Err(ExchangeCompletionError::CleanupUnconfirmed),
+            ),
+        ] {
+            let owner = KeepAliveOwner::new(());
+            let (application, completions, _probe) = completion_application(&owner, behavior);
+            let mut exchange = application.exchange();
+            request_without_body(&mut exchange);
+            let completion = completions.borrow()[0].clone();
+            RECEIPT.with(|slot| *slot.borrow_mut() = Some(completion.clone()));
+            OBSERVED.with(|observed| observed.set(None));
+            PANICKED.with(|panicked| panicked.set(false));
+            let waker = Waker::from(Arc::new(ReentrantWake));
+            let mut wait = completion.wait();
+            assert!(
+                wait.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            if expected.is_ok() {
+                exchange.complete();
+            } else {
+                exchange.cancel(
+                    &HttpError::with_message(HttpErrorCode::CANCEL, b"reset"),
+                    false,
+                );
+                drop(exchange);
+            }
+            RECEIPT.with(|slot| slot.borrow_mut().take());
+            PANICKED.with(|panicked| assert!(!panicked.get(), "observer reentry panicked"));
+            OBSERVED.with(|observed| assert_eq!(observed.get(), Some(expected)));
+            assert_eq!(
+                wait.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(expected)
+            );
+            drop(application);
+            finalize(owner);
+        }
+    }
+
+    /// Cancelling an exchange whose handler is still running drops its
+    /// future and completes it, and the completion that a reset stream
+    /// leaves behind does not wait for a `complete` that never comes.
+    /// Dropping an exchange that a driver did not retire clears its response and
+    /// completes it the same way.
+    #[test]
+    fn completion_signals_on_cancel_and_on_drop() {
+        let owner = KeepAliveOwner::new(());
+        let (application, completions, probe) =
+            completion_application(&owner, CompletionBehavior::Pending);
+        let mut exchange = application.exchange();
+        request_without_body(&mut exchange);
+        let completion = completions.borrow()[0].clone();
+        assert!(exchange.handler_active());
+        exchange.cancel(
+            &HttpError::with_message(HttpErrorCode::CANCEL, b"reset"),
+            true,
+        );
+        assert_eq!(probe.future_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(completion_result(&completion), Poll::Ready(Ok(())));
+        exchange.complete();
+        assert_eq!(probe.future_drops.load(Ordering::Relaxed), 1);
+        drop(application);
+
+        let (application, completions, probe) =
+            completion_application(&owner, CompletionBehavior::Respond);
+        let mut exchange = application.exchange();
+        request_without_body(&mut exchange);
+        let completion = completions.borrow()[0].clone();
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            exchange.poll_headers(&mut context),
+            Poll::Ready(Ok(_))
+        ));
+        drop(exchange);
+        assert_eq!(probe.source_stops.load(Ordering::Relaxed), 1);
+        assert_eq!(probe.source_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(completion_result(&completion), Poll::Ready(Ok(())));
+        drop(application);
+        finalize(owner);
+    }
+
+    /// A handler that panics in its call or in its future is answered with
+    /// an error response, and its cleanup still confirms: the completion
+    /// reports the retirement, not the exchange's outcome.
+    #[test]
+    fn completion_confirms_after_a_handler_panic() {
+        for behavior in [CompletionBehavior::PanicCall, CompletionBehavior::PanicPoll] {
+            let owner = KeepAliveOwner::new(());
+            let (application, completions, _probe) = completion_application(&owner, behavior);
+            let mut exchange = application.exchange();
+            request_without_body(&mut exchange);
+            let completion = completions.borrow()[0].clone();
+            let mut context = Context::from_waker(Waker::noop());
+            let Poll::Ready(Ok(head)) = exchange.poll_headers(&mut context) else {
+                panic!("the panic is answered with an error response");
+            };
+            assert_eq!(head.headers().response_status(), Some(500));
+            assert_eq!(completion_result(&completion), Poll::Pending);
+            exchange.complete();
+            assert_eq!(completion_result(&completion), Poll::Ready(Ok(())));
+            drop(application);
+            finalize(owner);
+        }
+    }
+
+    /// A panic in the cleanup itself leaves the completion unconfirmed. A
+    /// handler future's destructor panic stays contained, and a
+    /// response source's stop panic still reaches the driver, after the
+    /// source has been dropped and the completion has been signalled.
+    #[test]
+    fn completion_is_unconfirmed_when_the_cleanup_panics() {
+        let owner = KeepAliveOwner::new(());
+        let (application, completions, probe) =
+            completion_application(&owner, CompletionBehavior::PendingDropPanic);
+        let mut exchange = application.exchange();
+        request_without_body(&mut exchange);
+        let completion = completions.borrow()[0].clone();
+        exchange.cancel(
+            &HttpError::with_message(HttpErrorCode::CANCEL, b"reset"),
+            false,
+        );
+        assert_eq!(probe.future_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            completion_result(&completion),
+            Poll::Ready(Err(ExchangeCompletionError::CleanupUnconfirmed))
+        );
+        drop(exchange);
+        drop(application);
+
+        let (application, completions, probe) =
+            completion_application(&owner, CompletionBehavior::StopPanic);
+        let mut exchange = application.exchange();
+        request_without_body(&mut exchange);
+        let completion = completions.borrow()[0].clone();
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            exchange.poll_headers(&mut context),
+            Poll::Ready(Ok(_))
+        ));
+        let retired = catch_unwind(AssertUnwindSafe(|| exchange.complete()));
+        assert!(retired.is_err(), "the stop panic reaches the driver");
+        assert_eq!(probe.source_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            completion_result(&completion),
+            Poll::Ready(Err(ExchangeCompletionError::CleanupUnconfirmed))
+        );
+        drop(application);
+        finalize(owner);
+    }
+
+    /// A handler future that panics when it is dropped after it finished
+    /// leaves the completion unconfirmed, whether it returned a response or
+    /// an error. The exchange is still answered with a 500, and a discarded
+    /// response that panics as it is dropped does not change that.
+    #[test]
+    fn completion_is_unconfirmed_when_a_ready_handler_future_panics_on_drop() {
+        for (behavior, source_drops) in [
+            (CompletionBehavior::ReadyOkDropPanic, 1),
+            (CompletionBehavior::ReadyErrDropPanic, 0),
+        ] {
+            let owner = KeepAliveOwner::new(());
+            let (application, completions, probe) = completion_application(&owner, behavior);
+            let mut exchange = application.exchange();
+            request_without_body(&mut exchange);
+            let completion = completions.borrow()[0].clone();
+            let mut context = Context::from_waker(Waker::noop());
+            let Poll::Ready(Ok(head)) = exchange.poll_headers(&mut context) else {
+                panic!("the destructor panic is answered with an error response");
+            };
+            assert_eq!(head.headers().response_status(), Some(500));
+            assert_eq!(probe.source_drops.load(Ordering::Relaxed), source_drops);
+            assert_eq!(completion_result(&completion), Poll::Pending);
+            exchange.complete();
+            assert_eq!(
+                completion_result(&completion),
+                Poll::Ready(Err(ExchangeCompletionError::CleanupUnconfirmed))
+            );
+            drop(application);
+            finalize(owner);
+        }
+    }
+
+    /// A panic from the response source before retirement leaves the
+    /// completion unconfirmed and still reaches the driver, at the start of
+    /// a header or body read, in `polls_body_events`, in a read future's
+    /// poll or destructor, and in a body poll in place. The holder has
+    /// already retired the source or the read during several of those
+    /// unwinds.
+    #[test]
+    fn completion_is_unconfirmed_when_a_response_read_panics() {
+        for panic in [
+            SourcePanic::HeaderStart,
+            SourcePanic::HeaderPoll,
+            SourcePanic::HeaderReadDrop,
+            SourcePanic::PollsBody,
+            SourcePanic::BodyStart,
+            SourcePanic::BodyFuturePoll,
+            SourcePanic::BodyReadDrop,
+            SourcePanic::BodyPoll,
+        ] {
+            let owner = KeepAliveOwner::new(());
+            let (application, completions, probe) =
+                completion_application(&owner, CompletionBehavior::Source(panic));
+            let mut exchange = application.exchange();
+            request_without_body(&mut exchange);
+            let completion = completions.borrow()[0].clone();
+            let mut context = Context::from_waker(Waker::noop());
+            let panicked = if matches!(
+                panic,
+                SourcePanic::HeaderStart | SourcePanic::HeaderPoll | SourcePanic::HeaderReadDrop
+            ) {
+                catch_unwind(AssertUnwindSafe(|| exchange.poll_headers(&mut context))).is_err()
+            } else {
+                assert!(matches!(
+                    exchange.poll_headers(&mut context),
+                    Poll::Ready(Ok(_))
+                ));
+                catch_unwind(AssertUnwindSafe(|| exchange.poll_body(&mut context, 8))).is_err()
+            };
+            assert!(panicked, "{panic:?}: the source panic reaches the driver");
+            assert_eq!(completion_result(&completion), Poll::Pending);
+            exchange.complete();
+            assert_eq!(probe.source_drops.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                completion_result(&completion),
+                Poll::Ready(Err(ExchangeCompletionError::CleanupUnconfirmed))
+            );
+            drop(application);
+            finalize(owner);
+        }
+    }
+
+    /// Retirement that begins during an unwind leaves the completion
+    /// unconfirmed. The holder discards the response source's stop panic
+    /// while the thread is already panicking, so a dropped exchange cannot
+    /// confirm a cleanup that it did not observe.
+    #[test]
+    fn completion_is_unconfirmed_when_retirement_begins_during_an_unwind() {
+        let owner = KeepAliveOwner::new(());
+        let (application, completions, probe) =
+            completion_application(&owner, CompletionBehavior::StopPanic);
+        let mut exchange = application.exchange();
+        request_without_body(&mut exchange);
+        let completion = completions.borrow()[0].clone();
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            exchange.poll_headers(&mut context),
+            Poll::Ready(Ok(_))
+        ));
+        let unwound = catch_unwind(AssertUnwindSafe(move || {
+            let _exchange = exchange;
+            panic!("the driver panicked");
+        }));
+        assert!(unwound.is_err(), "the driver's panic resumes");
+        assert_eq!(probe.source_stops.load(Ordering::Relaxed), 1);
+        assert_eq!(probe.source_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            completion_result(&completion),
+            Poll::Ready(Err(ExchangeCompletionError::CleanupUnconfirmed))
+        );
+        drop(application);
         finalize(owner);
     }
 }

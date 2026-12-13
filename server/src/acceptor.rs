@@ -1043,6 +1043,9 @@ pub(crate) fn attach_session(
         },
     )?;
     if config.session.owned_http1 && connection.protocol == CodecProtocol::Http11 {
+        // As `UniplexSession`: an ordinary upload that its handler drops drains
+        // through its end while the connection can be reused, so the connection
+        // serves the next request. The owned driver stops it on a closing connection.
         let io = SessionConfig {
             drain_request_body_on_drop: true,
             ..uniplex
@@ -1070,16 +1073,12 @@ pub(crate) fn attach_session(
         );
     }
     if config.session.owned_http2 && connection.protocol == CodecProtocol::Http2 {
-        let io = SessionConfig {
-            drain_request_body_on_drop: true,
-            ..uniplex
-        };
         let (mut session, handle, finished) = OwnedHttp2Session::new(
             context,
             Rc::clone(&transport),
             handler,
             &connection.context,
-            io,
+            uniplex,
             owned_http2_session_config(&config.session),
         )?;
         if let Some(factory) = config.session.lifecycle_observer_factory.as_ref() {

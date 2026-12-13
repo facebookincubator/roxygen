@@ -178,6 +178,9 @@ struct StreamOrderProbe {
     panic: Cell<bool>,
 }
 
+/// A request body read that a test polls again after the driver has run.
+type PendingRequestRead = Rc<RefCell<Option<LocalSourceFuture<Result<HttpBodyEvent, HttpError>>>>>;
+
 struct Application {
     replies: Vec<Reply>,
     response_priorities: Vec<Option<HttpPriority>>,
@@ -188,6 +191,12 @@ struct Application {
     drain_request_last: bool,
     /// Drops the request body unread as soon as the request head arrives.
     drop_request_body: bool,
+    /// Holds the request body and drops it unread inside the poll that produces the
+    /// response's final body event.
+    drop_request_last: bool,
+    /// Each exchange starts a request body read, polls it once to `Pending`, and
+    /// keeps it here, apart from the holder that the exchange then drops or holds.
+    pending_read: Option<PendingRequestRead>,
     /// Stops the request body that `retain_request` holds with this code in the poll that
     /// produces the response head.
     stop_request_at_head: Option<HttpErrorCode>,
@@ -238,6 +247,8 @@ impl Application {
                 retain_request: false,
                 drain_request_last: false,
                 drop_request_body: false,
+                drop_request_last: false,
+                pending_read: None,
                 stop_request_at_head: None,
                 drain_at_head: None,
                 await_request_resume: false,
@@ -275,6 +286,8 @@ struct Exchange {
     retain_request: bool,
     drain_request_last: bool,
     drop_request_body: bool,
+    drop_request_last: bool,
+    pending_read: Option<PendingRequestRead>,
     stop_request_at_head: Option<HttpErrorCode>,
     drain_at_head: Option<OwnedH2Handle>,
     await_request_resume: bool,
@@ -343,6 +356,8 @@ impl Application {
             retain_request: self.retain_request,
             drain_request_last: self.drain_request_last,
             drop_request_body: self.drop_request_body,
+            drop_request_last: self.drop_request_last,
+            pending_read: self.pending_read.clone(),
             stop_request_at_head: self.stop_request_at_head,
             drain_at_head: self.drain_at_head.clone(),
             await_request_resume: self.await_request_resume,
@@ -389,9 +404,26 @@ impl OwnedH2Exchange for Exchange {
         assert!(head.method().unwrap().is_some());
         self.probe.requested.set(self.probe.requested.get() + 1);
         self.probe.request_eom.set(eom);
+        if let Some(pending) = &self.pending_read {
+            // Read what has arrived, and the suspend that follows it, until
+            // a read waits for input that has not arrived.
+            let mut read = body.read_body_event(u32::MAX);
+            loop {
+                match read.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Pending => break,
+                    Poll::Ready(Ok(event)) => {
+                        assert!(!event.eom(), "the upload is unfinished");
+                        drop(event);
+                        read = body.read_body_event(u32::MAX);
+                    }
+                    Poll::Ready(Err(error)) => panic!("the pending read failed: {error}"),
+                }
+            }
+            *pending.borrow_mut() = Some(read);
+        }
         if eom || self.drop_request_body {
             drop(body);
-        } else if self.drain_request_last {
+        } else if self.drain_request_last || self.drop_request_last {
             self.drained_request = Some(body);
         } else if self.retain_request {
             *self.probe.held_body.borrow_mut() = Some(body);
@@ -637,6 +669,9 @@ impl OwnedH2Exchange for Exchange {
                             },
                             callback,
                         ));
+                }
+                if event.eom() && self.drop_request_last {
+                    drop(self.drained_request.take());
                 }
                 if event.eom()
                     && let Some(mut body) = self.drained_request.take()
@@ -5063,6 +5098,12 @@ fn zero_data_request_preserves_trailers_instead_of_becoming_header_eom() {
 /// The client preface and a POST's HEADERS without END_STREAM, then its trailers HEADERS frame
 /// (END_STREAM).
 fn trailers_only_request() -> (StreamId, Vec<u8>, Vec<u8>) {
+    post_with_trailers(&[])
+}
+
+/// As `trailers_only_request`, with `body` in DATA frames before the trailers and a
+/// `content-length` that matches it.
+fn post_with_trailers(body: &[u8]) -> (StreamId, Vec<u8>, Vec<u8>) {
     let mut peer = Http2Codec::new(TransportDirection::Upstream);
     let mut preface = BufQueue::new(4096);
     peer.generate(
@@ -5082,6 +5123,12 @@ fn trailers_only_request() -> (StreamId, Vec<u8>, Vec<u8>) {
     request
         .headers_mut()
         .set(HttpHeaderCode::Host, b"example.com");
+    if !body.is_empty() {
+        request.headers_mut().set(
+            HttpHeaderCode::ContentLength,
+            body.len().to_string().as_bytes(),
+        );
+    }
     head.extend(eligibility_frame(
         &mut peer,
         EgressFrame::Headers {
@@ -5091,16 +5138,28 @@ fn trailers_only_request() -> (StreamId, Vec<u8>, Vec<u8>) {
             extra_headers: None,
         },
     ));
+    let mut rest = Vec::new();
+    for chunk in body.chunks(16_384) {
+        rest.extend(eligibility_frame(
+            &mut peer,
+            EgressFrame::Body {
+                stream,
+                body: queue(chunk),
+                padding: None,
+                end_stream: false,
+            },
+        ));
+    }
     let mut trailers = HttpHeaders::new();
     trailers.set(b"x-check", b"preserved");
-    let trailers = eligibility_frame(
+    rest.extend(eligibility_frame(
         &mut peer,
         EgressFrame::Trailers {
             stream,
             trailers: &trailers,
         },
-    );
-    (stream, head, trailers)
+    ));
+    (stream, head, rest)
 }
 
 #[test]
@@ -5188,6 +5247,428 @@ fn a_dropped_request_body_with_trailers_retires() {
             })
         });
     }
+}
+
+/// Without `drain_request_body_on_drop`, a request body that its reader drops unread
+/// stops the upload, so the exchange retires after its response without waiting
+/// for the trailers that would have ended the request. The head does not end
+/// the response, so the stop is taken before the body ends and an
+/// RST_STREAM(NO_ERROR) follows the response.
+#[test]
+fn a_dropped_request_body_without_drain_retires_before_its_trailers() {
+    run_on_worker(move |context| {
+        Box::pin(async move {
+            let (stream, head, trailers) = trailers_only_request();
+            let release_trailers = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::Data(head),
+                FixtureRead::WaitDataEof(Arc::clone(&release_trailers), trailers),
+            ]);
+            let (mut application, probes) = Application::new(vec![Reply::Body(4)]);
+            application.drop_request_body = true;
+            let mut config = options(context, transport);
+            config.io.drain_request_body_on_drop = false;
+            let (session, handle) = OwnedH2Session::new(application, config).unwrap();
+            let scenario = async {
+                let completed = drive_until(DRIVE_LIMIT, || {
+                    probes
+                        .borrow()
+                        .first()
+                        .is_some_and(|probe| probe.completed.get() == 1)
+                })
+                .await;
+                if !completed {
+                    handle.cancel();
+                }
+                release_trailers.notify_one();
+                completed
+            };
+            let (result, completed) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(session.run(), scenario)
+            })
+            .await
+            .expect("the run returns after EOF");
+            assert!(completed, "the exchange retires before its trailers arrive");
+            result.unwrap();
+            let probes = probes.borrow();
+            assert_eq!(probes.len(), 1);
+            assert_eq!(probes[0].completed.get(), 1);
+            assert!(probes[0].cancelled.borrow().is_empty());
+            let decoded = decode_server_frames(&state.borrow().writes.concat());
+            assert_eq!(decoded.header_statuses, [(stream, 200)]);
+            assert_eq!(decoded.body_bytes, 4);
+            assert_eq!(decoded.resets, [(stream, H2ErrorCode::NO_ERROR)]);
+            assert!(decoded.errors.is_empty(), "{:?}", decoded.errors);
+        })
+    });
+}
+
+/// Without `drain_request_body_on_drop`, DATA and trailers that arrive after the
+/// reader dropped the request body, while the response body is still gated, are
+/// validated and discarded. They do not reset the stream and the response then
+/// finishes whole. The DATA crosses half of each default window, so ordinary
+/// replenishment would return stream credit; the discarded bytes return
+/// connection credit only.
+#[test]
+fn in_flight_ingress_after_a_dropped_request_body_keeps_the_response() {
+    run_on_worker(move |context| {
+        Box::pin(async move {
+            let (stream, head, rest) = post_with_trailers(&vec![b'u'; 40_000]);
+            let release_ingress = Arc::new(tokio::sync::Notify::new());
+            let send_eof = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::Data(head),
+                FixtureRead::WaitData(Arc::clone(&release_ingress), rest),
+                FixtureRead::WaitDataEof(Arc::clone(&send_eof), Vec::new()),
+            ]);
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (mut application, probes) = Application::new(vec![Reply::Body(4)]);
+            application.drop_request_body = true;
+            application.body_gate = Some(Arc::clone(&gate));
+            let mut config = options(context, transport);
+            config.io.drain_request_body_on_drop = false;
+            let (session, handle) = OwnedH2Session::new(application, config).unwrap();
+            let scenario = async {
+                let gated = drive_until(DRIVE_LIMIT, || {
+                    probes
+                        .borrow()
+                        .first()
+                        .is_some_and(|probe| probe.body_polls.get() >= 1)
+                })
+                .await;
+                release_ingress.notify_one();
+                let arrived = drive_until(DRIVE_LIMIT, || {
+                    probes.borrow().first().is_some_and(|probe| {
+                        probe
+                            .ingress
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|ingress| ingress.body_bytes_received() == 40_000)
+                    })
+                })
+                .await;
+                // Let the trailers that followed the DATA in the same read settle.
+                settle_turns(8).await;
+                let before = state.borrow().writes.concat();
+                let completed_before = probes.borrow()[0].completed.get();
+                gate.notify_one();
+                let completed = drive_until(DRIVE_LIMIT, || {
+                    probes
+                        .borrow()
+                        .first()
+                        .is_some_and(|probe| probe.completed.get() == 1)
+                })
+                .await;
+                send_eof.notify_one();
+                if !completed {
+                    handle.cancel();
+                }
+                (gated, arrived, before, completed_before, completed)
+            };
+            let (result, (gated, arrived, before, completed_before, completed)) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(session.run(), scenario)
+                })
+                .await
+                .expect("the run returns after EOF");
+            assert!(gated, "the response body reached its gate");
+            assert!(arrived, "the discarded DATA was accepted");
+            assert_eq!(
+                stream_frame_kinds(&before, 1),
+                [(FrameType::HEADERS.as_u8(), END_HEADERS)],
+                "the in-flight upload did not write a reset while the response was gated"
+            );
+            assert_eq!(completed_before, 0, "the response was still pending");
+            assert!(
+                completed,
+                "the exchange completes once its body is released"
+            );
+            result.unwrap();
+            let probes = probes.borrow();
+            assert_eq!(probes.len(), 1);
+            assert_eq!(probes[0].response_complete.get(), 1);
+            assert!(probes[0].cancelled.borrow().is_empty());
+            let wire = state.borrow().writes.concat();
+            assert_eq!(
+                stream_frame_kinds(&wire, 1),
+                [
+                    (FrameType::HEADERS.as_u8(), END_HEADERS),
+                    (FrameType::DATA.as_u8(), END_STREAM),
+                    (FrameType::RST_STREAM.as_u8(), 0),
+                ]
+            );
+            let decoded = decode_server_frames(&wire);
+            assert_eq!(decoded.header_statuses, [(stream, 200)]);
+            assert_eq!(decoded.body_data, b"rrrr");
+            assert_eq!(decoded.resets, [(stream, H2ErrorCode::NO_ERROR)]);
+            assert!(
+                decoded
+                    .window_updates
+                    .iter()
+                    .all(|(update, _)| *update != stream),
+                "discarded bytes do not earn stream credit: {:?}",
+                decoded.window_updates
+            );
+            assert!(
+                decoded.window_updates.iter().any(|&(update, amount)| {
+                    update == StreamId::UNSPECIFIED && amount > 32_767
+                }),
+                "discarded bytes still return connection credit: {:?}",
+                decoded.window_updates
+            );
+            assert!(decoded.errors.is_empty(), "{:?}", decoded.errors);
+        })
+    });
+}
+
+/// A reader that drops an unfinished upload in the poll that produces the
+/// response's end still stops that upload: END_STREAM goes out, then exactly one
+/// RST_STREAM(NO_ERROR). The drop comes with the request head, before a head that
+/// ends the response, or inside the final body poll.
+#[test]
+fn a_drop_in_the_poll_that_ends_the_response_still_resets_the_upload() {
+    let headers = FrameType::HEADERS.as_u8();
+    for (label, reply, drop_at_head, frames) in [
+        (
+            "head",
+            Reply::Body(0),
+            true,
+            vec![
+                (headers, END_HEADERS | END_STREAM),
+                (FrameType::RST_STREAM.as_u8(), 0),
+            ],
+        ),
+        (
+            "final body",
+            Reply::Body(4),
+            false,
+            vec![
+                (headers, END_HEADERS),
+                (FrameType::DATA.as_u8(), END_STREAM),
+                (FrameType::RST_STREAM.as_u8(), 0),
+            ],
+        ),
+    ] {
+        run_on_worker(move |context| {
+            let frames = frames.clone();
+            Box::pin(async move {
+                let (stream, head, _trailers) = trailers_only_request();
+                let send_eof = Arc::new(tokio::sync::Notify::new());
+                let (transport, state) = FixtureTransport::new([
+                    FixtureRead::Data(head),
+                    FixtureRead::WaitDataEof(Arc::clone(&send_eof), Vec::new()),
+                ]);
+                let (mut application, probes) = Application::new(vec![reply]);
+                application.drop_request_body = drop_at_head;
+                application.drop_request_last = !drop_at_head;
+                let mut config = options(context, transport);
+                config.io.drain_request_body_on_drop = false;
+                let (session, handle) = OwnedH2Session::new(application, config).unwrap();
+                let scenario = async {
+                    let completed = drive_until(DRIVE_LIMIT, || {
+                        probes
+                            .borrow()
+                            .first()
+                            .is_some_and(|probe| probe.completed.get() == 1)
+                    })
+                    .await;
+                    send_eof.notify_one();
+                    if !completed {
+                        handle.cancel();
+                    }
+                    completed
+                };
+                let (result, completed) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(session.run(), scenario)
+                })
+                .await
+                .expect("the run returns after EOF");
+                assert!(completed, "{label}: the exchange retires");
+                result.unwrap();
+                let probes = probes.borrow();
+                assert_eq!(probes.len(), 1, "{label}");
+                assert!(probes[0].cancelled.borrow().is_empty(), "{label}");
+                let wire = state.borrow().writes.concat();
+                assert_eq!(stream_frame_kinds(&wire, 1), frames, "{label}");
+                let decoded = decode_server_frames(&wire);
+                assert_eq!(decoded.header_statuses, [(stream, 200)], "{label}");
+                assert_eq!(decoded.resets, [(stream, H2ErrorCode::NO_ERROR)], "{label}");
+                assert!(decoded.errors.is_empty(), "{label}: {:?}", decoded.errors);
+            })
+        });
+    }
+}
+
+/// Without `drain_request_body_on_drop`, a reader that drops an unfinished
+/// upload only after END_STREAM was serialized still resets that upload
+/// without error. DATA and trailers that
+/// the peer sends after the stream retires meet the recorded local reset, so
+/// they do not fail the connection.
+#[test]
+fn a_drop_after_end_stream_resets_the_upload_and_records_the_reset() {
+    run_on_worker(move |context| {
+        Box::pin(async move {
+            let (stream, head, rest) = post_with_trailers(b"upload!!");
+            let release_ingress = Arc::new(tokio::sync::Notify::new());
+            let send_eof = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::Data(head),
+                FixtureRead::WaitData(Arc::clone(&release_ingress), rest),
+                FixtureRead::WaitDataEof(Arc::clone(&send_eof), Vec::new()),
+            ]);
+            let (mut application, probes) = Application::new(vec![Reply::Body(0)]);
+            application.retain_request = true;
+            let mut config = options(context, transport);
+            config.io.drain_request_body_on_drop = false;
+            let (session, handle) = OwnedH2Session::new(application, config).unwrap();
+            let scenario = async {
+                let ended = drive_until(DRIVE_LIMIT, || {
+                    stream_frame_kinds(&state.borrow().writes.concat(), 1)
+                        == [(FrameType::HEADERS.as_u8(), END_HEADERS | END_STREAM)]
+                })
+                .await;
+                settle_turns(8).await;
+                let before = state.borrow().writes.concat();
+                let held = probes.borrow()[0].held_body.borrow_mut().take();
+                drop(held.expect("the exchange holds its request body"));
+                let completed = drive_until(DRIVE_LIMIT, || {
+                    probes
+                        .borrow()
+                        .first()
+                        .is_some_and(|probe| probe.completed.get() == 1)
+                })
+                .await;
+                release_ingress.notify_one();
+                settle_turns(8).await;
+                send_eof.notify_one();
+                if !completed {
+                    handle.cancel();
+                }
+                (ended, before, completed)
+            };
+            let (result, (ended, before, completed)) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(session.run(), scenario)
+                })
+                .await
+                .expect("the run returns after EOF");
+            assert!(ended, "END_STREAM went out before the drop");
+            assert_eq!(
+                stream_frame_kinds(&before, 1),
+                [(FrameType::HEADERS.as_u8(), END_HEADERS | END_STREAM)],
+                "the upload was still open at the drop"
+            );
+            assert!(completed, "the exchange retires after the late drop");
+            result.unwrap();
+            let probes = probes.borrow();
+            assert_eq!(probes.len(), 1);
+            assert!(probes[0].cancelled.borrow().is_empty());
+            let wire = state.borrow().writes.concat();
+            assert_eq!(
+                stream_frame_kinds(&wire, 1),
+                [
+                    (FrameType::HEADERS.as_u8(), END_HEADERS | END_STREAM),
+                    (FrameType::RST_STREAM.as_u8(), 0),
+                ]
+            );
+            let decoded = decode_server_frames(&wire);
+            assert_eq!(decoded.header_statuses, [(stream, 200)]);
+            assert_eq!(decoded.resets, [(stream, H2ErrorCode::NO_ERROR)]);
+            assert!(
+                decoded.goaways.is_empty(),
+                "late DATA and trailers do not fail the connection: {:?}",
+                decoded.goaways
+            );
+            assert!(decoded.errors.is_empty(), "{:?}", decoded.errors);
+        })
+    });
+}
+
+/// A body read that is still pending apart from its holder defers the
+/// source's completion, but it does not hide the holder's drop from the
+/// driver poll that produces the response's end. END_STREAM and its
+/// RST_STREAM(NO_ERROR) go out before that read runs again, and the exchange
+/// retires once the read does.
+#[test]
+fn a_pending_read_does_not_hide_a_drop_in_the_final_body_poll() {
+    run_on_worker(move |context| {
+        Box::pin(async move {
+            let (stream, head, _trailers) = trailers_only_request();
+            let send_eof = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::Data(head),
+                FixtureRead::WaitDataEof(Arc::clone(&send_eof), Vec::new()),
+            ]);
+            let pending: PendingRequestRead = Rc::default();
+            let (mut application, probes) = Application::new(vec![Reply::Body(4)]);
+            application.drop_request_last = true;
+            application.pending_read = Some(Rc::clone(&pending));
+            let mut config = options(context, transport);
+            config.io.drain_request_body_on_drop = false;
+            let (session, handle) = OwnedH2Session::new(application, config).unwrap();
+            let scenario = async {
+                let ended = drive_until(DRIVE_LIMIT, || {
+                    probes
+                        .borrow()
+                        .first()
+                        .is_some_and(|probe| probe.response_complete.get() == 1)
+                })
+                .await;
+                settle_turns(8).await;
+                let before = state.borrow().writes.concat();
+                let completed_before = probes.borrow()[0].completed.get();
+                let mut read = pending
+                    .borrow_mut()
+                    .take()
+                    .expect("the exchange started its pending read");
+                let read_result = read.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                drop(read);
+                let completed = drive_until(DRIVE_LIMIT, || {
+                    probes
+                        .borrow()
+                        .first()
+                        .is_some_and(|probe| probe.completed.get() == 1)
+                })
+                .await;
+                send_eof.notify_one();
+                if !completed {
+                    handle.cancel();
+                }
+                (
+                    ended,
+                    before,
+                    completed_before,
+                    read_result.is_ready(),
+                    completed,
+                )
+            };
+            let (result, (ended, before, completed_before, read_ready, completed)) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(session.run(), scenario)
+                })
+                .await
+                .expect("the run returns after EOF");
+            assert!(ended, "the response ended while the read was pending");
+            assert_eq!(
+                stream_frame_kinds(&before, 1),
+                [
+                    (FrameType::HEADERS.as_u8(), END_HEADERS),
+                    (FrameType::DATA.as_u8(), END_STREAM),
+                    (FrameType::RST_STREAM.as_u8(), 0),
+                ],
+                "the reset did not wait for the pending read"
+            );
+            assert_eq!(completed_before, 0, "retirement waits for the read");
+            assert!(read_ready, "the stop woke the pending read");
+            assert!(completed, "the exchange retires once the read runs");
+            result.unwrap();
+            let wire = state.borrow().writes.concat();
+            assert_eq!(stream_frame_kinds(&wire, 1), stream_frame_kinds(&before, 1));
+            let decoded = decode_server_frames(&wire);
+            assert_eq!(decoded.resets, [(stream, H2ErrorCode::NO_ERROR)]);
+            assert!(decoded.errors.is_empty(), "{:?}", decoded.errors);
+        })
+    });
 }
 
 #[test]

@@ -93,31 +93,72 @@ fn options(protocol: CodecProtocol, capacity: usize) -> ServerOptions {
     options
 }
 
+/// The default options serve each protocol on its owned driver. The
+/// adapter's watcher waits for the native exchange completion that driver
+/// retirement signals, so a completed exchange releases the connection's
+/// one slot for the next request.
 #[test]
-fn server_rejects_the_owned_session_drivers() {
-    for (owned_http1, owned_http2) in [(true, false), (false, true)] {
+fn server_serves_on_the_owned_session_drivers() {
+    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
         run_test(|worker, _| async move {
-            let probe = Probe::new();
-            let (established, _peer) = sockets(probe.clone(), None).await;
-            let mut options = options(CodecProtocol::Http11, 1);
-            options.session.owned_http1 = owned_http1;
-            options.session.owned_http2 = owned_http2;
-            let Err(error) = prepare_connection(
-                worker,
-                established,
-                service(probe.clone(), |_| async {
-                    panic!("a rejected connection must not reach the service")
-                }),
-                options,
-            ) else {
-                panic!("the owned drivers do not report the native cleanup the adapter waits for");
-            };
-            assert!(
-                matches!(error.cause(), ServerFailure::InvalidOptions),
-                "{error:?}"
+            let configured = options(protocol, 1);
+            assert_eq!(
+                (
+                    configured.session.owned_http1,
+                    configured.session.owned_http2
+                ),
+                (
+                    protocol == CodecProtocol::Http11,
+                    protocol == CodecProtocol::Http2
+                )
             );
-            assert!(error.cleanup_confirmed());
-            assert_eq!(probe.count("service call"), 0);
+            let (sender, mut exchanges) = mpsc::channel(2);
+            let service = service(Probe::new(), move |request| {
+                sender
+                    .try_send(
+                        request
+                            .extensions()
+                            .get::<ServerExchange>()
+                            .unwrap()
+                            .clone(),
+                    )
+                    .unwrap();
+                async { Ok(Response::new(TestBody::data(b"owned"))) }
+            });
+            let mut running = start(worker, service, configured, None).await;
+            for path in ["/first", "/second"] {
+                let response = running
+                    .peer
+                    .send(request(path, TestBody::empty()))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), http::StatusCode::OK);
+                assert_eq!(
+                    response.into_body().collect().await.unwrap().to_bytes(),
+                    b"owned".as_slice()
+                );
+                exchanges
+                    .recv()
+                    .await
+                    .unwrap()
+                    .wait_completed()
+                    .await
+                    .unwrap();
+            }
+            // `finish` cancels the connection first, so a clean close that won
+            // that race and the cancellation itself are the outcomes it leaves.
+            if let Err(error) = running.finish().await {
+                assert!(error.cleanup_confirmed(), "{error:?}");
+                assert!(
+                    matches!(error.cause(), ServerFailure::Cancelled)
+                        || matches!(
+                            error.cause(),
+                            ServerFailure::Native(native)
+                                if native.code() == HttpErrorCode::CORO_CANCELLED
+                        ),
+                    "{error:?}"
+                );
+            }
         });
     }
 }
@@ -176,6 +217,9 @@ fn server_connection_switch_rejection_retires_ingress_before_flush() {
                 io.write.release();
                 response.await;
             }
+            // The owned driver shuts its write side down and reads the stopped
+            // upload to the peer's EOF, as RFC 9112's staged close does.
+            peer.shutdown().await.unwrap();
             watcher.await.unwrap();
             connection.wait_app_leaves_drained().await.unwrap();
             parent.reap().await.unwrap();
@@ -242,6 +286,8 @@ fn server_connection_switch_rejection_retains_io_and_parent_credit() {
             assert_eq!(parent.slots.available_permits(), 0);
             tokio::pin!(production);
             assert_pending(production.as_mut()).await;
+            // The staged close reads the stopped upload to the peer's EOF.
+            peer.shutdown().await.unwrap();
             io.shutdown.release();
             release.entered().await;
             assert_eq!(io.probe.count("adopted io drop"), 0);
@@ -294,6 +340,162 @@ fn server_connection_switch_rejection_retains_io_and_parent_credit() {
             drop(peer);
         });
     }
+}
+
+/// An unfinished upload under an upgrade that the codec hands over as an
+/// ordinary, non-reusable request is not drained when the connection-switch
+/// rejection drops it. The whole rejection and the write-side shutdown reach
+/// the peer, and the watcher completes, while the peer stays open with the
+/// upload unfinished.
+#[test]
+fn server_unfinished_other_upgrade_rejection_closes_in_stages() {
+    for (label, request, version) in [
+        (
+            "future protocol",
+            b"GET /upgrade HTTP/1.1\r\nHost: fixture.invalid\r\nConnection: Upgrade\r\n\
+              Upgrade: future-protocol\r\nContent-Length: 1048576\r\n\r\nuncompleted upload"
+                .to_vec(),
+            "1.1",
+        ),
+        (
+            "future protocol without Connection",
+            b"GET /upgrade HTTP/1.1\r\nHost: fixture.invalid\r\n\
+              Upgrade: future-protocol\r\nContent-Length: 1048576\r\n\r\nuncompleted upload"
+                .to_vec(),
+            "1.1",
+        ),
+        (
+            "websocket without Connection",
+            b"GET /upgrade HTTP/1.1\r\nHost: fixture.invalid\r\nUpgrade: websocket\r\n\
+              Content-Length: 1048576\r\n\r\nuncompleted upload"
+                .to_vec(),
+            "1.1",
+        ),
+        (
+            "websocket over HTTP/1.0",
+            b"GET /upgrade HTTP/1.0\r\nHost: fixture.invalid\r\n\
+              Upgrade: websocket\r\nContent-Length: 1048576\r\n\r\nuncompleted upload"
+                .to_vec(),
+            "1.0",
+        ),
+    ] {
+        run_test(|worker, _| async move {
+            let io = RejectionIoControl::new();
+            io.write.release();
+            io.shutdown.release();
+            let probe = Probe::new();
+            let (ingress, watcher) = observe_rejection(worker.clone(), probe.clone(), None).await;
+            let (established, mut peer) = rejection_sockets(false, io.clone(), None).await;
+            let mut options = options(CodecProtocol::Http11, 1);
+            options.http1_connection_switch_rejection =
+                Some(Http1ConnectionSwitchRejection::forbidden());
+            let mut parent = Parent::new(1);
+            let permit = parent.reserve();
+            let (startup, run) = prepare_connection(
+                worker,
+                established,
+                service(probe.clone(), |_| async {
+                    panic!("rejected ingress must not reach the service")
+                }),
+                options,
+            )
+            .unwrap();
+            parent.spawn(run, permit);
+            let connection = startup.start().await.unwrap();
+            peer.write_all(&request).await.unwrap();
+            peer.flush().await.unwrap();
+            // `read_rejection` reads to the server's write-side shutdown.
+            read_rejection(&mut peer, 403, version).await;
+            watcher.await.unwrap();
+            ingress.await.unwrap();
+            connection.wait_app_leaves_drained().await.unwrap();
+            assert_eq!(probe.count("native websocket flag"), 0, "{label}");
+            assert_eq!(probe.count("native upgraded flag"), 0, "{label}");
+            assert_eq!(probe.count("service call"), 0, "{label}");
+            assert_eq!(probe.count("request source drop"), 1, "{label}");
+            // The staged close reads the stopped upload to the peer's EOF.
+            peer.shutdown().await.unwrap();
+            parent.reap().await.unwrap();
+            assert!(parent.tasks.is_empty(), "{label}");
+            assert_eq!(parent.slots.available_permits(), 1, "{label}");
+            drop(peer);
+        });
+    }
+}
+
+/// An early response that drops an unfinished upload on an ordinary closing
+/// connection does not wait for that upload. The whole response and the
+/// write-side shutdown reach the peer, and the exchange and its watcher
+/// complete, while the peer stays open.
+#[test]
+fn server_early_response_on_a_closing_connection_closes_in_stages() {
+    run_test(|worker, _| async move {
+        let io = RejectionIoControl::new();
+        io.write.release();
+        io.shutdown.release();
+        let probe = Probe::new();
+        let (ingress, watcher) = observe_rejection(worker.clone(), probe.clone(), None).await;
+        let (established, mut peer) = rejection_sockets(false, io.clone(), None).await;
+        let (sender, mut exchanges) = mpsc::channel(1);
+        let service = service(probe.clone(), move |request| {
+            sender
+                .try_send(
+                    request
+                        .extensions()
+                        .get::<ServerExchange>()
+                        .unwrap()
+                        .clone(),
+                )
+                .unwrap();
+            drop(request);
+            async {
+                Ok(Response::builder()
+                    .status(413)
+                    .header(http::header::CONTENT_LENGTH, "0")
+                    .body(TestBody::empty())
+                    .unwrap())
+            }
+        });
+        let mut parent = Parent::new(1);
+        let permit = parent.reserve();
+        let (startup, run) = prepare_connection(
+            worker,
+            established,
+            service,
+            options(CodecProtocol::Http11, 1),
+        )
+        .unwrap();
+        parent.spawn(run, permit);
+        let connection = startup.start().await.unwrap();
+        peer.write_all(
+            b"POST /upload HTTP/1.1\r\nHost: fixture.invalid\r\nConnection: close\r\n\
+              Content-Length: 1048576\r\n\r\nuncompleted upload",
+        )
+        .await
+        .unwrap();
+        peer.flush().await.unwrap();
+        // `read_rejection` checks the empty closing response and reads to the
+        // server's write-side shutdown.
+        read_rejection(&mut peer, 413, "1.1").await;
+        exchanges
+            .recv()
+            .await
+            .unwrap()
+            .wait_completed()
+            .await
+            .unwrap();
+        watcher.await.unwrap();
+        ingress.await.unwrap();
+        assert_eq!(probe.count("service call"), 1);
+        assert_eq!(probe.count("request source drop"), 1);
+        // The staged close reads the stopped upload to the peer's EOF.
+        peer.shutdown().await.unwrap();
+        parent.reap().await.unwrap();
+        connection.wait_app_leaves_drained().await.unwrap();
+        assert!(parent.tasks.is_empty());
+        assert_eq!(parent.slots.available_permits(), 1);
+        drop(peer);
+    });
 }
 
 /// Releases only the artificial gate; the registered parent still owns its join and permit.
@@ -941,17 +1143,22 @@ impl ManualWorkerHarness {
     }
 
     fn join_failed_session(&mut self, phase: &str) {
-        let expected = match phase {
-            "readiness" | "service" => "session handler tasks must be joined",
-            "body" => "session streams must be detached",
-            _ => panic!("unknown forced session phase: {phase}"),
-        };
+        assert!(
+            matches!(phase, "readiness" | "service" | "body"),
+            "unknown forced session phase: {phase}"
+        );
         let outcome = self.join_thread();
         let payload = match outcome {
             Err(payload) => payload,
             Ok(()) => panic!("forced {phase} worker unexpectedly completed successfully"),
         };
-        if payload.downcast_ref::<&'static str>() != Some(&expected) {
+        // Dropping the driver aborts the connection's cleanup future while the
+        // session still holds its contexts, so the keep-alive owner reports the
+        // skipped join.
+        if !payload
+            .downcast_ref::<String>()
+            .is_some_and(|message| message.contains("keep-alive owner must await zero_refs"))
+        {
             std::panic::resume_unwind(payload);
         }
         assert!(
@@ -1746,10 +1953,7 @@ fn server_initiating_errors_survive_cancellation() {
                             HttpErrorCode::TRANSPORT_READ_ERROR,
                             b"initiating native header marker",
                         ),
-                        "drain" => (
-                            HttpErrorCode::INTERNAL_ERROR,
-                            b"session drain callback panicked",
-                        ),
+                        "drain" => (HttpErrorCode::INTERNAL_ERROR, b"owned H2 callback panicked"),
                         _ => unreachable!(),
                     };
                     assert_eq!(error.code(), code);

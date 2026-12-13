@@ -42,13 +42,18 @@
 //!   response can carry `Connection: close`.
 //! - `non_abortive_close`: a response body error discards the unwritten output and closes at
 //!   once, instead of writing what was serialized before resetting.
+//! - `drain_request_body_on_drop`: a request body that its reader drops is drained
+//!   through its end while the connection can be reused, and an accepted upgrade's tunnel
+//!   body drains through EOF. When the connection will not be reused after the response, a
+//!   dropped unfinished upload stops instead of draining, whether it was dropped before or
+//!   after the final head. Without it, the drop stops an unfinished request without error.
 //!
 //! Zero timeouts do not create timers. The connection deadlines
 //! (`Http1DriverConfig::deadlines`) apply alongside the session timeouts. HTTP/1 parsing uses
 //! llhttp's method table, so `exact_method_tokens` affects only HTTP/2. `new` fails with
 //! `INVALID_STATE_TRANSITION` for anything else:
 //!
-//! - `drain_request_body_on_drop` false, or `deliver_ingress_before_abort` true.
+//! - `deliver_ingress_before_abort` true.
 //! - a `maximum_write_size` above `buffer_limit`, or too small to carry a chunk's framing
 //!   beside one body byte.
 //! - a transport with byte-event capability.
@@ -63,10 +68,20 @@
 //! ordinary request, and the connection stays HTTP/1.1. Response byte-event registrations are
 //! cancelled, never fired.
 //!
-//! If a request's reader stops it with `NO_ERROR` before it ends, the request still gets its
-//! whole response, but the rest of its upload is not parsed. After the response the connection
-//! closes in stages: the write side first, then the read side at peer EOF, at a read
-//! timeout, or once `buffer_limit` bytes are read after the write side shuts down.
+//! Reuse ends when the request or the response selects connection closure, HTTP/1.0 does
+//! not keep the connection alive, a local or read-timeout drain closes it after this
+//! response, or an upgrade that is not accepted makes it non-reusable. A local drain that
+//! waits for a response and begins after the final head leaves this exchange reusable,
+//! because the next response carries the close. A peer EOF by itself does not stop a
+//! drain: an upload that ends at that EOF still fails.
+//!
+//! If an ordinary request's reader stops it with `NO_ERROR` before it ends, the request
+//! still gets its whole response. Once the response has ended on a reusable connection,
+//! the upload is discarded through its end and the next request is served. In other cases
+//! the rest of the upload is not parsed, and after the response the connection closes in
+//! stages: the write side first, then the read side at peer EOF, at a read timeout, or once
+//! `buffer_limit` bytes are read after the write side shuts down. A stopped accepted upgrade
+//! fails for the stop unless its response had already ended.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -114,6 +129,7 @@ use roxygen_core::stream_source::FlowControlState;
 use roxygen_core::stream_source::HttpIngressBody;
 use roxygen_core::stream_source::HttpStreamSourceDrain;
 use roxygen_core::stream_source::HttpStreamSourceProducer;
+use roxygen_core::stream_source::HttpStreamSourceRetention;
 use roxygen_core::stream_source::HttpStreamSourceSharedCallback;
 use roxygen_http1::Http1xCodec;
 use roxygen_runtime::cancellation::CancellationSource;
@@ -681,6 +697,8 @@ impl OwnedH1Handle {
 struct IngressSignals {
     source_complete: Cell<bool>,
     completed: Cell<Option<Result<(), HttpError>>>,
+    /// A reader stop without error whose completion an active read defers.
+    deferred_stop: RefCell<Option<HttpError>>,
     /// The source completed with `READ_TIMEOUT`: a stream read timeout.
     read_timed_out: Cell<bool>,
     stream: Arc<Signal>,
@@ -698,9 +716,12 @@ impl IngressSignals {
         self.owner.wake_local(Some(&self.stream));
     }
 
-    /// Whether the source completed with `NO_ERROR`, its reader having stopped without error,
-    /// and the driver has yet to take that completion.
+    /// Whether the reader stopped without error, by a completion that the
+    /// driver has yet to take or by a stop that an active read defers.
     fn stopped(&self) -> bool {
+        if self.deferred_stop.borrow().is_some() {
+            return true;
+        }
         if !self.source_complete.get() {
             return false;
         }
@@ -709,6 +730,25 @@ impl IngressSignals {
             matches!(&completed, Some(Err(error)) if error.code() == HttpErrorCode::NO_ERROR);
         self.completed.set(completed);
         stopped
+    }
+
+    /// Takes the stop that `stopped` reports, and leaves any other completion
+    /// for the driver to take. A deferred stop leaves its completion, which
+    /// waits for the active read, for the driver as well.
+    fn take_stopped(&self) -> Option<HttpError> {
+        if !self.source_complete.get() {
+            return self.deferred_stop.borrow_mut().take();
+        }
+        match self.completed.take() {
+            Some(Err(error)) if error.code() == HttpErrorCode::NO_ERROR => {
+                self.deferred_stop.borrow_mut().take();
+                Some(error)
+            }
+            completed => {
+                self.completed.set(completed);
+                None
+            }
+        }
     }
 }
 
@@ -729,6 +769,13 @@ impl HttpStreamSourceSharedCallback for IngressSignals {
         #[cfg(test)]
         INGRESS_CREDIT_CALLBACKS.set(INGRESS_CREDIT_CALLBACKS.get() + 1);
         self.wake();
+    }
+
+    fn reading_stopped(&self, _id: StreamId, error: &HttpError) {
+        if error.code() == HttpErrorCode::NO_ERROR {
+            *self.deferred_stop.borrow_mut() = Some(error.clone());
+            self.wake();
+        }
     }
 
     fn source_complete(&self, id: StreamId, error: Option<HttpError>) {
@@ -795,6 +842,7 @@ struct Exchange<E: OwnedExchange> {
     source: Option<HttpIngressBody>,
     producer: HttpStreamSourceProducer,
     drain: Option<HttpStreamSourceDrain>,
+    retention: Option<HttpStreamSourceRetention>,
     head: Option<Box<HttpMessage>>,
     started: bool,
     body_events: bool,
@@ -828,6 +876,10 @@ struct Exchange<E: OwnedExchange> {
     timeout_head: Option<Result<HttpHeaderEvent, HttpError>>,
     /// Whether the handler ran when that head was polled, and so when the read timed out.
     timeout_handler_active: Option<bool>,
+    /// A reader stop without error taken while the final response head had yet to
+    /// resolve the upgrade. A head that accepts the upgrade fails with it, and a
+    /// head that rejects the upgrade closes after its response instead.
+    stopped_upgrade: Option<HttpError>,
 }
 
 impl<E: OwnedExchange> Drop for Exchange<E> {
@@ -836,6 +888,7 @@ impl<E: OwnedExchange> Drop for Exchange<E> {
         capture(&mut panic, || drop(self.application.take()));
         capture(&mut panic, || drop(self.source.take()));
         capture(&mut panic, || drop(self.drain.take()));
+        capture(&mut panic, || drop(self.retention.take()));
         capture(&mut panic, || drop(self.resume.take()));
         capture(&mut panic, || drop(self.held_head.take()));
         capture(&mut panic, || drop(self.timeout_head.take()));
@@ -861,9 +914,27 @@ impl<E: OwnedExchange> Exchange<E> {
 
     /// `IngressSignals::stopped`; false for a request without a source.
     fn stopped(&self) -> bool {
-        self.signals
+        !self.consumed
+            && self
+                .signals
+                .as_ref()
+                .is_some_and(|signals| signals.stopped())
+    }
+
+    /// The reader stop without error that the final response head judges:
+    /// the stored stop, or one that arrived after the source's completion
+    /// was last taken. A completion that this takes is consumed; a stop that
+    /// an active read defers leaves its completion for the driver.
+    fn take_stopped_upgrade(&mut self) -> Option<HttpError> {
+        if let Some(error) = self.stopped_upgrade.take() {
+            return Some(error);
+        }
+        let error = self
+            .signals
             .as_ref()
-            .is_some_and(|signals| signals.stopped())
+            .and_then(|signals| signals.take_stopped())?;
+        self.consumed = self.source_complete();
+        Some(error)
     }
 
     /// Whether the request source completed with a stream read timeout the driver has yet to
@@ -880,7 +951,8 @@ impl<E: OwnedExchange> Exchange<E> {
         self.signals = Some(source.signals);
         self.source = Some(source.body);
         self.producer = source.producer;
-        self.drain = Some(source.drain);
+        self.drain = source.drain;
+        self.retention = Some(source.retention);
     }
 }
 
@@ -888,10 +960,13 @@ struct RequestSource {
     signals: Rc<IngressSignals>,
     body: HttpIngressBody,
     producer: HttpStreamSourceProducer,
-    drain: HttpStreamSourceDrain,
+    drain: Option<HttpStreamSourceDrain>,
+    retention: HttpStreamSourceRetention,
 }
 
-/// Builds the source of request `id`, with its signals, producer and drain.
+/// Builds the source of request `id`. The exchange keeps its retention whether
+/// or not a dropped body drains, so input that follows a stop is validated and
+/// discarded through the source.
 fn request_source(
     id: StreamId,
     config: &SessionConfig,
@@ -904,6 +979,7 @@ fn request_source(
     let signals = Rc::new(IngressSignals {
         source_complete: Cell::new(false),
         completed: Cell::new(None),
+        deferred_stop: RefCell::new(None),
         read_timed_out: Cell::new(false),
         stream: Arc::clone(stream_wake),
         owner: Rc::clone(&control.owner),
@@ -923,12 +999,16 @@ fn request_source(
     }
     // Parsing resumes once the unread body is below the limit it paused at.
     producer.set_resume_threshold(Some(config.ingress_buffer_limit));
-    let drain = body.drain_on_drop();
+    let drain = config
+        .drain_request_body_on_drop
+        .then(|| body.drain_on_drop());
+    let retention = body.retain_ingress();
     RequestSource {
         signals,
         body,
         producer,
         drain,
+        retention,
     }
 }
 
@@ -1060,6 +1140,35 @@ fn drain_codec(
 fn stop_request_ingress(codec: &mut Http1xCodec, ingress_stopped: &mut bool) {
     *ingress_stopped = true;
     codec.generate_immediate_goaway();
+}
+
+/// Stops the exchange's drain when the connection will not be reused after
+/// its response, so a dropped unfinished upload closes in stages instead of
+/// waiting for its end. A drain that waits for a response closes after this
+/// one only while its final head has yet to go out, and a peer EOF by itself
+/// does not end reuse here: an upload that ends at that EOF still fails. An
+/// upgrade keeps its drain for the final head to judge, and an accepted
+/// tunnel keeps it through EOF. A reader that is still reading can keep reading.
+fn stop_drain_if_closing<E: OwnedExchange>(
+    codec: &Http1xCodec,
+    exchange: &mut Exchange<E>,
+    draining: bool,
+) {
+    if exchange.drain.is_none()
+        || exchange.upgrade
+        || !(exchange.started || exchange.head.is_some())
+    {
+        return;
+    }
+    // A drain before the final head closes after this response, waiting or
+    // not. After that head, a waiting drain leaves the codec reusable and a
+    // drain that does not wait does not.
+    if !((draining && !exchange.response_headers) || !codec.is_reusable_apart_from_peer_eof()) {
+        return;
+    }
+    if let Some(drain) = exchange.drain.take() {
+        drain.stop_draining();
+    }
 }
 
 /// The connection's session timeouts, installed when the first one is armed, so a session with
@@ -1377,6 +1486,7 @@ impl<A: OwnedApplication> CodecInput<'_, A> {
             source: None,
             producer: HttpStreamSourceProducer::detached(),
             drain: None,
+            retention: None,
             head: None,
             started: false,
             body_events: false,
@@ -1396,6 +1506,7 @@ impl<A: OwnedApplication> CodecInput<'_, A> {
             expects_408: false,
             timeout_head: None,
             timeout_handler_active: None,
+            stopped_upgrade: None,
         });
         if let Some(source) = built {
             exchange.attach_source(source);
@@ -1567,7 +1678,6 @@ impl<A: OwnedApplication> Driver<A> {
             || context.is_cancelled()
             || io.maximum_write_size > io.buffer_limit
             || io.maximum_write_size <= CHUNK_OVERHEAD
-            || !io.drain_request_body_on_drop
             || io.deliver_ingress_before_abort
             || transport.byte_event_capability(&context)? != ByteEventCapability::Unsupported
         {
@@ -2106,12 +2216,12 @@ impl<A: OwnedApplication> Driver<A> {
     }
 
     /// A stop that the request's reader reported since the last poll takes effect before any
-    /// input read with it is parsed. As in `poll_exchange`, it has no effect once the response
-    /// has ended.
+    /// input read with it is parsed. Once the response has ended, only a connection that
+    /// cannot be reused stops ingress: a reusable one discards the upload through its end.
     fn observe_stop(&mut self) {
         if let Some(exchange) = &self.exchange
             && !exchange.ingress_complete
-            && !exchange.response_complete
+            && (!exchange.response_complete || !self.codec.is_reusable())
             && exchange.stopped()
         {
             stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
@@ -2135,6 +2245,10 @@ impl<A: OwnedApplication> Driver<A> {
         let wait = self.config.wait_for_http1_response_on_drain && self.codec.is_reusable();
         if let Err(error) = drain_codec(self.codec.get_mut(), &mut self.egress, wait) {
             self.abort(error);
+            return;
+        }
+        if let Some(exchange) = self.exchange.as_mut() {
+            stop_drain_if_closing(&self.codec, exchange, self.draining);
         }
     }
 
@@ -2296,6 +2410,9 @@ impl<A: OwnedApplication> Driver<A> {
                 self.abort(error);
                 return;
             }
+            if let Some(exchange) = self.exchange.as_mut() {
+                stop_drain_if_closing(&self.codec, exchange, self.draining);
+            }
         }
         if self.exchange.is_none() {
             // The peer was silent for the whole timeout, so a staged close need not read
@@ -2402,6 +2519,9 @@ impl<A: OwnedApplication> Driver<A> {
             }
             return Ok(true);
         }
+        if let Some(exchange) = self.exchange.as_mut() {
+            stop_drain_if_closing(&self.codec, exchange, self.draining);
+        }
         Ok(consumed != 0 || finishing_eof || upgrade_completed)
     }
 
@@ -2433,8 +2553,9 @@ impl<A: OwnedApplication> Driver<A> {
     /// expects its 408 and closes the connection after it, as the session core does. Another
     /// source error fails the connection, once the serialized bytes are written if the
     /// response has ended. A reader that stopped without error does not fail an ordinary
-    /// request, whose response still finishes, or a request whose response has ended, and an
-    /// error after both messages ended does not change the outcome.
+    /// request, whose response still finishes, or a request whose response has ended; the
+    /// latter stops ingress only on a connection that cannot be reused. An error after both
+    /// messages ended does not change the outcome.
     fn take_source_completion(&mut self) -> Result<bool, HttpError> {
         enum Action {
             Continue,
@@ -2479,10 +2600,22 @@ impl<A: OwnedApplication> Driver<A> {
                 }
             } else if exchange.response_complete {
                 if error.code() == HttpErrorCode::NO_ERROR {
+                    if !exchange.ingress_complete && !self.codec.is_reusable() {
+                        stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
+                    }
                     Action::Continue
                 } else {
                     Action::Reset(error)
                 }
+            } else if error.code() == HttpErrorCode::NO_ERROR
+                && exchange.upgrade
+                && self.upgrade_pending
+            {
+                if !exchange.ingress_complete {
+                    stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
+                }
+                exchange.stopped_upgrade = Some(error);
+                Action::Continue
             } else if error.code() != HttpErrorCode::NO_ERROR || exchange.upgrade {
                 return Err(error);
             } else {
@@ -2663,6 +2796,20 @@ impl<A: OwnedApplication> Driver<A> {
                 let wait = self.config.wait_for_http1_response_on_drain && self.codec.is_reusable();
                 drain_codec(self.codec.get_mut(), &mut self.egress, wait)?;
             }
+            stop_drain_if_closing(&self.codec, exchange, self.draining);
+            if final_headers
+                && self.upgrade_pending
+                && !self
+                    .codec
+                    .get_mut()
+                    .accepts_downstream_upgrade(headers.headers())
+                && let Some(drain) = exchange.drain.take()
+            {
+                // A rejection closes in stages instead of waiting for the
+                // upload to end, whether the reader has dropped it or drops
+                // it later. An accepted tunnel keeps its drain.
+                drain.stop_draining();
+            }
             // So does a stop that the exchange's callbacks reported.
             if !exchange.ingress_complete && exchange.stopped() {
                 stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
@@ -2697,14 +2844,27 @@ impl<A: OwnedApplication> Driver<A> {
                 // As `UniplexSession`: the final head accepts or rejects the upgrade, and parsing
                 // resumes, into the tunnel or on to the request's end.
                 self.upgrade_pending = false;
+                let stopped = exchange.take_stopped_upgrade();
+                if stopped.is_some() && !exchange.ingress_complete {
+                    stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
+                }
                 let codec = self.codec.get_mut();
-                if codec.resolve_downstream_upgrade(headers.headers()) == Some(false) {
+                let rejected = codec.resolve_downstream_upgrade(headers.headers()) == Some(false);
+                if rejected {
                     // As `UniplexSession`, a rejected upgrade closes the connection after its
-                    // request.
+                    // request. It is an ordinary request from here, so a reader that stopped
+                    // without error gets the staged close.
                     exchange.closing_request = true;
+                    exchange.upgrade = false;
                 }
                 codec.set_parser_paused(self.exchange_pause || self.flow_pause);
+                if !rejected && let Some(error) = stopped {
+                    return Err(error);
+                }
             }
+            // The serialized head may itself end reuse, by its own close or
+            // by a drain that waited for it.
+            stop_drain_if_closing(&self.codec, exchange, self.draining);
             if let Some(size) = generated.header_size {
                 headers.on_headers_encoded(size);
                 check_cancel(&self.control, &self.context)?;
@@ -2989,7 +3149,7 @@ impl<A: OwnedApplication> Driver<A> {
                 if read.is_eof() {
                     // As `UniplexSession`: a response generated after peer EOF closes.
                     self.eof = true;
-                    self.codec.get_mut().generate_immediate_goaway();
+                    self.codec.get_mut().note_peer_eof();
                 }
                 self.codec.reparse = true;
                 let mut data = read.into_data();

@@ -438,7 +438,10 @@ pub struct SessionConfig {
     /// Bounds a stalled transport write and a wait for flow-control credit. Zero disables it.
     pub write_timeout: Duration,
     /// Drain unread downstream request bodies through EOM after a graceful consumer
-    /// drop, including when an early HTTP/1 response selects connection closure.
+    /// drop. The owned HTTP/1.1 downstream driver does not drain a dropped unfinished
+    /// upload when the connection will not be reused after its response, including a
+    /// rejected upgrade; a peer EOF by itself does not stop the drain, its accepted
+    /// tunnels drain through EOF, and HTTP/2 and a reusable HTTP/1.1 connection keep it.
     pub drain_request_body_on_drop: bool,
     /// Keep downstream HTTP/1 admission open during a local drain until the next
     /// response can carry `Connection: close`. The owned HTTP/1.1 downstream driver applies

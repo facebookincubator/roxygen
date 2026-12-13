@@ -2359,6 +2359,8 @@ fn server_http1_connection_switch_rejection_plain_and_tls() {
                     peer.write_all(&request).await.unwrap();
                     peer.flush().await.unwrap();
                     read_rejection(&mut peer, status.as_u16(), version).await;
+                    // The staged close reads what follows to the peer's EOF.
+                    peer.shutdown().await.unwrap();
                     ingress.await.unwrap();
                     watcher.await.unwrap();
                     connection.wait_app_leaves_drained().await.unwrap();

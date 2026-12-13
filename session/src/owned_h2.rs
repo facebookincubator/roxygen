@@ -86,6 +86,7 @@ use roxygen_core::stream_source::HttpIngressBody;
 use roxygen_core::stream_source::HttpResponseSource;
 use roxygen_core::stream_source::HttpStreamSourceDrain;
 use roxygen_core::stream_source::HttpStreamSourceProducer;
+use roxygen_core::stream_source::HttpStreamSourceRetention;
 use roxygen_core::stream_source::HttpStreamSourceSharedCallback;
 use roxygen_http2::Http2Codec;
 use roxygen_http2::flow_control::ConnectionFlowControlCallback;
@@ -527,6 +528,8 @@ struct IngressSignals {
     wake: Arc<StreamWake>,
     acknowledge: Cell<usize>,
     completed: Cell<Option<Result<(), HttpError>>>,
+    /// A reader stop without error whose completion an active read defers.
+    deferred_stop: Cell<Option<HttpError>>,
     /// The source completed with `READ_TIMEOUT`: a stream read timeout.
     read_timed_out: Cell<bool>,
     /// A waiter depends on the source's completion, so it always wakes the owner.
@@ -565,6 +568,25 @@ impl IngressSignals {
         self.finish_protocol();
     }
 
+    /// Takes a reader stop without error, and leaves any other completion for
+    /// the owner to take. A deferred stop leaves its completion, which waits
+    /// for the active read, for the owner as well.
+    fn take_stopped(&self) -> Option<HttpError> {
+        if !self.source_complete.get() {
+            return self.deferred_stop.take();
+        }
+        match self.completed.take() {
+            Some(Err(error)) if error.code() == HttpErrorCode::NO_ERROR => {
+                self.deferred_stop.take();
+                Some(error)
+            }
+            completed => {
+                self.completed.set(completed);
+                None
+            }
+        }
+    }
+
     fn error_response_pending(&self) {
         self.response_complete.set(false);
         self.wake_on_completion.set(true);
@@ -593,6 +615,13 @@ impl HttpStreamSourceSharedCallback for IngressSignals {
         wake |= self.control.count_credit(amount);
         if wake && !self.control.polling.get() {
             self.control.notify();
+        }
+    }
+
+    fn reading_stopped(&self, _id: StreamId, error: &HttpError) {
+        if error.code() == HttpErrorCode::NO_ERROR {
+            self.deferred_stop.set(Some(error.clone()));
+            self.control.schedule(&self.wake);
         }
     }
 
@@ -1110,6 +1139,7 @@ where
     source: Option<IngressSource>,
     producer: HttpStreamSourceProducer,
     drain: Option<HttpStreamSourceDrain>,
+    retention: Option<HttpStreamSourceRetention>,
     head: Option<Box<HttpMessage>>,
     started: bool,
     wire_ingress_complete: bool,
@@ -1384,6 +1414,7 @@ where
         }
         capture(&mut panic, || drop(self.source.take()));
         capture(&mut panic, || drop(self.drain.take()));
+        capture(&mut panic, || drop(self.retention.take()));
         capture(&mut panic, || drop(self.pending.take()));
         capture(&mut panic, || drop(self.resume.take()));
         capture(&mut panic, || drop(self.head.take()));
@@ -2344,7 +2375,10 @@ impl<A: OwnedApplication> OwnedH2Session<A> {
     /// expires before the response head is sent, the stream gets a 408 response. Only the flood
     /// categories that `Http2SessionConfig::rate_limits` bounds are limited.
     /// `Http2SessionConfig::abort_streams_on_eof` fails the connection on a peer EOF while a
-    /// stream is open. Options the driver does not support, such as
+    /// stream is open. `drain_request_body_on_drop` drains a request body that its reader drops
+    /// through its end. Without it, input already in flight is discarded and the stream retires
+    /// after its response, resetting without error an upload that was unfinished when
+    /// its reader stopped it. Options the driver does not support, such as
     /// `Http2SessionConfig::stats` or PING probes, make this return an error.
     pub fn new(
         application: A,
@@ -2481,7 +2515,6 @@ where
             || io.maximum_write_size <= roxygen_http2::constants::FRAME_HEADER_SIZE
             || io.maximum_read_size > io.buffer_limit
             || io.maximum_write_size > io.buffer_limit
-            || (!UPSTREAM && !io.drain_request_body_on_drop)
             || (UPSTREAM && io.drain_request_body_on_drop)
             || (!UPSTREAM && io.deliver_ingress_before_abort)
             || (UPSTREAM && http2.abort_streams_on_eof)
@@ -4246,18 +4279,23 @@ where
     }
 }
 
-/// Builds the request source of downstream stream `id`, with its producer and drain.
+struct RequestSource {
+    body: HttpIngressBody,
+    producer: HttpStreamSourceProducer,
+    drain: Option<HttpStreamSourceDrain>,
+    retention: HttpStreamSourceRetention,
+}
+
+/// Builds the request source of downstream stream `id`. The stream keeps its
+/// retention whether or not a dropped body drains, so input that follows a
+/// stop is validated and discarded through the source.
 fn request_source(
     id: StreamId,
     signals: &Rc<IngressSignals>,
     receive_window: u32,
     host: &Host,
     config: &SessionConfig,
-) -> (
-    HttpIngressBody,
-    HttpStreamSourceProducer,
-    HttpStreamSourceDrain,
-) {
+) -> RequestSource {
     #[cfg(test)]
     REQUEST_SOURCES.with(|sources| sources.set(sources.get() + 1));
     let source = HttpIngressBody::new_shared(id, signals.clone(), receive_window, host.clone())
@@ -4270,8 +4308,16 @@ fn request_source(
     if !config.stream_read_timeout.is_zero() {
         producer.set_read_timeout(config.stream_read_timeout);
     }
-    let drain = source.drain_on_drop();
-    (source, producer, drain)
+    let drain = config
+        .drain_request_body_on_drop
+        .then(|| source.drain_on_drop());
+    let retention = source.retain_ingress();
+    RequestSource {
+        body: source,
+        producer,
+        drain,
+        retention,
+    }
 }
 
 struct CodecInput<'a, A, const UPSTREAM: bool>
@@ -4481,6 +4527,7 @@ where
             wake: Arc::clone(&wake),
             acknowledge: Cell::new(0),
             completed: Cell::new(None),
+            deferred_stop: Cell::new(None),
             read_timed_out: Cell::new(false),
             wake_on_completion: Cell::new(false),
         });
@@ -4496,17 +4543,20 @@ where
                 &self.state.config,
             );
             let receipt = source
-                .0
+                .body
                 .ingress_completion()
                 .expect("a stream source has an ingress receipt");
             built = Some(source);
             receipt
         });
-        let (source, producer, drain) = match built {
-            Some((source, producer, drain)) => {
-                (Some(IngressSource::Request(source)), producer, Some(drain))
-            }
-            None => (None, HttpStreamSourceProducer::detached(), None),
+        let (source, producer, drain, retention) = match built {
+            Some(source) => (
+                Some(IngressSource::Request(source.body)),
+                source.producer,
+                source.drain,
+                Some(source.retention),
+            ),
+            None => (None, HttpStreamSourceProducer::detached(), None, None),
         };
         let send_window =
             Window::new(self.state.peer_initial_window).expect("peer initial window was validated");
@@ -4522,6 +4572,7 @@ where
                 source,
                 producer,
                 drain,
+                retention,
                 head: None,
                 started: false,
                 wire_ingress_complete: false,
@@ -4724,16 +4775,17 @@ where
                         self.state.control.enqueue(&owner.wake);
                         return actions.into();
                     }
-                    let (source, producer, drain) = request_source(
+                    let source = request_source(
                         stream,
                         owner.signals.share(),
                         self.receive_window,
                         self.context.host(),
                         &self.state.config,
                     );
-                    owner.source = Some(IngressSource::Request(source));
-                    owner.producer = producer;
-                    owner.drain = Some(drain);
+                    owner.source = Some(IngressSource::Request(source.body));
+                    owner.producer = source.producer;
+                    owner.drain = source.drain;
+                    owner.retention = Some(source.retention);
                 }
                 let source = owner
                     .source
@@ -5855,6 +5907,23 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         }
     }
 
+    /// Takes a downstream reader stop without error that an owner poll has
+    /// not taken, so the END_STREAM being serialized can still reset the
+    /// upload. Any other completion stays for the owner, as does the
+    /// completion of a deferred stop.
+    fn take_stopped<E: ExchangeStorage<UPSTREAM>>(&mut self, stream: &mut Stream<E, UPSTREAM>) {
+        if UPSTREAM || stream.consumed || stream.signals.take_stopped().is_none() {
+            return;
+        }
+        if stream.signals.source_complete.get() {
+            stream.consumed = true;
+            self.connection.state.consumed_streams += 1;
+        }
+        if !stream.reset {
+            stream.reset_after_response = !stream.wire_ingress_complete;
+        }
+    }
+
     /// Whether a request body read timeout that the application's last poll observed has ended
     /// the stream (`Stream::reset`), with a reset or an immediate 408. The session core runs the
     /// source's completion callback, queued inside that read, before the handler's result or
@@ -5941,6 +6010,31 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         } else if error.code() == HttpErrorCode::NO_ERROR {
             if !stream.response_complete {
                 stream.reset_after_response = !stream.wire_ingress_complete;
+            } else if !stream.wire_ingress_complete
+                && !stream.reset_after_response
+                && !self.connection.state.config.drain_request_body_on_drop
+            {
+                // Without draining, a stop that arrived after END_STREAM
+                // resets the upload now, recording the local reset that late
+                // frames meet after retirement. Earlier credit does not
+                // follow it. A draining session does not send such a reset:
+                // retirement abandons the stream and the codec discards its
+                // late frames.
+                stream.reset_after_response = true;
+                stream.signals.acknowledge.set(0);
+                if self.failure.fatal.is_none() {
+                    if let Err(error) = self.connection.codec.generate(
+                        self.egress,
+                        EgressFrame::Reset {
+                            stream: id,
+                            code: H2ErrorCode::NO_ERROR,
+                        },
+                        &mut NoopCallback,
+                    ) {
+                        push_connection_failure(&mut self.failure.failures, error);
+                    }
+                    self.fence_reset(id, stream);
+                }
             }
         } else if error.code() == HttpErrorCode::READ_TIMEOUT && !stream.response_headers {
             // The session core's stream read timeout before the response head: 408, from a
@@ -6851,7 +6945,10 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             if self.cancelled() {
                 return Err(completion_cancelled(&mut registrations));
             }
+            self.take_stopped(stream);
             if stream.reset_after_response {
+                // Credit reported before the stop does not follow the reset.
+                stream.signals.acknowledge.set(0);
                 self.connection.codec.generate(
                     self.egress,
                     EgressFrame::Reset {
@@ -7111,6 +7208,7 @@ mod ready_queue_tests {
             wake: stream_wake(control, id),
             acknowledge: Cell::new(0),
             completed: Cell::new(None),
+            deferred_stop: Cell::new(None),
             read_timed_out: Cell::new(false),
             wake_on_completion: Cell::new(false),
         }

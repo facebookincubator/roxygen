@@ -320,6 +320,9 @@ pub struct Http1xCodec {
     in_chunk: bool,
     last_chunk_written: bool,
     keepalive: bool,
+    /// The peer EOF was read. It ends reuse without changing `keepalive`, so a
+    /// caller can still tell whether a message or a drain ended reuse.
+    peer_eof: bool,
     disable_keepalive_pending: bool,
     keepalive_requested: KeepaliveRequested,
     connect_request: bool,
@@ -417,6 +420,7 @@ impl Http1xCodec {
             in_chunk: false,
             last_chunk_written: false,
             keepalive: true,
+            peer_eof: false,
             disable_keepalive_pending: false,
             keepalive_requested: KeepaliveRequested::Unset,
             connect_request: false,
@@ -490,14 +494,16 @@ impl Http1xCodec {
         self.add_date_to_response = enabled;
     }
 
-    /// Resolves a downstream upgrade paused after request headers.
-    pub fn resolve_downstream_upgrade(&mut self, response: &HttpMessage) -> Option<bool> {
+    /// Whether `response` accepts the downstream upgrade paused after request
+    /// headers, as `resolve_downstream_upgrade` will judge it. This does not
+    /// resolve the upgrade.
+    pub fn accepts_downstream_upgrade(&self, response: &HttpMessage) -> bool {
         if !self.direction.is_downstream() {
-            return None;
+            return false;
         }
         // As in `generate_headers`, a request parsed as ordinary, or one before it, never
         // switches protocols.
-        let accepted = if self.is_at_or_before_an_ordinary_request(self.ingress_stream) {
+        if self.is_at_or_before_an_ordinary_request(self.ingress_stream) {
             false
         } else if self.connect_request {
             response
@@ -505,7 +511,15 @@ impl Http1xCodec {
                 .is_some_and(|status| (200..300).contains(&status))
         } else {
             response.is_egress_websocket_upgrade()
-        };
+        }
+    }
+
+    /// Resolves a downstream upgrade paused after request headers.
+    pub fn resolve_downstream_upgrade(&mut self, response: &HttpMessage) -> Option<bool> {
+        if !self.direction.is_downstream() {
+            return None;
+        }
+        let accepted = self.accepts_downstream_upgrade(response);
         self.ingress_upgrade = accepted;
         self.ingress_upgrade_complete = false;
         if let Some(parser) = self.parser.as_mut() {
@@ -544,6 +558,27 @@ impl Http1xCodec {
     pub fn generate_immediate_goaway(&mut self) -> GeneratedFrame {
         self.keepalive = false;
         GeneratedFrame::default()
+    }
+
+    /// Records the peer's EOF before the codec parses it, so a response
+    /// generated after it carries `Connection: close`. Reuse apart from that
+    /// EOF stays as the messages and drains left it.
+    pub fn note_peer_eof(&mut self) {
+        self.peer_eof = true;
+    }
+
+    /// Whether the connection could be reused apart from a peer EOF that
+    /// `note_peer_eof` recorded.
+    pub fn is_reusable_apart_from_peer_eof(&self) -> bool {
+        self.keepalive
+            && !self.egress_upgrade
+            && !self.ingress_upgrade
+            && !self.parser_error
+            && self.websocket_accept_key.is_none()
+    }
+
+    fn effective_keepalive(&self) -> bool {
+        self.keepalive && !self.peer_eof
     }
 
     fn dispatch(
@@ -1144,7 +1179,7 @@ impl Http1xCodec {
         }
         let omit_implicit_http11_keepalive = upstream
             && version == (1, 1)
-            && self.keepalive
+            && self.effective_keepalive()
             && connection_header_seen
             && !explicit_keepalive
             && connection_tokens.is_empty();
@@ -1153,7 +1188,7 @@ impl Http1xCodec {
                 && !omit_implicit_http11_keepalive;
         let keepalive_token: Option<&[u8]> = if self.informational_response {
             None
-        } else if self.keepalive {
+        } else if self.effective_keepalive() {
             Some(b"keep-alive")
         } else {
             Some(b"close")
@@ -1624,15 +1659,11 @@ impl HttpCodec for Http1xCodec {
     }
 
     fn is_reusable(&self) -> bool {
-        self.keepalive
-            && !self.egress_upgrade
-            && !self.ingress_upgrade
-            && !self.parser_error
-            && self.websocket_accept_key.is_none()
+        !self.peer_eof && self.is_reusable_apart_from_peer_eof()
     }
 
     fn is_waiting_to_drain(&self) -> bool {
-        self.disable_keepalive_pending && self.keepalive
+        self.disable_keepalive_pending && self.effective_keepalive()
     }
 
     fn close_on_egress_complete(&self) -> bool {

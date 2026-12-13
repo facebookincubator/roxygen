@@ -12640,54 +12640,35 @@ mod pull_through {
     fn dropping_the_run_while_held_revokes_and_aborts() {
         let (inspected_tx, inspected_rx) = std::sync::mpsc::channel();
         let completion = forced_teardown_of_scope(move |context| {
-            let gate = Arc::new(tokio::sync::Notify::new());
-            let (transport, state) = ScriptedTransport::new([ReadAction::WaitData(
-                Arc::clone(&gate),
-                CHUNKED_HEAD.to_vec(),
-            )]);
-            let (session, handle) =
-                OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
-            let submission = handle.reserve_request().unwrap().submit_pull_through(
-                get_head(),
-                HttpSourceHolder::empty(),
-                CancellationToken::never(),
-            );
-            let slot: Rc<RefCell<Option<OwnedH1PullThroughBody>>> = Rc::new(RefCell::new(None));
-            let held = Rc::new(Cell::new(false));
-            let (body, held_at_teardown) = (Rc::clone(&slot), Rc::clone(&held));
-            after_forced_teardown(move || {
-                let mut body = body.borrow_mut().take().expect("the body outlives the run");
-                let holds = body.holds_the_drive();
-                let Poll::Ready(read) = body.poll_header(&mut Context::from_waker(Waker::noop()))
-                else {
-                    panic!("the abort is read at once");
-                };
-                inspected_tx
-                    .send((
-                        held_at_teardown.get(),
-                        holds,
-                        read.err().map(|error| error.code()),
-                        state.borrow().close,
-                    ))
-                    .unwrap();
-            });
             Box::pin(async move {
-                let _ = futures::join!(session.run_pull_through(), async move {
-                    let response = submission.await.unwrap();
-                    gate.notify_one();
-                    *slot.borrow_mut() = Some(response.body);
-                    // The head read takes the drive, then waits for the head.
-                    let _ = poll_fn(|context| {
-                        let mut body = slot.borrow_mut();
-                        let body = body.as_mut().expect("the body is stored");
-                        let poll = body.poll_header(context);
-                        held.set(body.holds_the_drive());
-                        poll
-                    })
-                    .await;
-                    std::future::pending::<()>().await;
-                    drop(handle);
+                let mut fixture = Fixture::new(context, Mode::PullThrough, |_| {});
+                let mut response = fixture.submit(
+                    get_head(),
+                    HttpSourceHolder::empty(),
+                    CancellationToken::never(),
+                );
+                // Take the drive before the scope first yields and the worker starts shutdown.
+                assert!(fixture.header(&mut response).is_pending());
+                assert!(response.body().holds_the_drive());
+                let state = Rc::clone(&fixture.state);
+                after_forced_teardown(move || {
+                    let body = response.body();
+                    let holds = body.holds_the_drive();
+                    let Poll::Ready(read) =
+                        body.poll_header(&mut Context::from_waker(Waker::noop()))
+                    else {
+                        panic!("the abort is read at once");
+                    };
+                    inspected_tx
+                        .send((
+                            holds,
+                            read.err().map(|error| error.code()),
+                            state.borrow().close,
+                        ))
+                        .unwrap();
                 });
+                std::future::pending::<()>().await;
+                drop(fixture);
             })
         });
         assert_eq!(
@@ -12695,8 +12676,7 @@ mod pull_through {
             Err(ManagedWorkerError::TeardownDeadlineExceeded),
             "the forced destruction of the unjoined run is a clean overrun"
         );
-        let (held, holds, read, close) = inspected_rx.recv().unwrap();
-        assert!(held, "the body held the drive when the run was dropped");
+        let (holds, read, close) = inspected_rx.recv().unwrap();
         assert!(!holds, "dropping the run took the drive back");
         assert_eq!(
             read,

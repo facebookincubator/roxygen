@@ -29,8 +29,9 @@
 //! - [`ServerSessionConfig::owned_http1`] and [`ServerSessionConfig::owned_http2`] serve
 //!   HTTP/1.1 or HTTP/2 on the experimental owned drivers, which poll each handler from the
 //!   connection's future and do not spawn a task for it. Both apply the session timeouts and
-//!   `ServerSessionConfig::owned_deadlines`. `roxygen_tower_adapter` rejects both, because
-//!   these drivers do not yet report when an exchange's cleanup finishes.
+//!   `ServerSessionConfig::owned_deadlines`. A handled request's context carries an
+//!   exchange completion that retirement signals, and `roxygen_tower_adapter` serves
+//!   on these drivers by default.
 //! - [`HttpServer::drain`] stops accepting connections and drains the open ones.
 //!   [`HttpServer::wait_for_stop`] then blocks until they close and every worker exits. It
 //!   fails if a drain has not started. [`HttpServer::force_stop`] closes the connections

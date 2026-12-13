@@ -103,6 +103,11 @@ pub trait HttpStreamSourceCallback: 'static {
 
     fn window_open(&mut self, _id: StreamId) {}
 
+    /// A reader stop installed `error` while a read was still active, so
+    /// `source_complete` waits for that read to retire. A stop that completes
+    /// the source at once reports only the completion.
+    fn reading_stopped(&mut self, _id: StreamId, _error: &HttpError) {}
+
     fn source_complete(&mut self, _id: StreamId, _error: Option<HttpError>) {}
 }
 
@@ -112,6 +117,11 @@ pub trait HttpStreamSourceSharedCallback: 'static {
     fn bytes_processed(&self, _id: StreamId, _amount: usize, _to_acknowledge: usize) {}
 
     fn window_open(&self, _id: StreamId) {}
+
+    /// A reader stop installed `error` while a read was still active, so
+    /// `source_complete` waits for that read to retire. A stop that completes
+    /// the source at once reports only the completion.
+    fn reading_stopped(&self, _id: StreamId, _error: &HttpError) {}
 
     fn source_complete(&self, _id: StreamId, _error: Option<HttpError>) {}
 }
@@ -358,6 +368,13 @@ impl HttpStreamSourceCallback for CallbackOwner {
         }
     }
 
+    fn reading_stopped(&mut self, id: StreamId, error: &HttpError) {
+        match self {
+            Self::Owned(callback) => callback.reading_stopped(id, error),
+            Self::Shared(callback) => callback.reading_stopped(id, error),
+        }
+    }
+
     fn source_complete(&mut self, id: StreamId, error: Option<HttpError>) {
         match self {
             Self::Owned(callback) => callback.source_complete(id, error),
@@ -387,6 +404,10 @@ enum CallbackEvent {
         to_acknowledge: usize,
     },
     WindowOpen(StreamId),
+    ReadingStopped {
+        id: StreamId,
+        error: HttpError,
+    },
     SourceComplete {
         id: StreamId,
         error: Option<HttpError>,
@@ -1364,6 +1385,15 @@ impl HttpIngressBody {
             .drain_on_drop()
     }
 
+    /// Keeps ingress validation and discarding alive after consumer Drop,
+    /// without draining. See [`HttpStreamSource::retain_ingress`].
+    pub fn retain_ingress(&self) -> HttpStreamSourceRetention {
+        self.owner
+            .source()
+            .expect("a fresh source is owned")
+            .retain_ingress()
+    }
+
     /// Makes the source treat a present but empty `content-length` as zero when it
     /// checks the body. See [`HttpStreamSource::read_empty_content_length_as_zero`].
     pub fn read_empty_content_length_as_zero(&self) {
@@ -1445,6 +1475,29 @@ pub struct HttpStreamSourceDrain {
     shared: Rc<StreamShared>,
 }
 
+impl HttpStreamSourceDrain {
+    /// Stops a drain that a graceful consumer stop started, completing the
+    /// source without error instead of waiting for producer EOM. Returns
+    /// whether it stopped an active drain: a drain that the producer already
+    /// ended, or that already carries an error, keeps that outcome. Input
+    /// that follows is validated and discarded while the state stays alive.
+    pub fn stop_draining(&self) -> bool {
+        self.shared.assert_owner();
+        {
+            let state = self.shared.state.borrow();
+            if !state.draining
+                || state.source_complete
+                || state.error.is_some()
+                || is_eom_seen(&state)
+            {
+                return false;
+            }
+        }
+        stop_reading(&self.shared, Some(HttpErrorCode::NO_ERROR));
+        true
+    }
+}
+
 impl Drop for HttpStreamSourceDrain {
     fn drop(&mut self) {
         let draining = {
@@ -1461,6 +1514,19 @@ impl Drop for HttpStreamSourceDrain {
             finish_retirement_panic(failure, unwinding);
         }
     }
+}
+
+/// Keeps producer validation and flow credit alive after the consumer stops
+/// reading or is dropped.
+///
+/// Unlike a drain owner, it does not change a stop: a graceful stop still
+/// completes the source, unless a drain owner turns that stop into a drain.
+/// The producer then validates and discards the body, trailers and EOM that
+/// follow. After a stop that completed the source, discarded bytes do
+/// not earn stream credit. Dropping this owner only releases the state.
+/// It is not another consumer.
+pub struct HttpStreamSourceRetention {
+    _shared: Rc<StreamShared>,
 }
 
 impl HttpStreamSource {
@@ -1631,6 +1697,16 @@ impl HttpStreamSource {
         state.drain_on_drop = true;
         HttpStreamSourceDrain {
             shared: Rc::clone(&self.shared),
+        }
+    }
+
+    /// Keeps the ingress state alive until the returned owner drops, so the
+    /// producer can validate and discard input after the consumer stops
+    /// reading or is dropped. It does not drain a graceful stop.
+    pub fn retain_ingress(&self) -> HttpStreamSourceRetention {
+        self.shared.assert_owner();
+        HttpStreamSourceRetention {
+            _shared: Rc::clone(&self.shared),
         }
     }
 
@@ -4008,13 +4084,34 @@ fn stop_reading(shared: &Rc<StreamShared>, error: Option<HttpErrorCode>) -> bool
         return true;
     }
     let code = error.unwrap_or(HttpErrorCode::NO_ERROR);
-    set_owned_error(
+    let installed = set_owned_error(
         shared,
         HttpError::with_static_message(code, b"Abandoned reading"),
         false,
         false,
     );
     maybe_complete(shared, false);
+    if installed {
+        // An active read defers the completion, so the stop is reported now,
+        // in the call that installed it.
+        let stopped = {
+            let state = shared.state.borrow();
+            (!state.source_complete).then(|| {
+                (
+                    state.id,
+                    state
+                        .error
+                        .as_ref()
+                        .expect("the stop installed its error")
+                        .error
+                        .clone(),
+                )
+            })
+        };
+        if let Some((id, error)) = stopped {
+            emit_callback(shared, CallbackEvent::ReadingStopped { id, error });
+        }
+    }
     true
 }
 
@@ -4045,6 +4142,7 @@ fn emit_callback(shared: &Rc<StreamShared>, event: CallbackEvent) {
                 to_acknowledge,
             } => callback.bytes_processed(id, amount, to_acknowledge),
             CallbackEvent::WindowOpen(id) => callback.window_open(id),
+            CallbackEvent::ReadingStopped { id, error } => callback.reading_stopped(id, &error),
             CallbackEvent::SourceComplete { id, error } => callback.source_complete(id, error),
         }));
         let mut slot = shared.callback.borrow_mut();
