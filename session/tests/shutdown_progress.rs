@@ -71,15 +71,15 @@ use super::h1_idle_wait;
 use super::poll_byte_event_timeouts;
 use super::write_one_batch;
 use super::writer_probe;
+use crate::driver::RunSummary;
+use crate::driver::SessionConfig;
+use crate::driver::SessionRead;
+use crate::driver::SessionTransport;
 use crate::http2::Http2SessionConfig;
-use crate::uniplex::UniplexConfig;
 use crate::uniplex::UniplexHandle;
 use crate::uniplex::UniplexProtocolConfig;
-use crate::uniplex::UniplexRead;
 use crate::uniplex::UniplexRunOwner;
-use crate::uniplex::UniplexRunSummary;
 use crate::uniplex::UniplexSession;
-use crate::uniplex::UniplexTransport;
 
 #[test]
 fn closed_observer_error_is_not_reported_as_ready_work() {
@@ -190,7 +190,7 @@ pub(crate) struct ProbeTransport {
 impl ProbeTransport {
     pub(crate) fn new(
         reads: impl IntoIterator<Item = ProbeRead>,
-    ) -> (Rc<dyn UniplexTransport>, Rc<RefCell<ProbeState>>, EventLog) {
+    ) -> (Rc<dyn SessionTransport>, Rc<RefCell<ProbeState>>, EventLog) {
         let log = EventLog::default();
         let state = Rc::new(RefCell::new(ProbeState {
             reads: reads.into_iter().collect(),
@@ -256,7 +256,7 @@ async fn read_until_cancelled_after_registering(
     cancellation: CancellationToken,
     waker: Waker,
     log: EventLog,
-) -> Result<UniplexRead, HttpError> {
+) -> Result<SessionRead, HttpError> {
     let mut registration = cancellation.wake_registration();
     assert!(!registration.update_waker(&waker));
     poll_fn(|_| {
@@ -277,7 +277,7 @@ fn cancelled_read() -> HttpError {
     HttpError::with_message(HttpErrorCode::CORO_CANCELLED, b"probe read cancelled")
 }
 
-impl UniplexTransport for ProbeTransport {
+impl SessionTransport for ProbeTransport {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -285,7 +285,7 @@ impl UniplexTransport for ProbeTransport {
         _allocation_size: usize,
         _timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         let action = self
             .state
             .borrow_mut()
@@ -304,7 +304,7 @@ impl UniplexTransport for ProbeTransport {
                     release.notified().await;
                     let data = BufQueue::from_bytes(Bytes::from_static(data), data.len())
                         .expect("bounded probe read");
-                    Ok(UniplexRead::new(data, eof))
+                    Ok(SessionRead::new(data, eof))
                 }
                 ProbeRead::Cancelled => {
                     let _ = CancellableBaton::new().wait(cancellation).await;
@@ -314,7 +314,7 @@ impl UniplexTransport for ProbeTransport {
                     for _ in 0..yields {
                         tokio::task::yield_now().await;
                     }
-                    Ok(UniplexRead::new(BufQueue::new(0), true))
+                    Ok(SessionRead::new(BufQueue::new(0), true))
                 }
                 ProbeRead::ErrorAfter(yields) => {
                     for _ in 0..yields {
@@ -518,28 +518,28 @@ pub(crate) async fn until(mut ready: impl FnMut() -> bool) {
 
 pub(crate) fn upstream(
     context: &WorkerContext,
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
 ) -> (UniplexSession, UniplexHandle) {
     UniplexSession::new(
         context.clone(),
         TransportDirection::Upstream,
         transport,
         None,
-        UniplexConfig::default(),
+        SessionConfig::default(),
     )
     .unwrap()
 }
 
 pub(crate) fn upstream_http2(
     context: &WorkerContext,
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
 ) -> (UniplexSession, UniplexHandle) {
     UniplexSession::new_http2(
         context.clone(),
         TransportDirection::Upstream,
         transport,
         None,
-        UniplexConfig::default(),
+        SessionConfig::default(),
         Http2SessionConfig::default(),
     )
     .unwrap()
@@ -887,9 +887,9 @@ fn first_poll_write_still_runs_pending_callbacks_before_the_next_write() {
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig {
+                SessionConfig {
                     maximum_write_size: 16,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
             )
             .unwrap();
@@ -1012,7 +1012,7 @@ async fn run_h1_write_batch(context: &WorkerContext, spend_budget: bool) -> H1Ba
         .egress
         .append(&mut BufQueue::from_bytes(Bytes::from_static(b"bytes"), 5).unwrap())
         .unwrap();
-    let erased: Rc<dyn UniplexTransport> = Rc::new(ProbeTransport {
+    let erased: Rc<dyn SessionTransport> = Rc::new(ProbeTransport {
         state: Rc::clone(&transport_state),
     });
     let mut cursor = None;
@@ -1028,7 +1028,7 @@ async fn run_h1_write_batch(context: &WorkerContext, spend_budget: bool) -> H1Ba
                 body_source_cursor: &mut cursor,
             },
             &erased,
-            UniplexConfig::default(),
+            SessionConfig::default(),
             CancellationToken::never(),
         ));
         let first = first_poll(batch.as_mut(), spend_budget).await;
@@ -1924,7 +1924,7 @@ struct OwnerRecord {
     stops: AtomicUsize,
     drops: AtomicUsize,
     /// The run's outcome, as `finish` received it.
-    outcome: Mutex<Option<Result<UniplexRunSummary, HttpError>>>,
+    outcome: Mutex<Option<Result<RunSummary, HttpError>>>,
     /// Strong references to the transport when `finish` ran, the owner's included.
     transport_references_at_finish: Mutex<Option<usize>>,
 }
@@ -1933,7 +1933,7 @@ struct OwnerRecord {
 struct ProbeOwner {
     record: Arc<OwnerRecord>,
     handle: UniplexHandle,
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
     stop: CancellationWakeRegistration,
     stopped: bool,
     panic_on_poll: bool,
@@ -1957,7 +1957,7 @@ impl UniplexRunOwner for ProbeOwner {
         }
     }
 
-    fn finish(self: Box<Self>, outcome: Result<UniplexRunSummary, HttpError>) {
+    fn finish(self: Box<Self>, outcome: Result<RunSummary, HttpError>) {
         *self.record.transport_references_at_finish.lock().unwrap() =
             Some(Rc::strong_count(&self.transport));
         *self.record.outcome.lock().unwrap() = Some(outcome);
@@ -1975,7 +1975,7 @@ impl Drop for ProbeOwner {
 /// Only the session and the owner keep `transport`.
 fn start_owned(
     context: &WorkerContext,
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
     stop: &CancellationSource,
     record: &Arc<OwnerRecord>,
     panic_on_poll: bool,
@@ -1985,7 +1985,7 @@ fn start_owned(
         TransportDirection::Upstream,
         Rc::clone(&transport),
         None,
-        UniplexConfig::default(),
+        SessionConfig::default(),
         UniplexProtocolConfig::Http1 { stats: None },
     )
     .unwrap();
@@ -2033,7 +2033,7 @@ fn owned_session_serves_its_owner_on_its_run_task_and_hands_it_the_outcome_last(
         "a drained session closes gracefully"
     );
     let outcome = record.outcome.lock().unwrap().take().unwrap();
-    assert_eq!(outcome.unwrap(), UniplexRunSummary::default());
+    assert_eq!(outcome.unwrap(), RunSummary::default());
     assert_eq!(
         *record.transport_references_at_finish.lock().unwrap(),
         Some(1),

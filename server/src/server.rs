@@ -49,7 +49,7 @@ use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerHandle;
 pub use roxygen_runtime::worker::WorkerPollStats;
 #[cfg(test)]
-use roxygen_session::uniplex::UniplexRunSummary;
+use roxygen_session::driver::RunSummary;
 #[cfg(test)]
 use roxygen_transport::byte_stream::TransportRetirement;
 use roxygen_transport::tls::TlsServerOptions;
@@ -385,12 +385,12 @@ pub(crate) struct SessionRetirementKey {
 }
 
 #[cfg(test)]
-type SessionRunResult = Result<UniplexRunSummary, HttpError>;
+type SessionRunResult = Result<RunSummary, HttpError>;
 
 #[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) enum SessionRunOutcome {
-    Returned(Result<UniplexRunSummary, HttpError>),
+    Returned(Result<RunSummary, HttpError>),
     JoinFailed { panic: bool, cancelled: bool },
 }
 

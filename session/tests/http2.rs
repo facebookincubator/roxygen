@@ -93,6 +93,9 @@ pub mod h2 {
     use tokio::runtime::Builder;
     use tokio::task::LocalSet;
 
+    use crate::driver::SessionConfig;
+    use crate::driver::SessionRead;
+    use crate::driver::SessionTransport;
     use crate::http2::Http2DriverState;
     use crate::http2::Http2SessionConfig;
     use crate::http2::Http2StatsEvent;
@@ -113,12 +116,9 @@ pub mod h2 {
     use crate::uniplex::BufferedEgressStatsSnapshot;
     use crate::uniplex::H2SourceFlowSnapshot;
     use crate::uniplex::H2SourceTimerTestControl;
-    use crate::uniplex::UniplexConfig;
     use crate::uniplex::UniplexHandle;
-    use crate::uniplex::UniplexRead;
     use crate::uniplex::UniplexResponse;
     use crate::uniplex::UniplexSession;
-    use crate::uniplex::UniplexTransport;
 
     fn run_local<T: 'static>(test: impl Future<Output = T> + 'static) -> T {
         Builder::new_current_thread()
@@ -266,7 +266,7 @@ pub mod h2 {
         }
     }
 
-    impl UniplexTransport for FixtureTransport {
+    impl SessionTransport for FixtureTransport {
         fn read(
             &self,
             _context: &WorkerContext,
@@ -274,30 +274,30 @@ pub mod h2 {
             _allocation_size: usize,
             timeout: Duration,
             cancellation: CancellationToken,
-        ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+        ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
             let action = self.state.borrow_mut().reads.pop_front();
             Box::pin(async move {
                 match action {
                     Some(FixtureRead::Data(bytes)) => {
                         tokio::task::yield_now().await;
-                        Ok(UniplexRead::new(queue(&bytes), false))
+                        Ok(SessionRead::new(queue(&bytes), false))
                     }
                     Some(FixtureRead::DataEof(bytes)) => {
                         tokio::task::yield_now().await;
-                        Ok(UniplexRead::new(queue(&bytes), true))
+                        Ok(SessionRead::new(queue(&bytes), true))
                     }
-                    Some(FixtureRead::SegmentedData(bytes)) => Ok(UniplexRead::new(bytes, false)),
+                    Some(FixtureRead::SegmentedData(bytes)) => Ok(SessionRead::new(bytes, false)),
                     Some(FixtureRead::WaitData(ready, bytes)) => {
                         ready.notified().await;
-                        Ok(UniplexRead::new(queue(&bytes), false))
+                        Ok(SessionRead::new(queue(&bytes), false))
                     }
                     Some(FixtureRead::WaitSegmentedData(ready, bytes)) => {
                         ready.notified().await;
-                        Ok(UniplexRead::new(bytes, false))
+                        Ok(SessionRead::new(bytes, false))
                     }
                     Some(FixtureRead::WaitDataEof(ready, bytes)) => {
                         ready.notified().await;
-                        Ok(UniplexRead::new(queue(&bytes), true))
+                        Ok(SessionRead::new(queue(&bytes), true))
                     }
                     Some(FixtureRead::Error(code)) => {
                         Err(HttpError::with_message(code, b"scripted H2 read error"))
@@ -2667,7 +2667,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         stats: Some(Rc::clone(&stats) as Rc<dyn Http2SessionStats>),
                         ..Http2SessionConfig::default()
@@ -2708,7 +2708,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .unwrap();
@@ -2739,7 +2739,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -2783,7 +2783,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -3307,7 +3307,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -3719,7 +3719,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .unwrap();
@@ -3840,7 +3840,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         max_concurrent_outgoing_streams: 1,
                         ..Http2SessionConfig::default()
@@ -3943,7 +3943,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         double_goaway_drain: false,
                         ..Http2SessionConfig::default()
@@ -4049,7 +4049,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -4454,7 +4454,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -4519,7 +4519,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -4598,7 +4598,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -4650,7 +4650,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("draining upstream H2 session");
@@ -4709,7 +4709,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport.clone(),
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         double_goaway_drain: false,
                         ..Http2SessionConfig::default()
@@ -5070,7 +5070,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport.clone(),
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         double_goaway_drain: false,
                         stats: Some(probe.clone()),
@@ -5361,13 +5361,13 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport.clone(),
                     None,
-                    UniplexConfig {
+                    SessionConfig {
                         buffer_limit: 256,
                         ingress_buffer_limit: 256,
                         maximum_read_size: 256,
                         read_allocation_size: 256,
                         maximum_write_size: 256,
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     Http2SessionConfig {
                         double_goaway_drain: false,
@@ -5588,7 +5588,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -5642,7 +5642,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -5703,7 +5703,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -5798,7 +5798,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -5874,7 +5874,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -5932,7 +5932,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -5989,7 +5989,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         goaway_timeout: Duration::from_millis(5),
                         ..Http2SessionConfig::default()
@@ -6063,7 +6063,7 @@ pub mod h2 {
             input,
             status,
             response_body,
-            UniplexConfig::default().write_timeout,
+            SessionConfig::default().write_timeout,
             65_535,
             65_535,
         )
@@ -6090,9 +6090,9 @@ pub mod h2 {
                     invocations: Rc::clone(&invocations),
                     request_body: Rc::clone(&consumed),
                 });
-                let session_config = UniplexConfig {
+                let session_config = SessionConfig {
                     write_timeout,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 };
                 let http2_config = Http2SessionConfig {
                     stream_receive_window,
@@ -6141,7 +6141,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         goaway_timeout: Duration::from_millis(5),
                         ..Http2SessionConfig::default()
@@ -6176,7 +6176,7 @@ pub mod h2 {
     fn run_downstream_error_case(
         reads: Vec<FixtureRead>,
         case: ErrorHandlerCase,
-        config: UniplexConfig,
+        config: SessionConfig,
         peer_identity: Option<PeerIdentity>,
     ) -> ErrorSessionOutcome {
         run_on_worker(move |context| {
@@ -6252,7 +6252,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -6291,7 +6291,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -6322,7 +6322,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -6405,7 +6405,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -6478,7 +6478,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -6528,7 +6528,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -6551,7 +6551,7 @@ pub mod h2 {
         let outcome = run_downstream_error_case(
             vec![FixtureRead::DataEof(Vec::new())],
             ErrorHandlerCase::NoResponse,
-            UniplexConfig::default(),
+            SessionConfig::default(),
             None,
         );
         assert_eq!(outcome.invocations, 0);
@@ -6592,7 +6592,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -6652,7 +6652,7 @@ pub mod h2 {
                 PeerControl::None,
             ))],
             ErrorHandlerCase::PeerIdentity,
-            UniplexConfig::default(),
+            SessionConfig::default(),
             Some(PeerIdentity::new(b"bad_actor")),
         );
         assert_eq!(
@@ -6679,7 +6679,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         goaway_timeout: Duration::from_millis(5),
                         ..Http2SessionConfig::default()
@@ -6722,7 +6722,7 @@ pub mod h2 {
                 status: 200,
                 body: b"ok",
             },
-            UniplexConfig::default(),
+            SessionConfig::default(),
             None,
         );
         assert_eq!(
@@ -6746,7 +6746,7 @@ pub mod h2 {
                 PeerControl::None,
             ))],
             ErrorHandlerCase::RuntimeError,
-            UniplexConfig::default(),
+            SessionConfig::default(),
             None,
         );
         assert_eq!(
@@ -6761,7 +6761,7 @@ pub mod h2 {
         let outcome = run_downstream_error_case(
             vec![FixtureRead::DataEof(peer_state_machine_error())],
             ErrorHandlerCase::StateMachineHeaderError,
-            UniplexConfig::default(),
+            SessionConfig::default(),
             None,
         );
         assert_eq!(outcome.request_error, Some(HttpErrorCode::PROTOCOL_ERROR));
@@ -6782,7 +6782,7 @@ pub mod h2 {
                 status: 500,
                 body: b"",
             },
-            UniplexConfig::default(),
+            SessionConfig::default(),
             None,
         );
         assert_eq!(outcome.request_error, Some(HttpErrorCode::TRANSPORT_EOF));
@@ -6796,7 +6796,7 @@ pub mod h2 {
         let outcome = run_downstream_error_case(
             vec![FixtureRead::DataEof(peer_websocket_request())],
             ErrorHandlerCase::WebSocket,
-            UniplexConfig::default(),
+            SessionConfig::default(),
             None,
         );
         assert!(outcome.websocket);
@@ -6811,7 +6811,7 @@ pub mod h2 {
         let outcome = run_downstream_error_case(
             vec![FixtureRead::DataEof(peer_stream_zero_request())],
             ErrorHandlerCase::NoResponse,
-            UniplexConfig::default(),
+            SessionConfig::default(),
             None,
         );
         assert_eq!(outcome.invocations, 0);
@@ -6830,7 +6830,7 @@ pub mod h2 {
         let outcome = run_downstream_error_case(
             vec![FixtureRead::DataEof(peer_duplicate_content_length_request())],
             ErrorHandlerCase::CodecHeaderError,
-            UniplexConfig::default(),
+            SessionConfig::default(),
             None,
         );
         let decoded = decode_server_frames(&outcome.wire);
@@ -6848,7 +6848,7 @@ pub mod h2 {
                 PeerControl::None,
             ))],
             ErrorHandlerCase::NoResponse,
-            UniplexConfig::default(),
+            SessionConfig::default(),
             None,
         );
         assert_eq!(
@@ -6888,10 +6888,10 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig {
+                    SessionConfig {
                         read_timeout: Duration::from_millis(100),
                         stream_read_timeout: Duration::from_millis(5),
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     Http2SessionConfig::default(),
                 )
@@ -7216,7 +7216,7 @@ pub mod h2 {
         backing_drops: Arc<AtomicUsize>,
     }
 
-    impl UniplexTransport for EligibilityTransport {
+    impl SessionTransport for EligibilityTransport {
         fn read(
             &self,
             context: &WorkerContext,
@@ -7224,7 +7224,7 @@ pub mod h2 {
             allocation_size: usize,
             timeout: Duration,
             cancellation: CancellationToken,
-        ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+        ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
             self.reads_started.set(self.reads_started.get() + 1);
             self.changed.notify_one();
             self.inner
@@ -7464,11 +7464,11 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport.clone(),
                     Some(handler),
-                    UniplexConfig {
+                    SessionConfig {
                         write_timeout: Duration::from_secs(5),
                         read_timeout: Duration::ZERO,
                         stream_read_timeout: Duration::ZERO,
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     Http2SessionConfig {
                         double_goaway_drain: false,
@@ -7654,7 +7654,7 @@ pub mod h2 {
             TransportDirection::Downstream,
             transport.clone(),
             Some(Rc::new(EligibilityHandler(RefCell::new(Some(source))))),
-            UniplexConfig::default(),
+            SessionConfig::default(),
             Http2SessionConfig::default(),
         )
         .unwrap();
@@ -7985,13 +7985,13 @@ pub mod h2 {
             },
             transport.clone(),
             handler,
-            UniplexConfig {
+            SessionConfig {
                 write_timeout: if timeout_case {
                     Duration::from_millis(500)
                 } else {
-                    UniplexConfig::default().write_timeout
+                    SessionConfig::default().write_timeout
                 },
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             },
             Http2SessionConfig {
                 double_goaway_drain: false,
@@ -8500,10 +8500,10 @@ pub mod h2 {
                         TransportDirection::Upstream,
                         transport.clone(),
                         None,
-                        UniplexConfig {
+                        SessionConfig {
                             read_timeout: Duration::ZERO,
                             stream_read_timeout: Duration::ZERO,
-                            ..UniplexConfig::default()
+                            ..SessionConfig::default()
                         },
                         Http2SessionConfig {
                             double_goaway_drain: false,
@@ -8804,10 +8804,10 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport.clone(),
                     None,
-                    UniplexConfig {
+                    SessionConfig {
                         read_timeout: Duration::ZERO,
                         stream_read_timeout: Duration::ZERO,
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     Http2SessionConfig {
                         double_goaway_drain: false,
@@ -9084,12 +9084,12 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport.clone(),
                     None,
-                    UniplexConfig {
+                    SessionConfig {
                         maximum_write_size: 256 * 1024,
                         write_timeout: duration,
                         read_timeout: Duration::ZERO,
                         stream_read_timeout: Duration::ZERO,
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     Http2SessionConfig {
                         double_goaway_drain: false,
@@ -9437,7 +9437,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport.clone(),
                     None,
-                    UniplexConfig {
+                    SessionConfig {
                         write_timeout: if timeout_disabled {
                             Duration::ZERO
                         } else {
@@ -9445,7 +9445,7 @@ pub mod h2 {
                         },
                         read_timeout: Duration::ZERO,
                         stream_read_timeout: Duration::ZERO,
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     Http2SessionConfig {
                         double_goaway_drain: false,
@@ -9986,11 +9986,11 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport.clone(),
                     None,
-                    UniplexConfig {
+                    SessionConfig {
                         write_timeout: Duration::from_secs(5),
                         read_timeout: Duration::ZERO,
                         stream_read_timeout: Duration::ZERO,
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     Http2SessionConfig {
                         double_goaway_drain: false,
@@ -10284,7 +10284,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport.clone(),
                     Some(Rc::new(EligibilitySequenceHandler(RefCell::new(sources)))),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .unwrap();
@@ -10418,11 +10418,11 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport.clone(),
                     Some(Rc::new(CallbackWakeHandler(Rc::clone(&release_handler)))),
-                    UniplexConfig {
+                    SessionConfig {
                         read_timeout: Duration::ZERO,
                         stream_read_timeout: Duration::ZERO,
                         write_timeout: Duration::ZERO,
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     Http2SessionConfig::default(),
                 )
@@ -10530,7 +10530,7 @@ pub mod h2 {
             TransportDirection::Upstream,
             transport.clone(),
             None,
-            UniplexConfig::default(),
+            SessionConfig::default(),
             Http2SessionConfig::default(),
         )
         .unwrap();
@@ -10855,11 +10855,11 @@ pub mod h2 {
             TransportDirection::Downstream,
             transport.clone(),
             Some(handler),
-            UniplexConfig {
+            SessionConfig {
                 write_timeout,
                 read_timeout: Duration::ZERO,
                 stream_read_timeout: Duration::ZERO,
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             },
             Http2SessionConfig {
                 rate_limits,
@@ -11241,11 +11241,11 @@ pub mod h2 {
             TransportDirection::Upstream,
             transport.clone(),
             None,
-            UniplexConfig {
+            SessionConfig {
                 write_timeout,
                 read_timeout: Duration::ZERO,
                 stream_read_timeout: Duration::ZERO,
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             },
             Http2SessionConfig {
                 connection_receive_window: 65_535,
@@ -11484,11 +11484,11 @@ pub mod h2 {
             TransportDirection::Upstream,
             transport.clone(),
             None,
-            UniplexConfig {
+            SessionConfig {
                 write_timeout,
                 read_timeout: Duration::ZERO,
                 stream_read_timeout: Duration::ZERO,
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             },
             Http2SessionConfig {
                 connection_receive_window: 65_535,
@@ -11911,7 +11911,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -11977,7 +11977,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -12035,7 +12035,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -12123,7 +12123,7 @@ pub mod h2 {
                             direction,
                             transport.clone(),
                             handler,
-                            UniplexConfig::default(),
+                            SessionConfig::default(),
                             Http2SessionConfig::default(),
                         )
                         .expect("H2 control-order session");
@@ -12234,7 +12234,7 @@ pub mod h2 {
                         TransportDirection::Upstream,
                         transport.clone(),
                         None,
-                        UniplexConfig::default(),
+                        SessionConfig::default(),
                         Http2SessionConfig::default(),
                     )
                     .expect("idle upstream H2 session");
@@ -12374,7 +12374,7 @@ pub mod h2 {
                         invocations: Rc::clone(&invocations),
                         held: Rc::clone(&held),
                     })),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         goaway_timeout,
                         ..Http2SessionConfig::default()
@@ -12535,7 +12535,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -12563,7 +12563,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -12624,7 +12624,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -12989,7 +12989,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -13115,7 +13115,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -13190,7 +13190,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -13242,7 +13242,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -13276,7 +13276,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -13396,7 +13396,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -13491,7 +13491,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -13566,7 +13566,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -13627,7 +13627,7 @@ pub mod h2 {
         }
     }
 
-    impl UniplexTransport for DrainCleanupTransport {
+    impl SessionTransport for DrainCleanupTransport {
         fn read(
             &self,
             context: &WorkerContext,
@@ -13635,7 +13635,7 @@ pub mod h2 {
             allocation_size: usize,
             timeout: Duration,
             cancellation: CancellationToken,
-        ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+        ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
             self.inner
                 .read(context, maximum, allocation_size, timeout, cancellation)
         }
@@ -13772,7 +13772,7 @@ pub mod h2 {
                         TransportDirection::Downstream,
                         transport.clone(),
                         Some(handler),
-                        UniplexConfig::default(),
+                        SessionConfig::default(),
                         Http2SessionConfig {
                             rate_limits,
                             ..Http2SessionConfig::default()
@@ -13924,7 +13924,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -13990,7 +13990,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -14083,7 +14083,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         max_concurrent_outgoing_streams: 1,
                         ..Http2SessionConfig::default()
@@ -14162,7 +14162,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         settings: vec![roxygen_codec::CodecSetting {
                             identifier: SettingsId::MaxConcurrentStreams.as_u16(),
@@ -14239,7 +14239,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         settings: vec![roxygen_codec::CodecSetting {
                             identifier: SettingsId::MaxConcurrentStreams.as_u16(),
@@ -14286,7 +14286,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         goaway_timeout: Duration::from_secs(1),
                         ..Http2SessionConfig::default()
@@ -14369,7 +14369,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         goaway_timeout: Duration::from_millis(5),
                         ..Http2SessionConfig::default()
@@ -14438,7 +14438,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -14471,7 +14471,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -14512,7 +14512,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         goaway_timeout: Duration::from_millis(5),
                         ..Http2SessionConfig::default()
@@ -14580,7 +14580,7 @@ pub mod h2 {
                         TransportDirection::Upstream,
                         transport.clone(),
                         None,
-                        UniplexConfig::default(),
+                        SessionConfig::default(),
                         Http2SessionConfig {
                             double_goaway_drain: false,
                             ..Http2SessionConfig::default()
@@ -14657,7 +14657,7 @@ pub mod h2 {
                         TransportDirection::Upstream,
                         transport.clone(),
                         None,
-                        UniplexConfig::default(),
+                        SessionConfig::default(),
                         Http2SessionConfig {
                             double_goaway_drain: true,
                             ..Http2SessionConfig::default()
@@ -14916,7 +14916,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -15013,7 +15013,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -15108,7 +15108,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -15159,7 +15159,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -15242,7 +15242,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         goaway_timeout: Duration::from_millis(5),
                         ..Http2SessionConfig::default()
@@ -15305,9 +15305,9 @@ pub mod h2 {
                         request_body: Rc::new(Cell::new(0)),
                     }) as Rc<dyn HttpHandler>
                 });
-                let config = UniplexConfig {
+                let config = SessionConfig {
                     read_timeout: Duration::from_millis(5),
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 };
                 let http2 = Http2SessionConfig {
                     goaway_timeout: Duration::from_millis(1),
@@ -15362,9 +15362,9 @@ pub mod h2 {
                 if direction.is_upstream() {
                     state.borrow_mut().stall_writes = true;
                 }
-                let config = UniplexConfig {
+                let config = SessionConfig {
                     write_timeout: Duration::from_millis(5),
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 };
                 let (session, handle) = UniplexSession::new_http2(
                     context,
@@ -15453,10 +15453,10 @@ pub mod h2 {
                 } else {
                     Duration::from_millis(5)
                 };
-                let config = UniplexConfig {
+                let config = SessionConfig {
                     read_timeout: Duration::from_millis(100),
                     stream_read_timeout: stream_timeout,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 };
                 let http2 = Http2SessionConfig {
                     goaway_timeout: Duration::from_millis(1),
@@ -15576,10 +15576,10 @@ pub mod h2 {
                 let handler: Rc<dyn HttpHandler> = Rc::new(TimeoutReadingHandler {
                     observed: Rc::clone(&observed),
                 });
-                let config = UniplexConfig {
+                let config = SessionConfig {
                     read_timeout: Duration::from_millis(100),
                     stream_read_timeout: Duration::from_millis(5),
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 };
                 let http2 = Http2SessionConfig {
                     goaway_timeout: Duration::from_millis(1),
@@ -15642,10 +15642,10 @@ pub mod h2 {
                     invocations: Rc::clone(&invocations),
                     request_body: Rc::new(Cell::new(0)),
                 });
-                let config = UniplexConfig {
+                let config = SessionConfig {
                     read_timeout: Duration::from_millis(10),
                     stream_read_timeout: Duration::from_millis(1),
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 };
                 let http2 = Http2SessionConfig {
                     goaway_timeout: Duration::from_millis(1),
@@ -15964,9 +15964,9 @@ pub mod h2 {
                     HttpSourceHolder::new(Box::new(sibling)),
                     HttpSourceHolder::new(Box::new(source)),
                 ]))));
-                let config = UniplexConfig {
+                let config = SessionConfig {
                     write_timeout: Duration::from_millis(200),
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 };
                 let (session, handle) = UniplexSession::new_http2(
                     context,
@@ -16215,7 +16215,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -16398,7 +16398,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -16426,7 +16426,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -16479,7 +16479,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -16516,7 +16516,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -16579,7 +16579,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -16661,7 +16661,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -16708,7 +16708,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     config,
                 )
                 .expect("downstream H2 session");
@@ -16759,7 +16759,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         goaway_timeout: Duration::from_millis(1),
                         ..Http2SessionConfig::default()
@@ -16834,7 +16834,7 @@ pub mod h2 {
             input,
             200,
             0,
-            UniplexConfig::default().write_timeout,
+            SessionConfig::default().write_timeout,
             if connection_error { 131_072 } else { 64 },
             65_535,
         );
@@ -16873,7 +16873,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         stats: Some(stats.clone()),
                         ..Http2SessionConfig::default()
@@ -16931,7 +16931,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         connection_receive_window: if connection_error { 65_535 } else { 70_000 },
                         stream_receive_window: if connection_error { 70_000 } else { 65_535 },
@@ -17013,7 +17013,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -17155,7 +17155,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         stats: Some(Rc::clone(&gates) as Rc<dyn Http2SessionStats>),
                         ..Http2SessionConfig::default()
@@ -17233,7 +17233,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -17318,7 +17318,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -17431,7 +17431,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -17528,9 +17528,9 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig {
+                    SessionConfig {
                         write_timeout: Duration::from_millis(10),
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     Http2SessionConfig::default(),
                 )
@@ -17578,9 +17578,9 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig {
+                    SessionConfig {
                         write_timeout: Duration::from_millis(5),
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     Http2SessionConfig::default(),
                 )
@@ -17645,9 +17645,9 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig {
+                    SessionConfig {
                         write_timeout: Duration::from_secs(1),
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     Http2SessionConfig {
                         stats: Some(stats.clone()),
@@ -17723,7 +17723,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -17867,7 +17867,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     config,
                 )
                 .expect("downstream H2 session");
@@ -17915,7 +17915,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         stats: Some(stats.clone()),
                         ..Http2SessionConfig::default()
@@ -17942,7 +17942,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         stats: Some(stats.clone()),
                         ..Http2SessionConfig::default()
@@ -17985,7 +17985,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         stats: Some(stats.clone()),
                         ..Http2SessionConfig::default()
@@ -18139,10 +18139,10 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig {
+                    SessionConfig {
                         maximum_read_size: 64 << 10,
                         read_allocation_size: 64 << 10,
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     Http2SessionConfig::default(),
                 )
@@ -18890,7 +18890,7 @@ pub mod h2 {
             TransportDirection::Downstream,
             transport,
             Some(handler),
-            UniplexConfig::default(),
+            SessionConfig::default(),
             Http2SessionConfig {
                 settings: vec![roxygen_codec::CodecSetting {
                     identifier: SettingsId::MaxConcurrentStreams.as_u16(),
@@ -19047,7 +19047,7 @@ pub mod h2 {
             TransportDirection::Downstream,
             transport,
             Some(handler),
-            UniplexConfig::default(),
+            SessionConfig::default(),
             Http2SessionConfig {
                 goaway_timeout: Duration::ZERO,
                 ..Http2SessionConfig::default()
@@ -19371,7 +19371,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         stats: Some(stats.clone()),
                         rate_limits,
@@ -19454,7 +19454,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         stats: Some(stats.clone()),
                         rate_limits: Http2RateLimitConfig {
@@ -19505,7 +19505,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         stats: Some(stats.clone()),
                         rate_limits: Http2RateLimitConfig {
@@ -19568,7 +19568,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("downstream H2 session");
@@ -19642,7 +19642,7 @@ pub mod h2 {
     }
 
     struct RateSamplingRead {
-        read: LocalTransportFuture<Result<UniplexRead, HttpError>>,
+        read: LocalTransportFuture<Result<SessionRead, HttpError>>,
         probe: Rc<RateSamplingProbe>,
         complete: bool,
     }
@@ -19652,7 +19652,7 @@ pub mod h2 {
             mut self,
             timeout: Duration,
             cancellation: CancellationToken,
-        ) -> Result<UniplexRead, HttpError> {
+        ) -> Result<SessionRead, HttpError> {
             self.probe.started.set(self.probe.started.get() + 1);
             self.probe.timeout.set(Some(timeout));
             self.probe.changed.notify_one();
@@ -19676,7 +19676,7 @@ pub mod h2 {
                 .set(result.as_ref().err().map(HttpError::code));
             self.probe
                 .returned_bytes
-                .set(result.as_ref().map_or(0, UniplexRead::bytes_read));
+                .set(result.as_ref().map_or(0, SessionRead::bytes_read));
             self.probe.changed.notify_one();
             result
         }
@@ -19698,7 +19698,7 @@ pub mod h2 {
         reads: Cell<usize>,
     }
 
-    impl UniplexTransport for RateSamplingTransport {
+    impl SessionTransport for RateSamplingTransport {
         fn read(
             &self,
             context: &WorkerContext,
@@ -19706,7 +19706,7 @@ pub mod h2 {
             allocation_size: usize,
             timeout: Duration,
             cancellation: CancellationToken,
-        ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+        ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
             self.reads.set(self.reads.get() + 1);
             let read = self.inner.read(
                 context,
@@ -19807,7 +19807,7 @@ pub mod h2 {
             invocations: Rc::clone(&invocations),
             request_body: Rc::new(Cell::new(0)),
         });
-        let config = UniplexConfig::default();
+        let config = SessionConfig::default();
         let (session, handle) = UniplexSession::new_http2(
             context,
             TransportDirection::Downstream,
@@ -20001,7 +20001,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         stats: Some(stats.clone()),
                         rate_limits: Http2RateLimitConfig {
@@ -20046,7 +20046,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     invalid_transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         max_concurrent_outgoing_streams: 0,
                         ..Http2SessionConfig::default()
@@ -20063,7 +20063,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     zero_transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         stream_receive_window: 0,
                         ..Http2SessionConfig::default()
@@ -20080,7 +20080,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     conflict_transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         settings: vec![roxygen_codec::CodecSetting {
                             identifier: SettingsId::InitialWindowSize.as_u16(),
@@ -20109,7 +20109,7 @@ pub mod h2 {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         stream_receive_window: 64,
                         connection_receive_window: 131_072,
@@ -20156,7 +20156,7 @@ pub mod h2 {
                 status: 200,
                 body: b"ignored",
             },
-            UniplexConfig::default(),
+            SessionConfig::default(),
             None,
         );
         let decoded = decode_server_frames(&outcome.wire);
@@ -20175,7 +20175,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -21068,7 +21068,7 @@ pub mod h2 {
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .expect("upstream H2 session");
@@ -21181,14 +21181,14 @@ pub mod h2 {
                 let (transport, state) = FixtureTransport::new([FixtureRead::SegmentedData(input)]);
                 state.borrow_mut().expected_drops_before_reset =
                     Some((Arc::clone(&prefix_drops), 1));
-                let transport: Rc<dyn UniplexTransport> = transport;
-                let config = UniplexConfig {
+                let transport: Rc<dyn SessionTransport> = transport;
+                let config = SessionConfig {
                     buffer_limit: 34,
                     ingress_buffer_limit: 34,
                     maximum_read_size: 34,
                     read_allocation_size: 34,
                     maximum_write_size: 34,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 };
                 let (session, _) = UniplexSession::new_http2(
                     context,
@@ -21248,15 +21248,15 @@ pub mod h2 {
                 ]);
                 state.borrow_mut().expected_drops_before_reset =
                     Some((Arc::clone(&prefix_drops), 1));
-                let transport: Rc<dyn UniplexTransport> = transport;
-                let config = UniplexConfig {
+                let transport: Rc<dyn SessionTransport> = transport;
+                let config = SessionConfig {
                     buffer_limit: 40_000,
                     ingress_buffer_limit: 40_000,
                     maximum_read_size: 40_000,
                     read_allocation_size: 40_000,
                     maximum_write_size: 40_000,
                     write_timeout: Duration::from_secs(1),
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 };
                 let (session, handle) = UniplexSession::new_http2(
                     context,

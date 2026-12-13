@@ -73,14 +73,14 @@ use tokio::runtime::Builder;
 use tokio::task::LocalSet;
 use tokio_rustls::TlsAcceptor;
 
+use crate::driver::SessionConfig;
+use crate::driver::SessionRead;
+use crate::driver::SessionTransport;
 use crate::http2::Http2SessionConfig;
 use crate::session::LifecycleEvent;
 use crate::session::LifecycleObserver;
-use crate::uniplex::UniplexConfig;
 use crate::uniplex::UniplexHandle;
-use crate::uniplex::UniplexRead;
 use crate::uniplex::UniplexSession;
-use crate::uniplex::UniplexTransport;
 
 const TEST_DEADLINE: Duration = Duration::from_secs(20);
 const WAIT_DEADLINE: Duration = Duration::from_secs(5);
@@ -212,7 +212,7 @@ impl Wire {
         self.state.borrow().pending_writes
     }
 
-    fn transport(&self) -> Rc<dyn UniplexTransport> {
+    fn transport(&self) -> Rc<dyn SessionTransport> {
         Rc::new(WireTransport { wire: self.clone() })
     }
 
@@ -266,7 +266,7 @@ struct WireTransport {
     wire: Wire,
 }
 
-impl UniplexTransport for WireTransport {
+impl SessionTransport for WireTransport {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -274,7 +274,7 @@ impl UniplexTransport for WireTransport {
         _allocation_size: usize,
         _timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         let wire = self.wire.clone();
         Box::pin(async move {
             let baton = CancellableBaton::new();
@@ -293,9 +293,9 @@ impl UniplexTransport for WireTransport {
                             let rest = bytes.split_off(maximum);
                             wire.state.borrow_mut().reads.push_front(Read::Data(rest));
                         }
-                        return Ok(UniplexRead::new(queue(&bytes), false));
+                        return Ok(SessionRead::new(queue(&bytes), false));
                     }
-                    Some(Read::Eof) => return Ok(UniplexRead::new(BufQueue::new(0), true)),
+                    Some(Read::Eof) => return Ok(SessionRead::new(BufQueue::new(0), true)),
                     Some(Read::Run(action)) => {
                         action();
                         continue;
@@ -761,7 +761,7 @@ fn h1_session(
         direction,
         wire.transport(),
         handler,
-        UniplexConfig::default(),
+        SessionConfig::default(),
     )
     .expect("HTTP/1.1 session");
     let lifecycle = Lifecycle::attach(&session);
@@ -772,12 +772,12 @@ fn h2_upstream(
     context: WorkerContext,
     config: Http2SessionConfig,
 ) -> (UniplexSession, UniplexHandle, Wire, H2Peer, Rc<Lifecycle>) {
-    h2_upstream_with(context, UniplexConfig::default(), config)
+    h2_upstream_with(context, SessionConfig::default(), config)
 }
 
 fn h2_upstream_with(
     context: WorkerContext,
-    uniplex: UniplexConfig,
+    uniplex: SessionConfig,
     config: Http2SessionConfig,
 ) -> (UniplexSession, UniplexHandle, Wire, H2Peer, Rc<Lifecycle>) {
     let wire = Wire::new();
@@ -1556,7 +1556,7 @@ fn h2_downstream_tunnel(
         TransportDirection::Downstream,
         wire.transport(),
         Some(handler),
-        UniplexConfig::default(),
+        SessionConfig::default(),
         Http2SessionConfig::default(),
     )
     .expect("downstream HTTP/2 session");
@@ -2294,7 +2294,7 @@ async fn abandoned_tunnel_with_stalled_egress(
     tunnel: Tunnel,
     lifecycle: Rc<Lifecycle>,
     end: impl AsyncFnOnce(&UniplexHandle, &Wire),
-) -> Result<crate::uniplex::UniplexRunSummary, HttpError> {
+) -> Result<crate::driver::RunSummary, HttpError> {
     let h2 = matches!(tunnel, Tunnel::H2(_));
     let observed = wire.clone();
     let exchange = async move {
@@ -2351,7 +2351,7 @@ async fn abandoned_tunnel_with_stalled_egress(
 fn stalled_tunnel_session(
     context: WorkerContext,
     h2: bool,
-    uniplex: UniplexConfig,
+    uniplex: SessionConfig,
 ) -> (UniplexSession, UniplexHandle, Wire, Tunnel, Rc<Lifecycle>) {
     if h2 {
         let (session, handle, wire, peer, lifecycle) =
@@ -2379,7 +2379,7 @@ fn abandoned_upgraded_stream_with_open_egress_ends_with_session() {
         run_on_worker(move |context| {
             Box::pin(async move {
                 let (session, handle, wire, tunnel, lifecycle) =
-                    stalled_tunnel_session(context.clone(), h2, UniplexConfig::default());
+                    stalled_tunnel_session(context.clone(), h2, SessionConfig::default());
                 let run = abandoned_tunnel_with_stalled_egress(
                     session,
                     handle,
@@ -2408,9 +2408,9 @@ fn abandoned_upgraded_stream_with_open_egress_ends_with_session() {
         run_on_worker(move |context| {
             Box::pin(async move {
                 const WRITE_DEADLINE: Duration = Duration::from_millis(50);
-                let uniplex = UniplexConfig {
+                let uniplex = SessionConfig {
                     write_timeout: WRITE_DEADLINE,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 };
                 let (session, handle, wire, tunnel, lifecycle) =
                     stalled_tunnel_session(context, h2, uniplex);
@@ -2473,9 +2473,9 @@ fn h1_abandoned_upgraded_stream_paused_at_ingress_limit_resumes_reading() {
                 TransportDirection::Upstream,
                 wire.transport(),
                 None,
-                UniplexConfig {
+                SessionConfig {
                     ingress_buffer_limit: INGRESS_LIMIT as u32,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
             )
             .expect("HTTP/1.1 session");
@@ -2583,7 +2583,7 @@ async fn h1_socket_teardown(context: WorkerContext, tls: bool) {
         Ok::<_, std::io::Error>(tunnel)
     };
     let client = async {
-        let transport: Rc<dyn UniplexTransport> = if tls {
+        let transport: Rc<dyn SessionTransport> = if tls {
             let mut options = TlsClientOptions::new("localhost");
             options.add_root_certificate(certificate);
             Rc::new(
@@ -2618,7 +2618,7 @@ async fn h1_socket_teardown(context: WorkerContext, tls: bool) {
             TransportDirection::Upstream,
             transport,
             None,
-            UniplexConfig::default(),
+            SessionConfig::default(),
         )
         .expect("HTTP/1.1 session");
         let exchange = async move {

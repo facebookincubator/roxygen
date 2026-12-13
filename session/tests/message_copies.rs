@@ -61,11 +61,11 @@ use roxygen_transport::byte_stream::TransportWriteError;
 use roxygen_transport::byte_stream::WriteInfo;
 
 use super::DriverState;
-use super::UniplexConfig;
 use super::UniplexHandle;
-use super::UniplexRead;
 use super::UniplexSession;
-use super::UniplexTransport;
+use crate::driver::SessionConfig;
+use crate::driver::SessionRead;
+use crate::driver::SessionTransport;
 use crate::http2::Http2SessionConfig;
 use crate::owned_h2::OwnedH2Application;
 use crate::owned_h2::OwnedH2Exchange;
@@ -202,7 +202,7 @@ impl ScriptTransport {
     }
 }
 
-impl UniplexTransport for ScriptTransport {
+impl SessionTransport for ScriptTransport {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -210,12 +210,12 @@ impl UniplexTransport for ScriptTransport {
         _allocation_size: usize,
         _timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         let next = self.state.borrow_mut().reads.pop_front();
         let progress = Rc::clone(&self.progress);
         Box::pin(async move {
             let Some((gate, bytes)) = next else {
-                return Ok(UniplexRead::new(BufQueue::new(0), true));
+                return Ok(SessionRead::new(BufQueue::new(0), true));
             };
             let baton = CancellableBaton::new();
             while !gate() {
@@ -230,8 +230,8 @@ impl UniplexTransport for ScriptTransport {
                 }
             }
             Ok(match bytes {
-                Some(bytes) => UniplexRead::new(queue(&bytes), false),
-                None => UniplexRead::new(BufQueue::new(0), true),
+                Some(bytes) => SessionRead::new(queue(&bytes), false),
+                None => SessionRead::new(BufQueue::new(0), true),
             })
         })
     }
@@ -456,14 +456,14 @@ fn run_downstream(
                 progress: Rc::clone(&progress),
                 streams,
             });
-            let erased: Rc<dyn UniplexTransport> = transport.clone();
+            let erased: Rc<dyn SessionTransport> = transport.clone();
             let (session, _handle) = if http2 {
                 UniplexSession::new_http2(
                     context,
                     TransportDirection::Downstream,
                     erased,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
             } else {
@@ -472,7 +472,7 @@ fn run_downstream(
                     TransportDirection::Downstream,
                     erased,
                     Some(handler),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                 )
             }
             .expect("a downstream session");
@@ -610,14 +610,14 @@ fn upstream_response(http2: bool) -> (Seen, String) {
             let gate = Rc::clone(&headers_read);
             transport.push_read(move || gate.get(), Some(body));
             transport.push_read(|| true, None);
-            let erased: Rc<dyn UniplexTransport> = transport.clone();
+            let erased: Rc<dyn SessionTransport> = transport.clone();
             let (session, handle) = if http2 {
                 UniplexSession::new_http2(
                     context,
                     TransportDirection::Upstream,
                     erased,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
             } else {
@@ -626,7 +626,7 @@ fn upstream_response(http2: bool) -> (Seen, String) {
                     TransportDirection::Upstream,
                     erased,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                 )
             }
             .expect("an upstream session");
@@ -1084,15 +1084,15 @@ fn run_owned(head: Vec<u8>, late: Vec<u8>) -> OwnedOutcome {
             transport.push_read(move || !headed.heads.borrow().is_empty(), Some(late));
             let cancelled = Rc::clone(&probe);
             transport.push_read(move || !cancelled.cancels.borrow().is_empty(), None);
-            let erased: Rc<dyn UniplexTransport> = transport.clone();
+            let erased: Rc<dyn SessionTransport> = transport.clone();
             let (session, _handle) = OwnedH2Session::new(
                 HoldingApplication(Rc::clone(&probe)),
                 OwnedH2Options {
                     context,
                     transport: erased,
-                    io: UniplexConfig {
+                    io: SessionConfig {
                         drain_request_body_on_drop: true,
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                     http2: Http2SessionConfig::default(),
                 },

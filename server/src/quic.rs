@@ -80,8 +80,8 @@ use roxygen_h3::H3Settings;
 use roxygen_runtime::keep_alive::KeepAliveOwner;
 use roxygen_runtime::worker::WorkerCleanupTaskRegistration;
 use roxygen_runtime::worker::WorkerContext;
+use roxygen_session::driver::RunSummary;
 use roxygen_session::owned::OwnedApplication;
-use roxygen_session::uniplex::UniplexRunSummary;
 use roxygen_transport::tls::fallback_crypto_provider;
 use rustls::NamedGroup;
 use rustls::pki_types::CertificateDer;
@@ -773,7 +773,7 @@ enum Closed {
     /// A TLS alert, carried as a CRYPTO_ERROR (RFC 9001), closed it, as when a handshake fails.
     TlsFailed(HttpError),
     /// Its session ran and ended with this result: success for a close without error.
-    Ran(Result<UniplexRunSummary, HttpError>),
+    Ran(Result<RunSummary, HttpError>),
 }
 
 impl Closed {
@@ -782,14 +782,14 @@ impl Closed {
             |code| HttpError::with_message(code, format!("the QUIC connection closed: {reason:?}"));
         let code = match reason {
             CloseReason::Transport { code, .. } if *code == TransportErrorCode::NO_ERROR => {
-                return Self::Ran(Ok(UniplexRunSummary::default()));
+                return Self::Ran(Ok(RunSummary::default()));
             }
             // TCP reports a TLS protocol failure as INADEQUATE_SECURITY too.
             CloseReason::Transport { code, .. } if code.crypto_alert().is_some() => {
                 return Self::TlsFailed(error(HttpErrorCode::INADEQUATE_SECURITY));
             }
             CloseReason::Application { code, .. } if *code == AppCode::from_u32(H3_NO_ERROR) => {
-                return Self::Ran(Ok(UniplexRunSummary::default()));
+                return Self::Ran(Ok(RunSummary::default()));
             }
             CloseReason::Silent if initiator == Initiator::IdleTimeout => {
                 HttpErrorCode::READ_TIMEOUT

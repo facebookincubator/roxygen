@@ -39,9 +39,9 @@ use roxygen_transport::byte_stream::TransportRead;
 use roxygen_transport::byte_stream::TransportWriteError;
 use roxygen_transport::byte_stream::WriteInfo;
 
-use crate::uniplex::UniplexConfig;
+use crate::driver::SessionConfig;
+use crate::driver::SessionTransport;
 use crate::uniplex::UniplexSession;
-use crate::uniplex::UniplexTransport;
 
 const REQUEST: &[u8] = b"POST / HTTP/1.1\r\nHost: example\r\nContent-Length: 3\r\n\r\nabc";
 
@@ -203,13 +203,13 @@ fn serve(script: Vec<(&'static [u8], bool)>) -> Outcome {
             let handler: HttpHandlerRef = Rc::new(BodyHandler {
                 body: Rc::clone(&body),
             });
-            let erased: Rc<dyn UniplexTransport> = transport.clone();
+            let erased: Rc<dyn SessionTransport> = transport.clone();
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let result = session.run().await;
@@ -278,7 +278,7 @@ fn external_transport_empty_read_is_not_eof_under_uniplex() {
     assert_served_once(&serve(vec![(b"", false), (REQUEST, false), (b"", true)]), 3);
 }
 
-/// A native TCP byte stream offers its poll-based reader through `UniplexTransport`, through
+/// A native TCP byte stream offers its poll-based reader through `SessionTransport`, through
 /// which the owned drivers read.
 #[test]
 fn tcp_byte_stream_offers_its_reader_through_uniplex() {
@@ -304,7 +304,7 @@ fn tcp_byte_stream_offers_its_reader_through_uniplex() {
                         CancellationToken::never(),
                     );
                     let (mut peer, transport) = tokio::join!(accept, connect);
-                    let transport: Rc<dyn UniplexTransport> = Rc::new(transport.unwrap());
+                    let transport: Rc<dyn SessionTransport> = Rc::new(transport.unwrap());
                     assert!(
                         transport
                             .try_reader(
@@ -346,7 +346,7 @@ fn tcp_byte_stream_offers_its_reader_through_uniplex() {
         }));
 }
 
-/// A native TCP byte stream offers its write queue through `UniplexTransport`, and the queue
+/// A native TCP byte stream offers its write queue through `SessionTransport`, and the queue
 /// reports `is_saturated`. On TCP, the owned drivers can therefore retire a downstream exchange
 /// once its response's end is serialized, while the queue is not saturated. Under a write timeout
 /// the queue answers saturated even while idle, so every exchange keeps its write fence.
@@ -374,7 +374,7 @@ fn tcp_byte_stream_offers_its_write_queue_through_uniplex() {
                         CancellationToken::never(),
                     );
                     let (mut peer, transport) = tokio::join!(accept, connect);
-                    let transport: Rc<dyn UniplexTransport> = Rc::new(transport.unwrap());
+                    let transport: Rc<dyn SessionTransport> = Rc::new(transport.unwrap());
                     let timed = transport
                         .try_write_queue(
                             &context,

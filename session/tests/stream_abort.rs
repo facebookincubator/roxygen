@@ -65,18 +65,18 @@ use roxygen_transport::byte_stream::WriteInfo;
 use tokio::runtime::Builder;
 use tokio::task::LocalSet;
 
+use crate::driver::SessionConfig;
+use crate::driver::SessionRead;
+use crate::driver::SessionTransport;
 use crate::experimental::UniplexResponseAbortExt;
 use crate::experimental::UniplexStreamAbort;
 use crate::http2::Http2SessionConfig;
 use crate::session::LifecycleEvent;
 use crate::session::LifecycleObserver;
 use crate::shutdown::DrainTrigger;
-use crate::uniplex::UniplexConfig;
 use crate::uniplex::UniplexHandle;
-use crate::uniplex::UniplexRead;
 use crate::uniplex::UniplexResponse;
 use crate::uniplex::UniplexSession;
-use crate::uniplex::UniplexTransport;
 use crate::uniplex::WriterWaitHooks;
 
 const TEST_DEADLINE: Duration = Duration::from_secs(20);
@@ -185,7 +185,7 @@ impl Wire {
         }
     }
 
-    fn transport(&self) -> Rc<dyn UniplexTransport> {
+    fn transport(&self) -> Rc<dyn SessionTransport> {
         Rc::new(WireTransport { wire: self.clone() })
     }
 
@@ -230,7 +230,7 @@ struct WireTransport {
     wire: Wire,
 }
 
-impl UniplexTransport for WireTransport {
+impl SessionTransport for WireTransport {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -238,7 +238,7 @@ impl UniplexTransport for WireTransport {
         _allocation_size: usize,
         _timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         let wire = self.wire.clone();
         Box::pin(async move {
             let baton = CancellableBaton::new();
@@ -257,9 +257,9 @@ impl UniplexTransport for WireTransport {
                             let rest = bytes.split_off(maximum);
                             wire.state.borrow_mut().reads.push_front(Some(rest));
                         }
-                        return Ok(UniplexRead::new(queue(&bytes), false));
+                        return Ok(SessionRead::new(queue(&bytes), false));
                     }
-                    Some(None) => return Ok(UniplexRead::new(BufQueue::new(0), true)),
+                    Some(None) => return Ok(SessionRead::new(BufQueue::new(0), true)),
                     None => {}
                 }
                 tokio::select! {
@@ -813,12 +813,12 @@ fn h2_session(
     config: Http2SessionConfig,
     settings: &[(SettingsId, u64)],
 ) -> (UniplexSession, UniplexHandle, Wire, H2Peer, Rc<Lifecycle>) {
-    h2_session_with(context, UniplexConfig::default(), config, settings)
+    h2_session_with(context, SessionConfig::default(), config, settings)
 }
 
 fn h2_session_with(
     context: WorkerContext,
-    uniplex: UniplexConfig,
+    uniplex: SessionConfig,
     config: Http2SessionConfig,
     settings: &[(SettingsId, u64)],
 ) -> (UniplexSession, UniplexHandle, Wire, H2Peer, Rc<Lifecycle>) {
@@ -946,9 +946,9 @@ fn h2_abort_after_request_eom_resets_streaming_response() {
             // No stream read timeout can wake the parked reader below.
             let (session, handle, wire, mut peer, lifecycle) = h2_session_with(
                 context,
-                UniplexConfig {
+                SessionConfig {
                     stream_read_timeout: Duration::ZERO,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
                 Http2SessionConfig::default(),
                 &[],
@@ -1181,20 +1181,20 @@ fn h2_abort_fails_reader_and_pending_egress() {
 
 #[test]
 fn h2_abort_returns_connection_credit_for_unread_data() {
-    abort_returns_connection_credit_for_unread_data(UniplexConfig::default());
+    abort_returns_connection_credit_for_unread_data(SessionConfig::default());
 }
 
 /// A local abort discards unread DATA, even with `deliver_ingress_before_abort`,
 /// which keeps it readable after an ingress abort.
 #[test]
 fn h2_abort_returns_connection_credit_for_unread_data_with_ingress_before_abort() {
-    abort_returns_connection_credit_for_unread_data(UniplexConfig {
+    abort_returns_connection_credit_for_unread_data(SessionConfig {
         deliver_ingress_before_abort: true,
-        ..UniplexConfig::default()
+        ..SessionConfig::default()
     });
 }
 
-fn abort_returns_connection_credit_for_unread_data(uniplex: UniplexConfig) {
+fn abort_returns_connection_credit_for_unread_data(uniplex: SessionConfig) {
     run_on_worker(move |context| {
         Box::pin(async move {
             // The windows admit more unread DATA than half the stream window, the
@@ -1332,9 +1332,9 @@ fn peer_reset_returns_connection_credit_for_kept_data(kept: KeptData) {
                 ..Http2SessionConfig::default()
             };
             let unread = 3 * WINDOW;
-            let uniplex = UniplexConfig {
+            let uniplex = SessionConfig {
                 deliver_ingress_before_abort: true,
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             };
             let (session, handle, wire, mut peer, lifecycle) =
                 h2_session_with(context, uniplex, config, &[]);
@@ -1463,9 +1463,9 @@ fn h2_abort_keeps_sibling_streams_and_session_usable() {
             // Stream windows wider than the connection window.
             let (session, handle, wire, mut peer, lifecycle) = h2_session_with(
                 context,
-                UniplexConfig {
+                SessionConfig {
                     write_timeout,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
                 Http2SessionConfig::default(),
                 &[(SettingsId::InitialWindowSize, 1 << 20)],
@@ -1529,9 +1529,9 @@ fn h2_abort_keeps_sibling_streams_and_session_usable() {
             // No stream read timeout can wake the parked reader below.
             let (session, handle, wire, mut peer, lifecycle) = h2_session_with(
                 context,
-                UniplexConfig {
+                SessionConfig {
                     stream_read_timeout: Duration::ZERO,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
                 Http2SessionConfig::default(),
                 &[],
@@ -1826,9 +1826,9 @@ fn abort_after_local_reset_sends_no_second_rst_stream() {
             let write_timeout = Duration::from_millis(100);
             let (session, handle, wire, _peer, lifecycle) = h2_session_with(
                 context,
-                UniplexConfig {
+                SessionConfig {
                     write_timeout,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
                 Http2SessionConfig::default(),
                 &[(SettingsId::InitialWindowSize, 0)],
@@ -1943,7 +1943,7 @@ fn h1_session(context: WorkerContext) -> (UniplexSession, UniplexHandle, Wire, R
         TransportDirection::Upstream,
         wire.transport(),
         None,
-        UniplexConfig::default(),
+        SessionConfig::default(),
     )
     .expect("HTTP/1.1 session");
     let lifecycle = Lifecycle::attach(&session);

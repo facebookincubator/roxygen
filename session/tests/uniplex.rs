@@ -67,19 +67,19 @@ use roxygen_transport::byte_stream::WriteInfo;
 use tokio::runtime::Builder;
 use tokio::task::LocalSet;
 
+use crate::driver::SessionConfig;
+use crate::driver::SessionRead;
+use crate::driver::SessionReader;
+use crate::driver::SessionTransport;
 use crate::http2::Http2SessionConfig;
 use crate::session::LifecycleEvent;
 use crate::session::LifecycleObserver;
-use crate::uniplex::UniplexConfig;
 use crate::uniplex::UniplexHandle;
-use crate::uniplex::UniplexRead;
-use crate::uniplex::UniplexReader;
 use crate::uniplex::UniplexSession;
-use crate::uniplex::UniplexTransport;
 use crate::uniplex::egress_stream_is_ready_for_test;
 
 thread_local! {
-    static ESCAPED_RUN: RefCell<Option<crate::session::LocalSessionFuture<Result<crate::uniplex::UniplexRunSummary, HttpError>>>> = RefCell::new(None);
+    static ESCAPED_RUN: RefCell<Option<crate::session::LocalSessionFuture<Result<crate::driver::RunSummary, HttpError>>>> = RefCell::new(None);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,7 +182,7 @@ impl ScriptedTransport {
     }
 }
 
-impl UniplexTransport for ScriptedTransport {
+impl SessionTransport for ScriptedTransport {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -190,26 +190,26 @@ impl UniplexTransport for ScriptedTransport {
         _allocation_size: usize,
         _timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         let action = self.state.borrow_mut().reads.pop_front();
         Box::pin(async move {
             match action {
-                Some(ReadAction::Data(bytes)) => Ok(UniplexRead::new(queue(&bytes), false)),
-                Some(ReadAction::DataEof(bytes)) => Ok(UniplexRead::new(queue(&bytes), true)),
-                Some(ReadAction::SegmentedDataEof(bytes)) => Ok(UniplexRead::new(bytes, true)),
+                Some(ReadAction::Data(bytes)) => Ok(SessionRead::new(queue(&bytes), false)),
+                Some(ReadAction::DataEof(bytes)) => Ok(SessionRead::new(queue(&bytes), true)),
+                Some(ReadAction::SegmentedDataEof(bytes)) => Ok(SessionRead::new(bytes, true)),
                 Some(ReadAction::YieldData(bytes)) => {
                     tokio::task::yield_now().await;
-                    Ok(UniplexRead::new(queue(&bytes), false))
+                    Ok(SessionRead::new(queue(&bytes), false))
                 }
                 Some(ReadAction::WaitData(ready, bytes)) => {
                     ready.notified().await;
                     tokio::task::yield_now().await;
-                    Ok(UniplexRead::new(queue(&bytes), false))
+                    Ok(SessionRead::new(queue(&bytes), false))
                 }
                 Some(ReadAction::WaitDataOrCancellation(ready, bytes)) => {
                     let cancelled = CancellableBaton::new();
                     tokio::select! {
-                        () = ready.notified() => Ok(UniplexRead::new(queue(&bytes), false)),
+                        () = ready.notified() => Ok(SessionRead::new(queue(&bytes), false)),
                         _ = cancelled.wait(cancellation) => Err(HttpError::with_message(
                             HttpErrorCode::CORO_CANCELLED,
                             b"H1 peer read cancelled",
@@ -218,7 +218,7 @@ impl UniplexTransport for ScriptedTransport {
                 }
                 Some(ReadAction::WaitEof(ready)) => {
                     ready.notified().await;
-                    Ok(UniplexRead::new(BufQueue::new(0), true))
+                    Ok(SessionRead::new(BufQueue::new(0), true))
                 }
                 Some(ReadAction::WaitError(ready, code)) => {
                     ready.notified().await;
@@ -227,7 +227,7 @@ impl UniplexTransport for ScriptedTransport {
                         b"scripted delayed read failure",
                     ))
                 }
-                Some(ReadAction::Eof) => Ok(UniplexRead::new(BufQueue::new(0), true)),
+                Some(ReadAction::Eof) => Ok(SessionRead::new(BufQueue::new(0), true)),
                 Some(ReadAction::Error(code)) => {
                     Err(HttpError::with_message(code, b"scripted read failure"))
                 }
@@ -342,7 +342,7 @@ impl UniplexTransport for ScriptedTransport {
     }
 }
 
-impl UniplexTransport for DropProbeTransport {
+impl SessionTransport for DropProbeTransport {
     fn read(
         &self,
         context: &WorkerContext,
@@ -350,7 +350,7 @@ impl UniplexTransport for DropProbeTransport {
         allocation_size: usize,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         self.inner
             .read(context, maximum, allocation_size, timeout, cancellation)
     }
@@ -403,15 +403,15 @@ pub(crate) struct ReadCounts {
     pub(crate) reader: Cell<usize>,
 }
 
-/// Delegates to `inner`, and offers `inner`'s reads through a [`UniplexReader`] as well as
+/// Delegates to `inner`, and offers `inner`'s reads through a [`SessionReader`] as well as
 /// through `read`, counting the reads each path starts.
 pub(crate) struct ReaderTransport {
-    inner: Rc<dyn UniplexTransport>,
+    inner: Rc<dyn SessionTransport>,
     counts: Rc<ReadCounts>,
 }
 
 impl ReaderTransport {
-    pub(crate) fn new(inner: Rc<dyn UniplexTransport>) -> (Rc<Self>, Rc<ReadCounts>) {
+    pub(crate) fn new(inner: Rc<dyn SessionTransport>) -> (Rc<Self>, Rc<ReadCounts>) {
         let counts = Rc::new(ReadCounts::default());
         (
             Rc::new(Self {
@@ -425,15 +425,15 @@ impl ReaderTransport {
 
 /// Reads one `inner.read` future at a time.
 struct FutureReader {
-    inner: Rc<dyn UniplexTransport>,
+    inner: Rc<dyn SessionTransport>,
     context: WorkerContext,
     timeout: Duration,
     cancellation: CancellationToken,
-    read: Option<LocalTransportFuture<Result<UniplexRead, HttpError>>>,
+    read: Option<LocalTransportFuture<Result<SessionRead, HttpError>>>,
     counts: Rc<ReadCounts>,
 }
 
-impl UniplexReader for FutureReader {
+impl SessionReader for FutureReader {
     fn start_read(&mut self, maximum: usize, allocation_size: usize) -> Result<(), HttpError> {
         assert!(self.read.is_none(), "one read at a time");
         self.counts.reader.set(self.counts.reader.get() + 1);
@@ -450,7 +450,7 @@ impl UniplexReader for FutureReader {
     fn poll_read(
         &mut self,
         context: &mut std::task::Context<'_>,
-    ) -> Poll<Result<UniplexRead, HttpError>> {
+    ) -> Poll<Result<SessionRead, HttpError>> {
         let read = self.read.as_mut().expect("a polled read was started");
         let result = std::task::ready!(read.as_mut().poll(context));
         self.read = None;
@@ -458,14 +458,14 @@ impl UniplexReader for FutureReader {
     }
 }
 
-impl UniplexTransport for ReaderTransport {
+impl SessionTransport for ReaderTransport {
     fn try_write_queue(
         &self,
         context: &WorkerContext,
         maximum_write_size: usize,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> Result<Option<Box<dyn crate::uniplex::UniplexWriteQueue>>, HttpError> {
+    ) -> Result<Option<Box<dyn crate::driver::SessionWriteQueue>>, HttpError> {
         self.inner
             .try_write_queue(context, maximum_write_size, timeout, cancellation)
     }
@@ -475,7 +475,7 @@ impl UniplexTransport for ReaderTransport {
         context: &WorkerContext,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> Result<Option<Box<dyn UniplexReader>>, HttpError> {
+    ) -> Result<Option<Box<dyn SessionReader>>, HttpError> {
         Ok(Some(Box::new(FutureReader {
             inner: Rc::clone(&self.inner),
             context: context.clone(),
@@ -493,7 +493,7 @@ impl UniplexTransport for ReaderTransport {
         allocation_size: usize,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         self.counts.direct.set(self.counts.direct.get() + 1);
         self.inner
             .read(context, maximum, allocation_size, timeout, cancellation)
@@ -581,12 +581,12 @@ impl ReadGate {
 /// returned with no further read let through reports the transport drained and keeps the waker
 /// of its poll for the gate's next opening, as the native TCP reader does.
 pub(crate) struct GatedReaderTransport {
-    inner: Rc<dyn UniplexTransport>,
+    inner: Rc<dyn SessionTransport>,
     gate: Rc<ReadGate>,
 }
 
 impl GatedReaderTransport {
-    pub(crate) fn new(inner: Rc<dyn UniplexTransport>) -> (Rc<Self>, Rc<ReadGate>) {
+    pub(crate) fn new(inner: Rc<dyn SessionTransport>) -> (Rc<Self>, Rc<ReadGate>) {
         let gate = Rc::new(ReadGate::default());
         (
             Rc::new(Self {
@@ -641,16 +641,16 @@ pub(crate) enum ParkedEnd {
 }
 
 struct GatedReader {
-    inner: Rc<dyn UniplexTransport>,
+    inner: Rc<dyn SessionTransport>,
     context: WorkerContext,
     timeout: Duration,
     cancellation: CancellationToken,
     gate: Rc<ReadGate>,
-    read: Option<LocalTransportFuture<Result<UniplexRead, HttpError>>>,
+    read: Option<LocalTransportFuture<Result<SessionRead, HttpError>>>,
     drained: bool,
 }
 
-impl UniplexReader for GatedReader {
+impl SessionReader for GatedReader {
     fn start_read(&mut self, maximum: usize, allocation_size: usize) -> Result<(), HttpError> {
         assert!(self.read.is_none(), "one read at a time");
         self.drained = false;
@@ -667,7 +667,7 @@ impl UniplexReader for GatedReader {
     fn poll_read(
         &mut self,
         context: &mut std::task::Context<'_>,
-    ) -> Poll<Result<UniplexRead, HttpError>> {
+    ) -> Poll<Result<SessionRead, HttpError>> {
         if self.gate.open.get() == 0 {
             self.gate.polls.set(self.gate.polls.get() + 1);
             *self.gate.waker.borrow_mut() = Some(context.waker().clone());
@@ -691,14 +691,14 @@ impl UniplexReader for GatedReader {
     }
 }
 
-impl UniplexTransport for GatedReaderTransport {
+impl SessionTransport for GatedReaderTransport {
     fn try_write_queue(
         &self,
         context: &WorkerContext,
         maximum_write_size: usize,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> Result<Option<Box<dyn crate::uniplex::UniplexWriteQueue>>, HttpError> {
+    ) -> Result<Option<Box<dyn crate::driver::SessionWriteQueue>>, HttpError> {
         self.inner
             .try_write_queue(context, maximum_write_size, timeout, cancellation)
     }
@@ -708,7 +708,7 @@ impl UniplexTransport for GatedReaderTransport {
         context: &WorkerContext,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> Result<Option<Box<dyn UniplexReader>>, HttpError> {
+    ) -> Result<Option<Box<dyn SessionReader>>, HttpError> {
         Ok(Some(Box::new(GatedReader {
             inner: Rc::clone(&self.inner),
             context: context.clone(),
@@ -727,7 +727,7 @@ impl UniplexTransport for GatedReaderTransport {
         _allocation_size: usize,
         _timeout: Duration,
         _cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         panic!("a driver reads a transport that offers a reader only through it");
     }
 
@@ -2052,13 +2052,13 @@ fn downstream(input: Vec<ReadAction>, mode: HandlerMode) -> Outcome {
                 mode,
                 bodies: Rc::clone(&bodies),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context.clone(),
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let result = session.run().await;
@@ -2107,15 +2107,15 @@ fn peer_eof(
                 release: Rc::clone(&release),
                 drops: Rc::clone(&drops),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig {
+                SessionConfig {
                     abort_exchanges_on_eof,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
             )
             .unwrap();
@@ -2256,13 +2256,13 @@ fn request_stop_then_ingress_failure(
                 stop,
                 started: Rc::clone(&started),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let mut run = tokio::task::spawn_local(session.run());
@@ -2344,7 +2344,7 @@ fn downstream_h1_runs_without_tokio_runtime() {
                 TransportDirection::Downstream,
                 transport,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             session.run().await.unwrap();
@@ -2399,7 +2399,7 @@ fn upstream_h1_reuses_connection_with_unread_completed_response() {
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let first = handle
@@ -2503,7 +2503,7 @@ fn upstream_h1_final_bytes_do_not_reopen_eof_admission() {
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let releases = Rc::new(Cell::new(0));
@@ -2568,7 +2568,7 @@ fn upstream_h1_parse_failure_closes_admission_before_completed_response_callback
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let rejected = Rc::new(Cell::new(0));
@@ -2616,13 +2616,13 @@ fn upstream(body_size: usize, response_body_size: usize) -> Outcome {
             .into_bytes();
             let (transport, state) =
                 ScriptedTransport::new([ReadAction::YieldData(response), ReadAction::Eof]);
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context.clone(),
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let body = (body_size != 0).then(|| queue(&vec![b'x'; body_size]));
@@ -2672,13 +2672,13 @@ fn upstream_with_available_headers() -> (Outcome, usize, HttpErrorCode) {
                 ReadAction::YieldData(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()),
                 ReadAction::Eof,
             ]);
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context.clone(),
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let mut message = roxygen_core::message::HttpMessage::new();
@@ -2716,13 +2716,13 @@ fn upstream_with_available_headers() -> (Outcome, usize, HttpErrorCode) {
             };
 
             let (draining_transport, _draining_state) = ScriptedTransport::new([ReadAction::Eof]);
-            let draining_transport: Rc<dyn UniplexTransport> = draining_transport;
+            let draining_transport: Rc<dyn SessionTransport> = draining_transport;
             let (draining_session, draining_handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 draining_transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let mut message = roxygen_core::message::HttpMessage::new();
@@ -2757,13 +2757,13 @@ fn upstream_response_without_request() -> Outcome {
                 ReadAction::Data(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec()),
                 ReadAction::Eof,
             ]);
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let result = tokio::time::timeout(Duration::from_secs(1), session.run())
@@ -2784,13 +2784,13 @@ fn upstream_eof_rejects_prepared_request() {
     run_on_worker(|context| {
         Box::pin(async move {
             let (transport, state) = ScriptedTransport::new([ReadAction::Eof]);
-            let transport: Rc<dyn UniplexTransport> = transport;
+            let transport: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let prepared = crate::uniplex::UniplexHandle::prepare_request(
@@ -2834,13 +2834,13 @@ fn upstream_eof_fails_committed_request_without_response() {
             let release_eof = Arc::new(tokio::sync::Notify::new());
             let (transport, state) =
                 ScriptedTransport::new([ReadAction::WaitEof(Arc::clone(&release_eof))]);
-            let transport: Rc<dyn UniplexTransport> = transport;
+            let transport: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let mut response = handle
@@ -2893,13 +2893,13 @@ fn upstream_connection_close_rejects_later_request() {
             let (transport, state) = ScriptedTransport::new([ReadAction::YieldData(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
             )]);
-            let transport: Rc<dyn UniplexTransport> = transport;
+            let transport: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let mut response = handle
@@ -2943,13 +2943,13 @@ fn idle_upstream() -> Outcome {
     run_on_worker(|context| {
         Box::pin(async move {
             let (transport, state) = ScriptedTransport::new([ReadAction::Eof]);
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let result = session.run().await;
@@ -2973,13 +2973,13 @@ fn upstream_response_split_around_h1_padding() -> Outcome {
                 ReadAction::YieldData(vec![b'y'; 10]),
                 ReadAction::Eof,
             ]);
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let request = HttpFixedSource::make_fixed_request(
@@ -3161,7 +3161,7 @@ impl Drop for H1PublicationUpload {
 struct H1PublicationOutcome {
     case: H1PublicationCase,
     operation: Result<Option<HttpError>, String>,
-    run: Result<crate::uniplex::UniplexRunSummary, HttpError>,
+    run: Result<crate::driver::RunSummary, HttpError>,
     receipt: Result<(), roxygen_core::exchange::ExchangeCompletionError>,
     source_drops: usize,
     pending_reads: usize,
@@ -3207,13 +3207,13 @@ fn h1_publication_case(case: H1PublicationCase) -> H1PublicationOutcome {
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig {
+                SessionConfig {
                     stream_read_timeout: if timeout_policy.is_some() {
                         Duration::from_millis(10)
                     } else {
                         Duration::from_secs(1)
                     },
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
             )
             .unwrap();
@@ -3462,7 +3462,7 @@ fn detached_upload_is_not_idle_until_staged_egress_is_written() {
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let observed = Rc::new(Cell::new(None));
@@ -3658,7 +3658,7 @@ enum H1HeaderEomCase {
 #[derive(Debug)]
 struct H1HeaderEomOutcome {
     operation: Result<HttpError, String>,
-    run: Result<crate::uniplex::UniplexRunSummary, HttpError>,
+    run: Result<crate::driver::RunSummary, HttpError>,
     receipt: Result<(), roxygen_core::exchange::ExchangeCompletionError>,
     automatic_remaining: bool,
     finished: bool,
@@ -3775,7 +3775,7 @@ fn h1_header_eom_phase_case(case: H1HeaderEomCase) {
             let drops = Arc::new(AtomicUsize::new(0));
             let resets = Arc::new(AtomicUsize::new(0));
             let (transport, state) = ScriptedTransport::new([]);
-            let transport: Rc<dyn UniplexTransport> = Rc::new(DropProbeTransport {
+            let transport: Rc<dyn SessionTransport> = Rc::new(DropProbeTransport {
                 inner: transport,
                 drops: Arc::clone(&drops),
                 reset_calls: Arc::clone(&resets),
@@ -3786,9 +3786,9 @@ fn h1_header_eom_phase_case(case: H1HeaderEomCase) {
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig {
+                SessionConfig {
                     stream_read_timeout: Duration::from_millis(10),
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
             )
             .unwrap();
@@ -4081,10 +4081,10 @@ fn header_only_response_waits_for_serialized_eom() {
                 ReadAction::YieldData(b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()),
                 ReadAction::Eof,
             ]);
-            let erased: Rc<dyn UniplexTransport> = transport;
-            let config = UniplexConfig {
+            let erased: Rc<dyn SessionTransport> = transport;
+            let config = SessionConfig {
                 stream_read_timeout: Duration::from_millis(5),
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             };
             let (session, handle) =
                 UniplexSession::new(context, TransportDirection::Upstream, erased, None, config)
@@ -4139,7 +4139,7 @@ fn rejected_cross_session_request_does_not_advance_h1_stream() {
                 TransportDirection::Upstream,
                 transport_a,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let (session_b, handle_b) = UniplexSession::new(
@@ -4147,7 +4147,7 @@ fn rejected_cross_session_request_does_not_advance_h1_stream() {
                 TransportDirection::Upstream,
                 transport_b,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
 
@@ -4202,13 +4202,13 @@ fn draining_upstream_waits_for_active_response() {
                 ReadAction::YieldData(response),
                 ReadAction::Eof,
             ]);
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let mut response = handle
@@ -4248,10 +4248,10 @@ fn upstream_response_timeout(
     run_on_worker(move |context| {
         Box::pin(async move {
             let (transport, state) = ScriptedTransport::new(Vec::<ReadAction>::new());
-            let erased: Rc<dyn UniplexTransport> = transport;
-            let config = UniplexConfig {
+            let erased: Rc<dyn SessionTransport> = transport;
+            let config = SessionConfig {
                 stream_read_timeout: session_timeout,
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             };
             let (session, handle) =
                 UniplexSession::new(context, TransportDirection::Upstream, erased, None, config)
@@ -4290,10 +4290,10 @@ fn pending_request_body_keeps_response_timer_stopped() -> (HttpErrorCode, CloseK
     run_on_worker(|context| {
         Box::pin(async move {
             let (transport, state) = ScriptedTransport::new(Vec::<ReadAction>::new());
-            let erased: Rc<dyn UniplexTransport> = transport;
-            let config = UniplexConfig {
+            let erased: Rc<dyn SessionTransport> = transport;
+            let config = SessionConfig {
                 stream_read_timeout: Duration::from_millis(10),
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             };
             let (session, handle) =
                 UniplexSession::new(context, TransportDirection::Upstream, erased, None, config)
@@ -4476,13 +4476,13 @@ fn upstream_body_error() -> Outcome {
     run_on_worker(|context| {
         Box::pin(async move {
             let (transport, state) = ScriptedTransport::new(Vec::<ReadAction>::new());
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let mut response = handle
@@ -4512,13 +4512,13 @@ fn cancel_during_post_body() -> (HttpErrorCode, CloseKind) {
     run_on_worker(|context| {
         Box::pin(async move {
             let (transport, state) = ScriptedTransport::new(Vec::<ReadAction>::new());
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let cancellation = Rc::new(CancellationSource::new());
@@ -4561,13 +4561,13 @@ fn cancelled_before_headers() -> HttpErrorCode {
     run_on_worker(|context| {
         Box::pin(async move {
             let (transport, _state) = ScriptedTransport::new([ReadAction::Eof]);
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let cancellation = CancellationSource::new();
@@ -4646,10 +4646,10 @@ fn downstream_h1_selected_close_waits_for_consumption_or_terminal_ingress() {
                     TransportDirection::Downstream,
                     transport,
                     Some(Rc::new(HoldRequest(Rc::clone(&held)))),
-                    UniplexConfig {
+                    SessionConfig {
                         drain_request_body_on_drop: true,
                         stream_read_timeout: Duration::ZERO,
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                 )
                 .unwrap();
@@ -4759,9 +4759,9 @@ fn downstream_h1_graceful_drain_waits_for_next_response_only_when_enabled() {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig {
+                    SessionConfig {
                         wait_for_http1_response_on_drain: enabled,
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                 )
                 .unwrap();
@@ -4860,9 +4860,9 @@ fn downstream_h1_graceful_drain_allows_close_error_and_timeout_escalation() {
                     TransportDirection::Downstream,
                     transport,
                     Some(handler),
-                    UniplexConfig {
+                    SessionConfig {
                         wait_for_http1_response_on_drain: true,
-                        ..UniplexConfig::default()
+                        ..SessionConfig::default()
                     },
                 )
                 .unwrap();
@@ -4931,13 +4931,13 @@ fn anti_pipeline_retains_third_request_until_detach() {
                 invocations: Rc::clone(&invocations),
                 first_release: Rc::clone(&first_release),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let run = session.run();
@@ -4993,13 +4993,13 @@ fn connection_close_discards_admitted_lookahead() {
             let handler: HttpHandlerRef = Rc::new(CloseFirstHandler {
                 invocations: Rc::clone(&invocations),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             tokio::time::timeout(Duration::from_secs(1), session.run())
@@ -5101,7 +5101,7 @@ struct SelectedCloseState {
     handle: RefCell<Option<crate::uniplex::UniplexHandle>>,
     receipts: RefCell<Vec<roxygen_core::exchange::ExchangeCompletion>>,
     stage: RefCell<Option<Result<(), SelectedCloseStageError>>>,
-    run: RefCell<Option<Result<crate::uniplex::UniplexRunSummary, HttpError>>>,
+    run: RefCell<Option<Result<crate::driver::RunSummary, HttpError>>>,
     transport: RefCell<Option<Rc<RefCell<TransportState>>>>,
     selected_bytes: Rc<ByteEventLog>,
     late_cancelled: RefCell<Vec<(usize, HttpErrorCode)>>,
@@ -5546,7 +5546,7 @@ struct SelectedCloseTransport {
     state: Rc<SelectedCloseState>,
 }
 
-impl UniplexTransport for SelectedCloseTransport {
+impl SessionTransport for SelectedCloseTransport {
     fn read(
         &self,
         context: &WorkerContext,
@@ -5554,7 +5554,7 @@ impl UniplexTransport for SelectedCloseTransport {
         allocation_size: usize,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         self.inner
             .read(context, maximum, allocation_size, timeout, cancellation)
     }
@@ -5632,9 +5632,7 @@ impl UniplexTransport for SelectedCloseTransport {
     }
 }
 
-async fn selected_close_wait<
-    F: Future<Output = Result<crate::uniplex::UniplexRunSummary, HttpError>>,
->(
+async fn selected_close_wait<F: Future<Output = Result<crate::driver::RunSummary, HttpError>>>(
     run: &mut Pin<Box<F>>,
     state: &SelectedCloseState,
     label: &'static str,
@@ -5671,7 +5669,7 @@ async fn selected_close_operation(context: WorkerContext, state: Rc<SelectedClos
         ByteEventCapability::TransportEvents,
     );
     *state.transport.borrow_mut() = Some(Rc::clone(&transport_state));
-    let transport: Rc<dyn UniplexTransport> = Rc::new(SelectedCloseTransport {
+    let transport: Rc<dyn SessionTransport> = Rc::new(SelectedCloseTransport {
         inner,
         state: Rc::clone(&state),
     });
@@ -5681,7 +5679,7 @@ async fn selected_close_operation(context: WorkerContext, state: Rc<SelectedClos
         TransportDirection::Downstream,
         transport,
         Some(handler),
-        UniplexConfig::default(),
+        SessionConfig::default(),
     )
     .unwrap();
     *state.handle.borrow_mut() = Some(handle.clone());
@@ -6110,13 +6108,13 @@ fn request_connection_close_stops_buffered_lookahead() {
             let handler: HttpHandlerRef = Rc::new(CloseFirstHandler {
                 invocations: Rc::clone(&invocations),
             });
-            let transport: Rc<dyn UniplexTransport> = transport;
+            let transport: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 transport,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             tokio::time::timeout(Duration::from_secs(1), session.run())
@@ -6188,13 +6186,13 @@ fn malformed_chunk_response() -> (Outcome, usize) {
                 mode: HandlerMode::Consume(200, 0),
                 bodies: Rc::clone(&bodies),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let result = session.run().await;
@@ -6214,7 +6212,7 @@ fn malformed_chunk_response() -> (Outcome, usize) {
 
 /// Posts `chunks` to a handler that reads no body until ingress has paused with `paused` body
 /// bytes accepted and the third chunk unread.
-fn backpressured_post(config: UniplexConfig, chunks: [usize; 3], paused: u64) -> Outcome {
+fn backpressured_post(config: SessionConfig, chunks: [usize; 3], paused: u64) -> Outcome {
     run_on_worker(move |context| {
         Box::pin(async move {
             let total = chunks.iter().sum::<usize>();
@@ -6236,8 +6234,8 @@ fn backpressured_post(config: UniplexConfig, chunks: [usize; 3], paused: u64) ->
                 bodies: Rc::clone(&bodies),
                 completion: Rc::clone(&completion),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
-            let config = UniplexConfig {
+            let erased: Rc<dyn SessionTransport> = transport;
+            let config = SessionConfig {
                 read_timeout: Duration::ZERO,
                 ..config
             };
@@ -6309,10 +6307,10 @@ fn backpressure_timeout() -> Outcome {
                 bodies: Rc::clone(&bodies),
                 completion: Rc::default(),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
-            let config = UniplexConfig {
+            let erased: Rc<dyn SessionTransport> = transport;
+            let config = SessionConfig {
                 read_timeout: Duration::from_millis(20),
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             };
             let (session, _handle) = UniplexSession::new(
                 context,
@@ -6347,10 +6345,10 @@ fn custom_timeout_response(status: u16) -> Outcome {
                 status,
                 body: b"custom response generated",
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
-            let config = UniplexConfig {
+            let erased: Rc<dyn SessionTransport> = transport;
+            let config = SessionConfig {
                 stream_read_timeout: Duration::from_millis(10),
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             };
             let (session, _handle) = UniplexSession::new(
                 context,
@@ -6384,10 +6382,10 @@ fn partial_headers_stream_timeout() -> Outcome {
                 mode: HandlerMode::Consume(200, 0),
                 bodies: Rc::new(Cell::new(0)),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
-            let config = UniplexConfig {
+            let erased: Rc<dyn SessionTransport> = transport;
+            let config = SessionConfig {
                 stream_read_timeout: Duration::from_millis(10),
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             };
             let (session, _handle) = UniplexSession::new(
                 context,
@@ -6421,10 +6419,10 @@ fn incomplete_body_stream_timeout() -> Outcome {
                 mode: HandlerMode::Consume(200, 0),
                 bodies: Rc::new(Cell::new(0)),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
-            let config = UniplexConfig {
+            let erased: Rc<dyn SessionTransport> = transport;
+            let config = SessionConfig {
                 stream_read_timeout: Duration::from_millis(10),
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             };
             let (session, _handle) = UniplexSession::new(
                 context,
@@ -6464,10 +6462,10 @@ fn connection_timeout_does_not_abort_active_stream() -> Outcome {
                 mode: HandlerMode::Consume(200, 100),
                 bodies: Rc::clone(&bodies),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
-            let config = UniplexConfig {
+            let erased: Rc<dyn SessionTransport> = transport;
+            let config = SessionConfig {
                 stream_read_timeout: Duration::from_secs(1),
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             };
             let (session, _handle) = UniplexSession::new(
                 context,
@@ -6499,10 +6497,10 @@ fn continue_then_body_stream_timeout() -> Outcome {
                     .to_vec(),
             )]);
             let handler: HttpHandlerRef = Rc::new(ContinueThenTimeoutHandler);
-            let erased: Rc<dyn UniplexTransport> = transport;
-            let config = UniplexConfig {
+            let erased: Rc<dyn SessionTransport> = transport;
+            let config = SessionConfig {
                 stream_read_timeout: Duration::from_millis(10),
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             };
             let (session, _handle) = UniplexSession::new(
                 context,
@@ -6538,13 +6536,13 @@ fn websocket_round_trip() -> Outcome {
             let handler: HttpHandlerRef = Rc::new(WebSocketHandler {
                 bodies: Rc::clone(&bodies),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let result = tokio::time::timeout(Duration::from_secs(1), session.run())
@@ -6575,13 +6573,13 @@ fn prompt_upgrade_eom_preserves_later_raw_ingress() {
             let handler: HttpHandlerRef = Rc::new(PromptUpgradeHandler {
                 bodies: Rc::clone(&bodies),
             });
-            let transport: Rc<dyn UniplexTransport> = transport;
+            let transport: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 transport,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let mut run = session.run();
@@ -6616,13 +6614,13 @@ fn downstream_connect_round_trip() -> Outcome {
             let handler: HttpHandlerRef = Rc::new(ConnectHandler {
                 bodies: Rc::clone(&bodies),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let result = tokio::time::timeout(Duration::from_secs(1), session.run())
@@ -6655,15 +6653,15 @@ fn downstream_connect_eof_after_response() -> Outcome {
             let handler: HttpHandlerRef = Rc::new(ConnectHandler {
                 bodies: Rc::clone(&bodies),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig {
+                SessionConfig {
                     abort_exchanges_on_eof: true,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
             )
             .unwrap();
@@ -6705,13 +6703,13 @@ fn rejected_upgrade_unpauses_before_close() -> (Outcome, usize, bool) {
                 invocations: Rc::clone(&invocations),
                 eom_seen: Rc::clone(&eom_seen),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let result = tokio::time::timeout(Duration::from_secs(1), session.run())
@@ -6739,13 +6737,13 @@ fn upstream_upgrade_round_trip() -> Outcome {
             response.extend_from_slice(&[b'y'; 100]);
             let (transport, state) =
                 ScriptedTransport::new([ReadAction::YieldData(response), ReadAction::Eof]);
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let mut message = roxygen_core::message::HttpMessage::new();
@@ -6797,13 +6795,13 @@ fn write_timeout() -> Outcome {
                 mode: HandlerMode::Consume(200, 100),
                 bodies: Rc::clone(&bodies),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let result = session.run().await;
@@ -6865,13 +6863,13 @@ fn branch_response() -> (Outcome, usize, Vec<HttpByteEvent>) {
             let handler: HttpHandlerRef = Rc::new(EventHandler {
                 events: RefCell::new(Some(events)),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let result = session.run().await;
@@ -6891,14 +6889,14 @@ fn branch_response() -> (Outcome, usize, Vec<HttpByteEvent>) {
 }
 
 fn registered_response() -> (Vec<HttpByteEvent>, Vec<ByteEventWriteFlags>) {
-    registered_response_with(UniplexConfig::default(), 2).0
+    registered_response_with(SessionConfig::default(), 2).0
 }
 
 /// `RegisteredHandler`'s response once the session has made `writes` writes:
 /// the byte events fired, the flags of each write, and the writes.
 #[expect(clippy::type_complexity, reason = "a test result tuple")]
 fn registered_response_with(
-    config: UniplexConfig,
+    config: SessionConfig,
     writes: usize,
 ) -> ((Vec<HttpByteEvent>, Vec<ByteEventWriteFlags>), Vec<Vec<u8>>) {
     run_on_worker(move |context| {
@@ -6914,7 +6912,7 @@ fn registered_response_with(
             let handler: HttpHandlerRef = Rc::new(RegisteredHandler {
                 callback: Rc::clone(&callback),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
@@ -6982,13 +6980,13 @@ fn native_byte_event_cancellation_is_kind_and_boundary_scoped() {
             let handler: HttpHandlerRef = Rc::new(RegisteredHandler {
                 callback: Rc::clone(&callback),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let run = session.run();
@@ -7061,13 +7059,13 @@ fn panicking_native_callback_releases_bridge_before_reentry() {
                 first,
                 second: Rc::clone(&second),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let run = session.run();
@@ -7121,13 +7119,13 @@ fn header_byte_events_register_before_encoded_callback() {
             let handler: HttpHandlerRef = Rc::new(HeaderOrderingHandler {
                 log: Rc::clone(&log),
             });
-            let transport: Rc<dyn UniplexTransport> = transport;
+            let transport: Rc<dyn SessionTransport> = transport;
             let (session, _) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 transport,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             session.run().await.unwrap();
@@ -7155,7 +7153,7 @@ fn panicking_header_callback_finishes_driver_cleanup() {
                         let (inner, _) = ScriptedTransport::new([ReadAction::Data(
                             b"GET / HTTP/1.1\r\n\r\n".to_vec(),
                         )]);
-                        let transport: Rc<dyn UniplexTransport> = Rc::new(DropProbeTransport {
+                        let transport: Rc<dyn SessionTransport> = Rc::new(DropProbeTransport {
                             inner,
                             drops: transport_probe,
                             reset_calls: Arc::new(AtomicUsize::new(0)),
@@ -7170,7 +7168,7 @@ fn panicking_header_callback_finishes_driver_cleanup() {
                             TransportDirection::Downstream,
                             transport,
                             Some(handler),
-                            UniplexConfig::default(),
+                            SessionConfig::default(),
                         )
                         .unwrap();
                         let _ = session.run().await;
@@ -7204,13 +7202,13 @@ fn read_failure_interrupts_final_byte_event_wait() {
             let handler: HttpHandlerRef = Rc::new(RegisteredHandler {
                 callback: Rc::clone(&callback),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let run = session.run();
@@ -7266,13 +7264,13 @@ fn write_failure_cancels_tx_ack_boundary_with_triggering_error() {
             let handler: HttpHandlerRef = Rc::new(RegisteredHandler {
                 callback: Rc::clone(&callback),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let error = session.run().await.expect_err("scripted write failed");
@@ -7293,13 +7291,13 @@ fn read_failure_cancels_queued_prepared_header_with_triggering_error() {
         Box::pin(async move {
             let (transport, state) = ScriptedTransport::new(Vec::<ReadAction>::new());
             let callback = Rc::new(ByteEventLog::default());
-            let transport: Rc<dyn UniplexTransport> = transport;
+            let transport: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let mut message = roxygen_core::message::HttpMessage::new();
@@ -7353,13 +7351,13 @@ fn cancelled_run_future_finishes_owner_cleanup() {
             let handler: HttpHandlerRef = Rc::new(PendingHandler {
                 started: Rc::clone(&started),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let task = tokio::task::spawn_local(session.run());
@@ -7417,13 +7415,13 @@ fn never_polled_run_cleanup_is_worker_owned() {
     let close = run_on_worker(|context| {
         Box::pin(async move {
             let (transport, state) = ScriptedTransport::new(Vec::<ReadAction>::new());
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let run = session.run();
@@ -7449,7 +7447,7 @@ fn escaped_unpolled_run_releases_owner_resources_before_closed() {
                 let handler_probe = Arc::clone(&handler_probe);
                 async move {
                     let (inner, _) = ScriptedTransport::new(Vec::<ReadAction>::new());
-                    let transport: Rc<dyn UniplexTransport> = Rc::new(DropProbeTransport {
+                    let transport: Rc<dyn SessionTransport> = Rc::new(DropProbeTransport {
                         inner,
                         drops: transport_probe,
                         reset_calls: Arc::new(AtomicUsize::new(0)),
@@ -7464,7 +7462,7 @@ fn escaped_unpolled_run_releases_owner_resources_before_closed() {
                         TransportDirection::Downstream,
                         transport,
                         Some(handler),
-                        UniplexConfig::default(),
+                        SessionConfig::default(),
                     )
                     .unwrap();
                     ESCAPED_RUN.with(|slot| *slot.borrow_mut() = Some(session.run()));
@@ -7501,7 +7499,7 @@ fn escaped_running_run_releases_owner_resources_before_closed() {
                 let reset_probe = Arc::clone(&reset_probe);
                 async move {
                     let (inner, _) = ScriptedTransport::new(Vec::<ReadAction>::new());
-                    let transport: Rc<dyn UniplexTransport> = Rc::new(DropProbeTransport {
+                    let transport: Rc<dyn SessionTransport> = Rc::new(DropProbeTransport {
                         inner,
                         drops: transport_probe,
                         reset_calls: reset_probe,
@@ -7516,7 +7514,7 @@ fn escaped_running_run_releases_owner_resources_before_closed() {
                         TransportDirection::Downstream,
                         transport,
                         Some(handler),
-                        UniplexConfig::default(),
+                        SessionConfig::default(),
                     )
                     .unwrap();
                     let mut run = session.run();
@@ -7565,7 +7563,7 @@ fn shutdown_inside_read_poll_finishes_cleanup(http2: bool) {
             .call_local(move |context| async move {
                 let (inner, _) =
                     ScriptedTransport::new([ReadAction::ShutdownWorker(context.handle().clone())]);
-                let transport: Rc<dyn UniplexTransport> = Rc::new(DropProbeTransport {
+                let transport: Rc<dyn SessionTransport> = Rc::new(DropProbeTransport {
                     inner,
                     drops: transport_probe,
                     reset_calls: reset_probe,
@@ -7577,7 +7575,7 @@ fn shutdown_inside_read_poll_finishes_cleanup(http2: bool) {
                         TransportDirection::Upstream,
                         transport,
                         None,
-                        UniplexConfig::default(),
+                        SessionConfig::default(),
                         Http2SessionConfig::default(),
                     )
                 } else {
@@ -7586,7 +7584,7 @@ fn shutdown_inside_read_poll_finishes_cleanup(http2: bool) {
                         TransportDirection::Upstream,
                         transport,
                         None,
-                        UniplexConfig::default(),
+                        SessionConfig::default(),
                     )
                 }
                 .unwrap();
@@ -7614,13 +7612,13 @@ fn constructor_errors_precede_session_core_ownership() {
         Box::pin(async move {
             let (transport, state) = ScriptedTransport::new(Vec::<ReadAction>::new());
             state.borrow_mut().capability_error = Some(HttpErrorCode::INTERNAL_ERROR);
-            let transport: Rc<dyn UniplexTransport> = transport;
+            let transport: Rc<dyn SessionTransport> = transport;
             let error = match UniplexSession::new(
                 context.clone(),
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             ) {
                 Ok(_) => panic!("capability failure constructed a session"),
                 Err(error) => error,
@@ -7629,13 +7627,13 @@ fn constructor_errors_precede_session_core_ownership() {
 
             assert!(context.handle().begin_shutdown());
             let (transport, _) = ScriptedTransport::new(Vec::<ReadAction>::new());
-            let transport: Rc<dyn UniplexTransport> = transport;
+            let transport: Rc<dyn SessionTransport> = transport;
             let error = match UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             ) {
                 Ok(_) => panic!("closing worker constructed a session"),
                 Err(error) => error,
@@ -7649,13 +7647,13 @@ fn worker_shutdown_rejects_new_request_admission() {
     run_on_worker(|context| {
         Box::pin(async move {
             let (transport, _) = ScriptedTransport::new(Vec::<ReadAction>::new());
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context.clone(),
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let reservation = handle.reserve_request().unwrap();
@@ -7695,13 +7693,13 @@ fn rejected_prepared_request_drops_source_without_state_borrow() {
         Box::pin(async move {
             let make_session = |context: WorkerContext| {
                 let (transport, _) = ScriptedTransport::new(Vec::<ReadAction>::new());
-                let transport: Rc<dyn UniplexTransport> = transport;
+                let transport: Rc<dyn SessionTransport> = transport;
                 UniplexSession::new(
                     context,
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                 )
                 .unwrap()
             };
@@ -7765,13 +7763,13 @@ fn serialization_error_drops_registrations_after_state_borrow() {
             let handler: HttpHandlerRef = Rc::new(InvalidHeaderHandler {
                 callback: Rc::clone(&callback),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             *callback.handle.borrow_mut() = Some(handle);
@@ -7803,15 +7801,15 @@ fn connection_failure_cancels_queued_registration_reentrantly() {
             let handler: HttpHandlerRef = Rc::new(ReentrantBodyRegistrationHandler {
                 callback: Rc::clone(&callback),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig {
+                SessionConfig {
                     maximum_write_size: 1,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
             )
             .unwrap();
@@ -7832,13 +7830,13 @@ fn forced_error_evicts_pending_handler_response_reentrantly() {
     run_on_worker(|context| {
         Box::pin(async move {
             let (foreign_transport, _) = ScriptedTransport::new(Vec::<ReadAction>::new());
-            let foreign_transport: Rc<dyn UniplexTransport> = foreign_transport;
+            let foreign_transport: Rc<dyn SessionTransport> = foreign_transport;
             let (foreign_session, foreign_handle) = UniplexSession::new(
                 context.clone(),
                 TransportDirection::Upstream,
                 foreign_transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let foreign_reservation = foreign_handle.reserve_request().unwrap();
@@ -7871,13 +7869,13 @@ fn forced_error_evicts_pending_handler_response_reentrantly() {
                 started: response_started,
                 reentry: Rc::clone(&reentry),
             });
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 erased,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             *reentry.handle.borrow_mut() = Some(handle);
@@ -7912,13 +7910,13 @@ fn escaped_handle_does_not_retain_observer() {
         Box::pin(async move {
             let baseline_guards = context.active_guards();
             let (transport, _) = ScriptedTransport::new([ReadAction::Eof]);
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, handle) = UniplexSession::new(
                 context.clone(),
                 TransportDirection::Upstream,
                 erased,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             session.run().await.unwrap();
@@ -7959,13 +7957,13 @@ fn segmented_ingress_avoids_mandatory_coalescing() {
             let handler: HttpHandlerRef = Rc::new(BackingCaptureHandler {
                 body_pointers: Rc::clone(&body_pointers),
             });
-            let transport: Rc<dyn UniplexTransport> = transport;
+            let transport: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 transport,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .expect("session construction succeeds");
 
@@ -7989,10 +7987,10 @@ fn exact_body_resume_completes_without_eof() {
                 mode: HandlerMode::Consume(200, 0),
                 bodies: Rc::clone(&bodies),
             });
-            let transport: Rc<dyn UniplexTransport> = transport;
-            let config = UniplexConfig {
+            let transport: Rc<dyn SessionTransport> = transport;
+            let config = SessionConfig {
                 ingress_buffer_limit: 4,
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             };
             let (session, _handle) = UniplexSession::new(
                 context,
@@ -8026,13 +8024,13 @@ fn fragmented_headers_continue_reading_after_empty_codec_drive() {
                 mode: HandlerMode::Consume(200, 0),
                 bodies: Rc::new(Cell::new(0)),
             });
-            let transport: Rc<dyn UniplexTransport> = transport;
+            let transport: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 transport,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .expect("session construction succeeds");
 
@@ -8065,13 +8063,13 @@ fn callback_error_trims_consumed_prefix_with_buffered_suffix() {
                 mode: HandlerMode::Consume(200, 0),
                 bodies: Rc::new(Cell::new(0)),
             });
-            let transport: Rc<dyn UniplexTransport> = transport;
+            let transport: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
                 transport,
                 Some(handler),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .expect("session construction succeeds");
 
@@ -8372,7 +8370,7 @@ impl Drop for H1IngressFailureIo {
 
 struct H1IngressFailureReport {
     peer: Option<std::io::Result<Vec<u8>>>,
-    run: Option<Result<crate::uniplex::UniplexRunSummary, HttpError>>,
+    run: Option<Result<crate::driver::RunSummary, HttpError>>,
     ingress: Option<Result<(), HttpError>>,
     exchange: Option<Result<(), roxygen_core::exchange::ExchangeCompletionError>>,
     io: Option<Result<(), roxygen_transport::established::AdoptedIoCompletionError>>,
@@ -8515,16 +8513,16 @@ async fn h1_ingress_failure_operation(
             handle: RefCell::new(None),
             retirement: None,
         });
-        let transport: Rc<dyn UniplexTransport> = Rc::new(transport);
+        let transport: Rc<dyn SessionTransport> = Rc::new(transport);
         let handler: HttpHandlerRef = Rc::new(H1IngressFailureHandler(Rc::clone(&state)));
         let (session, handle) = UniplexSession::new(
             context.clone(),
             TransportDirection::Downstream,
             transport,
             Some(handler),
-            UniplexConfig {
+            SessionConfig {
                 read_timeout: Duration::ZERO,
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             },
         )
         .expect("native H1 session");
@@ -8689,7 +8687,7 @@ struct H1IngressRetirementControl {
     secondary_drops: Arc<AtomicUsize>,
     nested_drops: Arc<AtomicUsize>,
     stage: RefCell<Option<Result<(), SelectedCloseStageError>>>,
-    run: RefCell<Option<Result<crate::uniplex::UniplexRunSummary, HttpError>>>,
+    run: RefCell<Option<Result<crate::driver::RunSummary, HttpError>>>,
     ingress: RefCell<Option<Result<(), HttpError>>>,
     cleanup_error: RefCell<Option<HttpError>>,
     transport: RefCell<Option<Rc<RefCell<TransportState>>>>,
@@ -8744,9 +8742,7 @@ impl H1IngressRetirementControl {
 
     async fn wait(
         &self,
-        run: &mut Pin<
-            Box<impl Future<Output = Result<crate::uniplex::UniplexRunSummary, HttpError>>>,
-        >,
+        run: &mut Pin<Box<impl Future<Output = Result<crate::driver::RunSummary, HttpError>>>>,
         label: &'static str,
         ready: impl Fn() -> bool,
     ) -> Result<(), SelectedCloseStageError> {
@@ -8815,7 +8811,7 @@ impl Drop for H1IngressGatedTransport {
     }
 }
 
-impl UniplexTransport for H1IngressGatedTransport {
+impl SessionTransport for H1IngressGatedTransport {
     fn read(
         &self,
         context: &WorkerContext,
@@ -8823,7 +8819,7 @@ impl UniplexTransport for H1IngressGatedTransport {
         allocation: usize,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         self.inner
             .read(context, maximum, allocation, timeout, cancellation)
     }
@@ -8903,15 +8899,15 @@ async fn h1_ingress_retirement_operation(context: WorkerContext, state: Rc<H1Ing
         ScriptedTransport::with_capability(input, ByteEventCapability::TransportEvents);
     *control.transport.borrow_mut() = Some(Rc::clone(&transport_state));
     *control.transport_owner.borrow_mut() = Some(Rc::downgrade(&inner));
-    let transport: Rc<dyn UniplexTransport> = Rc::new(H1IngressGatedTransport {
+    let transport: Rc<dyn SessionTransport> = Rc::new(H1IngressGatedTransport {
         inner,
         control: Rc::clone(control),
         probe: Arc::clone(&state.probe),
     });
     let handler: HttpHandlerRef = Rc::new(H1IngressFailureHandler(Rc::clone(&state)));
-    let config = UniplexConfig {
+    let config = SessionConfig {
         read_timeout: Duration::ZERO,
-        ..UniplexConfig::default()
+        ..SessionConfig::default()
     };
     let (session, handle) = UniplexSession::new(
         context.clone(),
@@ -9592,16 +9588,16 @@ mod h1 {
     #[test]
     fn h1_downstream_session_test_ingress_backpressure_limit_exceeded() {
         // The second read stops at the ceiling, 65_535 + 4_000 - 1 bytes.
-        let outcome = backpressured_post(UniplexConfig::default(), [35_000, 35_000, 2_000], 69_534);
+        let outcome = backpressured_post(SessionConfig::default(), [35_000, 35_000, 2_000], 69_534);
         assert_eq!(outcome.bodies, 72_000);
         assert_ok_response(outcome, 200);
     }
 
     #[test]
     fn h1_downstream_session_test_ingress_backpressure_set_read_buffer_limit() {
-        let config = UniplexConfig {
+        let config = SessionConfig {
             ingress_buffer_limit: 500,
-            ..UniplexConfig::default()
+            ..SessionConfig::default()
         };
         let outcome = backpressured_post(config, [300, 300, 250], 600);
         assert_eq!(outcome.bodies, 850);
@@ -9620,12 +9616,12 @@ mod h1 {
     /// unread instead of failing the request.
     #[test]
     fn h1_ingress_body_events_stop_at_the_request_window() {
-        let config = UniplexConfig {
+        let config = SessionConfig {
             buffer_limit: 700,
             ingress_buffer_limit: 500,
             maximum_read_size: 700,
             read_allocation_size: 700,
-            ..UniplexConfig::default()
+            ..SessionConfig::default()
         };
         let outcome = backpressured_post(config, [400, 400, 50], 700);
         assert_eq!(outcome.bodies, 850);
@@ -9996,13 +9992,13 @@ mod h1 {
     }
 }
 
-pub(crate) fn ready_dispatch_transport() -> Rc<dyn UniplexTransport> {
+pub(crate) fn ready_dispatch_transport() -> Rc<dyn SessionTransport> {
     ScriptedTransport::new([ReadAction::Eof]).0
 }
 
 /// The writes an upstream HTTP/1.1 session makes for a POST of `hello`
 /// that the peer responds to once it has the request.
-fn upstream_post_writes(config: UniplexConfig) -> Vec<Vec<u8>> {
+fn upstream_post_writes(config: SessionConfig) -> Vec<Vec<u8>> {
     run_on_worker(move |context| {
         Box::pin(async move {
             let respond = Arc::new(tokio::sync::Notify::new());
@@ -10050,7 +10046,7 @@ fn upstream_post_writes(config: UniplexConfig) -> Vec<Vec<u8>> {
 
 #[test]
 fn upstream_h1_request_head_and_ready_body_share_a_write() {
-    let writes = upstream_post_writes(UniplexConfig::default());
+    let writes = upstream_post_writes(SessionConfig::default());
     assert_eq!(writes.len(), 1, "head and body together");
     assert!(writes[0].starts_with(b"POST / HTTP/1.1\r\n"));
     assert!(writes[0].ends_with(b"\r\n\r\nhello"));
@@ -10101,7 +10097,7 @@ fn batched_h1_egress_writes_the_head_without_waiting_for_the_body() {
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let release = Arc::new(tokio::sync::Notify::new());
@@ -10155,7 +10151,7 @@ fn batched_h1_egress_writes_the_head_without_waiting_for_the_body() {
 
 /// The writes a downstream HTTP/1.1 session makes to respond to one GET with a
 /// fixed three-byte body.
-fn downstream_response_writes(config: UniplexConfig) -> Vec<Vec<u8>> {
+fn downstream_response_writes(config: SessionConfig) -> Vec<Vec<u8>> {
     struct Fixed;
     impl HttpHandler for Fixed {
         fn handle_request(
@@ -10175,7 +10171,7 @@ fn downstream_response_writes(config: UniplexConfig) -> Vec<Vec<u8>> {
                 ReadAction::Data(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec()),
                 ReadAction::Eof,
             ]);
-            let erased: Rc<dyn UniplexTransport> = transport;
+            let erased: Rc<dyn SessionTransport> = transport;
             let (session, _handle) = UniplexSession::new(
                 context,
                 TransportDirection::Downstream,
@@ -10192,7 +10188,7 @@ fn downstream_response_writes(config: UniplexConfig) -> Vec<Vec<u8>> {
 
 #[test]
 fn downstream_h1_response_head_and_ready_body_share_a_write() {
-    let writes = downstream_response_writes(UniplexConfig::default());
+    let writes = downstream_response_writes(SessionConfig::default());
     assert_eq!(writes.len(), 1, "head and body together: {writes:?}");
     assert!(writes[0].starts_with(b"HTTP/1.1 200 OK\r\n"));
     assert!(writes[0].ends_with(b"\r\n\r\nxxx"));
@@ -10217,7 +10213,7 @@ fn batched_h1_egress_keeps_byte_event_offsets_and_tx_ack_boundaries() {
         events.sort();
         events
     };
-    let ((events, flags), writes) = registered_response_with(UniplexConfig::default(), 2);
+    let ((events, flags), writes) = registered_response_with(SessionConfig::default(), 2);
     assert_eq!(
         writes.iter().map(Vec::len).collect::<Vec<_>>(),
         [101, 13],
@@ -10300,10 +10296,10 @@ fn boundary_post(
                 Arc::clone(&respond),
                 b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
             )]);
-            let config = UniplexConfig {
+            let config = SessionConfig {
                 buffer_limit: BOUNDARY_BUFFER,
                 maximum_write_size: BOUNDARY_BUFFER,
-                ..UniplexConfig::default()
+                ..SessionConfig::default()
             };
             let (session, handle) = UniplexSession::new(
                 context,
@@ -10452,7 +10448,7 @@ fn request_started_around_a_failure(write_first: bool) -> (bool, bool, usize) {
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let exchange = async {
@@ -10536,11 +10532,11 @@ fn request_started_when_the_peer_fails_first(
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig {
+                SessionConfig {
                     read_timeout: Duration::ZERO,
                     stream_read_timeout: Duration::ZERO,
                     write_timeout: Duration::ZERO,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
             )
             .unwrap();
@@ -10695,17 +10691,17 @@ fn stale_reused_loopback_connection() -> LoopbackStaleReuse {
                     .unwrap(),
             )
             .expect("adopted loopback I/O");
-            let transport: Rc<dyn UniplexTransport> = Rc::new(transport);
+            let transport: Rc<dyn SessionTransport> = Rc::new(transport);
             let (session, handle) = UniplexSession::new(
                 context,
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig {
+                SessionConfig {
                     read_timeout: Duration::ZERO,
                     stream_read_timeout: Duration::ZERO,
                     write_timeout: Duration::ZERO,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
             )
             .expect("upstream H1 session");
@@ -10872,11 +10868,11 @@ fn readable_eof_commit(prior_exchanges: usize, even_poll_count: bool) -> Readabl
                 TransportDirection::Upstream,
                 transport,
                 None,
-                UniplexConfig {
+                SessionConfig {
                     read_timeout: Duration::ZERO,
                     stream_read_timeout: Duration::ZERO,
                     write_timeout: Duration::ZERO,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
             )
             .expect("upstream H1 session");

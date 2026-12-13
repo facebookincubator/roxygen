@@ -16,7 +16,7 @@
 //! registered no byte event, and the transport's write queue is not saturated. The owned
 //! HTTP/2 driver applies the same rule.
 //!
-//! [`OwnedH1Session::new`] supports these [`UniplexConfig`] fields:
+//! [`OwnedH1Session::new`] supports these [`SessionConfig`] fields:
 //!
 //! - `buffer_limit`: the request body window, and the bound on unparsed input and on unwritten
 //!   output.
@@ -114,6 +114,10 @@ use roxygen_transport::byte_stream::LocalTransportFuture;
 use roxygen_transport::byte_stream::TransportWriteError;
 use roxygen_transport::byte_stream::WriteInfo;
 
+use crate::driver::RunSummary;
+use crate::driver::SessionConfig;
+use crate::driver::SessionTransport;
+use crate::driver::SessionWriteQueue;
 use crate::owned::DeadlineExpiry;
 use crate::owned::DeadlinePhase;
 use crate::owned::DeadlineTimer;
@@ -123,10 +127,6 @@ use crate::owned::OwnedExchange;
 use crate::owned::PanicSite;
 use crate::owned::ReadSlot;
 use crate::owned::report_contained_panic;
-use crate::uniplex::UniplexConfig;
-use crate::uniplex::UniplexRunSummary;
-use crate::uniplex::UniplexTransport;
-use crate::uniplex::UniplexWriteQueue;
 
 pub mod upstream;
 
@@ -347,8 +347,8 @@ fn count(counter: &'static std::thread::LocalKey<Cell<usize>>) {
 /// Inputs selected once, before starting an experimental HTTP/1.1 connection.
 pub struct OwnedH1Options {
     pub context: WorkerContext,
-    pub transport: Rc<dyn UniplexTransport>,
-    pub io: UniplexConfig,
+    pub transport: Rc<dyn SessionTransport>,
+    pub io: SessionConfig,
     pub http1: Http1DriverConfig,
 }
 
@@ -846,7 +846,7 @@ struct RequestSource {
 /// Builds the source of request `id`, with its signals, producer and drain.
 fn request_source(
     id: StreamId,
-    config: &UniplexConfig,
+    config: &SessionConfig,
     context: &WorkerContext,
     control: &Control,
     stream_wake: &Arc<Signal>,
@@ -940,7 +940,7 @@ fn resumes_parsing(producer: &HttpStreamSourceProducer, ingress_buffer_limit: u3
 #[inline]
 fn ingress_body_limit(
     producer: &HttpStreamSourceProducer,
-    config: &UniplexConfig,
+    config: &SessionConfig,
 ) -> Option<usize> {
     let buffered = producer.body_bytes_buffered()? as usize;
     Some(config.http1_ingress_body_ceiling().saturating_sub(buffered))
@@ -1062,7 +1062,7 @@ impl<A: OwnedApplication> OwnedH1Session<A> {
     /// worker teardown, because its native I/O has not joined. To stop early, call the handle's
     /// `cancel` and poll the run to completion. Dropping the session or its run before the first
     /// poll does not panic.
-    pub fn run(self) -> impl Future<Output = Result<UniplexRunSummary, HttpError>> + Unpin {
+    pub fn run(self) -> impl Future<Output = Result<RunSummary, HttpError>> + Unpin {
         DriverRun(Some(self.0))
     }
 }
@@ -1074,7 +1074,7 @@ struct DriverRun<A: OwnedApplication>(Option<Driver<A>>);
 impl<A: OwnedApplication> Unpin for DriverRun<A> {}
 
 impl<A: OwnedApplication> Future for DriverRun<A> {
-    type Output = Result<UniplexRunSummary, HttpError>;
+    type Output = Result<RunSummary, HttpError>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -1109,17 +1109,17 @@ impl<A: OwnedApplication> Future for DriverRun<A> {
 
 struct Driver<A: OwnedApplication> {
     context: WorkerContext,
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
     application: A,
     control: Rc<Control>,
-    config: UniplexConfig,
+    config: SessionConfig,
     codec: IngressCodec,
     exchange: Option<Box<Exchange<A::Exchange>>>,
     ingress: BufQueue,
     egress: BufQueue,
     read: ReadSlot,
     write: Option<LocalTransportFuture<Result<WriteInfo, TransportWriteError>>>,
-    write_queue: Option<Box<dyn UniplexWriteQueue>>,
+    write_queue: Option<Box<dyn SessionWriteQueue>>,
     read_wake: Arc<Signal>,
     read_waker: Waker,
     write_wake: Arc<Signal>,
@@ -1167,7 +1167,7 @@ struct Driver<A: OwnedApplication> {
     panic: Option<PanicPayload>,
     transport_reset: bool,
     write_end: u64,
-    summary: UniplexRunSummary,
+    summary: RunSummary,
     budget_yield: Option<LocalFuture>,
     started: bool,
     /// `Http1DriverConfig::deadlines`, when one is set.
@@ -1179,7 +1179,7 @@ struct CodecInput<'a, A: OwnedApplication> {
     application: &'a A,
     context: &'a WorkerContext,
     control: &'a Control,
-    config: &'a UniplexConfig,
+    config: &'a SessionConfig,
     exchange: &'a mut Option<Box<Exchange<A::Exchange>>>,
     stream_wake: &'a Arc<Signal>,
     exchange_pause: &'a mut bool,
@@ -1508,7 +1508,7 @@ impl<A: OwnedApplication> Driver<A> {
                 panic: None,
                 transport_reset: false,
                 write_end: 0,
-                summary: UniplexRunSummary::default(),
+                summary: RunSummary::default(),
                 budget_yield: None,
                 started: false,
                 deadline,
@@ -1525,7 +1525,7 @@ impl<A: OwnedApplication> Driver<A> {
         }
     }
 
-    fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<UniplexRunSummary, HttpError>> {
+    fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<RunSummary, HttpError>> {
         let exit = OwnerPoll::enter(&self.control.owner);
         let polled = self.poll_turns(context);
         if polled.is_pending() {
@@ -1547,10 +1547,7 @@ impl<A: OwnedApplication> Driver<A> {
             || (self.control.cancel.get() && !self.transport_reset)
     }
 
-    fn poll_turns(
-        &mut self,
-        context: &mut Context<'_>,
-    ) -> Poll<Result<UniplexRunSummary, HttpError>> {
+    fn poll_turns(&mut self, context: &mut Context<'_>) -> Poll<Result<RunSummary, HttpError>> {
         self.control.owner.register(context.waker());
         if self.budget_yield.is_some() && self.poll_budget_yield(context).is_pending() {
             return Poll::Pending;
@@ -2715,7 +2712,7 @@ impl<A: OwnedApplication> Driver<A> {
 
     /// `None` while the outstanding read has yet to observe cancellation, or while a staged
     /// close still reads.
-    fn close_idle(&mut self) -> Option<Result<UniplexRunSummary, HttpError>> {
+    fn close_idle(&mut self) -> Option<Result<RunSummary, HttpError>> {
         if self.ingress_stopped && self.stages_close() {
             return None;
         }

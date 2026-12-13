@@ -40,9 +40,9 @@ use roxygen_runtime::worker::WorkerContext;
 use roxygen_transport::byte_stream::LocalTransportFuture;
 use thiserror::Error;
 
-use crate::uniplex::UniplexRead;
-use crate::uniplex::UniplexReader;
-use crate::uniplex::UniplexTransport;
+use crate::driver::SessionRead;
+use crate::driver::SessionReader;
+use crate::driver::SessionTransport;
 
 /// One application exchange served by an owned driver.
 ///
@@ -68,7 +68,7 @@ pub trait OwnedExchange: 'static {
         context: &mut Context<'_>,
     ) -> Poll<Result<HttpHeaderEvent, HttpError>>;
     /// Produces at most `maximum` data bytes, the driver's allowance for one data event. On
-    /// HTTP/2 the allowance is fixed at `min(UniplexConfig::buffer_limit, 64 KiB)`, whatever the
+    /// HTTP/2 the allowance is fixed at `min(SessionConfig::buffer_limit, 64 KiB)`, whatever the
     /// stream's flow-control credit or frame size: the driver sends the event's data as credit
     /// allows, and resets the stream if the event holds more data than the allowance. On
     /// HTTP/1.1 it is the driver's write allowance. Preserve source terminal handling,
@@ -626,15 +626,15 @@ pub(crate) fn take_contained_panics() -> Vec<(PanicSite, Option<StreamId>, Optio
     CONTAINED_PANICS.take()
 }
 
-/// An owned driver's read: through the transport's [`UniplexReader`] when it offers one, else
-/// through one `UniplexTransport::read` future per read. The path is chosen at each call site
+/// An owned driver's read: through the transport's [`SessionReader`] when it offers one, else
+/// through one `SessionTransport::read` future per read. The path is chosen at each call site
 /// and each path is out of line, so neither inlines the other's code.
 pub(crate) struct ReadSlot {
-    reader: Option<Box<dyn UniplexReader>>,
+    reader: Option<Box<dyn SessionReader>>,
     timeout: Duration,
     cancellation: CancellationToken,
     read: Option<SlotRead>,
-    /// The read last returned drained the transport (`UniplexReader::is_drained`): a read started
+    /// The read last returned drained the transport (`SessionReader::is_drained`): a read started
     /// before the waker of the poll that returned it fires would pend. Always false without a
     /// reader.
     drained: bool,
@@ -642,8 +642,8 @@ pub(crate) struct ReadSlot {
 
 /// A started read.
 enum SlotRead {
-    /// A `UniplexTransport::read` future.
-    Future(LocalTransportFuture<Result<UniplexRead, HttpError>>),
+    /// A `SessionTransport::read` future.
+    Future(LocalTransportFuture<Result<SessionRead, HttpError>>),
     /// The reader's started read.
     Reader,
 }
@@ -651,7 +651,7 @@ enum SlotRead {
 impl ReadSlot {
     /// Acquires `transport`'s reader for reads with `timeout` and `cancellation`.
     pub(crate) fn new(
-        transport: &dyn UniplexTransport,
+        transport: &dyn SessionTransport,
         context: &WorkerContext,
         timeout: Duration,
         cancellation: CancellationToken,
@@ -670,7 +670,7 @@ impl ReadSlot {
         self.read.is_some()
     }
 
-    /// Whether reads go through the transport's [`UniplexReader`] rather than one read future
+    /// Whether reads go through the transport's [`SessionReader`] rather than one read future
     /// each.
     pub(crate) fn uses_reader(&self) -> bool {
         self.reader.is_some()
@@ -683,7 +683,7 @@ impl ReadSlot {
     }
 
     /// Whether the reader reports the peer's FIN or RST in the transport
-    /// (`UniplexReader::peer_closed`). Always false without a reader.
+    /// (`SessionReader::peer_closed`). Always false without a reader.
     pub(crate) fn peer_closed(&self) -> bool {
         self.reader
             .as_ref()
@@ -695,12 +695,12 @@ impl ReadSlot {
     #[inline(always)]
     pub(crate) fn poll_start(
         &mut self,
-        transport: &dyn UniplexTransport,
+        transport: &dyn SessionTransport,
         context: &WorkerContext,
         waker: &mut Context<'_>,
         maximum: usize,
         allocation_size: usize,
-    ) -> Poll<Result<UniplexRead, HttpError>> {
+    ) -> Poll<Result<SessionRead, HttpError>> {
         debug_assert!(
             self.read.is_none(),
             "a driver starts a read only when none is started"
@@ -719,7 +719,7 @@ impl ReadSlot {
     pub(crate) fn poll(
         &mut self,
         context: &mut Context<'_>,
-    ) -> Poll<Result<UniplexRead, HttpError>> {
+    ) -> Poll<Result<SessionRead, HttpError>> {
         if self.reader.is_some() {
             self.poll_reader(context)
         } else {
@@ -731,12 +731,12 @@ impl ReadSlot {
     #[inline(never)]
     fn poll_start_future(
         &mut self,
-        transport: &dyn UniplexTransport,
+        transport: &dyn SessionTransport,
         context: &WorkerContext,
         waker: &mut Context<'_>,
         maximum: usize,
         allocation_size: usize,
-    ) -> Poll<Result<UniplexRead, HttpError>> {
+    ) -> Poll<Result<SessionRead, HttpError>> {
         self.read = Some(SlotRead::Future(transport.read(
             context,
             maximum,
@@ -749,7 +749,7 @@ impl ReadSlot {
 
     /// `poll` without a reader.
     #[inline(never)]
-    fn poll_future(&mut self, context: &mut Context<'_>) -> Poll<Result<UniplexRead, HttpError>> {
+    fn poll_future(&mut self, context: &mut Context<'_>) -> Poll<Result<SessionRead, HttpError>> {
         self.poll_started_future(context)
     }
 
@@ -757,7 +757,7 @@ impl ReadSlot {
     fn poll_started_future(
         &mut self,
         context: &mut Context<'_>,
-    ) -> Poll<Result<UniplexRead, HttpError>> {
+    ) -> Poll<Result<SessionRead, HttpError>> {
         let Some(SlotRead::Future(future)) = &mut self.read else {
             panic!("a polled read was started");
         };
@@ -776,7 +776,7 @@ impl ReadSlot {
         waker: &mut Context<'_>,
         maximum: usize,
         allocation_size: usize,
-    ) -> Poll<Result<UniplexRead, HttpError>> {
+    ) -> Poll<Result<SessionRead, HttpError>> {
         let reader = self
             .reader
             .as_mut()
@@ -789,7 +789,7 @@ impl ReadSlot {
 
     /// `poll` through the reader.
     #[inline(never)]
-    fn poll_reader(&mut self, context: &mut Context<'_>) -> Poll<Result<UniplexRead, HttpError>> {
+    fn poll_reader(&mut self, context: &mut Context<'_>) -> Poll<Result<SessionRead, HttpError>> {
         assert!(self.read.is_some(), "a polled read was started");
         let result = ready!(
             self.reader
@@ -810,8 +810,8 @@ impl ReadSlot {
 
     fn note_drained(
         &mut self,
-        polled: Poll<Result<UniplexRead, HttpError>>,
-    ) -> Poll<Result<UniplexRead, HttpError>> {
+        polled: Poll<Result<SessionRead, HttpError>>,
+    ) -> Poll<Result<SessionRead, HttpError>> {
         self.drained = match &polled {
             Poll::Ready(Ok(_)) => self
                 .reader

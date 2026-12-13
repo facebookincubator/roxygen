@@ -118,6 +118,10 @@ pub use upstream::OwnedH2UpstreamResponse;
 pub use upstream::OwnedH2UpstreamSession;
 pub use upstream::OwnedH2UpstreamSubmission;
 
+use crate::driver::RunSummary;
+use crate::driver::SessionConfig;
+use crate::driver::SessionTransport;
+use crate::driver::SessionWriteQueue;
 use crate::http2::DEFAULT_STREAM_WINDOW;
 use crate::http2::Http2SessionConfig;
 use crate::http2::StreamReceiveWindowMode;
@@ -145,11 +149,7 @@ use crate::session::LifecycleEvent;
 use crate::session::LifecycleObserver;
 use crate::session::LifecycleObserverId;
 use crate::shutdown::DrainTrigger;
-use crate::uniplex::UniplexConfig;
 use crate::uniplex::UniplexLifecycleDispatcher;
-use crate::uniplex::UniplexRunSummary;
-use crate::uniplex::UniplexTransport;
-use crate::uniplex::UniplexWriteQueue;
 
 /// The turns that one poll runs before it yields to the host. Each turn runs every phase once.
 pub(crate) const TURN_BUDGET: usize = 64;
@@ -166,8 +166,8 @@ const REQUEST_TIMEOUT: u16 = 408;
 /// Inputs selected once, before starting an owned HTTP/2 connection.
 pub struct OwnedH2Options {
     pub context: WorkerContext,
-    pub transport: Rc<dyn UniplexTransport>,
-    pub io: UniplexConfig,
+    pub transport: Rc<dyn SessionTransport>,
+    pub io: SessionConfig,
     pub http2: Http2SessionConfig,
 }
 
@@ -1409,7 +1409,7 @@ struct SerializationBudget {
 }
 
 fn serialization_budget(
-    config: &UniplexConfig,
+    config: &SessionConfig,
     egress: &BufQueue,
     codec: &FlowControlledCodec,
 ) -> Option<SerializationBudget> {
@@ -1977,7 +1977,7 @@ where
     A: OwnedApplication,
     A::Exchange: ExchangeStorage<UPSTREAM>,
 {
-    type Output = Result<UniplexRunSummary, HttpError>;
+    type Output = Result<RunSummary, HttpError>;
 
     #[inline(always)]
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
@@ -2044,7 +2044,7 @@ where
     A::Exchange: ExchangeStorage<UPSTREAM>,
 {
     context: WorkerContext,
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
     application: A,
     h2: Http2SessionConfig,
     connection: OwnedConnection,
@@ -2053,7 +2053,7 @@ where
     egress: BufQueue,
     read: ReadSlot,
     write: Option<LocalTransportFuture<Result<WriteInfo, TransportWriteError>>>,
-    write_queue: Option<Box<dyn UniplexWriteQueue>>,
+    write_queue: Option<Box<dyn SessionWriteQueue>>,
     read_wake: Arc<IoWake>,
     read_waker: Waker,
     write_wake: Arc<IoWake>,
@@ -2103,7 +2103,7 @@ struct ConnectionState {
     /// Built by the first byte-event registration.
     observer: Option<Box<AsyncSocketByteEventObserver>>,
     control: Rc<Control>,
-    config: UniplexConfig,
+    config: SessionConfig,
     scheduler: PriorityQueue,
     /// Streams whose body waits for connection credit, in the order they left the scheduler's
     /// head. An entry can outlive its stream's wait: each is checked when the list drains.
@@ -2124,7 +2124,7 @@ struct ConnectionState {
     rejected_credit: usize,
     draining: bool,
     ingress_grace: bool,
-    summary: UniplexRunSummary,
+    summary: RunSummary,
     observation: Option<Box<Observation>>,
     /// Downstream flood limits; `None` while every category is unbounded.
     rate_limits: Option<Box<Http2RateLimiter>>,
@@ -2178,13 +2178,13 @@ struct StreamConnection<'a, const UPSTREAM: bool> {
     failure: &'a mut DriverFailure,
     egress: &'a mut BufQueue,
     write: &'a Option<LocalTransportFuture<Result<WriteInfo, TransportWriteError>>>,
-    write_queue: Option<&'a dyn UniplexWriteQueue>,
+    write_queue: Option<&'a dyn SessionWriteQueue>,
     transport_reset: bool,
 }
 
 fn writes_pending(
     write: &Option<LocalTransportFuture<Result<WriteInfo, TransportWriteError>>>,
-    write_queue: Option<&dyn UniplexWriteQueue>,
+    write_queue: Option<&dyn SessionWriteQueue>,
 ) -> bool {
     write.is_some() || write_queue.is_some_and(|queue| !queue.is_idle())
 }
@@ -2293,7 +2293,7 @@ pub(crate) fn observations_created() -> usize {
 #[cold]
 #[inline(never)]
 fn observe_rejected_head(observation: &Observation, stream: StreamId, message: &mut HttpMessage) {
-    if !crate::uniplex::request_has_forbidden_body(message) {
+    if !crate::driver::request_has_forbidden_body(message) {
         observation.push(LifecycleEvent::Http2IngressMessage { stream });
     }
 }
@@ -2382,7 +2382,7 @@ impl<A: OwnedApplication> OwnedH2Session<A> {
     /// worker teardown, because its native I/O has not joined. To stop early, call the handle's
     /// `cancel` and poll the run to completion. Dropping the session or its run before the first
     /// poll does not panic.
-    pub fn run(mut self) -> impl Future<Output = Result<UniplexRunSummary, HttpError>> + Unpin {
+    pub fn run(mut self) -> impl Future<Output = Result<RunSummary, HttpError>> + Unpin {
         self.0
             .take()
             .expect("an unrun session holds its driver")
@@ -2672,7 +2672,7 @@ where
                         rejected_credit: 0,
                         draining: false,
                         ingress_grace: false,
-                        summary: UniplexRunSummary::default(),
+                        summary: RunSummary::default(),
                         observation: None,
                         rate_limits,
                     },
@@ -2754,10 +2754,7 @@ where
     /// under its own unwind boundary.
     #[cold]
     #[inline(never)]
-    fn poll_teardown(
-        &mut self,
-        context: &mut Context<'_>,
-    ) -> Poll<Result<UniplexRunSummary, HttpError>> {
+    fn poll_teardown(&mut self, context: &mut Context<'_>) -> Poll<Result<RunSummary, HttpError>> {
         let control = &self.connection.state.control;
         if let Err(panic) = guarded(|| control.ready.register(&control.owner_waker, context)) {
             teardown_panicked(&self.context, panic);
@@ -3043,8 +3040,8 @@ where
     #[inline(never)]
     fn finish_run(
         mut self,
-        result: Result<UniplexRunSummary, HttpError>,
-    ) -> Result<UniplexRunSummary, HttpError> {
+        result: Result<RunSummary, HttpError>,
+    ) -> Result<RunSummary, HttpError> {
         let panicked = self.failure.panicked;
         if let Some(admission) = &self.connection.state.control.upstream {
             contain(
@@ -3102,7 +3099,7 @@ where
         }
     }
 
-    fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<UniplexRunSummary, HttpError>> {
+    fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<RunSummary, HttpError>> {
         let polled = self.poll_turns(context);
         if polled.is_pending() && self.deadline.is_some() {
             self.sync_deadline();
@@ -3110,10 +3107,7 @@ where
         polled
     }
 
-    fn poll_turns(
-        &mut self,
-        context: &mut Context<'_>,
-    ) -> Poll<Result<UniplexRunSummary, HttpError>> {
+    fn poll_turns(&mut self, context: &mut Context<'_>) -> Poll<Result<RunSummary, HttpError>> {
         if !UPSTREAM {
             if self.connection.state.control.folds_pending.get() {
                 self.apply_folds();
@@ -3551,7 +3545,7 @@ where
     /// `None` while the outstanding read has yet to observe cancellation.
     #[cold]
     #[inline(never)]
-    fn close_idle(&mut self) -> Option<Result<UniplexRunSummary, HttpError>> {
+    fn close_idle(&mut self) -> Option<Result<RunSummary, HttpError>> {
         if let Some(observation) = self.connection.state.observation.as_deref_mut() {
             observation.drain(DrainTrigger::CloseWhenIdle);
         }
@@ -4258,7 +4252,7 @@ fn request_source(
     signals: &Rc<IngressSignals>,
     receive_window: u32,
     host: &Host,
-    config: &UniplexConfig,
+    config: &SessionConfig,
 ) -> (
     HttpIngressBody,
     HttpStreamSourceProducer,
@@ -4444,7 +4438,7 @@ where
     #[cold]
     #[inline(never)]
     fn header_rate_limited(&mut self, stream: StreamId, message: &mut HttpMessage) -> bool {
-        if crate::uniplex::request_has_forbidden_body(message)
+        if crate::driver::request_has_forbidden_body(message)
             || !self.rate_limited(RateLimitKind::HeaderFrames)
         {
             return false;
@@ -4686,7 +4680,7 @@ where
                     }
                     return actions.into();
                 }
-                if crate::uniplex::request_has_forbidden_body(&mut message) {
+                if crate::driver::request_has_forbidden_body(&mut message) {
                     let mut error = failure(
                         HttpErrorCode::HEADER_PARSE_ERROR,
                         b"RFC2616 request body is not allowed for this method",
@@ -4711,7 +4705,7 @@ where
                     return actions.into();
                 };
                 owner.request_head = message.method().ok().flatten() == Some(HttpMethod::Head);
-                owner.expected_request_length = crate::uniplex::checked_content_length(
+                owner.expected_request_length = crate::driver::checked_content_length(
                     &message,
                     self.state.config.verbatim_http2_header_values,
                 );
@@ -4927,7 +4921,7 @@ where
                 let code = if !UPSTREAM
                     && partial
                         .as_mut()
-                        .is_some_and(crate::uniplex::request_has_forbidden_body)
+                        .is_some_and(crate::driver::request_has_forbidden_body)
                 {
                     HttpErrorCode::HEADER_PARSE_ERROR
                 } else {

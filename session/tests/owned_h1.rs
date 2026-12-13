@@ -6,7 +6,7 @@
  */
 
 // Owned HTTP/1.1 downstream driver tests. Each byte comparison runs `UniplexSession` HTTP/1.1
-// with the same input, the same zero-timeout `UniplexConfig` and the same scripted response,
+// with the same input, the same zero-timeout `SessionConfig` and the same scripted response,
 // whose fixed `date` keeps the clock out of the comparison.
 
 use std::sync::atomic::AtomicBool;
@@ -25,6 +25,8 @@ use roxygen_runtime::tokio_host::ManagedWorkerError;
 use super::*;
 use crate::DeadlineExpiry;
 use crate::OwnedConnectionDeadlines;
+use crate::driver::SessionWriteCompletion;
+use crate::driver::SessionWriteQueue;
 use crate::external_host_tests::ManualHost;
 use crate::external_host_tests::YieldMode;
 use crate::external_host_tests::after_forced_teardown;
@@ -54,19 +56,17 @@ use crate::owned_h1::read_start_checks;
 use crate::owned_h1::read_write_polls_and_signal_takes;
 use crate::owned_h1::request_sources;
 use crate::owned_h1::waker_registrations;
-use crate::uniplex::UniplexWriteCompletion;
-use crate::uniplex::UniplexWriteQueue;
 
 const DATE: &[u8] = b"Tue, 03 Nov 2026 00:00:00 GMT";
 
 /// The configuration both sessions share in every comparison.
-fn h1_config() -> UniplexConfig {
-    UniplexConfig {
+fn h1_config() -> SessionConfig {
+    SessionConfig {
         read_timeout: Duration::ZERO,
         stream_read_timeout: Duration::ZERO,
         write_timeout: Duration::ZERO,
         drain_request_body_on_drop: true,
-        ..UniplexConfig::default()
+        ..SessionConfig::default()
     }
 }
 
@@ -1007,7 +1007,7 @@ struct Wire {
 
 fn wire_of(
     state: &Rc<RefCell<TransportState>>,
-    result: Result<crate::uniplex::UniplexRunSummary, HttpError>,
+    result: Result<crate::driver::RunSummary, HttpError>,
 ) -> Wire {
     let state = state.borrow();
     Wire {
@@ -1018,7 +1018,7 @@ fn wire_of(
     }
 }
 
-fn owned_options(context: WorkerContext, transport: Rc<dyn UniplexTransport>) -> OwnedH1Options {
+fn owned_options(context: WorkerContext, transport: Rc<dyn SessionTransport>) -> OwnedH1Options {
     OwnedH1Options {
         context,
         transport,
@@ -1893,7 +1893,7 @@ impl ByteTransport {
     }
 }
 
-impl UniplexTransport for ByteTransport {
+impl SessionTransport for ByteTransport {
     fn read(
         &self,
         context: &WorkerContext,
@@ -1901,14 +1901,14 @@ impl UniplexTransport for ByteTransport {
         _allocation_size: usize,
         _timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         self.reads.set(self.reads.get() + 1);
         let mut pending = self.pending.borrow_mut();
         if !pending.is_empty() || self.eof {
             let take = maximum.min(pending.len());
             let bytes: Vec<u8> = pending.drain(..take).collect();
             let eof = self.eof && pending.is_empty();
-            return Box::pin(std::future::ready(Ok(UniplexRead::new(queue(&bytes), eof))));
+            return Box::pin(std::future::ready(Ok(SessionRead::new(queue(&bytes), eof))));
         }
         let baton = CancellableBaton::with_host(context.host().clone());
         Box::pin(async move {
@@ -2359,7 +2359,7 @@ fn configured_wire(
     owned: bool,
     reads: Vec<ReadAction>,
     response: Response,
-    io: UniplexConfig,
+    io: SessionConfig,
 ) -> (Wire, Vec<Observed>) {
     run_on_host(move |context| {
         Box::pin(async move {
@@ -2408,7 +2408,7 @@ fn bytes_read_before_a_read_error_reach_the_exchange_as_uniplex() {
             ReadAction::Error(HttpErrorCode::TRANSPORT_READ_ERROR),
         ]
     };
-    let io = UniplexConfig {
+    let io = SessionConfig {
         ingress_buffer_limit: 1024,
         ..h1_config()
     };
@@ -2453,7 +2453,7 @@ fn bytes_read_before_a_read_error_reach_the_exchange_as_uniplex() {
 fn assert_read_error_matches_uniplex(
     reads: impl Fn() -> Vec<ReadAction>,
     response: Response,
-    io: UniplexConfig,
+    io: SessionConfig,
     label: &str,
 ) -> (Wire, Vec<Observed>, Vec<Observed>) {
     let (owned, owned_requests) = configured_wire(true, reads(), response.clone(), io.clone());
@@ -2850,7 +2850,7 @@ fn cancel_tears_down_cleanly() {
 
 #[test]
 fn owned_h1_rejects_unsupported_config() {
-    type Change = fn(&mut UniplexConfig);
+    type Change = fn(&mut SessionConfig);
     let cases: [(&str, Change, ByteEventCapability); 10] = [
         (
             "read_timeout",
@@ -3047,7 +3047,7 @@ fn resume_threshold_run(owned: bool, stats: bool) -> ResumeThresholdRun {
         ReadAction::Data(first),
         ReadAction::Data(body[20 << 10..].to_vec()),
     ];
-    let io = UniplexConfig {
+    let io = SessionConfig {
         buffer_limit: 64 << 10,
         ingress_buffer_limit: 16 << 10,
         maximum_read_size: 64 << 10,
@@ -3726,7 +3726,7 @@ struct WriteFence {
     direct_writes: Cell<usize>,
     queued_writes: Cell<usize>,
     /// When set, the write queue's `is_saturated` returns `false`. Otherwise it returns `true`,
-    /// as `UniplexWriteQueue`'s default does.
+    /// as `SessionWriteQueue`'s default does.
     unsaturated: Cell<bool>,
     saturation_queries: Cell<usize>,
     /// The write queue's `can_write` calls.
@@ -3785,7 +3785,7 @@ struct FenceQueue {
     state: Rc<RefCell<TransportState>>,
 }
 
-impl UniplexWriteQueue for FenceQueue {
+impl SessionWriteQueue for FenceQueue {
     fn can_write(&self, _bytes: usize) -> bool {
         self.fence
             .capacity_checks
@@ -3807,7 +3807,7 @@ impl UniplexWriteQueue for FenceQueue {
         Ok(())
     }
 
-    fn poll_complete(&mut self, context: &mut Context<'_>) -> Poll<UniplexWriteCompletion> {
+    fn poll_complete(&mut self, context: &mut Context<'_>) -> Poll<SessionWriteCompletion> {
         if self.fence.poll_open(context).is_pending() {
             return Poll::Pending;
         }
@@ -3816,7 +3816,7 @@ impl UniplexWriteQueue for FenceQueue {
             return Poll::Pending;
         };
         self.fence.reenter("write_complete");
-        Poll::Ready(UniplexWriteCompletion {
+        Poll::Ready(SessionWriteCompletion {
             requested_bytes,
             result: outcome.result(requested_bytes),
         })
@@ -3863,19 +3863,19 @@ impl FencedTransport {
     }
 }
 
-impl UniplexTransport for FencedTransport {
+impl SessionTransport for FencedTransport {
     fn try_write_queue(
         &self,
         _context: &WorkerContext,
         _maximum_write_size: usize,
         _timeout: Duration,
         _cancellation: CancellationToken,
-    ) -> Result<Option<Box<dyn UniplexWriteQueue>>, HttpError> {
+    ) -> Result<Option<Box<dyn SessionWriteQueue>>, HttpError> {
         Ok(self.queued.then(|| {
             Box::new(FenceQueue {
                 fence: Rc::clone(&self.fence),
                 state: Rc::clone(&self.state),
-            }) as Box<dyn UniplexWriteQueue>
+            }) as Box<dyn SessionWriteQueue>
         }))
     }
 
@@ -3886,7 +3886,7 @@ impl UniplexTransport for FencedTransport {
         allocation_size: usize,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         let read = self
             .inner
             .read(context, maximum, allocation_size, timeout, cancellation);
@@ -5198,7 +5198,7 @@ fn corpus_run_with_io(
     vector: &Vector,
     split: Split,
     http1: Http1DriverConfig,
-    io: UniplexConfig,
+    io: SessionConfig,
 ) -> (CorpusRun, Vec<Vec<u8>>) {
     let (wire, observed) = corpus_session(owned, vector, split, http1, io);
     let run = CorpusRun {
@@ -5235,7 +5235,7 @@ fn corpus_session(
     vector: &Vector,
     split: Split,
     http1: Http1DriverConfig,
-    io: UniplexConfig,
+    io: SessionConfig,
 ) -> (Wire, Vec<Observed>) {
     let reads = split.reads(&vector.input);
     let responses = vector.responses.clone();
@@ -5307,8 +5307,8 @@ fn corpus_session(
 }
 
 /// `h1_config` with `exact_method_tokens` set.
-fn exact_methods_config() -> UniplexConfig {
-    UniplexConfig {
+fn exact_methods_config() -> SessionConfig {
+    SessionConfig {
         exact_method_tokens: true,
         ..h1_config()
     }
@@ -5656,7 +5656,7 @@ fn eof_abort_runs(
     request: &[u8],
     response: Response,
 ) -> ((Wire, Vec<Observed>), (Wire, Vec<Observed>)) {
-    let io = UniplexConfig {
+    let io = SessionConfig {
         abort_exchanges_on_eof: abort,
         ..h1_config()
     };
@@ -6042,7 +6042,7 @@ fn a_pending_upgrade_keeps_a_peer_eof() {
 /// when polled, and does not arrange a wake for it.
 struct PolledCancellationTransport(Rc<ScriptedTransport>);
 
-impl UniplexTransport for PolledCancellationTransport {
+impl SessionTransport for PolledCancellationTransport {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -6050,7 +6050,7 @@ impl UniplexTransport for PolledCancellationTransport {
         _allocation_size: usize,
         _timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         Box::pin(std::future::poll_fn(move |_| {
             if cancellation.is_cancellation_requested() {
                 Poll::Ready(Err(HttpError::with_message(
@@ -6657,7 +6657,7 @@ fn staged_close_run(
     fill: Option<Arc<tokio::sync::Notify>>,
     offer: Option<Arc<tokio::sync::Notify>>,
     go: Arc<tokio::sync::Notify>,
-    configure: impl FnOnce(&mut UniplexConfig) + Send + 'static,
+    configure: impl FnOnce(&mut SessionConfig) + Send + 'static,
 ) -> StagedClose {
     const HELD: &[u8] = b"x-trailer";
     run_on_host(move |context| {
@@ -6987,7 +6987,7 @@ fn a_stop_found_with_the_rest_of_the_upload_in_the_same_poll_closes_after_the_re
 /// Records the write side's shutdown on a [`ScriptedTransport`], then reports it failed.
 struct FailedShutdownTransport(Rc<ScriptedTransport>);
 
-impl UniplexTransport for FailedShutdownTransport {
+impl SessionTransport for FailedShutdownTransport {
     fn read(
         &self,
         context: &WorkerContext,
@@ -6995,7 +6995,7 @@ impl UniplexTransport for FailedShutdownTransport {
         allocation_size: usize,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         self.0
             .read(context, maximum, allocation_size, timeout, cancellation)
     }
@@ -7231,7 +7231,7 @@ fn pushed_body_turns_through(
     run_on_host(move |context| {
         Box::pin(async move {
             let reads = [ReadAction::Data(KEEP_ALIVE_GET.to_vec())];
-            let (transport, state): (Rc<dyn UniplexTransport>, _) = if queued {
+            let (transport, state): (Rc<dyn SessionTransport>, _) = if queued {
                 let (transport, state, fence) = FencedTransport::new(reads, true);
                 fence.open.set(true);
                 (transport, state)
@@ -8621,7 +8621,7 @@ fn h1_retirement_over_tcp(reset_after_complete: bool) -> TcpRetirement {
             let (worker, driver) = roxygen_runtime::driver::WorkerDriver::new(16).unwrap();
             let call = worker
                 .call_local(move |context| async move {
-                    let transport: Rc<dyn UniplexTransport> = Rc::new(
+                    let transport: Rc<dyn SessionTransport> = Rc::new(
                         roxygen_transport::tcp::TcpTransport::from_accepted(
                             &context,
                             accepted,
@@ -8771,7 +8771,7 @@ const DEADLINE_HANDSHAKE: Duration = Duration::from_secs(8);
 /// The owned session's options on `transport`, applying `deadlines`.
 fn deadline_options(
     context: WorkerContext,
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
     deadlines: OwnedConnectionDeadlines,
 ) -> OwnedH1Options {
     let mut options = owned_options(context, transport);
@@ -9561,7 +9561,7 @@ async fn finish_kept_upload<F>(
     body: &PushedBody,
     handle: &OwnedH1Handle,
 ) where
-    F: Future<Output = Result<crate::uniplex::UniplexRunSummary, HttpError>>,
+    F: Future<Output = Result<crate::driver::RunSummary, HttpError>>,
 {
     for _ in 0..8 {
         match read_kept(body) {

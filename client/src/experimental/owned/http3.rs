@@ -28,7 +28,7 @@ use roxygen_h3::client::H3ClientSettingsBuilder;
 use roxygen_h3::client::OwnedH3UpstreamHandle;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::worker::WorkerContext;
-use roxygen_session::uniplex::UniplexRunSummary;
+use roxygen_session::driver::RunSummary;
 use rustls::pki_types::ServerName;
 
 use super::OwnedClientSession;
@@ -104,7 +104,7 @@ impl OwnedClientSession {
             Upstream::Http3(handle),
             connection(remote),
             CancellationToken::never(),
-            async move { closed.await.map(|()| UniplexRunSummary::default()) },
+            async move { closed.await.map(|()| RunSummary::default()) },
         )?;
         dialing.disarm();
         Ok(session)

@@ -33,6 +33,9 @@ use roxygen_core::message::SocketAddress;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_session::OwnedConnectionDeadlines;
+use roxygen_session::driver::RunSummary;
+use roxygen_session::driver::SessionConfig;
+use roxygen_session::driver::SessionTransport;
 use roxygen_session::http2::Http2SessionConfig;
 use roxygen_session::http2::StreamReceiveWindowMode;
 use roxygen_session::http2::rate_limit::Http2RateLimitConfig;
@@ -44,11 +47,8 @@ use roxygen_session::owned_h1::OwnedH1Options;
 use roxygen_session::owned_h2::OwnedH2Handle;
 use roxygen_session::owned_h2::OwnedH2Options;
 use roxygen_session::session::LifecycleObserver;
-use roxygen_session::uniplex::UniplexConfig;
 use roxygen_session::uniplex::UniplexHandle;
-use roxygen_session::uniplex::UniplexRunSummary;
 use roxygen_session::uniplex::UniplexSession;
-use roxygen_session::uniplex::UniplexTransport;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::byte_stream::ByteStreamTransport;
 use roxygen_transport::byte_stream::PeerIdentity;
@@ -154,7 +154,7 @@ pub enum ConnectionOutcome<'a> {
     Closed {
         protocol: CodecProtocol,
         handshake_complete: bool,
-        result: &'a Result<UniplexRunSummary, HttpError>,
+        result: &'a Result<RunSummary, HttpError>,
     },
     /// The connection was dropped before it reached another outcome, as by a forced stop or a
     /// panic.
@@ -271,7 +271,7 @@ pub(crate) struct SessionLifecycle {
 impl SessionLifecycle {
     /// Awaits the session's `run`. An owned session also reports its protocol after the poll in
     /// which its driver first completes the connection handshake.
-    pub(crate) async fn run(&mut self, mut run: RunFuture) -> Result<UniplexRunSummary, HttpError> {
+    pub(crate) async fn run(&mut self, mut run: RunFuture) -> Result<RunSummary, HttpError> {
         if matches!(self.handshake, SessionHandshake::Untracked) {
             return run.await;
         }
@@ -286,7 +286,7 @@ impl SessionLifecycle {
     }
 
     /// Reports that the session returned `result`.
-    pub(crate) fn close(self, result: &Result<UniplexRunSummary, HttpError>) {
+    pub(crate) fn close(self, result: &Result<RunSummary, HttpError>) {
         let handshake_complete = self.handshake.is_complete();
         self.lifecycle.close(&ConnectionOutcome::Closed {
             protocol: self.protocol,
@@ -628,7 +628,7 @@ impl AcceptedTransport {
         }
     }
 
-    fn into_uniplex(self) -> Rc<dyn UniplexTransport> {
+    fn into_session_transport(self) -> Rc<dyn SessionTransport> {
         match self {
             Self::ByteStream(transport) => Rc::new(transport),
             Self::Tls(transport) => Rc::new(transport),
@@ -652,7 +652,7 @@ enum SessionHandle {
 #[derive(Clone)]
 pub(crate) struct SessionControl {
     handle: SessionHandle,
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
     context: WorkerContext,
 }
 
@@ -744,8 +744,7 @@ impl<D: OwnedDriver> HostedSession for OwnedSession<D> {
     }
 }
 
-pub(crate) type RunFuture =
-    Pin<Box<dyn Future<Output = Result<UniplexRunSummary, HttpError>> + 'static>>;
+pub(crate) type RunFuture = Pin<Box<dyn Future<Output = Result<RunSummary, HttpError>> + 'static>>;
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1051,7 +1050,7 @@ pub(crate) fn attach_session(
         },
     )?;
     if config.session.owned_http1 && connection.protocol == CodecProtocol::Http11 {
-        let io = UniplexConfig {
+        let io = SessionConfig {
             drain_request_body_on_drop: true,
             ..uniplex
         };
@@ -1078,7 +1077,7 @@ pub(crate) fn attach_session(
         );
     }
     if config.session.owned_http2 && connection.protocol == CodecProtocol::Http2 {
-        let io = UniplexConfig {
+        let io = SessionConfig {
             drain_request_body_on_drop: true,
             ..uniplex
         };
@@ -1197,11 +1196,11 @@ struct SessionPreparation<'a> {
 
 /// An admitted connection's transport and session I/O configuration.
 struct PreparedSession {
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
     /// How a TLS connection's graceful close ends; `None` for plaintext.
     tls_close: Option<TlsCloseControl>,
     connection: ConnectionInfo,
-    uniplex: UniplexConfig,
+    uniplex: SessionConfig,
     #[cfg(test)]
     retirement: Option<TransportRetirement>,
 }
@@ -1270,9 +1269,9 @@ fn prepare_session(
         AcceptedTransport::ByteStream(_) => None,
         AcceptedTransport::Tls(transport) => Some(transport.close_control()),
     };
-    let transport = transport.into_uniplex();
+    let transport = transport.into_session_transport();
 
-    let mut uniplex = UniplexConfig {
+    let mut uniplex = SessionConfig {
         buffer_limit: config.session.connection_flow_control as usize,
         ingress_buffer_limit: config.session.stream_flow_control,
         maximum_read_size: config.session.stream_flow_control as usize,
@@ -1352,7 +1351,7 @@ pub(crate) fn attach_owned_session(
             callback_failure,
         },
     )?;
-    let io = UniplexConfig {
+    let io = SessionConfig {
         drain_request_body_on_drop: true,
         ..uniplex
     };
@@ -1391,8 +1390,8 @@ pub(crate) fn attach_owned_session(
 /// `http1` and the fields that `config` overrides.
 pub(crate) fn hosted_http1_session<A: OwnedApplication>(
     context: &WorkerContext,
-    transport: Rc<dyn UniplexTransport>,
-    io: UniplexConfig,
+    transport: Rc<dyn SessionTransport>,
+    io: SessionConfig,
     config: &ServerSessionConfig,
     http1: Http1DriverConfig,
     make: impl FnOnce(&OwnedH1Handle) -> A,
@@ -1422,8 +1421,8 @@ pub(crate) fn hosted_http1_session<A: OwnedApplication>(
 /// built-in owned HTTP/2 path derives from `config`.
 pub(crate) fn hosted_http2_session<A: OwnedApplication>(
     context: &WorkerContext,
-    transport: Rc<dyn UniplexTransport>,
-    io: UniplexConfig,
+    transport: Rc<dyn SessionTransport>,
+    io: SessionConfig,
     config: &ServerSessionConfig,
     make: impl FnOnce(&OwnedH2Handle, &RunFinished) -> A,
 ) -> Result<(ServerSession, SessionControl), HttpError> {

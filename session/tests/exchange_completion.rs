@@ -73,6 +73,10 @@ use tokio::sync::Notify;
 use tokio::task::LocalSet;
 use tokio::time;
 
+use crate::driver::RunSummary;
+use crate::driver::SessionConfig;
+use crate::driver::SessionRead;
+use crate::driver::SessionTransport;
 use crate::exchange::ExchangeOwner;
 use crate::http2::Http2SessionConfig;
 use crate::session::LifecycleEvent;
@@ -82,11 +86,7 @@ use crate::session::SessionCore;
 use crate::stream_state::EgressEvent;
 use crate::stream_state::EgressTransfer;
 use crate::stream_state::StreamCallbacks;
-use crate::uniplex::UniplexConfig;
-use crate::uniplex::UniplexRead;
-use crate::uniplex::UniplexRunSummary;
 use crate::uniplex::UniplexSession;
-use crate::uniplex::UniplexTransport;
 
 fn poll_once<F: Future + ?Sized>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(Waker::noop()))
@@ -678,7 +678,7 @@ struct EchoTransport {
     writes: Cell<usize>,
 }
 
-impl UniplexTransport for EchoTransport {
+impl SessionTransport for EchoTransport {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -686,7 +686,7 @@ impl UniplexTransport for EchoTransport {
         _allocation: usize,
         _timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         let incoming = Rc::clone(&self.incoming);
         let wake = Rc::clone(&self.wake);
         Box::pin(async move {
@@ -694,7 +694,7 @@ impl UniplexTransport for EchoTransport {
             loop {
                 let notified = wake.notified();
                 if let Some(bytes) = incoming.borrow_mut().pop_front() {
-                    return Ok(UniplexRead::new(bytes, false));
+                    return Ok(SessionRead::new(bytes, false));
                 }
                 tokio::select! {
                     _ = notified => {},
@@ -801,7 +801,7 @@ fn exchange_completion_is_stream_local() {
                     TransportDirection::Upstream,
                     transport.clone(),
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                 )
                 .unwrap();
                 let requests = async {
@@ -979,7 +979,7 @@ impl Drop for ShutdownWrite {
     }
 }
 
-impl UniplexTransport for DriverTransport {
+impl SessionTransport for DriverTransport {
     fn read(
         &self,
         context: &WorkerContext,
@@ -987,7 +987,7 @@ impl UniplexTransport for DriverTransport {
         _allocation: usize,
         _timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         assert!(context.is_owner_thread());
         let fixture = Rc::clone(&self.0);
         Box::pin(async move {
@@ -995,7 +995,7 @@ impl UniplexTransport for DriverTransport {
             loop {
                 let notified = fixture.read_wake.notified();
                 if let Some(data) = fixture.incoming.borrow_mut().pop_front() {
-                    return Ok(UniplexRead::new(data, false));
+                    return Ok(SessionRead::new(data, false));
                 }
                 tokio::select! {
                     _ = notified => {},
@@ -1288,7 +1288,7 @@ fn exchange_completion_h2_progress_inside_source_and_write_waits() {
                             TransportDirection::Downstream,
                             transport,
                             Some(handler),
-                            UniplexConfig::default(),
+                            SessionConfig::default(),
                             Http2SessionConfig {
                                 double_goaway_drain: false,
                                 ..Http2SessionConfig::default()
@@ -1397,7 +1397,7 @@ fn exchange_completion_native_failure_and_final_response_cancel_race() {
                 let (session, handle) = UniplexSession::new_http2(
                     context.clone(), TransportDirection::Downstream,
                     Rc::new(DriverTransport(Rc::clone(&fixture))), Some(handler),
-                    UniplexConfig::default(), Http2SessionConfig { double_goaway_drain: false, ..Http2SessionConfig::default() },
+                    SessionConfig::default(), Http2SessionConfig { double_goaway_drain: false, ..Http2SessionConfig::default() },
                 ).unwrap();
                 let mut codec = Http2Codec::new(TransportDirection::Upstream);
                 fixture.receive(peer_request(&mut codec, true));
@@ -1497,7 +1497,7 @@ fn exchange_completion_native_finalization_reports_unconfirmed_retained_read() {
 
 struct ShutdownRun {
     fixture: Rc<DriverFixture>,
-    run: LocalSessionFuture<Result<UniplexRunSummary, HttpError>>,
+    run: LocalSessionFuture<Result<RunSummary, HttpError>>,
 }
 
 std::thread_local! {
@@ -1525,7 +1525,7 @@ fn exchange_completion_shutdown_inside_pending_write_poll_joins() {
                         TransportDirection::Downstream,
                         Rc::new(DriverTransport(Rc::clone(&fixture))),
                         Some(handler),
-                        UniplexConfig::default(),
+                        SessionConfig::default(),
                         Http2SessionConfig {
                             double_goaway_drain: false,
                             ..Http2SessionConfig::default()

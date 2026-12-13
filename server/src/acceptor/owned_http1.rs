@@ -17,13 +17,13 @@ use roxygen_core::handler::HandlerSessionContext;
 use roxygen_core::handler::HttpHandlerRef;
 use roxygen_runtime::keep_alive::KeepAliveOwner;
 use roxygen_runtime::worker::WorkerContext;
+use roxygen_session::driver::SessionConfig;
+use roxygen_session::driver::SessionTransport;
 use roxygen_session::owned::OwnedApplication;
 use roxygen_session::owned_h1::Http1DriverConfig;
 use roxygen_session::owned_h1::OwnedH1Handle;
 use roxygen_session::owned_h1::OwnedH1Options;
 use roxygen_session::owned_h1::OwnedH1Session;
-use roxygen_session::uniplex::UniplexConfig;
-use roxygen_session::uniplex::UniplexTransport;
 
 use super::handler_application::HandlerApplication;
 use super::handler_application::failure;
@@ -54,10 +54,10 @@ impl OwnedHttp1Session<HandlerApplication> {
     /// finalizes those contexts once every one is released.
     pub(crate) fn new(
         context: &WorkerContext,
-        transport: Rc<dyn UniplexTransport>,
+        transport: Rc<dyn SessionTransport>,
         handler: HttpHandlerRef,
         connection: &Arc<ConnectionContext>,
-        io: UniplexConfig,
+        io: SessionConfig,
         http1: Http1DriverConfig,
     ) -> Result<(Self, OwnedH1Handle, RunFinished), HttpError> {
         let mut owner = KeepAliveOwner::new_for_worker((), context.handle())

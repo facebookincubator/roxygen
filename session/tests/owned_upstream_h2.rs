@@ -22,6 +22,7 @@ use roxygen_runtime::host::Host;
 use roxygen_runtime::tokio_host::ManagedWorkerError;
 
 use super::*;
+use crate::driver::RunSummary;
 use crate::experimental::OwnedRequestProgressExt;
 use crate::external_host_tests::WakerCounts;
 use crate::external_host_tests::after_forced_teardown;
@@ -36,7 +37,6 @@ use crate::owned_h2::OwnedH2UpstreamObserver;
 use crate::owned_h2::OwnedH2UpstreamReservation;
 use crate::owned_h2::OwnedH2UpstreamSession;
 use crate::owned_h2::OwnedH2UpstreamSubmission;
-use crate::uniplex::UniplexRunSummary;
 
 #[derive(Default)]
 struct UploadProbe {
@@ -180,18 +180,18 @@ impl OwnedH2UpstreamObserver for AdmissionProbe {
     }
 }
 
-fn options(context: WorkerContext, transport: Rc<dyn UniplexTransport>) -> OwnedH2Options {
+fn options(context: WorkerContext, transport: Rc<dyn SessionTransport>) -> OwnedH2Options {
     let unlimited = RateLimitConfig::new(u64::MAX, Duration::from_millis(100), 0);
     OwnedH2Options {
         context,
         transport,
-        io: UniplexConfig {
+        io: SessionConfig {
             read_timeout: Duration::ZERO,
             stream_read_timeout: Duration::ZERO,
             write_timeout: Duration::ZERO,
             drain_request_body_on_drop: false,
             ingress_buffer_limit: 1 << 20,
-            ..UniplexConfig::default()
+            ..SessionConfig::default()
         },
         http2: Http2SessionConfig {
             settings: vec![roxygen_codec::CodecSetting {
@@ -320,7 +320,7 @@ async fn drive(
     handle: &OwnedH2UpstreamHandle,
     gates: &[Arc<tokio::sync::Notify>],
     operation: impl Future<Output = ()>,
-) -> Result<UniplexRunSummary, HttpError> {
+) -> Result<RunSummary, HttpError> {
     let exercise = async {
         let outcome =
             eligibility_catch_unwind(tokio::time::timeout(Duration::from_secs(5), operation)).await;
@@ -340,7 +340,7 @@ async fn drive(
     run
 }
 
-fn cancelled(run: Result<UniplexRunSummary, HttpError>) {
+fn cancelled(run: Result<RunSummary, HttpError>) {
     assert_eq!(
         run.expect_err("fixture ends by explicit cancellation")
             .code(),
@@ -2929,13 +2929,13 @@ fn large_window_zero_timeout_settings_accept_finite_rates_and_close_with_one_ter
             let config = OwnedH2Options {
                 context,
                 transport,
-                io: UniplexConfig {
+                io: SessionConfig {
                     buffer_limit: 16 << 20,
                     ingress_buffer_limit: 16 << 20,
                     read_timeout: Duration::ZERO,
                     stream_read_timeout: Duration::ZERO,
                     write_timeout: Duration::ZERO,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
                 http2: Http2SessionConfig {
                     settings: vec![
@@ -6171,13 +6171,13 @@ fn owned_upstream_round_trip_runs_without_tokio_runtime() {
             let config = OwnedH2Options {
                 context,
                 transport,
-                io: UniplexConfig {
+                io: SessionConfig {
                     buffer_limit: 16 << 20,
                     ingress_buffer_limit: 16 << 20,
                     read_timeout: Duration::ZERO,
                     stream_read_timeout: Duration::ZERO,
                     write_timeout: Duration::ZERO,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
                 http2: Http2SessionConfig {
                     settings: vec![
@@ -8098,7 +8098,7 @@ async fn upstream_idle_wire(
     let begun = tokio::time::Instant::now();
     let done = Rc::new(Cell::new(false));
     let response = Rc::new(Cell::new(None));
-    type Run = Pin<Box<dyn Future<Output = Result<UniplexRunSummary, HttpError>>>>;
+    type Run = Pin<Box<dyn Future<Output = Result<RunSummary, HttpError>>>>;
     type Exchange = Pin<Box<dyn Future<Output = ()>>>;
     let record = {
         let response = Rc::clone(&response);
@@ -8127,11 +8127,11 @@ async fn upstream_idle_wire(
         };
         (Box::pin(session.run()), exchange)
     } else {
-        let config = UniplexConfig {
+        let config = SessionConfig {
             read_timeout: super::owned::IDLE,
             stream_read_timeout: Duration::ZERO,
             write_timeout: Duration::ZERO,
-            ..UniplexConfig::default()
+            ..SessionConfig::default()
         };
         let http2 = Http2SessionConfig {
             settings: vec![roxygen_codec::CodecSetting {
@@ -8432,7 +8432,7 @@ async fn retirement_flow_wire(
     });
     let begun = tokio::time::Instant::now();
     let done = Rc::new(Cell::new(false));
-    type Run = Pin<Box<dyn Future<Output = Result<UniplexRunSummary, HttpError>>>>;
+    type Run = Pin<Box<dyn Future<Output = Result<RunSummary, HttpError>>>>;
     type Response = Pin<Box<dyn Future<Output = Result<HttpSourceHolder, HttpError>>>>;
     let (session, upload, fetch, drain): (Run, Response, Response, Box<dyn Fn()>) = if owned {
         let mut config = options(context, transport);
@@ -8462,11 +8462,11 @@ async fn retirement_flow_wire(
             Box::new(move || assert!(handle.close_when_idle().unwrap())),
         )
     } else {
-        let config = UniplexConfig {
+        let config = SessionConfig {
             read_timeout: Duration::ZERO,
             stream_read_timeout: Duration::ZERO,
             write_timeout,
-            ..UniplexConfig::default()
+            ..SessionConfig::default()
         };
         let http2 = Http2SessionConfig {
             settings: vec![roxygen_codec::CodecSetting {
@@ -8749,7 +8749,7 @@ async fn upstream_stall_wire(
     });
     let begun = tokio::time::Instant::now();
     let done = Rc::new(Cell::new(false));
-    type Run = Pin<Box<dyn Future<Output = Result<UniplexRunSummary, HttpError>>>>;
+    type Run = Pin<Box<dyn Future<Output = Result<RunSummary, HttpError>>>>;
     type Exchange = Pin<Box<dyn Future<Output = (u64, Result<u16, (HttpErrorCode, Vec<u8>)>)>>>;
     let read_head = async move |mut source: HttpSourceHolder| {
         let result = match source.read_header_event().await {
@@ -8780,11 +8780,11 @@ async fn upstream_stall_wire(
             Box::new(move || assert!(handle.close_when_idle().unwrap())),
         )
     } else {
-        let config = UniplexConfig {
+        let config = SessionConfig {
             read_timeout: Duration::ZERO,
             stream_read_timeout: STREAM_READ,
             write_timeout: Duration::ZERO,
-            ..UniplexConfig::default()
+            ..SessionConfig::default()
         };
         let http2 = Http2SessionConfig {
             settings: vec![roxygen_codec::CodecSetting {

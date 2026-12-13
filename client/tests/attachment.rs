@@ -60,10 +60,10 @@ use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerState;
 use roxygen_server::scoped_server::ScopedHttpServer;
 use roxygen_server::server::ServerConfig;
+use roxygen_session::driver::RunSummary;
 use roxygen_session::http2::stats::Http2SessionStats;
 use roxygen_session::session::LifecycleEvent;
 use roxygen_session::session::LifecycleObserver;
-use roxygen_session::uniplex::UniplexRunSummary;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::byte_stream::PeerIdentity;
 use roxygen_transport::established::EstablishedIo;
@@ -2856,8 +2856,8 @@ fn concurrent_wait_closed_futures_both_resolve() {
     });
 }
 
-fn summary() -> UniplexRunSummary {
-    UniplexRunSummary {
+fn summary() -> RunSummary {
+    RunSummary {
         bytes_read: 3,
         bytes_scheduled: 5,
         bytes_written: 5,

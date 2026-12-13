@@ -3316,7 +3316,7 @@ async fn raw_owned_h2(
 ) -> (
     crate::acceptor::SessionControl,
     tokio::task::JoinHandle<
-        Result<roxygen_session::uniplex::UniplexRunSummary, roxygen_core::error::HttpError>,
+        Result<roxygen_session::driver::RunSummary, roxygen_core::error::HttpError>,
     >,
     RawH2Peer,
 ) {

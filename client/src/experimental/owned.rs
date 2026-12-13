@@ -45,7 +45,7 @@
 //!
 //! - On HTTP/1.1, the session timers: `stream_read_timeout`, `connection_read_timeout` and
 //!   `write_timeout` must each be `Some(Duration::ZERO)`, since `None` selects
-//!   `UniplexConfig`'s nonzero default.
+//!   `SessionConfig`'s nonzero default.
 //! - `lifecycle_observer`, `session_stats`, `header_codec_stats`, and `ping_probes` with a
 //!   nonzero interval.
 //! - On HTTP/2, an `ENABLE_PUSH` setting other than 0.
@@ -128,6 +128,9 @@ use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerHandle;
 use roxygen_runtime::worker::WorkerId;
 use roxygen_runtime::worker::WorkerQuiescing;
+use roxygen_session::driver::RunSummary;
+use roxygen_session::driver::SessionConfig;
+use roxygen_session::driver::SessionTransport;
 use roxygen_session::experimental::OwnedRequestProgressExt;
 use roxygen_session::http2::Http2SessionConfig;
 use roxygen_session::owned::OwnedUpstreamObserver;
@@ -146,9 +149,6 @@ use roxygen_session::owned_h2::OwnedH2UpstreamHandle;
 use roxygen_session::owned_h2::OwnedH2UpstreamRequest;
 use roxygen_session::owned_h2::OwnedH2UpstreamReservation;
 use roxygen_session::owned_h2::OwnedH2UpstreamSession;
-use roxygen_session::uniplex::UniplexConfig;
-use roxygen_session::uniplex::UniplexRunSummary;
-use roxygen_session::uniplex::UniplexTransport;
 use roxygen_transport::byte_stream::OwnedByteStream;
 
 use crate::connector::ClientAttachOptions;
@@ -167,7 +167,7 @@ use crate::connector::http2_session_config;
 use crate::connector::non_abortive_close_with_tls;
 #[cfg(all(target_os = "linux", feature = "http3"))]
 use crate::connector::session_completed;
-use crate::connector::uniplex_config_for_session_params;
+use crate::connector::session_config_for_params;
 use crate::connector::wait_session_completion;
 use crate::pool::PoolState;
 use crate::pool::PooledSession;
@@ -662,7 +662,7 @@ impl OwnedClientSession {
     /// Waits for the driver's outcome once its run, including I/O cleanup, has
     /// completed. Dropping the future does not affect the session. An HTTP/3
     /// session's summary is empty.
-    pub fn wait_closed(&self) -> LocalClientFuture<Result<UniplexRunSummary, HttpError>> {
+    pub fn wait_closed(&self) -> LocalClientFuture<Result<RunSummary, HttpError>> {
         wait_session_completion(&self.inner.completion)
     }
 
@@ -862,8 +862,8 @@ fn refuse_tls(connection: &ConnectionParams) -> Result<(), HttpError> {
 
 /// The driver configuration a session's parameters select.
 enum DriverConfig {
-    Http1(UniplexConfig),
-    Http2(UniplexConfig, Http2SessionConfig),
+    Http1(SessionConfig),
+    Http2(SessionConfig, Http2SessionConfig),
 }
 
 impl DriverConfig {
@@ -909,7 +909,7 @@ impl DriverConfig {
                 "owned {name} client sessions do not support {field}"
             )));
         }
-        let io = uniplex_config_for_session_params(session);
+        let io = session_config_for_params(session);
         if !http2 {
             return Ok(Self::Http1(io));
         }
@@ -933,7 +933,7 @@ impl DriverConfig {
         Ok(Self::Http2(io, http2))
     }
 
-    fn io_mut(&mut self) -> &mut UniplexConfig {
+    fn io_mut(&mut self) -> &mut SessionConfig {
         match self {
             Self::Http1(io) | Self::Http2(io, _) => io,
         }
@@ -947,7 +947,7 @@ fn refusal(message: impl AsRef<[u8]>) -> HttpError {
 /// Starts the driver of `config` on `transport`. Cancelling `attachment` cancels the session.
 fn start(
     context: &WorkerContext,
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
     config: DriverConfig,
     connection: Arc<ConnectionContext>,
     attachment: CancellationToken,
@@ -994,7 +994,7 @@ fn register(
     upstream: Upstream,
     connection: Arc<ConnectionContext>,
     attachment: CancellationToken,
-    run: impl Future<Output = Result<UniplexRunSummary, HttpError>> + 'static,
+    run: impl Future<Output = Result<RunSummary, HttpError>> + 'static,
 ) -> Result<OwnedClientSession, HttpError> {
     let completion = SessionCompletion::default();
     let scope = RunScope {
@@ -1053,7 +1053,7 @@ impl RunScope {
     async fn run(
         mut self,
         upstream: Upstream,
-        run: impl Future<Output = Result<UniplexRunSummary, HttpError>>,
+        run: impl Future<Output = Result<RunSummary, HttpError>>,
     ) {
         let mut run = pin!(run);
         let outcome = poll_fn(|context| {

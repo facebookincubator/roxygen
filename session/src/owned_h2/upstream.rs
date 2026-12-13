@@ -1316,7 +1316,7 @@ impl OwnedExchange for NoExchange {
 
 /// An upstream (client) HTTP/2 session on the same owned driver as `OwnedH2Session`.
 ///
-/// It supports `UniplexConfig::deliver_ingress_before_abort`, which the downstream role
+/// It supports `SessionConfig::deliver_ingress_before_abort`, which the downstream role
 /// rejects. A response whose stream or connection fails keeps its received head and body
 /// events for its reader, ahead of the error. A cancel by the request's consumer (a `cancel`
 /// call, a dropped submission or the cancellation token) discards them, as
@@ -1370,7 +1370,7 @@ impl OwnedH2UpstreamSession {
     /// worker teardown, because its native I/O has not joined. To stop early, call the handle's
     /// `cancel` and poll the run to completion. Dropping the session or its run before the first
     /// poll does not panic.
-    pub fn run(mut self) -> impl Future<Output = Result<UniplexRunSummary, HttpError>> {
+    pub fn run(mut self) -> impl Future<Output = Result<RunSummary, HttpError>> {
         self.0
             .take()
             .expect("an unrun session holds its driver")
@@ -1536,7 +1536,7 @@ where
             .as_mut()
             .expect("queued submission owns headers");
         if !headers.headers().is_request()
-            || crate::uniplex::request_has_forbidden_body(headers.headers_mut())
+            || crate::driver::request_has_forbidden_body(headers.headers_mut())
         {
             return Err(failure(
                 HttpErrorCode::HEADER_PARSE_ERROR,

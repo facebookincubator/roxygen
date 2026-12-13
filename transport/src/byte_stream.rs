@@ -863,7 +863,7 @@ impl OwnedWriteQueue {
     /// so capacity is withheld until a poll observes the submission's
     /// completion, as it is for a write finished or refused at entry.
     /// Returning `false` here is what arms the owned HTTP/2 writer for every
-    /// write the queue holds (`UniplexWriteQueue::can_write`).
+    /// write the queue holds (`SessionWriteQueue::can_write`).
     pub fn can_write(&self, _bytes: usize) -> bool {
         self.held == Held::Free
             && usize::from(self.first_receipt.is_some()) + self.later_receipts.len()

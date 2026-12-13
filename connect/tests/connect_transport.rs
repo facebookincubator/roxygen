@@ -86,11 +86,11 @@ use roxygen_runtime::worker::WorkerId;
 use roxygen_server::connection::ServeTransportOptions;
 use roxygen_server::connection::ServerConnection;
 use roxygen_server::connection::serve_transport;
+use roxygen_session::driver::SessionConfig;
 use roxygen_session::http2::stats::Http2SessionStats;
 use roxygen_session::session::LifecycleEvent;
 use roxygen_session::session::LifecycleObserver;
 use roxygen_session::session::RequestReservation;
-use roxygen_session::uniplex::UniplexConfig;
 use roxygen_session::uniplex::UniplexResponse;
 use roxygen_session::uniplex::UniplexSession;
 use roxygen_transport::byte_stream::ByteEventCapability;
@@ -4575,7 +4575,7 @@ fn repeated_window_cycles_complete_every_write_with_a_concurrent_reader() {
             proxy.shutdown().await;
 
             // Every write has a timeout, as an inner session's writes do
-            // (`UniplexConfig::write_timeout`), and the reader drains the
+            // (`SessionConfig::write_timeout`), and the reader drains the
             // egress source itself, one write's bytes per read after a pause.
             // Each write waits for that reader far less than the timeout, and
             // the run, at least 64 pauses, lasts more than two timeouts.
@@ -4750,7 +4750,7 @@ fn inner_h1_session_over_the_tunnel_reads_allocation_sized_pieces() {
                 requested: RefCell::default(),
                 returned: Rc::clone(&returned),
             });
-            let config = UniplexConfig::default();
+            let config = SessionConfig::default();
             let (maximum, allocation_size) =
                 (config.maximum_read_size, config.read_allocation_size);
             let (inner, handle) = UniplexSession::new(

@@ -17,6 +17,8 @@ use roxygen_core::handler::HandlerSessionContext;
 use roxygen_core::handler::HttpHandlerRef;
 use roxygen_runtime::keep_alive::KeepAliveOwner;
 use roxygen_runtime::worker::WorkerContext;
+use roxygen_session::driver::SessionConfig;
+use roxygen_session::driver::SessionTransport;
 use roxygen_session::http2::Http2SessionConfig;
 use roxygen_session::owned::OwnedApplication;
 use roxygen_session::owned_h2::OwnedH2Handle;
@@ -24,8 +26,6 @@ use roxygen_session::owned_h2::OwnedH2Options;
 use roxygen_session::owned_h2::OwnedH2Session;
 use roxygen_session::session::LifecycleObserver;
 use roxygen_session::session::LifecycleObserverId;
-use roxygen_session::uniplex::UniplexConfig;
-use roxygen_session::uniplex::UniplexTransport;
 
 use super::handler_application::HandlerApplication;
 use super::handler_application::failure;
@@ -56,10 +56,10 @@ impl OwnedHttp2Session<HandlerApplication> {
     /// finalizes those contexts once every one is released.
     pub(crate) fn new(
         context: &WorkerContext,
-        transport: Rc<dyn UniplexTransport>,
+        transport: Rc<dyn SessionTransport>,
         handler: HttpHandlerRef,
         connection: &Arc<ConnectionContext>,
-        io: UniplexConfig,
+        io: SessionConfig,
         http2: Http2SessionConfig,
     ) -> Result<(Self, OwnedH2Handle, RunFinished), HttpError> {
         let mut owner = KeepAliveOwner::new_for_worker((), context.handle())

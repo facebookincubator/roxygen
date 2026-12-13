@@ -6,7 +6,7 @@
  */
 
 // Owned HTTP/1.1 upstream session tests. Each byte comparison runs a `UniplexSession` HTTP/1.1
-// client with the same request, the same zero-timeout `UniplexConfig` and the same origin bytes.
+// client with the same request, the same zero-timeout `SessionConfig` and the same origin bytes.
 
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -53,17 +53,17 @@ const CLOSE_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
 
 /// The configuration both sessions share in every comparison.
-fn upstream_config() -> UniplexConfig {
-    UniplexConfig {
+fn upstream_config() -> SessionConfig {
+    SessionConfig {
         read_timeout: Duration::ZERO,
         stream_read_timeout: Duration::ZERO,
         write_timeout: Duration::ZERO,
         drain_request_body_on_drop: false,
-        ..UniplexConfig::default()
+        ..SessionConfig::default()
     }
 }
 
-fn upstream_options(context: WorkerContext, transport: Rc<dyn UniplexTransport>) -> OwnedH1Options {
+fn upstream_options(context: WorkerContext, transport: Rc<dyn SessionTransport>) -> OwnedH1Options {
     OwnedH1Options {
         context,
         transport,
@@ -1689,7 +1689,7 @@ fn idle_close_parks_until_the_read_observes_cancel() {
 /// when polled, and does not arrange a wake for it.
 struct PolledCancellationTransport(Rc<ScriptedTransport>);
 
-impl UniplexTransport for PolledCancellationTransport {
+impl SessionTransport for PolledCancellationTransport {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -1697,7 +1697,7 @@ impl UniplexTransport for PolledCancellationTransport {
         _allocation_size: usize,
         _timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         Box::pin(std::future::poll_fn(move |_| {
             if cancellation.is_cancellation_requested() {
                 Poll::Ready(Err(HttpError::with_message(
@@ -2663,7 +2663,7 @@ struct HookedQueue {
     receipts: VecDeque<usize>,
 }
 
-impl crate::uniplex::UniplexWriteQueue for HookedQueue {
+impl crate::driver::SessionWriteQueue for HookedQueue {
     fn can_write(&self, _bytes: usize) -> bool {
         let hook = self.hook.borrow_mut().take();
         if let Some(hook) = hook {
@@ -2683,14 +2683,14 @@ impl crate::uniplex::UniplexWriteQueue for HookedQueue {
     fn poll_complete(
         &mut self,
         _context: &mut std::task::Context<'_>,
-    ) -> Poll<crate::uniplex::UniplexWriteCompletion> {
+    ) -> Poll<crate::driver::SessionWriteCompletion> {
         match self.receipts.pop_front() {
             Some(requested_bytes) => {
                 let hook = self.complete_hook.borrow_mut().take();
                 if let Some(hook) = hook {
                     hook();
                 }
-                Poll::Ready(crate::uniplex::UniplexWriteCompletion {
+                Poll::Ready(crate::driver::SessionWriteCompletion {
                     requested_bytes,
                     result: Ok(WriteInfo {
                         bytes_written: requested_bytes,
@@ -2719,14 +2719,14 @@ struct QueuedTransport {
     idle_hook: Rc<RefCell<Option<Box<dyn Fn()>>>>,
 }
 
-impl UniplexTransport for QueuedTransport {
+impl SessionTransport for QueuedTransport {
     fn try_write_queue(
         &self,
         _context: &WorkerContext,
         _maximum_write_size: usize,
         _timeout: Duration,
         _cancellation: CancellationToken,
-    ) -> Result<Option<Box<dyn crate::uniplex::UniplexWriteQueue>>, HttpError> {
+    ) -> Result<Option<Box<dyn crate::driver::SessionWriteQueue>>, HttpError> {
         Ok(Some(Box::new(HookedQueue {
             state: Rc::clone(&self.state),
             hook: Rc::clone(&self.hook),
@@ -2743,7 +2743,7 @@ impl UniplexTransport for QueuedTransport {
         allocation_size: usize,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         self.inner
             .read(context, maximum, allocation_size, timeout, cancellation)
     }
@@ -4312,7 +4312,7 @@ fn resume_threshold_outcome(owned: bool, stats: bool) -> ResumeThresholdOutcome 
                 ReadAction::WaitData(Arc::clone(&gate), first),
                 ReadAction::Data(second),
             ]);
-            let config = UniplexConfig {
+            let config = SessionConfig {
                 buffer_limit: 64 << 10,
                 ingress_buffer_limit: 16 << 10,
                 maximum_read_size: 64 << 10,
@@ -4459,7 +4459,7 @@ fn h1_response_body_events_stop_at_the_window() {
                     std::iter::once(ReadAction::WaitData(Arc::clone(&gate), head))
                         .chain(chunks.into_iter().map(ReadAction::YieldData)),
                 );
-                let config = UniplexConfig {
+                let config = SessionConfig {
                     buffer_limit: 700,
                     ingress_buffer_limit: 500,
                     maximum_read_size: 700,
@@ -4639,7 +4639,7 @@ fn owned_reuse_outcome(
 
 /// As `owned_reuse_outcome`, with `config` for the session.
 fn owned_reuse_outcome_with(
-    config: UniplexConfig,
+    config: SessionConfig,
     request: impl FnOnce() -> (HttpHeaderEvent, Vec<HttpBodyEvent>) + Send + 'static,
     response: &'static [u8],
     eof: bool,
@@ -4727,7 +4727,7 @@ fn uniplex_reuse_outcome(
 
 /// As `uniplex_reuse_outcome`, with `config` for the session.
 fn uniplex_reuse_outcome_with(
-    config: UniplexConfig,
+    config: SessionConfig,
     request: impl FnOnce() -> (HttpHeaderEvent, Vec<HttpBodyEvent>) + Send + 'static,
     response: &'static [u8],
     eof: bool,
@@ -5563,7 +5563,7 @@ fn eof_before_a_response_fails_the_request_as_uniplex() {
 }
 
 /// `upstream_options` under `Http1UpgradePolicy::AsOrdinaryRequest`.
-fn ordinary_options(context: WorkerContext, transport: Rc<dyn UniplexTransport>) -> OwnedH1Options {
+fn ordinary_options(context: WorkerContext, transport: Rc<dyn SessionTransport>) -> OwnedH1Options {
     let mut options = upstream_options(context, transport);
     options.http1.upgrade_policy = crate::owned_h1::Http1UpgradePolicy::AsOrdinaryRequest;
     options
@@ -6640,8 +6640,8 @@ fn a_connection_cancel_keeps_the_received_response() {
 }
 
 /// `upstream_config` with `unframed_bodiless_http1_requests` set to `unframed`.
-fn unframed_config(unframed: bool) -> UniplexConfig {
-    UniplexConfig {
+fn unframed_config(unframed: bool) -> SessionConfig {
+    SessionConfig {
         unframed_bodiless_http1_requests: unframed,
         ..upstream_config()
     }
@@ -6902,13 +6902,12 @@ fn owned_stale_outcome(fin: StaleFin, kind: SubmitKind) -> StaleOutcome {
                 OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
             let log = Rc::new(AdmissionLog::default());
             handle.set_observer(log.clone()).unwrap();
-            let run: Pin<
-                Box<dyn Future<Output = Result<crate::uniplex::UniplexRunSummary, HttpError>>>,
-            > = if matches!(kind, SubmitKind::PullThrough) {
-                Box::pin(session.run_pull_through())
-            } else {
-                Box::pin(session.run())
-            };
+            let run: Pin<Box<dyn Future<Output = Result<crate::driver::RunSummary, HttpError>>>> =
+                if matches!(kind, SubmitKind::PullThrough) {
+                    Box::pin(session.run_pull_through())
+                } else {
+                    Box::pin(session.run())
+                };
             let (run, (first, second, written_after_first)) = futures::join!(run, async {
                 let (_stream, mut source, control) = handle
                     .reserve_request()
@@ -7633,7 +7632,7 @@ struct RequestFenceQueue {
     in_flight: Option<usize>,
 }
 
-impl crate::uniplex::UniplexWriteQueue for RequestFenceQueue {
+impl crate::driver::SessionWriteQueue for RequestFenceQueue {
     fn can_write(&self, _bytes: usize) -> bool {
         self.in_flight.is_none()
     }
@@ -7646,7 +7645,7 @@ impl crate::uniplex::UniplexWriteQueue for RequestFenceQueue {
     fn poll_complete(
         &mut self,
         context: &mut std::task::Context<'_>,
-    ) -> Poll<crate::uniplex::UniplexWriteCompletion> {
+    ) -> Poll<crate::driver::SessionWriteCompletion> {
         let Some(requested_bytes) = self.in_flight else {
             return Poll::Pending;
         };
@@ -7654,7 +7653,7 @@ impl crate::uniplex::UniplexWriteQueue for RequestFenceQueue {
             return Poll::Pending;
         }
         self.in_flight = None;
-        Poll::Ready(crate::uniplex::UniplexWriteCompletion {
+        Poll::Ready(crate::driver::SessionWriteCompletion {
             requested_bytes,
             result: self.fence.result(requested_bytes),
         })
@@ -7675,20 +7674,20 @@ struct RequestFenceTransport {
     queued: bool,
 }
 
-impl UniplexTransport for RequestFenceTransport {
+impl SessionTransport for RequestFenceTransport {
     fn try_write_queue(
         &self,
         _context: &WorkerContext,
         _maximum_write_size: usize,
         _timeout: Duration,
         _cancellation: CancellationToken,
-    ) -> Result<Option<Box<dyn crate::uniplex::UniplexWriteQueue>>, HttpError> {
+    ) -> Result<Option<Box<dyn crate::driver::SessionWriteQueue>>, HttpError> {
         Ok(self.queued.then(|| {
             Box::new(RequestFenceQueue {
                 fence: Rc::clone(&self.fence),
                 state: Rc::clone(&self.state),
                 in_flight: None,
-            }) as Box<dyn crate::uniplex::UniplexWriteQueue>
+            }) as Box<dyn crate::driver::SessionWriteQueue>
         }))
     }
 
@@ -7699,7 +7698,7 @@ impl UniplexTransport for RequestFenceTransport {
         allocation_size: usize,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         self.inner
             .read(context, maximum, allocation_size, timeout, cancellation)
     }
@@ -7911,7 +7910,7 @@ fn a_read_error_during_a_request_write_writes_the_serialized_request_as_uniplex(
 /// then finish writing those bytes before resetting the transport.
 #[test]
 fn a_read_error_during_a_request_write_writes_the_serialized_body() {
-    let maximum_write_size = UniplexConfig::default().maximum_write_size;
+    let maximum_write_size = SessionConfig::default().maximum_write_size;
     for queued in [false, true] {
         let case = format!("queued {queued}");
         let request = || scripted_request(false);
@@ -7986,11 +7985,7 @@ fn a_read_error_received_before_commit_refuses_the_request_unprocessed() {
                     let (session, handle) =
                         OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
                     let run: Pin<
-                        Box<
-                            dyn Future<
-                                Output = Result<crate::uniplex::UniplexRunSummary, HttpError>,
-                            >,
-                        >,
+                        Box<dyn Future<Output = Result<crate::driver::RunSummary, HttpError>>>,
                     > = if matches!(kind, SubmitKind::PullThrough) {
                         Box::pin(session.run_pull_through())
                     } else {
@@ -8185,7 +8180,7 @@ impl PoisonedReads {
     }
 }
 
-impl UniplexTransport for PoisonedReads {
+impl SessionTransport for PoisonedReads {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -8193,7 +8188,7 @@ impl UniplexTransport for PoisonedReads {
         _allocation_size: usize,
         _timeout: Duration,
         _cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         let mode = self.mode;
         let armed = Rc::clone(&self.armed);
         let waker = Rc::clone(&self.waker);
@@ -8817,7 +8812,7 @@ struct PushedReadTransport {
     reads: Rc<PushedReads>,
 }
 
-impl UniplexTransport for PushedReadTransport {
+impl SessionTransport for PushedReadTransport {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -8825,14 +8820,14 @@ impl UniplexTransport for PushedReadTransport {
         _allocation_size: usize,
         _timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         let reads = Rc::clone(&self.reads);
         Box::pin(std::future::poll_fn(move |context| {
             if let Some(read) = reads.chunks.borrow_mut().pop_front() {
                 return Poll::Ready(match read {
                     Ok(bytes) => {
                         let length = bytes.len();
-                        Ok(UniplexRead::new(
+                        Ok(SessionRead::new(
                             BufQueue::from_bytes(bytes, length).unwrap(),
                             false,
                         ))
@@ -10009,7 +10004,7 @@ fn owned_h1_upstream_runs_sequential_exchanges_over_a_tcp_byte_stream() {
                         },
                     );
                     let (mut origin, transport) = tokio::join!(accept, connect);
-                    let transport: Rc<dyn UniplexTransport> = Rc::new(transport.unwrap());
+                    let transport: Rc<dyn SessionTransport> = Rc::new(transport.unwrap());
                     assert!(
                         transport
                             .try_write_queue(
@@ -10280,7 +10275,7 @@ mod pull_through {
         pub(super) name: &'static str,
         pub(super) request: fn() -> (HttpHeaderEvent, Vec<HttpBodyEvent>),
         pub(super) reads: fn(&Gates) -> Vec<ReadAction>,
-        pub(super) configure: fn(&mut UniplexConfig),
+        pub(super) configure: fn(&mut SessionConfig),
         pub(super) maximum: u32,
         /// The request body is "hello", released once the reader has read the response.
         pub(super) gated_upload: bool,
@@ -10359,7 +10354,7 @@ mod pull_through {
                 };
                 let reservation = handle.reserve_request().unwrap();
                 let run: Pin<
-                    Box<dyn Future<Output = Result<crate::uniplex::UniplexRunSummary, HttpError>>>,
+                    Box<dyn Future<Output = Result<crate::driver::RunSummary, HttpError>>>,
                 > = if mode == Mode::Run {
                     Box::pin(session.run())
                 } else {
@@ -10645,7 +10640,7 @@ mod pull_through {
                 let (session, handle) =
                     OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
                 let run: Pin<
-                    Box<dyn Future<Output = Result<crate::uniplex::UniplexRunSummary, HttpError>>>,
+                    Box<dyn Future<Output = Result<crate::driver::RunSummary, HttpError>>>,
                 > = if pull_through_session {
                     Box::pin(session.run_pull_through())
                 } else {
@@ -10830,13 +10825,13 @@ mod pull_through {
     pub(super) struct Origin {
         reads: RefCell<VecDeque<Pushed>>,
         waker: RefCell<Option<Waker>>,
-        /// `UniplexTransport::read` calls.
+        /// `SessionTransport::read` calls.
         pub(super) starts: Cell<usize>,
         /// Reads that delivered bytes, EOF or a failure.
         pub(super) delivered: Cell<usize>,
-        /// Runs in the next `UniplexTransport::read` call, inside whatever polls the driver.
+        /// Runs in the next `SessionTransport::read` call, inside whatever polls the driver.
         pub(super) on_read_start: RefCell<Option<Box<dyn FnOnce()>>>,
-        /// Runs in the next `UniplexTransport::close_with_reset` call, after the reset.
+        /// Runs in the next `SessionTransport::close_with_reset` call, after the reset.
         pub(super) on_reset: RefCell<Option<Box<dyn FnOnce()>>>,
         pub(super) dropped: Cell<bool>,
     }
@@ -10864,10 +10859,10 @@ mod pull_through {
     }
 
     /// One pushed read's result.
-    fn delivered(read: Pushed) -> Result<crate::uniplex::UniplexRead, HttpError> {
+    fn delivered(read: Pushed) -> Result<crate::driver::SessionRead, HttpError> {
         match read {
-            Pushed::Bytes(bytes) => Ok(crate::uniplex::UniplexRead::new(queue(&bytes), false)),
-            Pushed::Eof => Ok(crate::uniplex::UniplexRead::new(BufQueue::new(0), true)),
+            Pushed::Bytes(bytes) => Ok(crate::driver::SessionRead::new(queue(&bytes), false)),
+            Pushed::Eof => Ok(crate::driver::SessionRead::new(BufQueue::new(0), true)),
             Pushed::Error(code) => Err(HttpError::with_message(code, b"pushed read failure")),
         }
     }
@@ -10881,7 +10876,7 @@ mod pull_through {
         drained: bool,
     }
 
-    impl UniplexReader for OriginReader {
+    impl SessionReader for OriginReader {
         fn start_read(
             &mut self,
             _maximum: usize,
@@ -10899,7 +10894,7 @@ mod pull_through {
         fn poll_read(
             &mut self,
             context: &mut Context<'_>,
-        ) -> Poll<Result<crate::uniplex::UniplexRead, HttpError>> {
+        ) -> Poll<Result<crate::driver::SessionRead, HttpError>> {
             let read = self.origin.reads.borrow_mut().pop_front();
             let Some(read) = read else {
                 if self.cancellation.is_cancellation_requested() {
@@ -10931,19 +10926,19 @@ mod pull_through {
         }
     }
 
-    impl UniplexTransport for PtTransport {
+    impl SessionTransport for PtTransport {
         fn try_reader(
             &self,
             _context: &WorkerContext,
             _timeout: Duration,
             cancellation: CancellationToken,
-        ) -> Result<Option<Box<dyn UniplexReader>>, HttpError> {
+        ) -> Result<Option<Box<dyn SessionReader>>, HttpError> {
             Ok(self.drains.then(|| {
                 Box::new(OriginReader {
                     origin: Rc::clone(&self.origin),
                     cancellation,
                     drained: false,
-                }) as Box<dyn UniplexReader>
+                }) as Box<dyn SessionReader>
             }))
         }
 
@@ -10954,7 +10949,7 @@ mod pull_through {
             _allocation_size: usize,
             _timeout: Duration,
             cancellation: CancellationToken,
-        ) -> LocalTransportFuture<Result<crate::uniplex::UniplexRead, HttpError>> {
+        ) -> LocalTransportFuture<Result<crate::driver::SessionRead, HttpError>> {
             self.origin.starts.set(self.origin.starts.get() + 1);
             let hook = self.origin.on_read_start.borrow_mut().take();
             if let Some(hook) = hook {
@@ -11085,7 +11080,7 @@ mod pull_through {
         })
     }
 
-    pub(super) type RunResult = Result<crate::uniplex::UniplexRunSummary, HttpError>;
+    pub(super) type RunResult = Result<crate::driver::RunSummary, HttpError>;
 
     /// One owned upstream connection over an [`Origin`], under `run` (`Mode::Run`) or
     /// `run_pull_through`, whose run future and response reads the test polls by hand: the run
@@ -11111,7 +11106,7 @@ mod pull_through {
         pub(super) fn new(
             context: WorkerContext,
             mode: Mode,
-            configure: impl FnOnce(&mut UniplexConfig),
+            configure: impl FnOnce(&mut SessionConfig),
         ) -> Self {
             Self::build(context, mode, configure, false)
         }
@@ -11125,7 +11120,7 @@ mod pull_through {
         fn build(
             context: WorkerContext,
             mode: Mode,
-            configure: impl FnOnce(&mut UniplexConfig),
+            configure: impl FnOnce(&mut SessionConfig),
             drains: bool,
         ) -> Self {
             let (inner, state) = ScriptedTransport::new([]);
@@ -13373,7 +13368,7 @@ mod pull_through {
                 let options = OwnedH1Options {
                     context,
                     transport: down_transport,
-                    io: UniplexConfig {
+                    io: SessionConfig {
                         drain_request_body_on_drop: true,
                         ..upstream_config()
                     },

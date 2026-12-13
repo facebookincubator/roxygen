@@ -63,6 +63,9 @@ use roxygen_runtime::worker::WorkerHandle;
 use roxygen_runtime::worker::WorkerId;
 use roxygen_runtime::worker::WorkerQuiescing;
 use roxygen_runtime::worker::WorkerState;
+use roxygen_session::driver::RunSummary;
+use roxygen_session::driver::SessionConfig;
+use roxygen_session::driver::SessionTransport;
 use roxygen_session::experimental::PingProbeConfig;
 use roxygen_session::http2::Http2SessionConfig;
 use roxygen_session::http2::rate_limit::RateLimitSample;
@@ -72,14 +75,11 @@ use roxygen_session::session::LifecycleObserver;
 use roxygen_session::session::OutgoingTransactionActivity;
 use roxygen_session::session::RequestHeadGate;
 use roxygen_session::session::RequestReservation;
-use roxygen_session::uniplex::UniplexConfig;
 use roxygen_session::uniplex::UniplexHandle;
 use roxygen_session::uniplex::UniplexProtocolConfig;
 use roxygen_session::uniplex::UniplexResponse;
 use roxygen_session::uniplex::UniplexRunOwner;
-use roxygen_session::uniplex::UniplexRunSummary;
 use roxygen_session::uniplex::UniplexSession;
-use roxygen_session::uniplex::UniplexTransport;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::byte_stream::ByteStreamTransport;
 use roxygen_transport::byte_stream::OwnedByteStream;
@@ -1178,8 +1178,8 @@ impl SessionParams {
     }
 }
 
-pub(crate) fn uniplex_config_for_session_params(session: &SessionParams) -> UniplexConfig {
-    let mut config = UniplexConfig::default();
+pub(crate) fn session_config_for_params(session: &SessionParams) -> SessionConfig {
+    let mut config = SessionConfig::default();
     if let Some(timeout) = session.connection_read_timeout {
         config.read_timeout = timeout;
     }
@@ -1195,7 +1195,7 @@ pub(crate) fn uniplex_config_for_session_params(session: &SessionParams) -> Unip
     config
 }
 
-pub(crate) type SessionOutcome = Result<UniplexRunSummary, HttpError>;
+pub(crate) type SessionOutcome = Result<RunSummary, HttpError>;
 type CompletionWaiter = RefCell<Option<Waker>>;
 
 #[derive(Default)]
@@ -1725,7 +1725,7 @@ impl ClientSession {
             options.security,
             options.upstream_origin,
         )?;
-        let mut config = uniplex_config_for_session_params(&options.session);
+        let mut config = session_config_for_params(&options.session);
         config.maximum_read_size = config.maximum_read_size.min(limits.maximum_read_size());
         config.read_allocation_size = config.read_allocation_size.min(limits.maximum_read_size());
         config.maximum_write_size = config.maximum_write_size.min(limits.maximum_write_size());
@@ -1771,7 +1771,7 @@ impl ClientSession {
     /// Waits until the session finishes, including its tasks and callbacks.
     /// The transport's flush and shutdown may still be pending, and runtime
     /// quiescence waits for those. Dropping the future does not cancel cleanup.
-    pub fn wait_closed(&self) -> LocalClientFuture<Result<UniplexRunSummary, HttpError>> {
+    pub fn wait_closed(&self) -> LocalClientFuture<Result<RunSummary, HttpError>> {
         wait_session_completion(&self.inner.completion)
     }
 
@@ -2061,7 +2061,7 @@ impl SessionConnector for HttpConnector {
                         .await?;
                         let transport_retirement = transport.retirement();
                         (
-                            Rc::new(transport) as Rc<dyn UniplexTransport>,
+                            Rc::new(transport) as Rc<dyn SessionTransport>,
                             connection.plaintext_protocol,
                             metadata,
                             false,
@@ -2106,7 +2106,7 @@ impl SessionConnector for HttpConnector {
                         notify_tls_connection(tls_stats.as_ref(), !tls_session_reused);
                         let transport_retirement = transport.retirement();
                         (
-                            Rc::new(transport) as Rc<dyn UniplexTransport>,
+                            Rc::new(transport) as Rc<dyn SessionTransport>,
                             protocol,
                             metadata,
                             tls_session_reused,
@@ -2115,7 +2115,7 @@ impl SessionConnector for HttpConnector {
                     }
                 };
             check_attachment_admission(&context, &post_connect_cancellation)?;
-            let config = uniplex_config_for_session_params(&session);
+            let config = session_config_for_params(&session);
             start_client_session(
                 &context,
                 transport,
@@ -2236,7 +2236,7 @@ struct ClientSessionSetup {
     protocol: CodecProtocol,
     connection: Arc<ConnectionContext>,
     session: SessionParams,
-    config: UniplexConfig,
+    config: SessionConfig,
     tls_session_reused: bool,
     cancellation: CancellationToken,
     transport_retirement: Option<TransportRetirement>,
@@ -2244,7 +2244,7 @@ struct ClientSessionSetup {
 
 fn start_client_session(
     context: &WorkerContext,
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
     setup: ClientSessionSetup,
 ) -> Result<ClientSession, HttpError> {
     check_attachment_admission(context, &setup.cancellation)?;
@@ -2348,7 +2348,7 @@ struct ClientSessionOwner {
     quiescing: WorkerQuiescing,
     context: WorkerContext,
     handle: UniplexHandle,
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
     draining: bool,
     aborting: bool,
     failure: Option<HttpError>,
@@ -2373,7 +2373,7 @@ impl UniplexRunOwner for ClientSessionOwner {
         }
     }
 
-    fn finish(mut self: Box<Self>, outcome: Result<UniplexRunSummary, HttpError>) {
+    fn finish(mut self: Box<Self>, outcome: Result<RunSummary, HttpError>) {
         let result = self.failure.take().map_or(outcome, Err);
         let completed = std::mem::replace(&mut self.completed, SessionCompletionPublisher(None));
         drop(self);

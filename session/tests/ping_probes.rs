@@ -73,6 +73,9 @@ use tokio::sync::Notify;
 use tokio::task::LocalSet;
 use tokio::time::Instant;
 
+use crate::driver::SessionConfig;
+use crate::driver::SessionRead;
+use crate::driver::SessionTransport;
 use crate::experimental::PingProbeConfig;
 use crate::experimental::is_ping_probe_timeout;
 use crate::http2::Http2SessionConfig;
@@ -87,12 +90,9 @@ use crate::owned_h2::OwnedH2UpstreamSession;
 use crate::session::LifecycleEvent;
 use crate::session::LifecycleObserver;
 use crate::shutdown::DrainTrigger;
-use crate::uniplex::UniplexConfig;
 use crate::uniplex::UniplexHandle;
-use crate::uniplex::UniplexRead;
 use crate::uniplex::UniplexResponse;
 use crate::uniplex::UniplexSession;
-use crate::uniplex::UniplexTransport;
 
 /// Virtual time: every test runs on a paused clock.
 const TEST_DEADLINE: Duration = Duration::from_secs(120);
@@ -184,12 +184,12 @@ fn probes(immediate: bool) -> PingProbeConfig {
 }
 
 /// A config with the connection read, stream read, and write timeouts disabled.
-fn untimed() -> UniplexConfig {
-    UniplexConfig {
+fn untimed() -> SessionConfig {
+    SessionConfig {
         read_timeout: Duration::ZERO,
         stream_read_timeout: Duration::ZERO,
         write_timeout: Duration::ZERO,
-        ..UniplexConfig::default()
+        ..SessionConfig::default()
     }
 }
 
@@ -242,7 +242,7 @@ impl Wire {
         }
     }
 
-    fn transport(&self) -> Rc<dyn UniplexTransport> {
+    fn transport(&self) -> Rc<dyn SessionTransport> {
         Rc::new(WireTransport { wire: self.clone() })
     }
 
@@ -297,7 +297,7 @@ impl Drop for StalledWrite {
     }
 }
 
-impl UniplexTransport for WireTransport {
+impl SessionTransport for WireTransport {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -305,7 +305,7 @@ impl UniplexTransport for WireTransport {
         _allocation_size: usize,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         let wire = self.wire.clone();
         let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
         Box::pin(async move {
@@ -326,7 +326,7 @@ impl UniplexTransport for WireTransport {
                     // `advance` moves the clock before it yields.
                     let _ = tokio::time::advance(FLOOD_READ).now_or_never();
                     wire.state.borrow_mut().last_flood_read = Some(Instant::now());
-                    return Ok(UniplexRead::new(queue(&bytes), false));
+                    return Ok(SessionRead::new(queue(&bytes), false));
                 }
                 let next = wire.state.borrow_mut().reads.pop_front();
                 match next {
@@ -335,9 +335,9 @@ impl UniplexTransport for WireTransport {
                             let rest = bytes.split_off(maximum);
                             wire.state.borrow_mut().reads.push_front(Some(rest));
                         }
-                        return Ok(UniplexRead::new(queue(&bytes), false));
+                        return Ok(SessionRead::new(queue(&bytes), false));
                     }
-                    Some(None) => return Ok(UniplexRead::new(BufQueue::new(0), true)),
+                    Some(None) => return Ok(SessionRead::new(BufQueue::new(0), true)),
                     None => {}
                 }
                 let expired = async {
@@ -704,7 +704,7 @@ impl Fixture {
     fn build(
         context: WorkerContext,
         handler: Option<Rc<dyn HttpHandler>>,
-        uniplex: UniplexConfig,
+        uniplex: SessionConfig,
         ping_probes: Option<PingProbeConfig>,
         settings: &[(SettingsId, u64)],
     ) -> Self {
@@ -750,7 +750,7 @@ impl Fixture {
     fn downstream(
         context: WorkerContext,
         handler: impl HttpHandler,
-        uniplex: UniplexConfig,
+        uniplex: SessionConfig,
         ping_probes: Option<PingProbeConfig>,
     ) -> Self {
         Self::build(context, Some(Rc::new(handler)), uniplex, ping_probes, &[])
@@ -758,7 +758,7 @@ impl Fixture {
 
     fn upstream(
         context: WorkerContext,
-        uniplex: UniplexConfig,
+        uniplex: SessionConfig,
         ping_probes: Option<PingProbeConfig>,
     ) -> Self {
         Self::build(context, None, uniplex, ping_probes, &[])
@@ -1099,7 +1099,7 @@ fn owned_options(
     OwnedH2Options {
         context,
         transport: Wire::new().transport(),
-        io: UniplexConfig {
+        io: SessionConfig {
             drain_request_body_on_drop: !upstream,
             ingress_buffer_limit: 1 << 20,
             ..untimed()
@@ -1188,7 +1188,7 @@ fn nonzero_interval_with_zero_timeout_is_rejected() {
                     },
                     Wire::new().transport(),
                     handler,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig {
                         ping_probes: Some(PingProbeConfig {
                             interval: INTERVAL,
@@ -1288,7 +1288,7 @@ fn immediate_probe_reply_keeps_the_session() {
             let (session, mut script) = Fixture::downstream(
                 context,
                 respond,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Some(probes(true)),
             )
             .split();
@@ -1324,7 +1324,7 @@ fn unanswered_immediate_probe_drops_the_connection() {
             let (session, mut script) = Fixture::downstream(
                 context,
                 respond,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Some(probes(true)),
             )
             .split();
@@ -1345,7 +1345,7 @@ fn first_stream_starts_the_interval_and_an_unanswered_probe_drops_it() {
             let (session, mut script) = Fixture::downstream(
                 context,
                 Hold(Rc::clone(&held)),
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Some(probes(false)),
             )
             .split();
@@ -1387,7 +1387,7 @@ fn unmatched_ping_reply_is_ignored() {
                 let (session, mut script) = Fixture::downstream(
                     context,
                     respond,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Some(probes(true)),
                 )
                 .split();
@@ -1430,9 +1430,9 @@ fn last_stream_detach_cancels_the_outstanding_probe() {
             let (session, mut script) = Fixture::downstream(
                 context,
                 respond,
-                UniplexConfig {
+                SessionConfig {
                     read_timeout: INTERVAL * 2,
-                    ..UniplexConfig::default()
+                    ..SessionConfig::default()
                 },
                 Some(probes(true)),
             )
@@ -2311,7 +2311,7 @@ fn probes_run_with_the_connection_read_timeout_disabled() {
             let read_timeout = INTERVAL / 2;
             let (session, mut script) = Fixture::upstream(
                 context,
-                UniplexConfig {
+                SessionConfig {
                     read_timeout,
                     ..untimed()
                 },

@@ -61,15 +61,15 @@ use roxygen_runtime::tokio_host::ManagedWorker;
 use roxygen_runtime::worker::WorkerCleanupTaskRegistration;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerHandle;
+use roxygen_session::driver::RunSummary;
+use roxygen_session::driver::SessionConfig;
+use roxygen_session::driver::SessionTransport;
 use roxygen_session::http2::Http2SessionConfig;
 use roxygen_session::http2::rate_limit::Http2RateLimitConfig;
 use roxygen_session::http2::rate_limit::RateLimitConfig;
 use roxygen_session::session::LifecycleEvent;
 use roxygen_session::session::LifecycleObserver;
-use roxygen_session::uniplex::UniplexConfig;
-use roxygen_session::uniplex::UniplexRunSummary;
 use roxygen_session::uniplex::UniplexSession;
-use roxygen_session::uniplex::UniplexTransport;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::byte_stream::TransportRetirement;
 use roxygen_transport::tcp::TcpTransport;
@@ -266,7 +266,7 @@ fn h2_request(address: SocketAddr, certificate: Option<Vec<u8>>) -> Vec<u8> {
             let limits = ByteStreamLimits::new(256 * 1024, 256 * 1024, 1_024)
                 .expect("H2 test limits are nonzero");
             let destination = SocketAddress::new(address.ip().to_string(), address.port());
-            let transport: Rc<dyn UniplexTransport> = match certificate {
+            let transport: Rc<dyn SessionTransport> = match certificate {
                 Some(certificate) => {
                     let mut options = TlsClientOptions::new("localhost");
                     options.add_root_certificate(certificate);
@@ -304,7 +304,7 @@ fn h2_request(address: SocketAddr, certificate: Option<Vec<u8>>) -> Vec<u8> {
                 TransportDirection::Upstream,
                 Rc::clone(&transport),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .expect("H2 client session starts");
@@ -3010,14 +3010,14 @@ fn panicked_session_does_not_stop_worker_or_leak_control() {
         } => Some(FailedOperationCompletion::OuterPanic),
         SessionRunOutcome::JoinFailed { .. } => None,
     };
-    let summary = UniplexRunSummary {
+    let summary = RunSummary {
         bytes_read: 1,
         bytes_scheduled: 1,
         bytes_written: 1,
         reset: true,
     };
     let returned_reset = SessionRunOutcome::Returned(Ok(summary));
-    let returned_non_reset = SessionRunOutcome::Returned(Ok(UniplexRunSummary {
+    let returned_non_reset = SessionRunOutcome::Returned(Ok(RunSummary {
         reset: false,
         ..summary
     }));

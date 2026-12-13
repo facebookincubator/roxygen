@@ -52,7 +52,7 @@
 //! read before it is parsed, flow control included, and resets the transport only once the
 //! request bytes already serialized are written.
 //!
-//! [`OwnedH1UpstreamSession::new`] validates [`UniplexConfig`] as [`OwnedH1Session::new`] does,
+//! [`OwnedH1UpstreamSession::new`] validates [`SessionConfig`] as [`OwnedH1Session::new`] does,
 //! with these differences:
 //!
 //! - `drain_request_body_on_drop` must be false.
@@ -2001,7 +2001,7 @@ impl OwnedH1UpstreamSession {
     /// worker teardown, because its native I/O has not joined. To stop early, call the handle's
     /// `cancel` and poll the run to completion. Dropping the session or its run before the first
     /// poll does not panic.
-    pub fn run(mut self) -> impl Future<Output = Result<UniplexRunSummary, HttpError>> {
+    pub fn run(mut self) -> impl Future<Output = Result<RunSummary, HttpError>> {
         UpstreamRun {
             driver: self.0.take(),
             poisoned: false,
@@ -2022,9 +2022,7 @@ impl OwnedH1UpstreamSession {
     /// root must therefore poll it at worker quiescence, and poll or drop it at worker
     /// cancellation, as the owned client's run scope does. Otherwise a held drive is taken back
     /// only at the body's next read.
-    pub fn run_pull_through(
-        mut self,
-    ) -> impl Future<Output = Result<UniplexRunSummary, HttpError>> {
+    pub fn run_pull_through(mut self) -> impl Future<Output = Result<RunSummary, HttpError>> {
         let mut driver = self.0.take().expect("an unrun session holds its driver");
         let shared = Rc::clone(&driver.shared);
         let task = Arc::clone(&driver.task);
@@ -2047,7 +2045,7 @@ struct PullThrough {
     shared: Rc<Shared>,
     task: Arc<TaskWaker>,
     driver: RefCell<Option<UpstreamDriver>>,
-    outcome: RefCell<Option<Result<UniplexRunSummary, HttpError>>>,
+    outcome: RefCell<Option<Result<RunSummary, HttpError>>>,
     /// Set while a poll of the driver runs and cleared as it returns, as `UpstreamRun`'s is.
     poisoned: Cell<bool>,
 }
@@ -2095,7 +2093,7 @@ impl PullThrough {
 struct PullThroughRun(Rc<PullThrough>);
 
 impl Future for PullThroughRun {
-    type Output = Result<UniplexRunSummary, HttpError>;
+    type Output = Result<RunSummary, HttpError>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let run = &self.0;
@@ -2188,7 +2186,7 @@ impl Drop for PullThroughRun {
 
 /// Makes the poll of a run panic outside the driver's boundaries once a test has armed it.
 #[cfg(test)]
-fn fault_upstream_run_poll(polled: &Poll<Result<UniplexRunSummary, HttpError>>) {
+fn fault_upstream_run_poll(polled: &Poll<Result<RunSummary, HttpError>>) {
     if polled.is_pending() && UPSTREAM_RUN_FAULT.take() {
         panic!("owned H1 upstream run fault");
     }
@@ -2215,7 +2213,7 @@ impl Drop for UpstreamRun {
 }
 
 impl Future for UpstreamRun {
-    type Output = Result<UniplexRunSummary, HttpError>;
+    type Output = Result<RunSummary, HttpError>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -2244,16 +2242,16 @@ impl Future for UpstreamRun {
 
 struct UpstreamDriver {
     context: WorkerContext,
-    transport: Rc<dyn UniplexTransport>,
+    transport: Rc<dyn SessionTransport>,
     shared: Rc<Shared>,
-    config: UniplexConfig,
+    config: SessionConfig,
     codec: IngressCodec,
     exchange: Option<Box<Exchange>>,
     ingress: BufQueue,
     egress: BufQueue,
     read: ReadSlot,
     write: Option<LocalTransportFuture<Result<WriteInfo, TransportWriteError>>>,
-    write_queue: Option<Box<dyn UniplexWriteQueue>>,
+    write_queue: Option<Box<dyn SessionWriteQueue>>,
     task: Arc<TaskWaker>,
     read_wake: Arc<Signal>,
     read_waker: Waker,
@@ -2279,7 +2277,7 @@ struct UpstreamDriver {
     fatal: Option<HttpError>,
     transport_reset: bool,
     write_end: u64,
-    summary: UniplexRunSummary,
+    summary: RunSummary,
     budget_yield: Option<LocalFuture>,
     started: bool,
     /// `Http1UpgradePolicy::AsOrdinaryRequest`: CONNECT and `Upgrade` requests are sent as
@@ -2304,7 +2302,7 @@ struct Committed {
 
 /// The codec callback: borrows what one response `on_ingress_with_callback` call may change.
 struct ResponseInput<'a> {
-    config: &'a UniplexConfig,
+    config: &'a SessionConfig,
     exchange: &'a mut Option<Box<Exchange>>,
     stream_wake: &'a Arc<Signal>,
     flow_pause: &'a mut bool,
@@ -2554,7 +2552,7 @@ impl UpstreamDriver {
                 fatal: None,
                 transport_reset: false,
                 write_end: 0,
-                summary: UniplexRunSummary::default(),
+                summary: RunSummary::default(),
                 budget_yield: None,
                 started: false,
                 ordinary_upgrades,
@@ -2568,10 +2566,7 @@ impl UpstreamDriver {
     /// Polls the driver. During teardown this polls native I/O only. Otherwise it runs a turn,
     /// and a panic in that turn is reported and starts the teardown.
     #[inline(always)]
-    fn poll_contained(
-        &mut self,
-        context: &mut Context<'_>,
-    ) -> Poll<Result<UniplexRunSummary, HttpError>> {
+    fn poll_contained(&mut self, context: &mut Context<'_>) -> Poll<Result<RunSummary, HttpError>> {
         if self.teardown.is_some() {
             return self.poll_teardown(context);
         }
@@ -2622,10 +2617,7 @@ impl UpstreamDriver {
     /// boundary.
     #[cold]
     #[inline(never)]
-    fn poll_teardown(
-        &mut self,
-        context: &mut Context<'_>,
-    ) -> Poll<Result<UniplexRunSummary, HttpError>> {
+    fn poll_teardown(&mut self, context: &mut Context<'_>) -> Poll<Result<RunSummary, HttpError>> {
         let task = &self.task;
         if let Err(panic) = guarded(|| task.register(context.waker())) {
             teardown_panicked(&self.context, panic);
@@ -2720,10 +2712,7 @@ impl UpstreamDriver {
     /// Completes a run: the session is finished, and the driver is released.
     #[cold]
     #[inline(never)]
-    fn finish_run(
-        self,
-        result: Result<UniplexRunSummary, HttpError>,
-    ) -> Result<UniplexRunSummary, HttpError> {
+    fn finish_run(self, result: Result<RunSummary, HttpError>) -> Result<RunSummary, HttpError> {
         self.shared.complete.set(true);
         self.release();
         result
@@ -2825,7 +2814,7 @@ impl UpstreamDriver {
         drop(context);
     }
 
-    fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<UniplexRunSummary, HttpError>> {
+    fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<RunSummary, HttpError>> {
         #[cfg(test)]
         count(&UPSTREAM_POLLS);
         self.task.register(context.waker());
@@ -3239,7 +3228,7 @@ impl UpstreamDriver {
                 b"owned H1 upstream carries no upgrade",
             ));
         }
-        let expected_request_length = crate::uniplex::message_content_length(headers.headers());
+        let expected_request_length = crate::driver::message_content_length(headers.headers());
         // A head that ends the request cannot carry the body it declares.
         if headers.eom() && expected_request_length.is_some_and(|expected| expected != 0) {
             return Err(request_length_mismatch());
@@ -3903,7 +3892,7 @@ impl UpstreamDriver {
     }
 
     /// `None` while the outstanding read has yet to observe cancellation.
-    fn close_idle(&mut self) -> Option<Result<UniplexRunSummary, HttpError>> {
+    fn close_idle(&mut self) -> Option<Result<RunSummary, HttpError>> {
         if self.cancellation.request_cancellation() {
             self.read_wake.mark();
         }

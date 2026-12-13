@@ -53,6 +53,9 @@ use roxygen_transport::byte_stream::LocalTransportFuture;
 use roxygen_transport::byte_stream::TransportWriteError;
 use roxygen_transport::byte_stream::WriteInfo;
 
+use crate::driver::SessionConfig;
+use crate::driver::SessionRead;
+use crate::driver::SessionTransport;
 use crate::session::LifecycleEvent;
 use crate::session::LifecycleObserver;
 use crate::session::LifecycleObserverRegistration;
@@ -64,11 +67,8 @@ use crate::shutdown::DrainObserverRegistration;
 use crate::shutdown::DrainState;
 use crate::shutdown::DrainTrigger;
 use crate::shutdown::SessionDrainLifetime;
-use crate::uniplex::UniplexConfig;
 use crate::uniplex::UniplexHandle;
-use crate::uniplex::UniplexRead;
 use crate::uniplex::UniplexSession;
-use crate::uniplex::UniplexTransport;
 
 fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(std::task::Waker::noop()))
@@ -258,7 +258,7 @@ fn new_core(direction: TransportDirection) -> (SessionCore, WorkerDriver) {
     )
 }
 
-struct NoopUniplexTransport;
+struct NoopSessionTransport;
 
 struct PendingDrainHandler;
 
@@ -272,7 +272,7 @@ impl HttpHandler for PendingDrainHandler {
     }
 }
 
-impl UniplexTransport for NoopUniplexTransport {
+impl SessionTransport for NoopSessionTransport {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -280,7 +280,7 @@ impl UniplexTransport for NoopUniplexTransport {
         _allocation_size: usize,
         _timeout: Duration,
         _cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         Box::pin(std::future::pending())
     }
 
@@ -428,7 +428,7 @@ impl LifecycleObserver for NoopLifecycleObserver {}
 /// A transport whose reads end only when cancelled and whose writes complete immediately.
 struct CancellableReadTransport;
 
-impl UniplexTransport for CancellableReadTransport {
+impl SessionTransport for CancellableReadTransport {
     fn read(
         &self,
         _context: &WorkerContext,
@@ -436,7 +436,7 @@ impl UniplexTransport for CancellableReadTransport {
         _allocation_size: usize,
         _timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         Box::pin(async move {
             let baton = CancellableBaton::new();
             let _ = baton.wait(cancellation).await;
@@ -910,13 +910,13 @@ pub mod h1 {
         let (worker, driver) = WorkerDriver::new(16).unwrap();
         worker
             .spawn_local(move |context| async move {
-                let transport: Rc<dyn UniplexTransport> = Rc::new(NoopUniplexTransport);
+                let transport: Rc<dyn SessionTransport> = Rc::new(NoopSessionTransport);
                 let (session, handle) = UniplexSession::new(
                     context.clone(),
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                 )
                 .unwrap();
                 let log = OrderLog::default();
@@ -973,13 +973,13 @@ pub mod h1 {
         let (worker, driver) = WorkerDriver::new(16).unwrap();
         worker
             .spawn_local(move |context| async move {
-                let transport: Rc<dyn UniplexTransport> = Rc::new(CancellableReadTransport);
+                let transport: Rc<dyn SessionTransport> = Rc::new(CancellableReadTransport);
                 let (session, handle) = UniplexSession::new(
                     context.clone(),
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                 )
                 .unwrap();
                 let log = OrderLog::default();
@@ -1019,13 +1019,13 @@ pub mod session {
                     (DrainTrigger::Local, 1),
                     (DrainTrigger::Local, 2),
                 ] {
-                    let transport: Rc<dyn UniplexTransport> = Rc::new(NoopUniplexTransport);
+                    let transport: Rc<dyn SessionTransport> = Rc::new(NoopSessionTransport);
                     let (session, handle) = UniplexSession::new(
                         context.clone(),
                         TransportDirection::Upstream,
                         transport,
                         None,
-                        UniplexConfig::default(),
+                        SessionConfig::default(),
                     )
                     .unwrap();
                     let events = Rc::new(RefCell::new(Vec::new()));
@@ -1086,13 +1086,13 @@ pub mod session {
         let (worker, driver) = WorkerDriver::new(16).unwrap();
         worker
             .spawn_local(move |context| async move {
-                let transport: Rc<dyn UniplexTransport> = Rc::new(NoopUniplexTransport);
+                let transport: Rc<dyn SessionTransport> = Rc::new(NoopSessionTransport);
                 let (session, handle) = UniplexSession::new(
                     context.clone(),
                     TransportDirection::Downstream,
                     transport,
                     Some(Rc::new(PendingDrainHandler)),
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                 )
                 .unwrap();
                 let events = Rc::new(RefCell::new(Vec::new()));
@@ -1156,13 +1156,13 @@ pub mod session {
         worker
             .spawn_local(move |context| async move {
                 for abandon_prepared in [false, true] {
-                    let transport: Rc<dyn UniplexTransport> = Rc::new(NoopUniplexTransport);
+                    let transport: Rc<dyn SessionTransport> = Rc::new(NoopSessionTransport);
                     let (session, handle) = UniplexSession::new(
                         context.clone(),
                         TransportDirection::Upstream,
                         transport,
                         None,
-                        UniplexConfig::default(),
+                        SessionConfig::default(),
                     )
                     .unwrap();
                     let events = Rc::new(RefCell::new(Vec::new()));
@@ -1420,13 +1420,13 @@ pub mod session {
             .spawn_local(move |context| async move {
                 let uniplex_drops = Rc::new(Cell::new(0));
                 let uniplex_events = Rc::new(Cell::new(0));
-                let transport: Rc<dyn UniplexTransport> = Rc::new(NoopUniplexTransport);
+                let transport: Rc<dyn SessionTransport> = Rc::new(NoopSessionTransport);
                 let (session, handle) = UniplexSession::new(
                     context.clone(),
                     TransportDirection::Upstream,
                     transport,
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                 )
                 .unwrap();
                 let panic = catch_unwind(AssertUnwindSafe(|| {

@@ -16,9 +16,11 @@
 //!
 //! The main entry points:
 //!
-//! - [`UniplexSession`] runs HTTP/1.1 or HTTP/2 on a [`UniplexTransport`], which every
-//!   [`ByteStreamTransport`] implements. [`UniplexConfig`] sets its buffer sizes and timeouts,
-//!   and [`Http2SessionConfig`] sets its HTTP/2 settings and flow-control windows.
+//! - [`driver`] holds [`SessionTransport`], which every [`ByteStreamTransport`] implements,
+//!   the [`SessionConfig`] that sets a session's buffer sizes and timeouts, and the
+//!   [`RunSummary`] a run returns.
+//! - [`UniplexSession`] runs HTTP/1.1 or HTTP/2 on a `SessionTransport`.
+//!   [`Http2SessionConfig`] sets its HTTP/2 settings and flow-control windows, and
 //!   [`UniplexSession::run`] returns the future that drives the connection.
 //! - [`UniplexHandle`], returned with the session, sends requests and HTTP/2 PINGs and starts a
 //!   drain from the same worker while the session runs.
@@ -46,14 +48,16 @@
 //! [`OwnedExchange`]: owned::OwnedExchange
 //! [`OwnedH1UpstreamSession`]: owned_h1::OwnedH1UpstreamSession
 //! [`OwnedH2UpstreamSession`]: owned_h2::OwnedH2UpstreamSession
+//! [`RunSummary`]: driver::RunSummary
+//! [`SessionConfig`]: driver::SessionConfig
 //! [`SessionCore`]: session::SessionCore
+//! [`SessionTransport`]: driver::SessionTransport
 //! [`StreamState`]: stream_state::StreamState
-//! [`UniplexConfig`]: uniplex::UniplexConfig
 //! [`UniplexHandle`]: uniplex::UniplexHandle
 //! [`UniplexSession`]: uniplex::UniplexSession
 //! [`UniplexSession::run`]: uniplex::UniplexSession::run
-//! [`UniplexTransport`]: uniplex::UniplexTransport
 
+pub mod driver;
 mod exchange;
 pub mod experimental;
 pub mod http2;

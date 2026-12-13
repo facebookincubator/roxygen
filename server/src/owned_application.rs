@@ -29,12 +29,12 @@ use roxygen_runtime::worker::WorkerClosed;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerHandle;
 use roxygen_runtime::worker::WorkerPollStats;
+use roxygen_session::driver::SessionConfig;
+use roxygen_session::driver::SessionTransport;
 use roxygen_session::owned::OwnedApplication;
 use roxygen_session::owned_h1::Http1DriverConfig;
 use roxygen_session::owned_h1::OwnedH1Handle;
 use roxygen_session::owned_h2::OwnedH2Handle;
-use roxygen_session::uniplex::UniplexConfig;
-use roxygen_session::uniplex::UniplexTransport;
 use roxygen_transport::tls::TlsCloseControl;
 use tokio::sync::watch;
 
@@ -141,8 +141,8 @@ pub struct OwnedConnectionAttach<'a> {
     id: ConnectionId,
     info: &'a ConnectionInfo,
     session: &'a ServerSessionConfig,
-    transport: Rc<dyn UniplexTransport>,
-    io: UniplexConfig,
+    transport: Rc<dyn SessionTransport>,
+    io: SessionConfig,
     tls_close: Option<TlsCloseControl>,
 }
 
@@ -153,8 +153,8 @@ impl<'a> OwnedConnectionAttach<'a> {
         id: ConnectionId,
         info: &'a ConnectionInfo,
         session: &'a ServerSessionConfig,
-        transport: Rc<dyn UniplexTransport>,
-        io: UniplexConfig,
+        transport: Rc<dyn SessionTransport>,
+        io: SessionConfig,
     ) -> Self {
         Self {
             worker,

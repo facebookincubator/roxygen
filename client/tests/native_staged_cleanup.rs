@@ -100,11 +100,11 @@ use roxygen_runtime::managed::RuntimeOwner;
 use roxygen_runtime::managed::ShutdownReport;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerHandle;
+use roxygen_session::driver::RunSummary;
+use roxygen_session::driver::SessionConfig;
 use roxygen_session::http2::stats::Http2SessionStats;
 use roxygen_session::session::LifecycleEvent;
 use roxygen_session::session::LifecycleObserver;
-use roxygen_session::uniplex::UniplexConfig;
-use roxygen_session::uniplex::UniplexRunSummary;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::byte_stream::TransportRetirement;
 use roxygen_transport::byte_stream::TransportRetirementError;
@@ -143,7 +143,7 @@ use crate::connector::ConnectionParams;
 use crate::connector::HttpConnector;
 use crate::connector::IdentityValidation;
 use crate::connector::SessionParams;
-use crate::connector::uniplex_config_for_session_params;
+use crate::connector::session_config_for_params;
 use crate::native_readiness_tests::CheckedNativeOutcome;
 use crate::native_readiness_tests::NativeReleaseError;
 use crate::native_readiness_tests::publish_checked_native;
@@ -971,7 +971,7 @@ impl Signals {
                 .load(Ordering::SeqCst)
                 .checked_sub(consumed)
                 .is_some_and(|buffered| {
-                    buffered >= UniplexConfig::default().ingress_buffer_limit as usize
+                    buffered >= SessionConfig::default().ingress_buffer_limit as usize
                 })
         }
     }
@@ -1214,7 +1214,7 @@ impl H1IngressBound {
     }
 
     fn from_session(session: &SessionParams) -> io::Result<Self> {
-        let config = uniplex_config_for_session_params(session);
+        let config = session_config_for_params(session);
         require(
             session.max_concurrent_outgoing_streams == Some(1)
                 && config.ingress_buffer_limit == 65_535
@@ -3021,7 +3021,7 @@ fn h1_action_error(stage: Stage, error: &HttpError) -> bool {
 }
 
 fn native_terminal(
-    result: Result<roxygen_session::uniplex::UniplexRunSummary, HttpError>,
+    result: Result<roxygen_session::driver::RunSummary, HttpError>,
     route: Route,
     stage: Stage,
 ) -> io::Result<()> {
@@ -3101,7 +3101,7 @@ fn native_session_params() -> SessionParams {
     }
 }
 
-type NativeSessionClosed = Result<Result<UniplexRunSummary, HttpError>, Elapsed>;
+type NativeSessionClosed = Result<Result<RunSummary, HttpError>, Elapsed>;
 type NativeTransportRetired = Result<Result<(), TransportRetirementError>, Elapsed>;
 
 fn native_retirement_result(retired: Option<NativeTransportRetired>) -> io::Result<()> {
@@ -3582,7 +3582,7 @@ fn verify_stage(mut point: StagePoint, route: Route) -> io::Result<()> {
                         .read_received
                         .checked_sub(CHUNK)
                         .is_some_and(|buffered| {
-                            buffered >= UniplexConfig::default().ingress_buffer_limit as usize
+                            buffered >= SessionConfig::default().ingress_buffer_limit as usize
                         }),
                     "H1 held body reached the actual native ingress-pause threshold after consumed prefix",
                 )?;
@@ -7142,7 +7142,7 @@ fn ingress_bound_controls() {
 fn ingress_phase_controls() {
     let signals = Signals::default();
     let route = ROUTES[0];
-    let limit = UniplexConfig::default().ingress_buffer_limit as usize;
+    let limit = SessionConfig::default().ingress_buffer_limit as usize;
     signals.read_balance.store(limit as i64, Ordering::SeqCst);
     signals
         .read_received
@@ -7453,7 +7453,7 @@ struct AccountingIngressTrace {
     io: RefCell<[AccountingIngressBytes; 2]>,
     lifecycle: RefCell<AccountingIngressBytes>,
     io_errors: Cell<usize>,
-    summary: Cell<Option<UniplexRunSummary>>,
+    summary: Cell<Option<RunSummary>>,
     oracle_passed: Cell<Option<bool>>,
 }
 

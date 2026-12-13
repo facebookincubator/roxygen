@@ -49,8 +49,8 @@ use roxygen_runtime::worker::WorkerCleanupRegistration;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerId;
 use roxygen_runtime::worker::WorkerState;
+use roxygen_session::driver::RunSummary;
 use roxygen_session::session::RequestReservation;
-use roxygen_session::uniplex::UniplexRunSummary;
 use roxygen_transport::tls::TlsSessionStore;
 pub(crate) use session_list::Slot as SessionSlot;
 use thiserror::Error;
@@ -783,7 +783,7 @@ impl PooledSession {
         }
     }
 
-    fn wait_closed(&self) -> LocalClientFuture<Result<UniplexRunSummary, HttpError>> {
+    fn wait_closed(&self) -> LocalClientFuture<Result<RunSummary, HttpError>> {
         match self {
             Self::Uniplex(session) => session.wait_closed(),
             Self::Owned(session) => session.wait_closed(),

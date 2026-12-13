@@ -37,7 +37,7 @@ use roxygen_runtime::cancellation::CancellationWakeRegistration;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerHandle;
 use roxygen_runtime::worker::WorkerQuiescing;
-use roxygen_session::uniplex::UniplexRunSummary;
+use roxygen_session::driver::RunSummary;
 use roxygen_transport::byte_stream::OwnedByteStream;
 use tokio::sync::watch;
 
@@ -102,7 +102,7 @@ pub struct ServerConnection {
     control: SessionControl,
     cancellation: CancellationSource,
     connection: Arc<ConnectionContext>,
-    completion: watch::Receiver<Option<Result<UniplexRunSummary, HttpError>>>,
+    completion: watch::Receiver<Option<Result<RunSummary, HttpError>>>,
 }
 
 impl ServerConnection {
@@ -150,7 +150,7 @@ impl ServerConnection {
     /// runtime quiescence, not by this future.
     pub fn wait_closed(
         &self,
-    ) -> Pin<Box<dyn Future<Output = Result<UniplexRunSummary, HttpError>> + 'static>> {
+    ) -> Pin<Box<dyn Future<Output = Result<RunSummary, HttpError>> + 'static>> {
         let mut completion = self.completion.clone();
         Box::pin(async move {
             loop {
@@ -485,7 +485,7 @@ impl ServerSessionRun {
 }
 
 impl Future for ServerSessionRun {
-    type Output = Result<UniplexRunSummary, HttpError>;
+    type Output = Result<RunSummary, HttpError>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -521,7 +521,7 @@ pub(crate) fn run_session_for_test(
     external: CancellationToken,
     local: CancellationToken,
     run: RunFuture,
-) -> Pin<Box<dyn Future<Output = Result<UniplexRunSummary, HttpError>>>> {
+) -> Pin<Box<dyn Future<Output = Result<RunSummary, HttpError>>>> {
     let quiescing = context.quiescing();
     Box::pin(async move { ServerSessionRun::new(control, external, local, quiescing, run).await })
 }

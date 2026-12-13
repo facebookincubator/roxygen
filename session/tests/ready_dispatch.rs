@@ -11,6 +11,7 @@ use roxygen_core::fixed_source::HttpFixedSource;
 use roxygen_core::handler::HandlerSessionContext;
 use roxygen_core::handler::HttpHandler;
 use roxygen_core::handler::LocalHandlerFuture;
+use roxygen_core::headers::HttpHeaderCode;
 use roxygen_core::headers::HttpHeaders;
 use roxygen_core::http::HttpMethod;
 use roxygen_core::message::HttpMessage;
@@ -66,7 +67,7 @@ fn check_attempt(attempt: Attempt, direct: bool) {
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .expect("H2 fixture starts");
@@ -379,7 +380,7 @@ fn ready_source_return_after_detach_retains_an_unscheduled_owner() {
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .expect("H2 fixture starts");
@@ -480,7 +481,7 @@ fn an_empty_h2_egress_order_skips_the_stream_scan() {
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .expect("H2 fixture starts");
@@ -554,7 +555,7 @@ fn stream_local_owners_preserve_global_return_and_retirement_order() {
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .expect("H2 fixture starts");
@@ -922,7 +923,7 @@ fn intrinsic_cancellation_and_dequeue_publish_capacity_blocked_owners() {
                     TransportDirection::Upstream,
                     ready_dispatch_transport(),
                     None,
-                    UniplexConfig::default(),
+                    SessionConfig::default(),
                     Http2SessionConfig::default(),
                 )
                 .unwrap();
@@ -1130,7 +1131,7 @@ fn pending_body_orphan_republishes_without_restoring_protocol_membership() {
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .unwrap();
@@ -1264,7 +1265,7 @@ fn header_checkin_publishes_body_after_a_negative_query() {
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .unwrap();
@@ -1352,7 +1353,7 @@ fn published_body_generations_keep_circular_order_and_the_turn_bound() {
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .unwrap();
@@ -1601,7 +1602,7 @@ fn rejected_push_after_clean_sweep_reconciles_without_callback_updates() {
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig {
                     settings: vec![CodecSetting {
                         identifier: SettingsId::MaxConcurrentStreams.as_u16(),
@@ -1720,7 +1721,7 @@ fn source_completion_without_action_survives_callback_consumption() {
                 TransportDirection::Downstream,
                 ready_dispatch_transport(),
                 Some(Rc::new(UnusedHandler)),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let id = StreamId::new(1);
@@ -1778,7 +1779,7 @@ fn deferred_removal_after_acknowledgment_requires_the_next_sweep() {
                 TransportDirection::Downstream,
                 ready_dispatch_transport(),
                 Some(Rc::new(UnusedHandler)),
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             let id = StreamId::new(1);
@@ -1888,7 +1889,7 @@ fn response_terminal_action(
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .unwrap();
@@ -2095,7 +2096,7 @@ fn retained_peer_reset_ignores_later_empty_data_eom() {
                 TransportDirection::Downstream,
                 ready_dispatch_transport(),
                 Some(Rc::new(RetainRequest(RefCell::new(Some(sender))))),
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .unwrap();
@@ -2234,7 +2235,7 @@ fn lifecycle_only_callback_work_delivers_reentrant_drain() {
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .expect("H2 fixture starts");
@@ -2396,7 +2397,7 @@ fn http2_connection_window_transition_still_flushes() {
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .expect("H2 fixture starts");
@@ -2484,7 +2485,7 @@ fn http1_driver_state_holds_no_http2_only_state() {
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
             )
             .unwrap();
             {
@@ -2499,7 +2500,7 @@ fn http1_driver_state_holds_no_http2_only_state() {
                 TransportDirection::Upstream,
                 ready_dispatch_transport(),
                 None,
-                UniplexConfig::default(),
+                SessionConfig::default(),
                 Http2SessionConfig::default(),
             )
             .unwrap();

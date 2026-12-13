@@ -6,7 +6,7 @@
  */
 
 //! Checks `ReadSlot` outcomes for the same scripted reads through each read path: one
-//! `UniplexTransport::read` future per read, and the transport's `UniplexReader`.
+//! `SessionTransport::read` future per read, and the transport's `SessionReader`.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -41,9 +41,9 @@ use roxygen_transport::byte_stream::TransportWriteError;
 use roxygen_transport::byte_stream::WriteInfo;
 
 use super::ReadSlot;
-use crate::uniplex::UniplexRead;
-use crate::uniplex::UniplexReader;
-use crate::uniplex::UniplexTransport;
+use crate::driver::SessionRead;
+use crate::driver::SessionReader;
+use crate::driver::SessionTransport;
 use crate::uniplex_tests::run_on_worker;
 
 /// What one poll of a scripted read returns.
@@ -87,7 +87,7 @@ impl Script {
         &self,
         context: &Context<'_>,
         cancellation: &CancellationToken,
-    ) -> Poll<Result<UniplexRead, HttpError>> {
+    ) -> Poll<Result<SessionRead, HttpError>> {
         let step = self
             .steps
             .borrow_mut()
@@ -103,14 +103,14 @@ impl Script {
             Step::Pending => Poll::Pending,
             Step::Data(bytes, drained) => {
                 self.drained.set(drained);
-                Poll::Ready(Ok(UniplexRead::new(
+                Poll::Ready(Ok(SessionRead::new(
                     BufQueue::from_vec(bytes.as_bytes().to_vec(), usize::MAX).expect("unbounded"),
                     false,
                 )))
             }
             Step::Eof => {
                 self.drained.set(false);
-                Poll::Ready(Ok(UniplexRead::new(BufQueue::new(0), true)))
+                Poll::Ready(Ok(SessionRead::new(BufQueue::new(0), true)))
             }
             Step::Fail(code) | Step::Refuse(code) => {
                 Poll::Ready(Err(HttpError::with_message(code, b"scripted failure")))
@@ -136,7 +136,7 @@ struct ScriptRead {
 }
 
 impl Future for ScriptRead {
-    type Output = Result<UniplexRead, HttpError>;
+    type Output = Result<SessionRead, HttpError>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         self.script.poll(context, &self.cancellation)
@@ -161,7 +161,7 @@ struct ScriptReader {
     cancellation: CancellationToken,
 }
 
-impl UniplexReader for ScriptReader {
+impl SessionReader for ScriptReader {
     fn start_read(&mut self, maximum: usize, allocation_size: usize) -> Result<(), HttpError> {
         self.script.note(format!(
             "  start_read maximum={maximum} allocation={allocation_size}"
@@ -179,7 +179,7 @@ impl UniplexReader for ScriptReader {
         Ok(())
     }
 
-    fn poll_read(&mut self, context: &mut Context<'_>) -> Poll<Result<UniplexRead, HttpError>> {
+    fn poll_read(&mut self, context: &mut Context<'_>) -> Poll<Result<SessionRead, HttpError>> {
         self.script.poll(context, &self.cancellation)
     }
 
@@ -188,7 +188,7 @@ impl UniplexReader for ScriptReader {
         context: &mut Context<'_>,
         maximum: usize,
         allocation_size: usize,
-    ) -> Poll<Result<UniplexRead, HttpError>> {
+    ) -> Poll<Result<SessionRead, HttpError>> {
         self.script.note("  poll_start_read".to_owned());
         if let Err(error) = self.start_read(maximum, allocation_size) {
             return Poll::Ready(Err(error));
@@ -208,20 +208,20 @@ struct ScriptTransport {
     reader: bool,
 }
 
-impl UniplexTransport for ScriptTransport {
+impl SessionTransport for ScriptTransport {
     fn try_reader(
         &self,
         _context: &WorkerContext,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> Result<Option<Box<dyn UniplexReader>>, HttpError> {
+    ) -> Result<Option<Box<dyn SessionReader>>, HttpError> {
         self.script
             .note(format!("  try_reader timeout={timeout:?}"));
         Ok(self.reader.then(|| {
             Box::new(ScriptReader {
                 script: Rc::clone(&self.script),
                 cancellation,
-            }) as Box<dyn UniplexReader>
+            }) as Box<dyn SessionReader>
         }))
     }
 
@@ -232,7 +232,7 @@ impl UniplexTransport for ScriptTransport {
         allocation_size: usize,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalTransportFuture<Result<UniplexRead, HttpError>> {
+    ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
         self.script.note(format!(
             "  read maximum={maximum} allocation={allocation_size} timeout={timeout:?}"
         ));
@@ -309,7 +309,7 @@ impl Wake for TaskWake {
     }
 }
 
-fn outcome(polled: Poll<Result<UniplexRead, HttpError>>) -> String {
+fn outcome(polled: Poll<Result<SessionRead, HttpError>>) -> String {
     match polled {
         Poll::Pending => "Pending".to_owned(),
         Poll::Ready(Ok(read)) => {

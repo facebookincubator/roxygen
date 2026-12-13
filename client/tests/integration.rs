@@ -3290,12 +3290,12 @@ mod request {
 
     #[test]
     fn default_session_params_preserve_all_session_timeouts() {
-        let config = crate::connector::uniplex_config_for_session_params(&SessionParams::default());
+        let config = crate::connector::session_config_for_params(&SessionParams::default());
         assert_eq!(config.read_timeout, Duration::from_secs(5));
         assert_eq!(config.stream_read_timeout, Duration::from_secs(5));
         assert_eq!(config.write_timeout, Duration::from_secs(5));
 
-        let config = crate::connector::uniplex_config_for_session_params(&SessionParams {
+        let config = crate::connector::session_config_for_params(&SessionParams {
             connection_read_timeout: Some(Duration::from_secs(1)),
             stream_read_timeout: Some(Duration::from_secs(2)),
             write_timeout: Some(Duration::from_secs(3)),

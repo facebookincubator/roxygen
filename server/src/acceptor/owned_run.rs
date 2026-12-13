@@ -23,7 +23,7 @@ use roxygen_runtime::worker::ContainedPanicScope;
 use roxygen_runtime::worker::WorkerCleanupTask;
 use roxygen_runtime::worker::WorkerCleanupTaskRegistration;
 use roxygen_runtime::worker::WorkerContext;
-use roxygen_session::uniplex::UniplexRunSummary;
+use roxygen_session::driver::RunSummary;
 
 use super::RunFuture;
 use super::handler_application::failure;
@@ -42,11 +42,11 @@ pub(crate) trait OwnedDriver: 'static {
 
 /// An owned driver's run, which `OwnedSessionRun` holds inline.
 pub(crate) trait OwnedRun:
-    Future<Output = Result<UniplexRunSummary, HttpError>> + Unpin + 'static
+    Future<Output = Result<RunSummary, HttpError>> + Unpin + 'static
 {
 }
 
-impl<R: Future<Output = Result<UniplexRunSummary, HttpError>> + Unpin + 'static> OwnedRun for R {}
+impl<R: Future<Output = Result<RunSummary, HttpError>> + Unpin + 'static> OwnedRun for R {}
 
 /// One owned connection and the worker cleanup that retires it.
 pub(crate) struct OwnedSession<D: OwnedDriver> {
@@ -209,11 +209,11 @@ pub(crate) struct OwnedSessionRun<D: OwnedDriver, R: OwnedRun> {
     run: Option<R>,
     cleanup: Option<Cleanup<D>>,
     finalizing: Option<WorkerCleanupTask>,
-    result: Option<Result<UniplexRunSummary, HttpError>>,
+    result: Option<Result<RunSummary, HttpError>>,
 }
 
 impl<D: OwnedDriver, R: OwnedRun> Future for OwnedSessionRun<D, R> {
-    type Output = Result<UniplexRunSummary, HttpError>;
+    type Output = Result<RunSummary, HttpError>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
@@ -295,7 +295,7 @@ mod tests {
     }
 
     impl Future for HeldRun {
-        type Output = Result<UniplexRunSummary, HttpError>;
+        type Output = Result<RunSummary, HttpError>;
 
         fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
             Poll::Pending
@@ -341,7 +341,7 @@ mod tests {
         }
 
         fn run(self) -> impl OwnedRun {
-            std::future::ready(Ok(UniplexRunSummary::default()))
+            std::future::ready(Ok(RunSummary::default()))
         }
     }
 
@@ -400,7 +400,7 @@ mod tests {
             .expect("the call completes");
         assert_eq!(
             outcome.expect("the run completes once its finalization finishes"),
-            UniplexRunSummary::default()
+            RunSummary::default()
         );
         owner.shutdown_and_join().expect("the worker joins");
     }
