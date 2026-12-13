@@ -399,40 +399,43 @@ fn zero_copy_h1_h2_plaintext_tls_matrix() {
 
     #[derive(Clone, Debug, Default)]
     struct ServerCloseTrace {
-        first_drain: Option<LifecycleEvent>,
-        last_64_lifecycle_events: VecDeque<LifecycleEvent>,
-        successful_h2_read_bytes: usize,
-        successful_h2_write_bytes: usize,
+        events: VecDeque<String>,
     }
 
     struct ServerCloseObserver(Arc<Mutex<ServerCloseTrace>>);
 
-    impl LifecycleObserver for ServerCloseObserver {
-        fn on_event(&self, event: LifecycleEvent) {
+    impl ServerCloseObserver {
+        fn record(&self, event: String) {
             let mut trace = self
                 .0
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match event {
-                LifecycleEvent::Http2Read { bytes, .. } => {
-                    trace.successful_h2_read_bytes =
-                        trace.successful_h2_read_bytes.saturating_add(bytes);
-                    return;
-                }
-                LifecycleEvent::Http2Write { bytes } => {
-                    trace.successful_h2_write_bytes =
-                        trace.successful_h2_write_bytes.saturating_add(bytes);
-                    return;
-                }
-                LifecycleEvent::DrainStarted(_) if trace.first_drain.is_none() => {
-                    trace.first_drain = Some(event);
-                }
-                _ => {}
+            if trace.events.len() == 64 {
+                let _ = trace.events.pop_front();
             }
-            if trace.last_64_lifecycle_events.len() == 64 {
-                let _ = trace.last_64_lifecycle_events.pop_front();
-            }
-            trace.last_64_lifecycle_events.push_back(event);
+            trace.events.push_back(event);
+        }
+    }
+
+    impl roxygen_server::acceptor::ConnectionLifecycleObserver for ServerCloseObserver {
+        fn on_socket_accepted(&self, id: roxygen_server::acceptor::ConnectionId) {
+            self.record(format!("accepted {id:?}"));
+        }
+
+        fn on_protocol_established(
+            &self,
+            id: roxygen_server::acceptor::ConnectionId,
+            protocol: CodecProtocol,
+        ) {
+            self.record(format!("established {id:?} {protocol:?}"));
+        }
+
+        fn on_socket_closed(
+            &self,
+            id: roxygen_server::acceptor::ConnectionId,
+            outcome: &roxygen_server::acceptor::ConnectionOutcome<'_>,
+        ) {
+            self.record(format!("closed {id:?} {outcome:?}"));
         }
     }
 
@@ -469,10 +472,9 @@ fn zero_copy_h1_h2_plaintext_tls_matrix() {
                 zero_copy_enable_threshold: 1_024,
                 ..ServerConfig::default()
             };
-            let observer_trace = Arc::clone(&case_server_trace);
-            config.session.lifecycle_observer_factory = Some(Arc::new(move || {
-                Rc::new(ServerCloseObserver(Arc::clone(&observer_trace)))
-            }));
+            config.lifecycle_observer = Some(Arc::new(ServerCloseObserver(Arc::clone(
+                &case_server_trace,
+            ))));
             let certificate = use_tls.then(|| {
                 let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
                     .expect("test certificate is generated");

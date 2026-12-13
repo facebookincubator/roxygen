@@ -28,7 +28,6 @@ use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::handler::HttpHandlerRef;
 use roxygen_core::http::CodecProtocol;
-use roxygen_core::http::TransportDirection;
 use roxygen_core::message::SocketAddress;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::worker::WorkerContext;
@@ -39,16 +38,12 @@ use roxygen_session::driver::SessionTransport;
 use roxygen_session::http2::Http2SessionConfig;
 use roxygen_session::http2::StreamReceiveWindowMode;
 use roxygen_session::http2::rate_limit::Http2RateLimitConfig;
-use roxygen_session::http2::stats::Http2SessionStats;
 use roxygen_session::owned::OwnedApplication;
 use roxygen_session::owned_h1::Http1DriverConfig;
 use roxygen_session::owned_h1::OwnedH1Handle;
 use roxygen_session::owned_h1::OwnedH1Options;
 use roxygen_session::owned_h2::OwnedH2Handle;
 use roxygen_session::owned_h2::OwnedH2Options;
-use roxygen_session::session::LifecycleObserver;
-use roxygen_session::uniplex::UniplexHandle;
-use roxygen_session::uniplex::UniplexSession;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::byte_stream::ByteStreamTransport;
 use roxygen_transport::byte_stream::PeerIdentity;
@@ -59,7 +54,6 @@ use roxygen_transport::tls::TlsCloseControl;
 use roxygen_transport::tls::TlsServerOptions;
 use roxygen_transport::tls::TlsTransport;
 
-use crate::connection::bind_connection;
 use crate::owned_application::OwnedConnectionAttach;
 use crate::owned_application::OwnedConnectionFactory;
 use crate::server::CallbackFailure;
@@ -149,8 +143,7 @@ pub enum ConnectionOutcome<'a> {
     Rejected(&'a HttpError),
     /// The session ran and returned `result`. `protocol` is the protocol it served.
     /// `handshake_complete` is whether its driver completed the connection handshake, as
-    /// `ConnectionLifecycleObserver::on_protocol_established` describes. It is always false for
-    /// a `UniplexSession`, which does not track the handshake.
+    /// `ConnectionLifecycleObserver::on_protocol_established` describes.
     Closed {
         protocol: CodecProtocol,
         handshake_complete: bool,
@@ -162,7 +155,7 @@ pub enum ConnectionOutcome<'a> {
 }
 
 /// Observes each connection that an `HttpServer` accepts, from the start of its session task on
-/// its worker to its close, in both accept distributions and with every session mode.
+/// its worker to its close, in both accept distributions.
 ///
 /// Every callback runs in the connection's session task, on the worker that serves the
 /// connection. `on_socket_accepted` comes first, when the task starts and before any TLS
@@ -175,10 +168,9 @@ pub trait ConnectionLifecycleObserver: Send + Sync + 'static {
     /// Called when the connection's session task starts, before the TLS handshake.
     fn on_socket_accepted(&self, _id: ConnectionId) {}
 
-    /// Called once, after the driver poll in which an owned session (`owned_http1` or
-    /// `owned_http2`) completes its connection handshake: an HTTP/2 session has processed the
-    /// peer's first SETTINGS frame, or an HTTP/1.1 session has delivered its first request
-    /// head. A `UniplexSession` never reports it.
+    /// Called once, after the driver poll in which a session completes its connection
+    /// handshake: an HTTP/2 session has processed the peer's first SETTINGS frame, or an
+    /// HTTP/1.1 session has delivered its first request head.
     fn on_protocol_established(&self, _id: ConnectionId, _protocol: CodecProtocol) {}
 
     /// Called once, when the connection ends, with its outcome.
@@ -269,12 +261,9 @@ pub(crate) struct SessionLifecycle {
 }
 
 impl SessionLifecycle {
-    /// Awaits the session's `run`. An owned session also reports its protocol after the poll in
-    /// which its driver first completes the connection handshake.
+    /// Awaits the session's `run`, reporting its protocol after the poll in which its driver
+    /// first completes the connection handshake.
     pub(crate) async fn run(&mut self, mut run: RunFuture) -> Result<RunSummary, HttpError> {
-        if matches!(self.handshake, SessionHandshake::Untracked) {
-            return run.await;
-        }
         std::future::poll_fn(|context| {
             let poll = run.as_mut().poll(context);
             if !self.lifecycle.established && self.handshake.is_complete() {
@@ -314,78 +303,46 @@ pub(crate) struct NodelayProbe {
 pub struct ServerSessionConfig {
     pub settings: Vec<CodecSetting>,
     pub max_concurrent_outgoing_streams: u32,
+    /// The HTTP/2 stream receive window, which the driver advertises as `INITIAL_WINDOW_SIZE`
+    /// unless `settings` sets it, and on HTTP/1.1 the amount of unread request body at which
+    /// parsing pauses. On both protocols it also bounds each transport read. The HTTP/2
+    /// driver requires the window to equal the advertised value, so when `settings` sets
+    /// it, its last value is the window; the HTTP/1.1 pause and the read bound still use
+    /// this value.
     pub stream_flow_control: u32,
     pub connection_flow_control: u32,
+    /// Bounds an HTTP/1.1 request head still arriving and each wait for request body on either
+    /// protocol, sending 408 if the final response head is not yet sent. Zero leaves the waits
+    /// untimed.
     pub stream_read_timeout: Duration,
+    /// On HTTP/1.1, bounds each transport read, whose expiry drains the connection, and an
+    /// ingress pause behind an unread request body or an unresolved upgrade, whose expiry fails
+    /// it. On HTTP/2, drains an idle connection with GOAWAY. Zero leaves the connection untimed.
     pub connection_idle_timeout: Duration,
+    /// Bounds a stalled transport write and, on HTTP/2, a response's wait for flow-control
+    /// credit. Zero leaves writes untimed.
     pub write_timeout: Duration,
     /// Bounds a native TLS accept from the start of the handshake. The default is 60 seconds,
     /// and zero leaves the handshake untimed. A missed deadline fails the accept with
-    /// `READ_TIMEOUT`, which `TlsHandshakeObserver::on_error` receives. Both owned modes accept
-    /// it. `serve_transport` ignores it because its transport is already established.
+    /// `READ_TIMEOUT`, which `TlsHandshakeObserver::on_error` receives. `serve_transport`
+    /// ignores it because its transport is already established.
     pub tls_handshake_timeout: Duration,
     /// How long an HTTP/2 drain holds its final GOAWAY after GOAWAY(2^31-1), so that streams
     /// the peer opened before the first GOAWAY reached it are still served. Zero sends both
-    /// GOAWAYs immediately. The default is one second, as for `UniplexSession`. Both HTTP/2
-    /// drivers apply it. HTTP/1.1 connections ignore it.
+    /// GOAWAYs immediately. The default is one second. HTTP/1.1 connections ignore it.
     pub goaway_timeout: Duration,
     pub read_allocation_size: usize,
     pub byte_stream_limits: ByteStreamLimits,
-    pub lifecycle_observer_factory:
-        Option<Arc<dyn Fn() -> Rc<dyn LifecycleObserver> + Send + Sync>>,
-    /// Builds an owner-local statistics recorder for each accepted HTTP/1.1 or HTTP/2
-    /// session. `None` records no statistics.
-    pub stats_factory:
-        Option<Arc<dyn Fn(&ConnectionInfo) -> Rc<dyn Http2SessionStats> + Send + Sync>>,
-    /// HTTP/2 flood limits for both downstream drivers, using `Http2RateLimitConfig::default()`
-    /// unless overridden. Each category can be disabled with an unbounded threshold.
+    /// HTTP/2 flood limits, using `Http2RateLimitConfig::default()` unless overridden. Each
+    /// category can be disabled with an unbounded threshold.
     pub http2_rate_limits: Http2RateLimitConfig,
-    /// Serves HTTP/1.1 connections on the owned driver (`roxygen_session::owned_h1`) instead
-    /// of `UniplexSession`, with no task per request. Experimental; off by default. HTTP/2
-    /// connections are unchanged.
-    ///
-    /// The owned mode applies the session timeouts and `owned_deadlines`.
-    /// `connection_idle_timeout` bounds each transport read, whose expiry drains the
-    /// connection, and an ingress pause behind an unread request body or an unresolved
-    /// upgrade, whose expiry fails it. `stream_read_timeout` bounds a request head still
-    /// arriving and each wait for request body, and sends 408 if the final response head is
-    /// not yet sent. `write_timeout` bounds a stalled transport write. TLS handshakes still
-    /// use `tls_handshake_timeout`. The mode does not record statistics or observe the
-    /// lifecycle, so `stats_factory` and `lifecycle_observer_factory` must be `None`. Server
-    /// construction rejects any other configuration with `HttpServerError::InvalidConfig`
-    /// (`INVALID_STATE_TRANSITION` from `serve_transport`), naming the reason.
-    pub owned_http1: bool,
-    /// Serves HTTP/2 connections on the owned driver (`roxygen_session::owned_h2`) instead of
-    /// `UniplexSession`, with no task per request. Experimental; off by default. HTTP/1.1
-    /// connections are unchanged.
-    ///
-    /// The owned mode applies the session timeouts. `connection_idle_timeout` drains an idle
-    /// connection with GOAWAY. `write_timeout` bounds a stalled transport write and a
-    /// response's wait for flow-control credit. `stream_read_timeout` bounds each wait for
-    /// request body, and sends 408 if the response head is not yet sent. It also applies
-    /// `goaway_timeout`, `http2_rate_limits`, `abort_http2_streams_on_eof`,
-    /// `exact_method_tokens`, `verbatim_http2_header_values` and `add_date_header_to_response`
-    /// as `UniplexSession` does, and `owned_deadlines`. It records no statistics, so
-    /// `stats_factory` must be `None`.
-    /// Server construction rejects any other configuration with `HttpServerError::InvalidConfig`
-    /// (`INVALID_STATE_TRANSITION` from `serve_transport`), naming the reason.
-    ///
-    /// A `lifecycle_observer_factory` observer sees the connection's lifecycle as under
-    /// `UniplexSession`, with some differences. Among them, events arrive at the end of each
-    /// driver poll, a stream detaches when the driver retires it, and an observer panic aborts
-    /// the connection with `INTERNAL_ERROR`. The stream receive window is `stream_flow_control`,
-    /// which the driver advertises as `INITIAL_WINDOW_SIZE`, unless `settings` sets
-    /// `INITIAL_WINDOW_SIZE`. The driver requires the window to equal the advertised value, so
-    /// if `settings` sets it more than once, the last value applies.
-    pub owned_http2: bool,
-    /// The connection deadlines of the owned downstream drivers (`owned_http1` and
-    /// `owned_http2`): a handshake deadline, an idle deadline, and what happens when one
-    /// expires. None by default. `UniplexSession` connections ignore them. This is the only
-    /// source of the drivers' deadlines: it replaces `Http1DriverConfig::deadlines` and
+    /// The connection deadlines of the downstream drivers: a handshake deadline, an idle
+    /// deadline, and what happens when one expires. None by default. This is the only source
+    /// of the drivers' deadlines: it replaces `Http1DriverConfig::deadlines` and
     /// `Http2SessionConfig::deadlines`.
     ///
-    /// The session timeouts still apply on their own schedules on both owned modes, and
-    /// whichever expires first acts. To apply only these deadlines, set them to zero.
+    /// The session timeouts still apply on their own schedules, and whichever expires first
+    /// acts. To apply only these deadlines, set the session timeouts to zero.
     pub owned_deadlines: OwnedConnectionDeadlines,
     /// Fails a downstream HTTP/1.1 connection, as a reset does, when the peer's EOF arrives
     /// while a transaction other than an established tunnel is open. Experimental; off by
@@ -395,9 +352,8 @@ pub struct ServerSessionConfig {
     /// request that closes the connection, discarding the data, so that the EOF is seen. With
     /// the option off, only incomplete requests end and a completed request is still served,
     /// so a half-closed client still gets its response. The EOF is seen only while reads run,
-    /// so an ingress pause (flow control, pipelining) defers it. HTTP/2 connections use
-    /// `abort_http2_streams_on_eof` instead. `owned_http1` applies this option by the same
-    /// rules.
+    /// so an ingress pause defers it. HTTP/2 connections use `abort_http2_streams_on_eof`
+    /// instead.
     pub abort_exchanges_on_eof: bool,
     /// Fails a downstream HTTP/2 connection with `TRANSPORT_EOF` when the peer's EOF arrives
     /// while a stream is open. Experimental; off by default.
@@ -408,8 +364,7 @@ pub struct ServerSessionConfig {
     /// serialized is still written, followed by a GOAWAY and a FIN. With the option off, only
     /// streams with an incomplete request end and the others are still served, so a
     /// half-closed client still gets their responses. An EOF with no open stream closes the
-    /// connection normally. Both HTTP/2 drivers apply it. HTTP/1.1 connections use
-    /// `abort_exchanges_on_eof` instead.
+    /// connection normally. HTTP/1.1 connections use `abort_exchanges_on_eof` instead.
     pub abort_http2_streams_on_eof: bool,
     /// When the session resets a connection, closes its socket without `SO_LINGER` zero.
     /// Off by default.
@@ -427,7 +382,7 @@ pub struct ServerSessionConfig {
     /// connection error that the session reports with GOAWAY (which is written first) and a peer
     /// EOF send close_notify and then FIN. A reset, including a hard close, a deadline's hard
     /// close, a forced stop, a transport error and the reset after an HTTP/1.1 error response,
-    /// sends FIN with no close_notify; so does an owned HTTP/2 session that closes before its
+    /// sends FIN with no close_notify; so does an HTTP/2 session that closes before its
     /// handshake completes, and a failed TLS handshake. Ciphertext that the socket has not taken
     /// yet is discarded by a reset. `serve_transport` rejects the option for a transport declared
     /// TLS, whose TLS layer Roxygen does not own.
@@ -446,12 +401,11 @@ pub struct ServerSessionConfig {
     /// against zero, as h2 reads it. Response heads are encoded with their values as stored, so
     /// values inserted with `HttpHeaders::add_verbatim` reach the client byte for byte, as
     /// hyper writes a `HeaderValue`. HTTP/1.1 connections still trim optional request
-    /// whitespace, as `httparse` does, and write every stored value unchanged. `owned_http2`
-    /// applies it.
+    /// whitespace, as `httparse` does, and write every stored value unchanged.
     pub verbatim_http2_header_values: bool,
     /// Adds a `Date` header to each response that lacks one. On by default, because RFC 9110
     /// requires an origin server with a clock to send `Date`. A `Date` that the handler sets is
-    /// sent unchanged either way. `owned_http1` and `owned_http2` apply it.
+    /// sent unchanged either way.
     pub add_date_header_to_response: bool,
     #[cfg(test)]
     pub(crate) accepted_socket_profile: Option<Arc<AcceptedSocketProfile>>,
@@ -491,11 +445,7 @@ impl Default for ServerSessionConfig {
             read_allocation_size: 4_000,
             byte_stream_limits: ByteStreamLimits::new(256 * 1024, 256 * 1024, 1_024)
                 .expect("default byte-stream limits are nonzero"),
-            lifecycle_observer_factory: None,
-            stats_factory: None,
             http2_rate_limits: Http2RateLimitConfig::default(),
-            owned_http1: false,
-            owned_http2: false,
             owned_deadlines: OwnedConnectionDeadlines::default(),
             abort_exchanges_on_eof: false,
             abort_http2_streams_on_eof: false,
@@ -508,39 +458,6 @@ impl Default for ServerSessionConfig {
             #[cfg(test)]
             nodelay_probe: None,
         }
-    }
-}
-
-impl ServerSessionConfig {
-    /// Rejects settings that the owned HTTP/1.1 mode does not support.
-    pub(crate) fn check_owned_http1(&self) -> Result<(), &'static str> {
-        if !self.owned_http1 {
-            return Ok(());
-        }
-        if self.stats_factory.is_some() {
-            return Err("owned_http1 does not support stats_factory");
-        }
-        if self.lifecycle_observer_factory.is_some() {
-            return Err("owned_http1 does not support lifecycle_observer_factory");
-        }
-        Ok(())
-    }
-
-    /// Rejects settings that the owned HTTP/2 mode does not support.
-    pub(crate) fn check_owned_http2(&self) -> Result<(), &'static str> {
-        if !self.owned_http2 {
-            return Ok(());
-        }
-        if self.stats_factory.is_some() {
-            return Err("owned_http2 does not support stats_factory");
-        }
-        Ok(())
-    }
-
-    /// Rejects settings that either owned mode does not support.
-    pub(crate) fn check_owned(&self) -> Result<(), &'static str> {
-        self.check_owned_http1()?;
-        self.check_owned_http2()
     }
 }
 
@@ -631,7 +548,6 @@ impl AcceptedTransport {
 
 #[derive(Clone)]
 enum SessionHandle {
-    Uniplex(UniplexHandle),
     OwnedHttp1 {
         handle: OwnedH1Handle,
         finished: RunFinished,
@@ -652,7 +568,6 @@ pub(crate) struct SessionControl {
 impl SessionControl {
     pub(crate) fn is_finished(&self) -> bool {
         match &self.handle {
-            SessionHandle::Uniplex(handle) => handle.is_finished(),
             SessionHandle::OwnedHttp1 { finished, .. } => finished.get(),
             SessionHandle::OwnedHttp2 { finished, .. } => finished.get(),
         }
@@ -664,7 +579,6 @@ impl SessionControl {
 
     pub(crate) fn try_drain(&self) -> Result<bool, HttpError> {
         match &self.handle {
-            SessionHandle::Uniplex(handle) => handle.initiate_drain(),
             SessionHandle::OwnedHttp1 { handle, .. } => handle.initiate_drain(),
             SessionHandle::OwnedHttp2 { handle, .. } => handle.initiate_drain(),
         }
@@ -674,7 +588,7 @@ impl SessionControl {
         let _ = self.transport.close_with_reset(&self.context);
     }
 
-    /// Makes an owned HTTP/2 session whose graceful close starts before its handshake completes
+    /// Makes an HTTP/2 session whose graceful close starts before its handshake completes
     /// end with FIN and no close_notify on its TLS connection `tls_close`, as a failed handshake
     /// does.
     fn skip_close_notify_before_http2_handshake(&self, tls_close: Option<&TlsCloseControl>) {
@@ -688,7 +602,6 @@ impl SessionControl {
 
     fn handshake(&self) -> SessionHandshake {
         match &self.handle {
-            SessionHandle::Uniplex(_) => SessionHandshake::Untracked,
             SessionHandle::OwnedHttp1 { handle, .. } => {
                 SessionHandshake::OwnedHttp1(handle.clone())
             }
@@ -701,8 +614,6 @@ impl SessionControl {
 
 /// Reads whether a session's driver has completed its connection handshake.
 enum SessionHandshake {
-    /// A `UniplexSession` does not track the handshake.
-    Untracked,
     OwnedHttp1(OwnedH1Handle),
     OwnedHttp2(OwnedH2Handle),
 }
@@ -710,7 +621,6 @@ enum SessionHandshake {
 impl SessionHandshake {
     fn is_complete(&self) -> bool {
         match self {
-            Self::Untracked => false,
             Self::OwnedHttp1(handle) => handle.handshake_complete(),
             Self::OwnedHttp2(handle) => handle.handshake_complete(),
         }
@@ -719,7 +629,6 @@ impl SessionHandshake {
 
 /// The downstream session an accepted connection runs.
 pub(crate) enum ServerSession {
-    Uniplex(UniplexSession),
     OwnedHttp1(OwnedHttp1Session<HandlerApplication>),
     OwnedHttp2(OwnedHttp2Session<HandlerApplication>),
     /// A session of an application that `HttpServer::start_owned` hosts.
@@ -742,7 +651,6 @@ pub(crate) type RunFuture = Pin<Box<dyn Future<Output = Result<RunSummary, HttpE
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ServerSessionKind {
-    Uniplex,
     OwnedHttp1,
     OwnedHttp2,
     Hosted,
@@ -751,7 +659,6 @@ pub(crate) enum ServerSessionKind {
 impl ServerSession {
     pub(crate) fn run(self) -> RunFuture {
         match self {
-            Self::Uniplex(session) => session.run(),
             Self::OwnedHttp1(session) => Box::pin(session.run()),
             Self::OwnedHttp2(session) => Box::pin(session.run()),
             Self::Hosted(session) => session.run(),
@@ -761,7 +668,6 @@ impl ServerSession {
     #[cfg(test)]
     pub(crate) fn kind(&self) -> ServerSessionKind {
         match self {
-            Self::Uniplex(_) => ServerSessionKind::Uniplex,
             Self::OwnedHttp1(_) => ServerSessionKind::OwnedHttp1,
             Self::OwnedHttp2(_) => ServerSessionKind::OwnedHttp2,
             Self::Hosted(_) => ServerSessionKind::Hosted,
@@ -1021,14 +927,11 @@ pub(crate) fn attach_session(
         worker_index,
         callback_failure,
     } = attachment;
-    config.session.check_owned().map_err(|message| {
-        HttpError::with_message(HttpErrorCode::INVALID_STATE_TRANSITION, message.as_bytes())
-    })?;
     let PreparedSession {
         transport,
         tls_close,
         connection,
-        uniplex,
+        io,
         #[cfg(test)]
         retirement,
     } = prepare_session(
@@ -1042,138 +945,66 @@ pub(crate) fn attach_session(
             callback_failure,
         },
     )?;
-    if config.session.owned_http1 && connection.protocol == CodecProtocol::Http11 {
-        // As `UniplexSession`: an ordinary upload that its handler drops drains
-        // through its end while the connection can be reused, so the connection
-        // serves the next request. The owned driver stops it on a closing connection.
-        let io = SessionConfig {
-            drain_request_body_on_drop: true,
-            ..uniplex
-        };
-        let (session, handle, finished) = OwnedHttp1Session::new(
-            context,
-            Rc::clone(&transport),
-            handler,
-            &connection.context,
-            io,
-            owned_http1_driver_config(&config.session, Http1DriverConfig::default()),
-        )?;
-        return admit_session(
-            context,
-            draining,
-            connection.protocol,
-            ServerSession::OwnedHttp1(session),
-            SessionControl {
-                handle: SessionHandle::OwnedHttp1 { handle, finished },
+    match connection.protocol {
+        CodecProtocol::Http11 => {
+            // An ordinary upload that its handler drops drains through its end while the
+            // connection can be reused, so the connection serves the next request. The
+            // driver stops it on a closing connection.
+            let io = SessionConfig {
+                drain_request_body_on_drop: true,
+                ..io
+            };
+            let (session, handle, finished) = OwnedHttp1Session::new(
+                context,
+                Rc::clone(&transport),
+                handler,
+                &connection.context,
+                io,
+                http1_driver_config(&config.session, Http1DriverConfig::default()),
+            )?;
+            admit_session(
+                context,
+                draining,
+                connection.protocol,
+                ServerSession::OwnedHttp1(session),
+                SessionControl {
+                    handle: SessionHandle::OwnedHttp1 { handle, finished },
+                    transport,
+                    context: context.clone(),
+                },
+                #[cfg(test)]
+                retirement,
+            )
+        }
+        CodecProtocol::Http2 => {
+            let (session, handle, finished) = OwnedHttp2Session::new(
+                context,
+                Rc::clone(&transport),
+                handler,
+                &connection.context,
+                io,
+                http2_session_config(&config.session),
+            )?;
+            let control = SessionControl {
+                handle: SessionHandle::OwnedHttp2 { handle, finished },
                 transport,
                 context: context.clone(),
-            },
-            #[cfg(test)]
-            retirement,
-        );
-    }
-    if config.session.owned_http2 && connection.protocol == CodecProtocol::Http2 {
-        let (mut session, handle, finished) = OwnedHttp2Session::new(
-            context,
-            Rc::clone(&transport),
-            handler,
-            &connection.context,
-            uniplex,
-            owned_http2_session_config(&config.session),
-        )?;
-        if let Some(factory) = config.session.lifecycle_observer_factory.as_ref() {
-            let observer = invoke_accept_callback(
-                callback_failure,
-                worker_index,
-                ServerCallbackStage::LifecycleObserverFactory,
-                || factory(),
-            )?;
-            session.add_lifecycle_observer(observer)?;
-        }
-        let control = SessionControl {
-            handle: SessionHandle::OwnedHttp2 { handle, finished },
-            transport,
-            context: context.clone(),
-        };
-        if config.session.non_abortive_close {
-            control.skip_close_notify_before_http2_handshake(tls_close.as_ref());
-        }
-        return admit_session(
-            context,
-            draining,
-            connection.protocol,
-            ServerSession::OwnedHttp2(session),
-            control,
-            #[cfg(test)]
-            retirement,
-        );
-    }
-    let stats = config
-        .session
-        .stats_factory
-        .as_ref()
-        .map(|factory| {
-            invoke_accept_callback(
-                callback_failure,
-                worker_index,
-                ServerCallbackStage::LifecycleObserverFactory,
-                || factory(&connection),
+            };
+            if config.session.non_abortive_close {
+                control.skip_close_notify_before_http2_handshake(tls_close.as_ref());
+            }
+            admit_session(
+                context,
+                draining,
+                connection.protocol,
+                ServerSession::OwnedHttp2(session),
+                control,
+                #[cfg(test)]
+                retirement,
             )
-        })
-        .transpose()?;
-    let handler = bind_connection(handler, Arc::clone(&connection.context));
-    let (session, handle) = match connection.protocol {
-        CodecProtocol::Http11 if stats.is_some() => UniplexSession::new_with_stats(
-            context.clone(),
-            TransportDirection::Downstream,
-            Rc::clone(&transport),
-            Some(handler),
-            uniplex,
-            stats.expect("statistics factory returned a recorder"),
-        )?,
-        CodecProtocol::Http11 => UniplexSession::new(
-            context.clone(),
-            TransportDirection::Downstream,
-            Rc::clone(&transport),
-            Some(handler),
-            uniplex,
-        )?,
-        CodecProtocol::Http2 => {
-            let http2 = http2_session_config(&config.session);
-            let http2 = Http2SessionConfig { stats, ..http2 };
-            UniplexSession::new_http2(
-                context.clone(),
-                TransportDirection::Downstream,
-                Rc::clone(&transport),
-                Some(handler),
-                uniplex,
-                http2,
-            )?
         }
-        _ => return Err(unsupported_protocol()),
-    };
-    if let Some(factory) = config.session.lifecycle_observer_factory.as_ref() {
-        let observer = invoke_accept_callback(
-            callback_failure,
-            worker_index,
-            ServerCallbackStage::LifecycleObserverFactory,
-            || factory(),
-        )?;
-        session.add_lifecycle_observer(observer)?;
+        _ => Err(unsupported_protocol()),
     }
-    admit_session(
-        context,
-        draining,
-        connection.protocol,
-        ServerSession::Uniplex(session),
-        SessionControl {
-            handle: SessionHandle::Uniplex(handle),
-            transport,
-            context: context.clone(),
-        },
-        #[cfg(test)]
-        retirement,
-    )
 }
 
 /// The inputs of the setup that every accepted session shares.
@@ -1192,7 +1023,7 @@ struct PreparedSession {
     /// How a TLS connection's graceful close ends; `None` for plaintext.
     tls_close: Option<TlsCloseControl>,
     connection: ConnectionInfo,
-    uniplex: SessionConfig,
+    io: SessionConfig,
     #[cfg(test)]
     retirement: Option<TransportRetirement>,
 }
@@ -1263,7 +1094,7 @@ fn prepare_session(
     };
     let transport = transport.into_session_transport();
 
-    let mut uniplex = SessionConfig {
+    let mut io = SessionConfig {
         buffer_limit: config.session.connection_flow_control as usize,
         ingress_buffer_limit: config.session.stream_flow_control,
         maximum_read_size: config.session.stream_flow_control as usize,
@@ -1283,15 +1114,15 @@ fn prepare_session(
         add_date_header_to_response: config.session.add_date_header_to_response,
     };
     if let Some(limits) = transport_limits {
-        uniplex.maximum_read_size = uniplex.maximum_read_size.min(limits.maximum_read_size());
-        uniplex.read_allocation_size = uniplex.read_allocation_size.min(limits.maximum_read_size());
-        uniplex.maximum_write_size = uniplex.maximum_write_size.min(limits.maximum_write_size());
+        io.maximum_read_size = io.maximum_read_size.min(limits.maximum_read_size());
+        io.read_allocation_size = io.read_allocation_size.min(limits.maximum_read_size());
+        io.maximum_write_size = io.maximum_write_size.min(limits.maximum_write_size());
     }
     Ok(PreparedSession {
         transport,
         tls_close,
         connection,
-        uniplex,
+        io,
         #[cfg(test)]
         retirement,
     })
@@ -1329,7 +1160,7 @@ pub(crate) fn attach_owned_session(
         transport,
         tls_close,
         connection,
-        uniplex,
+        io,
         #[cfg(test)]
         retirement,
     } = prepare_session(
@@ -1345,7 +1176,7 @@ pub(crate) fn attach_owned_session(
     )?;
     let io = SessionConfig {
         drain_request_body_on_drop: true,
-        ..uniplex
+        ..io
     };
     let attach = OwnedConnectionAttach::new(
         context,
@@ -1394,9 +1225,8 @@ pub(crate) fn hosted_http1_session<A: OwnedApplication>(
             context: context.clone(),
             transport: Rc::clone(&transport),
             io,
-            http1: owned_http1_driver_config(config, http1),
+            http1: http1_driver_config(config, http1),
         },
-        std::future::ready(()),
         make,
     )?;
     Ok((
@@ -1410,7 +1240,7 @@ pub(crate) fn hosted_http1_session<A: OwnedApplication>(
 }
 
 /// A hosted application's HTTP/2 session on `transport`, with the configuration that the
-/// built-in owned HTTP/2 path derives from `config`.
+/// built-in HTTP/2 path derives from `config`.
 pub(crate) fn hosted_http2_session<A: OwnedApplication>(
     context: &WorkerContext,
     transport: Rc<dyn SessionTransport>,
@@ -1424,9 +1254,8 @@ pub(crate) fn hosted_http2_session<A: OwnedApplication>(
             context: context.clone(),
             transport: Rc::clone(&transport),
             io,
-            http2: owned_http2_session_config(config),
+            http2: http2_session_config(config),
         },
-        std::future::ready(()),
         make,
     )?;
     Ok((
@@ -1491,10 +1320,13 @@ pub(crate) fn invoke_accept_callback<T>(
     }
 }
 
+/// The driver's HTTP/2 configuration, with the stream receive window that
+/// `ServerSessionConfig::stream_flow_control` describes.
 pub(crate) fn http2_session_config(config: &ServerSessionConfig) -> Http2SessionConfig {
     let stream_receive_window = config
         .settings
         .iter()
+        .rev()
         .find(|setting| setting.identifier == 4)
         .and_then(|setting| u32::try_from(setting.value).ok())
         .unwrap_or(config.stream_flow_control);
@@ -1507,38 +1339,16 @@ pub(crate) fn http2_session_config(config: &ServerSessionConfig) -> Http2Session
         rate_limits: config.http2_rate_limits,
         goaway_timeout: config.goaway_timeout,
         abort_streams_on_eof: config.abort_http2_streams_on_eof,
-        ..Http2SessionConfig::default()
-    }
-}
-
-/// The owned driver's HTTP/2 configuration. It differs from `http2_session_config` in two
-/// ways. Stats and ping probes are `None`, because the driver records no statistics. The
-/// driver also requires its stream receive window to equal the advertised
-/// `INITIAL_WINDOW_SIZE`, so when `settings` sets it more than once, the window is the last
-/// value rather than the first. When `settings` does not set it, the window stays
-/// `stream_flow_control`, which the driver advertises itself.
-pub(crate) fn owned_http2_session_config(config: &ServerSessionConfig) -> Http2SessionConfig {
-    let mut http2 = http2_session_config(config);
-    if let Some(advertised) = http2
-        .settings
-        .iter()
-        .rev()
-        .find(|setting| setting.identifier == 4)
-        .and_then(|setting| u32::try_from(setting.value).ok())
-    {
-        http2.stream_receive_window = advertised;
-    }
-    Http2SessionConfig {
         stats: None,
         ping_probes: None,
         deadlines: config.owned_deadlines,
-        ..http2
+        ..Http2SessionConfig::default()
     }
 }
 
 /// `http1` with each field that has a `ServerSessionConfig` twin taken from `config`: the
 /// connection deadlines.
-pub(crate) fn owned_http1_driver_config(
+pub(crate) fn http1_driver_config(
     config: &ServerSessionConfig,
     http1: Http1DriverConfig,
 ) -> Http1DriverConfig {

@@ -159,29 +159,18 @@ impl HttpHandler for TokenHandler {
 /// response's end, with the body the client received. `router_settings` adds
 /// `abort_exchanges_on_eof` and `non_abortive_close`, as `router_session` does.
 fn serve_tokens(events: usize, polling: bool, router_settings: bool) -> (usize, Vec<u8>) {
-    serve_tokens_on(events, polling, router_settings, Serving::Uniplex)
+    serve_tokens_on(events, polling, router_settings, CodecProtocol::Http11)
 }
 
-/// The session that serves a [`serve_tokens_on`] connection.
-#[derive(Clone, Copy, PartialEq)]
-enum Serving {
-    /// `UniplexSession`, over HTTP/1.1.
-    Uniplex,
-    /// The owned HTTP/1.1 driver (`owned_http1`).
-    OwnedHttp1,
-    /// The owned HTTP/2 driver (`owned_http2`), over h2c with prior knowledge.
-    OwnedHttp2,
-}
-
-/// [`serve_tokens`], on the session `serving` names. Over HTTP/2 the body
+/// [`serve_tokens`], over `protocol`. Over HTTP/2 the body
 /// returned is the DATA on stream 1.
 fn serve_tokens_on(
     events: usize,
     polling: bool,
     router_settings: bool,
-    serving: Serving,
+    protocol: CodecProtocol,
 ) -> (usize, Vec<u8>) {
-    let http2 = serving == Serving::OwnedHttp2;
+    let http2 = protocol == CodecProtocol::Http2;
     let worker = HostedWorker::spawn(HostedWorkerOptions {
         command_capacity: NonZeroUsize::new(4).expect("nonzero capacity"),
         thread_name: "polled-body".to_owned(),
@@ -207,8 +196,6 @@ fn serve_tokens_on(
                         write_timeout: Duration::ZERO,
                         abort_exchanges_on_eof: router_settings,
                         non_abortive_close: router_settings,
-                        owned_http1: serving == Serving::OwnedHttp1,
-                        owned_http2: http2,
                         ..ServerSessionConfig::default()
                     };
                     let transport = TcpTransport::from_accepted(
@@ -312,65 +299,26 @@ fn a_polling_response_source_streams_without_read_futures() {
     }
 }
 
-/// Allocations per body event, from the difference between two response
-/// lengths, so that per-request costs cancel.
-fn allocations_per_event(polling: bool, router_settings: bool) -> usize {
-    allocations_per_event_on(polling, router_settings, Serving::Uniplex)
-}
-
-fn allocations_per_event_on(polling: bool, router_settings: bool, serving: Serving) -> usize {
-    let (short, short_body) = serve_tokens_on(200, polling, router_settings, serving);
-    let (long, long_body) = serve_tokens_on(400, polling, router_settings, serving);
-    assert_eq!(short_body, token_chunks(200));
-    assert_eq!(long_body, token_chunks(400));
-    assert_eq!(
-        (long - short) % 200,
-        0,
-        "polling {polling}, router settings {router_settings}: a whole number of \
-         allocations per event ({short}, {long})"
-    );
-    (long - short) / 200
-}
-
-/// Polling saves the source's boxed read future and the session's boxed
-/// exchange wrapper around it, two heap allocations per body event.
-#[test]
-#[cfg_attr(
-    fbcode_build,
-    ignore = "allocation counts cover only the test crate in Buck's shared-library test builds"
-)]
-fn a_polling_response_source_saves_two_allocations_per_body_event() {
-    let boxed = allocations_per_event(false, false);
-    let polled = allocations_per_event(true, false);
-    assert_eq!(
-        boxed - polled,
-        2,
-        "{boxed} allocations per body event with read futures, {polled} polled"
-    );
-}
-
 #[test]
 fn a_polling_response_source_streams_over_owned_http1() {
     for polling in [false, true] {
-        let (_, body) = serve_tokens_on(50, polling, false, Serving::OwnedHttp1);
+        let (_, body) = serve_tokens_on(50, polling, false, CodecProtocol::Http11);
         assert_eq!(body, token_chunks(50), "polling {polling}");
     }
 }
 
 /// On the owned HTTP/1.1 driver, polling in place
 /// (`HttpSourceHolder::poll_body_event_exclusive`) saves the source's boxed
-/// read future, one heap allocation per body event. For a source read through
-/// futures, the exchange already holds the holder's read inline, so the driver
-/// does not allocate the boxed wrapper that polling saves under
-/// `UniplexSession`. The driver's own allocations are not a whole number per
-/// event, so the two modes are compared at two lengths and the saving
-/// differenced. The saved allocation is made by code compiled into this test
-/// crate, so shared-library test builds count it too.
+/// read future, one heap allocation per body event. The exchange holds a
+/// future source's read inline, and the driver's own allocations are not a
+/// whole number per event, so the two modes are compared at two lengths and
+/// the saving is differenced. The saved allocation is made by code compiled
+/// into this test crate, so shared-library test builds count it too.
 #[test]
 fn a_polling_response_source_saves_one_allocation_per_body_event_over_owned_http1() {
     let saved = |events| {
-        let (boxed, boxed_body) = serve_tokens_on(events, false, false, Serving::OwnedHttp1);
-        let (polled, polled_body) = serve_tokens_on(events, true, false, Serving::OwnedHttp1);
+        let (boxed, boxed_body) = serve_tokens_on(events, false, false, CodecProtocol::Http11);
+        let (polled, polled_body) = serve_tokens_on(events, true, false, CodecProtocol::Http11);
         assert_eq!(boxed_body, token_chunks(events));
         assert_eq!(polled_body, token_chunks(events));
         boxed - polled
@@ -390,10 +338,10 @@ fn a_polling_response_source_saves_one_allocation_per_body_event_over_owned_http
 /// counting.
 #[test]
 fn a_polling_response_source_streams_over_owned_http2_without_read_futures() {
-    serve_tokens_on(1, false, false, Serving::OwnedHttp2);
+    serve_tokens_on(1, false, false, CodecProtocol::Http2);
     let saved = |events| {
-        let (boxed, boxed_body) = serve_tokens_on(events, false, false, Serving::OwnedHttp2);
-        let (polled, polled_body) = serve_tokens_on(events, true, false, Serving::OwnedHttp2);
+        let (boxed, boxed_body) = serve_tokens_on(events, false, false, CodecProtocol::Http2);
+        let (polled, polled_body) = serve_tokens_on(events, true, false, CodecProtocol::Http2);
         assert_eq!(boxed_body, TOKEN.repeat(events), "with read futures");
         assert_eq!(polled_body, TOKEN.repeat(events), "polled");
         boxed - polled
@@ -406,20 +354,51 @@ fn a_polling_response_source_streams_over_owned_http2_without_read_futures() {
     );
 }
 
-/// HTTP/1.1 egress batching polls a token stream's source once without waiting
-/// before each flush. With `router_session`'s settings that poll must not
-/// allocate for a polling source, so polling keeps its saving.
+/// With `router_session`'s settings, polling keeps its saving of one heap
+/// allocation per body event, counted as in the owned HTTP/1.1 test.
+#[test]
+fn a_polling_response_source_keeps_its_saving_with_the_router_settings() {
+    let saved = |events| {
+        let (boxed, boxed_body) = serve_tokens_on(events, false, true, CodecProtocol::Http11);
+        let (polled, polled_body) = serve_tokens_on(events, true, true, CodecProtocol::Http11);
+        assert_eq!(boxed_body, token_chunks(events));
+        assert_eq!(polled_body, token_chunks(events));
+        boxed - polled
+    };
+    let (short, long) = (saved(200), saved(400));
+    assert_eq!(
+        long - short,
+        200,
+        "{short} allocations saved over 200 body events, {long} over 400"
+    );
+}
+
+/// The heap allocations of 200 more body events, from the difference between
+/// two response lengths, so that per-request costs cancel.
+fn allocations_for_200_events(polling: bool, router_settings: bool) -> usize {
+    // A first connection takes the path's one-time allocations.
+    serve_tokens(1, polling, router_settings);
+    let (short, short_body) = serve_tokens(200, polling, router_settings);
+    let (long, long_body) = serve_tokens(400, polling, router_settings);
+    assert_eq!(short_body, token_chunks(200));
+    assert_eq!(long_body, token_chunks(400));
+    long - short
+}
+
+/// With `router_session`'s settings, a polling source allocates no more for
+/// 200 more body events than it does without them, so equal growth in the
+/// boxed and polled modes does not hide behind the saving above.
 #[test]
 #[cfg_attr(
     fbcode_build,
     ignore = "allocation counts cover only the test crate in Buck's shared-library test builds"
 )]
-fn a_polling_response_source_allocates_no_more_per_body_event_with_the_router_settings() {
-    let plain = allocations_per_event(true, false);
-    let router = allocations_per_event(true, true);
+fn a_polling_response_source_allocates_no_more_with_the_router_settings() {
+    let plain = allocations_for_200_events(true, false);
+    let router = allocations_for_200_events(true, true);
     assert!(
         router <= plain,
-        "{router} allocations per body event with the router's settings, {plain} without"
+        "{router} allocations for 200 body events with the router's settings, {plain} without"
     );
 }
 
@@ -677,14 +656,14 @@ fn h2_post_head(path: &[u8]) -> Vec<u8> {
     wire
 }
 
-/// Serves one request whose body has `events` 16-byte events on `serving`,
+/// Serves one request whose body has `events` 16-byte events over `protocol`,
 /// to a handler that uses the body as `body_use` says. Returns the heap
 /// allocations of an upload's reads, or those that the worker thread made from
 /// an echo's request to its response's end. An upload's body is sent in one
 /// write; an echo's events are paced, each sent once the previous one came
 /// back.
-fn serve_request_body(events: usize, body_use: BodyUse, serving: Serving) -> usize {
-    let http2 = serving == Serving::OwnedHttp2;
+fn serve_request_body(events: usize, body_use: BodyUse, protocol: CodecProtocol) -> usize {
+    let http2 = protocol == CodecProtocol::Http2;
     let worker = HostedWorker::spawn(HostedWorkerOptions {
         command_capacity: NonZeroUsize::new(4).expect("nonzero capacity"),
         thread_name: "polled-request".to_owned(),
@@ -703,11 +682,7 @@ fn serve_request_body(events: usize, body_use: BodyUse, serving: Serving) -> usi
                     let connect = TcpStream::connect(listener.local_addr().expect("address"));
                     let (client, accepted) = tokio::join!(connect, listener.accept());
                     let (accepted, _) = accepted.expect("connection accepted");
-                    let session = ServerSessionConfig {
-                        owned_http1: serving == Serving::OwnedHttp1,
-                        owned_http2: http2,
-                        ..timers_off()
-                    };
+                    let session = timers_off();
                     let transport = TcpTransport::from_accepted(
                         &context,
                         accepted.into_std().expect("standard stream"),
@@ -816,13 +791,13 @@ fn serve_request_body(events: usize, body_use: BodyUse, serving: Serving) -> usi
     counted
 }
 
-/// The heap allocations of 200 request body events on `serving`, from the
+/// The heap allocations of 200 request body events over `protocol`, from the
 /// difference between two body lengths, so that per-request costs cancel.
-fn request_body_allocations_per_200_events(body_use: BodyUse, serving: Serving) -> usize {
+fn request_body_allocations_per_200_events(body_use: BodyUse, protocol: CodecProtocol) -> usize {
     // A first connection takes the path's one-time allocations.
-    serve_request_body(1, body_use, serving);
-    let short = serve_request_body(200, body_use, serving);
-    let long = serve_request_body(400, body_use, serving);
+    serve_request_body(1, body_use, protocol);
+    let short = serve_request_body(200, body_use, protocol);
+    let long = serve_request_body(400, body_use, protocol);
     long - short
 }
 
@@ -835,8 +810,8 @@ fn request_body_allocations_per_200_events(body_use: BodyUse, serving: Serving) 
     ignore = "allocation counts cover only the test crate in Buck's shared-library test builds"
 )]
 fn owned_request_body_reads_allocate_nothing_per_event() {
-    let allocations = [Serving::OwnedHttp1, Serving::OwnedHttp2]
-        .map(|serving| request_body_allocations_per_200_events(BodyUse::Upload, serving));
+    let allocations = [CodecProtocol::Http11, CodecProtocol::Http2]
+        .map(|protocol| request_body_allocations_per_200_events(BodyUse::Upload, protocol));
     assert_eq!(allocations, [0, 0], "owned HTTP/1.1 and HTTP/2");
 }
 
@@ -852,7 +827,7 @@ fn owned_request_body_reads_allocate_nothing_per_event() {
     ignore = "allocation counts cover only the test crate in Buck's shared-library test builds"
 )]
 fn owned_echo_responses_read_the_request_body_without_read_futures() {
-    let allocations = [Serving::OwnedHttp1, Serving::OwnedHttp2]
-        .map(|serving| request_body_allocations_per_200_events(BodyUse::Echo, serving));
+    let allocations = [CodecProtocol::Http11, CodecProtocol::Http2]
+        .map(|protocol| request_body_allocations_per_200_events(BodyUse::Echo, protocol));
     assert_eq!(allocations, [100, 300], "owned HTTP/1.1 and HTTP/2");
 }

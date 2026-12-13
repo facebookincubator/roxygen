@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! `ServerSessionConfig::owned_deadlines` on the owned drivers (`owned_http1`, `owned_http2`).
+//! `ServerSessionConfig::owned_deadlines` on the owned drivers.
 
 use std::future::Future;
 use std::io::Write;
@@ -65,7 +65,7 @@ use crate::ConnectionId;
 use crate::ConnectionLifecycleObserver;
 use crate::ConnectionOutcome;
 use crate::acceptor::ServerSessionConfig;
-use crate::acceptor::owned_http2_session_config;
+use crate::acceptor::http2_session_config;
 use crate::connection::ServeTransportOptions;
 use crate::connection::serve_transport;
 use crate::scoped_server::ScopedHttpServer;
@@ -133,7 +133,6 @@ fn server_owned_h1_path_applies_session_deadlines() {
             stream_read_timeout: Duration::ZERO,
             connection_idle_timeout: Duration::ZERO,
             write_timeout: Duration::ZERO,
-            owned_http1: true,
             owned_deadlines: OwnedConnectionDeadlines::new(
                 HANDSHAKE,
                 Duration::ZERO,
@@ -192,11 +191,10 @@ fn owned_http2_path_copies_session_deadlines() {
         DeadlineExpiry::Drain,
     );
     let session = ServerSessionConfig {
-        owned_http2: true,
         owned_deadlines: deadlines,
         ..ServerSessionConfig::default()
     };
-    assert_eq!(owned_http2_session_config(&session).deadlines, deadlines);
+    assert_eq!(http2_session_config(&session).deadlines, deadlines);
     assert_eq!(
         ServerSessionConfig::default().owned_deadlines,
         OwnedConnectionDeadlines::default(),
@@ -407,7 +405,6 @@ fn tls_idle_is_refreshed_by_staged_plaintext_write() {
         stream_read_timeout: Duration::ZERO,
         connection_idle_timeout: Duration::ZERO,
         write_timeout: Duration::ZERO,
-        owned_http1: true,
         owned_deadlines: OwnedConnectionDeadlines::new(
             TIMEOUT,
             TLS_IDLE,

@@ -43,7 +43,6 @@ tower-service = "0.3.3"
 
 [dev-dependencies]
 axum = "0.8.9"
-ferroxygen_session = { path = "../../session", default-features = false }
 http-body-util = "0.1.5"
 hyper-http-proxy = "1.2.0"
 hyper-rustls = { version = "0.27.10", features = ["http1", "http2", "tls12"], default-features = false }

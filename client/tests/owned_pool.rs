@@ -2832,7 +2832,7 @@ async fn outcome(reservation: OwnedClientReservation) -> (Result<u16, HttpErrorC
 }
 
 /// Four acquisitions on a one-connection owned HTTP/2 pool, sent in one burst
-/// to an `owned_http2` server whose header-frame limit is 2 per long interval.
+/// to a server whose header-frame limit is 2 per long interval.
 /// The first two get responses. The third header block crosses the limit: its
 /// head is not delivered, it is cancelled without a RST_STREAM, and the server
 /// drains with GOAWAY(last incoming stream, `NO_ERROR`). The GOAWAY covers it,
@@ -2845,7 +2845,6 @@ fn an_owned_http2_burst_past_the_header_limit_resends_only_unprocessed_requests(
         shutdown_on_signals: Vec::new(),
         ..ServerConfig::default()
     };
-    config.session.owned_http2 = true;
     config.session.http2_rate_limits = Http2RateLimitConfig {
         header_frames: RateLimitConfig::new(2, Duration::from_secs(60), 2),
         ..Http2RateLimitConfig::default()

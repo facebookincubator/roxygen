@@ -60,8 +60,8 @@ use roxygen_session::owned::OwnedApplication;
 use roxygen_session::owned::OwnedExchange;
 use tokio::sync::watch;
 
-/// Turns a handler failure into an error response that closes the connection, as
-/// `UniplexSession` does: `408` for a read timeout, `500` otherwise.
+/// Turns a handler failure into an error response that closes the connection: `408` for a
+/// read timeout, `500` otherwise.
 fn handler_response(
     result: Result<HttpSourceHolder, HttpError>,
 ) -> Result<HttpSourceHolder, HttpError> {
@@ -209,9 +209,10 @@ impl HandlerApplication {
         }
     }
 
-    fn exchange(&self) -> HandlerExchange {
+    fn exchange(&self, stream: StreamId) -> HandlerExchange {
         HandlerExchange {
             shared: Rc::clone(&self.shared),
+            stream,
             state: ExchangeState::AwaitingRequest,
             completion: None,
             cleanup_unconfirmed: false,
@@ -222,16 +223,16 @@ impl HandlerApplication {
 impl OwnedApplication for HandlerApplication {
     type Exchange = HandlerExchange;
 
-    fn new_exchange(&self, _stream: StreamId, _ingress: IngressCompletion) -> HandlerExchange {
-        self.exchange()
+    fn new_exchange(&self, stream: StreamId, _ingress: IngressCompletion) -> HandlerExchange {
+        self.exchange(stream)
     }
 
     fn new_exchange_with(
         &self,
-        _stream: StreamId,
+        stream: StreamId,
         _ingress: impl FnOnce() -> IngressCompletion,
     ) -> HandlerExchange {
-        self.exchange()
+        self.exchange(stream)
     }
 }
 
@@ -263,6 +264,7 @@ enum ExchangeState {
 
 pub(crate) struct HandlerExchange {
     shared: Rc<Shared>,
+    stream: StreamId,
     state: ExchangeState,
     completion: Option<Rc<CompletionState>>,
     cleanup_unconfirmed: bool,
@@ -455,7 +457,8 @@ impl OwnedExchange for HandlerExchange {
                     HttpHybridSource::from_header_event(head, body.into_source_holder())
                 } else {
                     HttpHybridSource::from_header_event_only(head)
-                };
+                }
+                .with_stream_id(self.stream);
                 let request = HttpSourceHolder::new(Box::new(source));
                 let completion = Rc::new(CompletionState::new());
                 self.completion = Some(Rc::clone(&completion));
@@ -702,6 +705,7 @@ mod tests {
                 handler: Rc::new(NoHandler),
                 base: HandlerSessionContext::acquire(owner).expect("the owner accepts work"),
             }),
+            stream: StreamId::new(1),
             state,
             completion: None,
             cleanup_unconfirmed: false,
@@ -1009,7 +1013,7 @@ mod tests {
         let application = HandlerApplication::new(Rc::new(AnswerAvailable), base);
         let mut context = Context::from_waker(std::task::Waker::noop());
 
-        let mut answered = application.exchange();
+        let mut answered = application.exchange(StreamId::new(1));
         assert_eq!(answered.fixed_response_len(), None, "before the request");
         request_without_body(&mut answered);
         assert_eq!(answered.fixed_response_len(), Some(AVAILABLE.len()));
@@ -1024,7 +1028,7 @@ mod tests {
         );
         answered.complete();
 
-        let mut handled = application.exchange();
+        let mut handled = application.exchange(StreamId::new(1));
         request(&mut handled, false);
         assert!(handled.handler_active());
         assert_eq!(handled.fixed_response_len(), None, "a handled request");
@@ -1048,7 +1052,7 @@ mod tests {
         assert_eq!(references(&owner), 1);
 
         handler.answer.set(true);
-        let mut answered = application.exchange();
+        let mut answered = application.exchange(StreamId::new(1));
         request_without_body(&mut answered);
         assert_eq!(references(&owner), 1);
         let mut context = Context::from_waker(std::task::Waker::noop());
@@ -1060,7 +1064,7 @@ mod tests {
         answered.complete();
 
         handler.answer.set(false);
-        let mut handled = application.exchange();
+        let mut handled = application.exchange(StreamId::new(1));
         request_without_body(&mut handled);
         assert_eq!(references(&owner), 2);
         assert_eq!(handler.kept.borrow()[0].peer_identity(), Some(&b"peer"[..]));
@@ -1070,7 +1074,7 @@ mod tests {
         handler.kept.borrow_mut().clear();
         assert_eq!(references(&owner), 1);
 
-        let unrequested = application.exchange();
+        let unrequested = application.exchange(StreamId::new(1));
         drop(application);
         assert_eq!(references(&owner), 1, "an exchange keeps the base");
         drop(unrequested);
@@ -1352,7 +1356,7 @@ mod tests {
         let owner = KeepAliveOwner::new(());
         let (application, completions, probe) =
             completion_application(&owner, CompletionBehavior::Respond);
-        let mut exchange = application.exchange();
+        let mut exchange = application.exchange(StreamId::new(1));
         request_without_body(&mut exchange);
         let completion = completions.borrow()[0].clone();
         assert_eq!(completion_result(&completion), Poll::Pending);
@@ -1405,7 +1409,7 @@ mod tests {
         assert_eq!(second.as_mut().poll(&mut context), Poll::Ready(Ok(())));
         assert_eq!(completion_result(&completion), Poll::Ready(Ok(())));
 
-        let mut next = application.exchange();
+        let mut next = application.exchange(StreamId::new(1));
         request_without_body(&mut next);
         let next_completion = completions.borrow()[1].clone();
         assert_eq!(completion_result(&next_completion), Poll::Pending);
@@ -1452,7 +1456,7 @@ mod tests {
         ] {
             let owner = KeepAliveOwner::new(());
             let (application, completions, _probe) = completion_application(&owner, behavior);
-            let mut exchange = application.exchange();
+            let mut exchange = application.exchange(StreamId::new(1));
             request_without_body(&mut exchange);
             let completion = completions.borrow()[0].clone();
             RECEIPT.with(|slot| *slot.borrow_mut() = Some(completion.clone()));
@@ -1496,7 +1500,7 @@ mod tests {
         let owner = KeepAliveOwner::new(());
         let (application, completions, probe) =
             completion_application(&owner, CompletionBehavior::Pending);
-        let mut exchange = application.exchange();
+        let mut exchange = application.exchange(StreamId::new(1));
         request_without_body(&mut exchange);
         let completion = completions.borrow()[0].clone();
         assert!(exchange.handler_active());
@@ -1512,7 +1516,7 @@ mod tests {
 
         let (application, completions, probe) =
             completion_application(&owner, CompletionBehavior::Respond);
-        let mut exchange = application.exchange();
+        let mut exchange = application.exchange(StreamId::new(1));
         request_without_body(&mut exchange);
         let completion = completions.borrow()[0].clone();
         let mut context = Context::from_waker(Waker::noop());
@@ -1536,7 +1540,7 @@ mod tests {
         for behavior in [CompletionBehavior::PanicCall, CompletionBehavior::PanicPoll] {
             let owner = KeepAliveOwner::new(());
             let (application, completions, _probe) = completion_application(&owner, behavior);
-            let mut exchange = application.exchange();
+            let mut exchange = application.exchange(StreamId::new(1));
             request_without_body(&mut exchange);
             let completion = completions.borrow()[0].clone();
             let mut context = Context::from_waker(Waker::noop());
@@ -1561,7 +1565,7 @@ mod tests {
         let owner = KeepAliveOwner::new(());
         let (application, completions, probe) =
             completion_application(&owner, CompletionBehavior::PendingDropPanic);
-        let mut exchange = application.exchange();
+        let mut exchange = application.exchange(StreamId::new(1));
         request_without_body(&mut exchange);
         let completion = completions.borrow()[0].clone();
         exchange.cancel(
@@ -1578,7 +1582,7 @@ mod tests {
 
         let (application, completions, probe) =
             completion_application(&owner, CompletionBehavior::StopPanic);
-        let mut exchange = application.exchange();
+        let mut exchange = application.exchange(StreamId::new(1));
         request_without_body(&mut exchange);
         let completion = completions.borrow()[0].clone();
         let mut context = Context::from_waker(Waker::noop());
@@ -1609,7 +1613,7 @@ mod tests {
         ] {
             let owner = KeepAliveOwner::new(());
             let (application, completions, probe) = completion_application(&owner, behavior);
-            let mut exchange = application.exchange();
+            let mut exchange = application.exchange(StreamId::new(1));
             request_without_body(&mut exchange);
             let completion = completions.borrow()[0].clone();
             let mut context = Context::from_waker(Waker::noop());
@@ -1650,7 +1654,7 @@ mod tests {
             let owner = KeepAliveOwner::new(());
             let (application, completions, probe) =
                 completion_application(&owner, CompletionBehavior::Source(panic));
-            let mut exchange = application.exchange();
+            let mut exchange = application.exchange(StreamId::new(1));
             request_without_body(&mut exchange);
             let completion = completions.borrow()[0].clone();
             let mut context = Context::from_waker(Waker::noop());
@@ -1688,7 +1692,7 @@ mod tests {
         let owner = KeepAliveOwner::new(());
         let (application, completions, probe) =
             completion_application(&owner, CompletionBehavior::StopPanic);
-        let mut exchange = application.exchange();
+        let mut exchange = application.exchange(StreamId::new(1));
         request_without_body(&mut exchange);
         let completion = completions.borrow()[0].clone();
         let mut context = Context::from_waker(Waker::noop());

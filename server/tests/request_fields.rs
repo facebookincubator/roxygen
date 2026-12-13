@@ -341,14 +341,6 @@ async fn serve_methods_with(
     (seen.into_iter().map(|seen| seen.method).collect(), statuses)
 }
 
-/// `session(exact_method_tokens)` with `owned_http1`.
-fn owned_session(exact_method_tokens: bool) -> ServerSessionConfig {
-    ServerSessionConfig {
-        owned_http1: true,
-        ..session(exact_method_tokens)
-    }
-}
-
 fn method_requests(protocol: CodecProtocol) -> Vec<Vec<u8>> {
     if protocol == CodecProtocol::Http11 {
         METHODS.iter().map(|method| http1_request(method)).collect()
@@ -388,14 +380,6 @@ async fn serve_fields_with(
     let (mut seen, _) = serve(&context, protocol, session, &field_requests(protocol), 1).await;
     assert_eq!(seen.len(), 1);
     seen.remove(0).headers
-}
-
-/// `verbatim_session(verbatim_http2_header_values)` with `owned_http2`.
-fn owned_h2_verbatim_session(verbatim_http2_header_values: bool) -> ServerSessionConfig {
-    ServerSessionConfig {
-        owned_http2: true,
-        ..verbatim_session(verbatim_http2_header_values)
-    }
 }
 
 /// What hyper's server (hyper-util's `auto` builder, as `axum::serve` uses it)
@@ -528,46 +512,6 @@ fn h2c_request_methods_are_canonicalized_by_default() {
     });
 }
 
-#[test]
-fn owned_http1_configuration_accepts_the_http2_method_option() {
-    assert_eq!(owned_session(true).check_owned_http1(), Ok(()));
-}
-
-#[test]
-fn http2_method_option_does_not_broaden_owned_http1_methods() {
-    on_worker(|context| async move {
-        let (methods, statuses) =
-            serve_methods_with(context, CodecProtocol::Http11, owned_session(true)).await;
-        assert_eq!(methods, ["POST", "PURGE"]);
-        assert_eq!(statuses, [200, 400, 400, 200]);
-    });
-}
-
-#[test]
-fn owned_http1_requests_with_a_method_outside_llhttp_table_get_400_by_default() {
-    on_worker(|context| async move {
-        let (methods, statuses) =
-            serve_methods_with(context, CodecProtocol::Http11, owned_session(false)).await;
-        assert_eq!(methods, ["POST", "PURGE"]);
-        assert_eq!(statuses, [200, 400, 400, 200]);
-    });
-}
-
-#[test]
-fn exact_method_tokens_still_refuse_a_method_that_is_not_a_token_over_owned_http1() {
-    on_worker(|context| async move {
-        RECORDED.with(|recorded| recorded.borrow_mut().clear());
-        let (_connection, mut client) =
-            connect_served(&context, CodecProtocol::Http11, owned_session(true)).await;
-        client
-            .write_all(&http1_request(b"P@ST"))
-            .await
-            .expect("request written");
-        assert_eq!(http1_status(&mut client).await, 400);
-        assert!(RECORDED.with(|recorded| recorded.borrow().is_empty()));
-    });
-}
-
 /// The frame types (and RST_STREAM error codes) the server sent on stream 1,
 /// until the stream or the connection ends.
 async fn h2_stream_1_frames(client: &mut TcpStream) -> Vec<(u8, u32)> {
@@ -664,41 +608,6 @@ fn h2c_field_values_are_trimmed_by_default() {
     on_worker(|context| async move {
         assert_eq!(
             serve_fields(context, CodecProtocol::Http2, false).await,
-            fields(&TRIMMED_FIELDS)
-        );
-    });
-}
-
-#[test]
-fn owned_http2_accepts_verbatim_http2_header_values() {
-    assert_eq!(owned_h2_verbatim_session(true).check_owned_http2(), Ok(()));
-}
-
-#[test]
-fn verbatim_http2_header_values_reach_the_application_as_sent_over_owned_h2c_when_enabled() {
-    on_worker(|context| async move {
-        assert_eq!(
-            serve_fields_with(
-                context,
-                CodecProtocol::Http2,
-                owned_h2_verbatim_session(true)
-            )
-            .await,
-            fields(&PADDED_FIELDS)
-        );
-    });
-}
-
-#[test]
-fn owned_h2c_field_values_are_trimmed_by_default() {
-    on_worker(|context| async move {
-        assert_eq!(
-            serve_fields_with(
-                context,
-                CodecProtocol::Http2,
-                owned_h2_verbatim_session(false)
-            )
-            .await,
             fields(&TRIMMED_FIELDS)
         );
     });
@@ -822,27 +731,6 @@ async fn one_recorded(mut recorded: impl FnMut() -> Vec<RequestSeen>) -> Request
     seen.remove(0)
 }
 
-/// What the application saw of `request` over h2c, and the frames (with
-/// RST_STREAM codes) the server sent on stream 1.
-async fn serve_body(
-    context: &WorkerContext,
-    session: ServerSessionConfig,
-    request: &[u8],
-) -> (RequestSeen, Vec<(u8, u32)>) {
-    REQUESTS.with(|seen| seen.borrow_mut().clear());
-    let (_connection, mut client) = connect_served_with(
-        context,
-        CodecProtocol::Http2,
-        session,
-        Rc::new(BodyRecordingHandler),
-    )
-    .await;
-    client.write_all(request).await.expect("request written");
-    let frames = h2_stream_1_frames(&mut client).await;
-    let seen = one_recorded(|| REQUESTS.with(|seen| seen.take())).await;
-    (seen, frames)
-}
-
 /// What hyper's service sees of `request` over h2c, reading its body to its end,
 /// and the frames (with RST_STREAM codes) hyper's server sent on stream 1.
 fn hyper_body_seen(request: &[u8]) -> (RequestSeen, Vec<(u8, u32)>) {
@@ -918,10 +806,13 @@ fn an_empty_h2c_content_length_ending_the_request_reads_as_zero_as_h2_reads_it()
          HEADERS frame"
     );
     on_worker(move |context| async move {
-        assert_eq!(
-            serve_body(&context, verbatim_session(true), &request).await,
-            expected
+        let (seen, frames) = serve_body_recorded(&context, verbatim_session(true), &request).await;
+        assert_eq!(seen, [expected.0]);
+        assert!(
+            frames.iter().all(|(kind, _)| *kind != 0x3),
+            "the 200 ends the stream without a reset: {frames:?}"
         );
+        assert_eq!(frames.first(), Some(&(0x1, 0)));
     });
 }
 
@@ -945,13 +836,16 @@ fn an_empty_h2c_content_length_followed_by_data_fails_the_request_as_a_zero_one_
         );
     }
     // Roxygen fails both, as it fails any overrun of a declared length that arrives
-    // with the head. The error discards the head before the handler reads it, and
-    // the stream is reset with INTERNAL_ERROR.
+    // with the head. The stream fails before the head reaches the handler, and it is
+    // reset with INTERNAL_ERROR.
     on_worker(move |context| async move {
         for request in [&empty, &zero] {
-            assert_eq!(
-                serve_body(&context, verbatim_session(true), request).await,
-                (RequestSeen::HeadFailed, vec![(0x3, 0x2)])
+            let (seen, frames) =
+                serve_body_recorded(&context, verbatim_session(true), request).await;
+            assert_eq!(frames, [(0x3, 0x2)]);
+            assert!(
+                seen.is_empty(),
+                "the driver fails the stream before the head reaches the handler: {seen:?}"
             );
         }
     });
@@ -977,52 +871,6 @@ async fn serve_body_recorded(
     let frames = h2_stream_1_frames(&mut client).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
     (REQUESTS.with(|seen| seen.take()), frames)
-}
-
-#[test]
-fn an_empty_h2c_content_length_ending_the_request_reads_as_zero_over_owned_http2() {
-    let request = h2c_content_length_request(b"", None);
-    on_worker(move |context| async move {
-        let (seen, frames) =
-            serve_body_recorded(&context, owned_h2_verbatim_session(true), &request).await;
-        assert_eq!(
-            seen,
-            [RequestSeen::Read {
-                content_length: vec![Vec::new()],
-                body: Some(Vec::new()),
-            }]
-        );
-        assert!(
-            frames.iter().all(|(kind, _)| *kind != 0x3),
-            "the 200 ends the stream without a reset: {frames:?}"
-        );
-        assert_eq!(frames.first(), Some(&(0x1, 0)));
-    });
-}
-
-#[test]
-fn an_empty_h2c_content_length_followed_by_data_fails_the_request_as_a_zero_one_does_over_owned_http2()
- {
-    let empty = h2c_content_length_request(b"", Some(b"abc"));
-    let zero = h2c_content_length_request(b"0", Some(b"abc"));
-    on_worker(move |context| async move {
-        let (zero_seen, zero_frames) =
-            serve_body_recorded(&context, owned_h2_verbatim_session(true), &zero).await;
-        let (empty_seen, empty_frames) =
-            serve_body_recorded(&context, owned_h2_verbatim_session(true), &empty).await;
-        // As on `UniplexSession`
-        // (`an_empty_h2c_content_length_followed_by_data_fails_the_request_as_a_zero_one_does`),
-        // the overrun fails the request before the application reads its head, and the stream
-        // is reset with INTERNAL_ERROR.
-        assert_eq!(zero_frames, [(0x3, 0x2)]);
-        assert!(
-            zero_seen.is_empty(),
-            "the owned driver fails the stream before the head reaches the handler: \
-             {zero_seen:?}"
-        );
-        assert_eq!(empty_frames, zero_frames);
-        assert_eq!(empty_seen, zero_seen);
-    });
 }
 
 /// What the application saw of an h2c POST with `content-length: <content_length>`, and each
@@ -1072,11 +920,10 @@ async fn serve_split_overrun(
 
 /// A body read that fails while the request is still open, after the application has read
 /// the head, here on DATA overrunning the declared length. The handler's failure becomes a
-/// 500 on both drivers. `UniplexSession` then sends that 500's body with END_STREAM, and
-/// `owned_http2` resets the stream with INTERNAL_ERROR. This holds for any declared length,
-/// and an empty one with `verbatim_http2_header_values` fails on each driver as `0` does.
+/// 500, and the driver then resets the stream with INTERNAL_ERROR. This holds for any declared
+/// length, and an empty one with `verbatim_http2_header_values` fails as `0` does.
 #[test]
-fn an_h2c_overrun_after_the_head_gets_a_500_then_its_body_or_over_owned_http2_a_reset() {
+fn an_h2c_overrun_after_the_head_gets_a_500_then_a_reset() {
     on_worker(|context| async move {
         for (verbatim, content_length) in [
             (false, b"0".as_slice()),
@@ -1084,69 +931,53 @@ fn an_h2c_overrun_after_the_head_gets_a_500_then_its_body_or_over_owned_http2_a_
             (true, b"0"),
             (true, b""),
         ] {
-            for owned_http2 in [false, true] {
-                let case = format!(
-                    "verbatim {verbatim}, content-length {:?}, owned_http2 {owned_http2}",
-                    String::from_utf8_lossy(content_length)
-                );
-                let session = ServerSessionConfig {
-                    owned_http2,
-                    ..verbatim_session(verbatim)
-                };
-                let (seen, frames) = serve_split_overrun(&context, session, content_length).await;
-                assert_eq!(
-                    seen,
-                    RequestSeen::Read {
-                        content_length: vec![content_length.to_vec()],
-                        body: None,
-                    },
-                    "{case}: the body read fails before any overrunning byte"
-                );
-                let [(head_kind, head_flags, head), (kind, flags, payload)] = frames.as_slice()
-                else {
-                    panic!("{case}: {frames:?}");
-                };
-                // A HEADERS frame that ends its block but not the stream, led by `:status 500`
-                // (HPACK static entry 14).
-                assert_eq!(
-                    (*head_kind, *head_flags, head.first()),
-                    (0x1, 0x4, Some(&0x8e)),
-                    "{case}"
-                );
-                let expected: (u8, u8, &[u8]) = if owned_http2 {
-                    (0x3, 0, &[0, 0, 0, 0x2])
-                } else {
-                    (0x0, 0x1, b"request body failed")
-                };
-                assert_eq!((*kind, *flags, payload.as_slice()), expected, "{case}");
-            }
+            let case = format!(
+                "verbatim {verbatim}, content-length {:?}",
+                String::from_utf8_lossy(content_length)
+            );
+            let session = verbatim_session(verbatim);
+            let (seen, frames) = serve_split_overrun(&context, session, content_length).await;
+            assert_eq!(
+                seen,
+                RequestSeen::Read {
+                    content_length: vec![content_length.to_vec()],
+                    body: None,
+                },
+                "{case}: the body read fails before any overrunning byte"
+            );
+            let [(head_kind, head_flags, head), (kind, flags, payload)] = frames.as_slice() else {
+                panic!("{case}: {frames:?}");
+            };
+            // A HEADERS frame that ends its block but not the stream, led by `:status 500`
+            // (HPACK static entry 14).
+            assert_eq!(
+                (*head_kind, *head_flags, head.first()),
+                (0x1, 0x4, Some(&0x8e)),
+                "{case}"
+            );
+            let expected: (u8, u8, &[u8]) = (0x3, 0, &[0, 0, 0, 0x2]);
+            assert_eq!((*kind, *flags, payload.as_slice()), expected, "{case}");
         }
     });
 }
 
-/// Without `verbatim_http2_header_values` an empty `content-length` leaves the body unchecked
-/// on both drivers, so the application reads the DATA and the server responds with 200.
+/// Without `verbatim_http2_header_values` an empty `content-length` leaves the body unchecked,
+/// so the application reads the DATA and the server responds with 200.
 #[test]
-fn an_empty_h2c_content_length_leaves_the_body_unchecked_by_default_on_both_drivers() {
+fn an_empty_h2c_content_length_leaves_the_body_unchecked_by_default() {
     let request = h2c_content_length_request(b"", Some(b"abc"));
     on_worker(move |context| async move {
-        for owned_http2 in [false, true] {
-            let session = ServerSessionConfig {
-                owned_http2,
-                ..verbatim_session(false)
-            };
-            assert_eq!(
-                serve_body_recorded(&context, session, &request).await,
-                (
-                    vec![RequestSeen::Read {
-                        content_length: vec![Vec::new()],
-                        body: Some(b"abc".to_vec()),
-                    }],
-                    vec![(0x1, 0)],
-                ),
-                "owned_http2 {owned_http2}"
-            );
-        }
+        let session = verbatim_session(false);
+        assert_eq!(
+            serve_body_recorded(&context, session, &request).await,
+            (
+                vec![RequestSeen::Read {
+                    content_length: vec![Vec::new()],
+                    body: Some(b"abc".to_vec()),
+                }],
+                vec![(0x1, 0)],
+            )
+        );
     });
 }
 
@@ -1179,25 +1010,17 @@ impl HttpHandler for DateHandler {
     }
 }
 
-/// The four server paths, HTTP/1.1 and h2c each on `UniplexSession` and on its owned
-/// driver, with `add_date_header_to_response`.
+/// The two server paths, HTTP/1.1 and h2c, with `add_date_header_to_response`.
 fn date_paths(
     add_date_header_to_response: bool,
-) -> [(&'static str, CodecProtocol, ServerSessionConfig); 4] {
-    let uniplex = ServerSessionConfig {
+) -> [(&'static str, CodecProtocol, ServerSessionConfig); 2] {
+    let session = ServerSessionConfig {
         add_date_header_to_response,
         ..session(false)
     };
-    let owned = ServerSessionConfig {
-        owned_http1: true,
-        owned_http2: true,
-        ..uniplex.clone()
-    };
     [
-        ("HTTP/1.1", CodecProtocol::Http11, uniplex.clone()),
-        ("owned HTTP/1.1", CodecProtocol::Http11, owned.clone()),
-        ("h2c", CodecProtocol::Http2, uniplex),
-        ("owned h2c", CodecProtocol::Http2, owned),
+        ("HTTP/1.1", CodecProtocol::Http11, session.clone()),
+        ("h2c", CodecProtocol::Http2, session),
     ]
 }
 

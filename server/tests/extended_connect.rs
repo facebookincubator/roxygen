@@ -343,7 +343,7 @@ fn run_tunnel(client: &mut TcpStream) -> TunnelRun {
 }
 
 /// A 1 MiB extended CONNECT tunnel in each direction at once, through `HttpServer` with
-/// `owned_http2`, an echoing handler and 65535-byte windows: the client's upload and the
+/// an echoing handler and 65535-byte windows: the client's upload and the
 /// server's echo interleave under flow control, and every byte returns in order before
 /// the echo's END_STREAM ends the stream, with no reset.
 #[test]
@@ -357,7 +357,6 @@ fn owned_h2_connect_full_duplex_tunnel() {
         stream_read_timeout: Duration::ZERO,
         connection_idle_timeout: Duration::ZERO,
         write_timeout: Duration::ZERO,
-        owned_http2: true,
         ..ServerSessionConfig::default()
     };
     session.settings.push(CodecSetting {

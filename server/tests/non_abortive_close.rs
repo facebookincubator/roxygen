@@ -146,12 +146,11 @@ where
     );
 }
 
-fn session(non_abortive_close: bool, owned_http1: bool) -> ServerSessionConfig {
+fn session(non_abortive_close: bool) -> ServerSessionConfig {
     ServerSessionConfig {
         stream_read_timeout: Duration::ZERO,
         connection_idle_timeout: Duration::ZERO,
         write_timeout: Duration::ZERO,
-        owned_http1,
         non_abortive_close,
         ..ServerSessionConfig::default()
     }
@@ -389,7 +388,7 @@ fn non_abortive_close_refuses_an_attached_tls_transport() {
         );
         let _client = client.expect("client connects");
         let (accepted, _) = accepted.expect("connection accepted");
-        let session = session(true, false);
+        let session = session(true);
         let transport = TcpTransport::from_accepted(
             &context,
             accepted.into_std().expect("standard stream"),
@@ -415,35 +414,28 @@ fn non_abortive_close_refuses_an_attached_tls_transport() {
 #[test]
 fn http1_body_error_resets_by_default() {
     let _spawn = CHILD_SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
-    for owned in [false, true] {
-        on_worker(move |context| async move {
-            let (received, terminated, reset) = body_failure(context, session(false, owned)).await;
-            assert!(reset, "owned {owned}: the connection ends with a reset");
-            assert!(
-                !terminated,
-                "owned {owned}: the aborted body has no last chunk"
-            );
-            assert!(
-                received < BODY,
-                "owned {owned}: unsent bytes are discarded, {received} arrived"
-            );
-        });
-    }
+    on_worker(move |context| async move {
+        let (received, terminated, reset) = body_failure(context, session(false)).await;
+        assert!(reset, "the connection ends with a reset");
+        assert!(!terminated, "the aborted body has no last chunk");
+        assert!(
+            received < BODY,
+            "unsent bytes are discarded, {received} arrived"
+        );
+    });
 }
 
 /// As hyper, which drops a connection whose response body failed: the client
 /// receives every byte the session wrote, then EOF, and no last chunk.
 #[test]
 fn http1_body_error_closes_after_the_written_bytes_when_enabled() {
-    for owned in [false, true] {
-        on_worker(move |context| async move {
-            assert_eq!(
-                body_failure(context, session(true, owned)).await,
-                (BODY, false, false),
-                "owned {owned}: the whole body, no last chunk, EOF"
-            );
-        });
-    }
+    on_worker(move |context| async move {
+        assert_eq!(
+            body_failure(context, session(true)).await,
+            (BODY, false, false),
+            "the whole body, no last chunk, EOF"
+        );
+    });
 }
 
 #[derive(Default)]
@@ -485,10 +477,7 @@ async fn cancelled(context: WorkerContext, session: ServerSessionConfig) -> (Vec
 #[test]
 fn http1_cancelled_connection_resets_by_default() {
     on_worker(|context| async move {
-        assert_eq!(
-            cancelled(context, session(false, false)).await,
-            (Vec::new(), true)
-        );
+        assert_eq!(cancelled(context, session(false)).await, (Vec::new(), true));
     });
 }
 
@@ -496,10 +485,7 @@ fn http1_cancelled_connection_resets_by_default() {
 #[test]
 fn http1_cancelled_connection_closes_with_eof_when_enabled() {
     on_worker(|context| async move {
-        assert_eq!(
-            cancelled(context, session(true, false)).await,
-            (Vec::new(), false)
-        );
+        assert_eq!(cancelled(context, session(true)).await, (Vec::new(), false));
     });
 }
 
@@ -509,14 +495,11 @@ const H2_REQUEST: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\
     \x00\x00\x00\x04\x00\x00\x00\x00\x00\
     \x00\x00\x0e\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x09localhost";
 
-/// Cancels an `owned_http2` connection whose exchange is held, which resets
+/// Cancels an owned HTTP/2 connection whose exchange is held, which resets
 /// its transport; returns whether the connection ended with a reset.
 async fn owned_http2_cancelled(context: WorkerContext, non_abortive_close: bool) -> bool {
     let held = Rc::new(Held::default());
-    let session = ServerSessionConfig {
-        owned_http2: true,
-        ..session(non_abortive_close, false)
-    };
+    let session = session(non_abortive_close);
     let (connection, mut client) = serve_loopback_with(
         &context,
         CodecProtocol::Http2,
@@ -531,8 +514,8 @@ async fn owned_http2_cancelled(context: WorkerContext, non_abortive_close: bool)
     read_until_closed(&mut client).await.1
 }
 
-/// `owned_http2` applies the option as `owned_http1` does. The acceptor sets
-/// the transport flag before it picks the driver, so the reset that ends a
+/// HTTP/2 applies the option as HTTP/1.1 does. The acceptor sets the
+/// transport flag before it picks the driver, so the reset that ends a
 /// cancelled owned HTTP/2 connection (RST by default) ends it with EOF.
 #[test]
 fn owned_http2_cancelled_connection_closes_with_eof_when_enabled() {
@@ -581,7 +564,7 @@ fn goaway_codes(wire: &[u8]) -> Vec<u32> {
     codes
 }
 
-/// An `owned_http2` connection whose reset limit is 1 receives three requests,
+/// An owned HTTP/2 connection whose reset limit is 1 receives three requests,
 /// each reset by the client; returns the GOAWAY codes it wrote and whether it
 /// ended with a reset.
 async fn owned_http2_reset_flood(
@@ -591,12 +574,11 @@ async fn owned_http2_reset_flood(
     let held = Rc::new(Held::default());
     let one = RateLimitConfig::new(1, Duration::from_secs(60), 1);
     let session = ServerSessionConfig {
-        owned_http2: true,
         http2_rate_limits: Http2RateLimitConfig {
             resets: one,
             ..Http2RateLimitConfig::default()
         },
-        ..session(non_abortive_close, false)
+        ..session(non_abortive_close)
     };
     let (_connection, mut client) = serve_loopback_with(
         &context,
@@ -614,7 +596,7 @@ async fn owned_http2_reset_flood(
     (goaway_codes(&wire), reset)
 }
 
-/// A reset-flood breach on `owned_http2` fails the connection with
+/// A reset-flood breach fails the connection with
 /// GOAWAY(`CANCEL`) and then a FIN, with or without `non_abortive_close`.
 #[test]
 fn owned_http2_reset_flood_closes_with_eof() {
@@ -746,26 +728,20 @@ async fn ready_body_failure(
 /// when a response body fails. With batching, a body and its error that are
 /// ready together discard the serialized response, which the peer is not
 /// reading, and the connection closes immediately with FIN (no last chunk, no
-/// wait on a peer that stopped reading, despite the zero write timeout). The
-/// owned HTTP/1.1 driver, which writes a turn's output together, does the same.
+/// wait on a peer that stopped reading, despite the zero write timeout).
 #[test]
 fn http1_ready_body_error_abandons_unwritten_output_when_non_abortive() {
-    for owned in [false, true] {
-        on_worker(move |context| async move {
-            let session = session(true, owned);
-            let (closed, wire, reset) =
-                ready_body_failure(context, session, Duration::from_secs(2)).await;
-            assert!(
-                closed,
-                "owned {owned}: the session closes without the peer reading"
-            );
-            assert!(!reset, "owned {owned}: the connection ends with FIN");
-            assert_eq!(
-                wire, b"",
-                "owned {owned}: the head and body serialized with the error are never written"
-            );
-        });
-    }
+    on_worker(move |context| async move {
+        let session = session(true);
+        let (closed, wire, reset) =
+            ready_body_failure(context, session, Duration::from_secs(2)).await;
+        assert!(closed, "the session closes without the peer reading");
+        assert!(!reset, "the connection ends with FIN");
+        assert_eq!(
+            wire, b"",
+            "the head and body serialized with the error are never written"
+        );
+    });
 }
 
 /// Checks the default: the session writes what it serialized before resetting,
@@ -774,22 +750,16 @@ fn http1_ready_body_error_abandons_unwritten_output_when_non_abortive() {
 /// the abortive reset.
 #[test]
 fn http1_ready_body_error_waits_for_the_peer_by_default() {
-    for owned in [false, true] {
-        on_worker(move |context| async move {
-            let (closed, wire, reset) =
-                ready_body_failure(context, session(false, owned), Duration::from_millis(300))
-                    .await;
-            assert!(
-                !closed,
-                "owned {owned}: the session waits for the peer to read"
-            );
-            assert!(reset, "owned {owned}: the connection ends with a reset");
-            assert!(
-                !wire.ends_with(b"0\r\n\r\n"),
-                "owned {owned}: the failed body does not end with a last chunk"
-            );
-        });
-    }
+    on_worker(move |context| async move {
+        let (closed, wire, reset) =
+            ready_body_failure(context, session(false), Duration::from_millis(300)).await;
+        assert!(!closed, "the session waits for the peer to read");
+        assert!(reset, "the connection ends with a reset");
+        assert!(
+            !wire.ends_with(b"0\r\n\r\n"),
+            "the failed body does not end with a last chunk"
+        );
+    });
 }
 
 /// Waits until `done` holds, within `TIMEOUT`.
@@ -1018,14 +988,6 @@ fn tls_options() -> (TlsServerOptions, Vec<u8>) {
     (options, certificate)
 }
 
-/// The untimed owned session of the TLS tests.
-fn tls_session(non_abortive_close: bool) -> ServerSessionConfig {
-    ServerSessionConfig {
-        owned_http2: true,
-        ..session(non_abortive_close, true)
-    }
-}
-
 /// The server configuration of the TLS tests, and its certificate. Each accepted socket gets a
 /// small send buffer, so that a large response blocks.
 fn tls_server_config(mut session: ServerSessionConfig) -> (ServerConfig, Vec<u8>) {
@@ -1068,7 +1030,7 @@ impl TlsServer {
         Self::new(server, certificate, probe)
     }
 
-    /// Starts the server with `session`, serving `HeldHandler` on the built-in owned drivers.
+    /// Starts the server with `session`, serving `HeldHandler`.
     fn start_with_handler(session: ServerSessionConfig) -> Self {
         let (config, certificate) = tls_server_config(session);
         let server = HttpServer::start(
@@ -1183,7 +1145,7 @@ fn read_until_tls_end(client: &mut TlsClient) -> (Vec<u8>, TlsEnd) {
 
 /// Hard-closes an HTTP/1.1 TLS connection whose exchange is held; returns how it ended.
 fn tls_hard_close_held(non_abortive_close: bool) -> TlsEnd {
-    let server = TlsServer::start(tls_session(non_abortive_close));
+    let server = TlsServer::start(session(non_abortive_close));
     let mut client = server.connect(b"http/1.1");
     client
         .write_all(b"GET /hard-close HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -1197,7 +1159,7 @@ fn tls_hard_close_held(non_abortive_close: bool) -> TlsEnd {
 /// Hard-closes an HTTP/1.1 TLS connection while its response write is blocked on a client that
 /// does not read; returns how the connection ended once the client reads.
 fn tls_hard_close_writing(non_abortive_close: bool) -> TlsEnd {
-    let server = TlsServer::start(tls_session(non_abortive_close));
+    let server = TlsServer::start(session(non_abortive_close));
     let mut client = server.connect_with(b"http/1.1", Some(CLIENT_RECEIVE_BUFFER as usize));
     client
         .write_all(b"GET /big-then-hard-close HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -1235,7 +1197,7 @@ fn tls_cancel_with_non_abortive_close_yields_eof() {
 /// Serves `/ok` on an HTTP/1.1 TLS connection whose request asks to close it; returns the
 /// response and how the connection ended.
 fn tls_graceful_close(non_abortive_close: bool) -> (Vec<u8>, TlsEnd) {
-    let server = TlsServer::start(tls_session(non_abortive_close));
+    let server = TlsServer::start(session(non_abortive_close));
     let mut client = server.connect(b"http/1.1");
     client
         .write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -1277,7 +1239,7 @@ fn tls_cancel_default_yields_reset() {
 /// ciphertext included, and then FIN with no close_notify.
 #[test]
 fn skip_tls_close_notify_ends_with_fin_after_flush() {
-    let server = TlsServer::start(tls_session(false));
+    let server = TlsServer::start(session(false));
     let mut client = server.connect_with(b"http/1.1", Some(CLIENT_RECEIVE_BUFFER as usize));
     client
         .write_all(
@@ -1345,7 +1307,7 @@ fn h2_exchange(session: ServerSessionConfig, wire: &[u8]) -> (Vec<u8>, TlsEnd) {
 fn h2_graceful_end() -> (Vec<u8>, TlsEnd) {
     let session = ServerSessionConfig {
         goaway_timeout: Duration::from_millis(100),
-        ..tls_session(true)
+        ..session(true)
     };
     let mut wire = h2_preface();
     wire.extend(h2_get(1, b"/drain"));
@@ -1363,7 +1325,7 @@ fn h2_graceful_end() -> (Vec<u8>, TlsEnd) {
 fn h2_protocol_error() -> (Vec<u8>, TlsEnd) {
     let mut wire = h2_preface();
     wire.extend(h2_frame(0x00, 0, 0, b"x"));
-    let (plaintext, end) = h2_exchange(tls_session(true), &wire);
+    let (plaintext, end) = h2_exchange(session(true), &wire);
     assert_eq!(
         goaway_codes(&plaintext),
         vec![0x1],
@@ -1379,7 +1341,7 @@ fn h2_rate_limit_breach() -> (Vec<u8>, TlsEnd) {
             resets: RateLimitConfig::new(1, Duration::from_secs(60), 1),
             ..Http2RateLimitConfig::default()
         },
-        ..tls_session(true)
+        ..session(true)
     };
     let mut wire = h2_preface();
     for stream in [1, 3, 5] {
@@ -1392,7 +1354,7 @@ fn h2_rate_limit_breach() -> (Vec<u8>, TlsEnd) {
 
 /// The client sends close_notify and FIN once its handshake is done and it has written `wire`.
 fn peer_eof(protocol: &[u8], wire: &[u8]) -> (Vec<u8>, TlsEnd) {
-    let server = TlsServer::start(tls_session(true));
+    let server = TlsServer::start(session(true));
     let mut client = server.connect(protocol);
     while client.conn.is_handshaking() {
         client
@@ -1414,7 +1376,7 @@ fn peer_eof(protocol: &[u8], wire: &[u8]) -> (Vec<u8>, TlsEnd) {
 fn h2_hard_close() -> (Vec<u8>, TlsEnd) {
     let mut wire = h2_preface();
     wire.extend(h2_get(1, b"/hard-close"));
-    h2_exchange(tls_session(true), &wire)
+    h2_exchange(session(true), &wire)
 }
 
 /// The connection deadline's idle expiry, with `DeadlineExpiry::HardClose`, after the HTTP/2
@@ -1426,14 +1388,14 @@ fn h2_idle_expiry() -> (Vec<u8>, TlsEnd) {
             Duration::from_millis(200),
             DeadlineExpiry::HardClose,
         ),
-        ..tls_session(true)
+        ..session(true)
     };
     h2_exchange(session, &h2_preface())
 }
 
 /// `HttpServer::force_stop` while an HTTP/1.1 exchange is held.
 fn h1_forced_stop() -> (Vec<u8>, TlsEnd) {
-    let server = TlsServer::start(tls_session(true));
+    let server = TlsServer::start(session(true));
     let mut client = server.connect(b"http/1.1");
     client
         .write_all(b"GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -1444,9 +1406,9 @@ fn h1_forced_stop() -> (Vec<u8>, TlsEnd) {
 }
 
 /// A connection that negotiated `h2` whose client sends HTTP/1.1 instead of the HTTP/2
-/// preface, on the hosted or the built-in owned HTTP/2 path.
+/// preface, on the hosted or the built-in HTTP/2 path.
 fn h2_handshake_failure(hosted: bool) -> (Vec<u8>, TlsEnd) {
-    let session = tls_session(true);
+    let session = session(true);
     let server = if hosted {
         TlsServer::start(session)
     } else {
@@ -1462,7 +1424,7 @@ fn h2_handshake_failure(hosted: bool) -> (Vec<u8>, TlsEnd) {
 /// An HTTP/1.1 request head that does not parse, which the session answers with 400 and a
 /// reset.
 fn h1_parse_error() -> (Vec<u8>, TlsEnd) {
-    let server = TlsServer::start(tls_session(true));
+    let server = TlsServer::start(session(true));
     let mut client = server.connect(b"http/1.1");
     client
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nBad Header: x\r\n\r\n")

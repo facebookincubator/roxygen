@@ -47,11 +47,9 @@ use roxygen_runtime::task_group::TaskGroup;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_session::DeadlineExpiry;
 use roxygen_session::OwnedConnectionDeadlines;
-use roxygen_session::http2::stats::Http2SessionStats;
 use roxygen_session::owned::OwnedApplication;
 use roxygen_session::owned::OwnedExchange;
 use roxygen_session::owned_h1::Http1DriverConfig;
-use roxygen_session::session::LifecycleObserver;
 use roxygen_transport::tls::TlsServerOptions;
 use roxygen_transport::tls::builtin_crypto_provider;
 use rustls::ClientConfig;
@@ -65,7 +63,6 @@ use rustls::pki_types::ServerName;
 use crate::ConnectionId;
 use crate::ConnectionLifecycleObserver;
 use crate::ConnectionOutcome;
-use crate::acceptor::ConnectionInfo;
 use crate::acceptor::ServerSessionConfig;
 use crate::acceptor::fault_next_owned_run;
 use crate::owned_application::OwnedApplicationFactory;
@@ -551,8 +548,6 @@ fn owned_config(protocol: CodecProtocol) -> ServerConfig {
             stream_read_timeout: Duration::ZERO,
             connection_idle_timeout: Duration::ZERO,
             write_timeout: Duration::ZERO,
-            owned_http1: true,
-            owned_http2: true,
             ..ServerSessionConfig::default()
         },
         shutdown_on_signals: Vec::new(),
@@ -967,11 +962,10 @@ fn is_closed(worker: &WorkerView) -> bool {
         .is_ready()
 }
 
-/// `start_owned` requires both owned modes and rejects the classic per-session options, the
-/// filters, the statistics recorder and the session lifecycle observer, naming each. The
-/// server-level `lifecycle_observer` is allowed.
+/// `start_owned` rejects filter factories, naming them. The server-level
+/// `lifecycle_observer` is allowed.
 #[test]
-fn owned_app_rejects_classic_options() {
+fn owned_app_rejects_filter_factories() {
     let probe = Arc::new(Probe::default());
     let rejected = |option: &str, configure: &dyn Fn(&mut ServerConfig)| {
         let mut config = owned_config(CodecProtocol::Http11);
@@ -985,21 +979,8 @@ fn owned_app_rejects_classic_options() {
             Ok(_) => panic!("{option}: the server started"),
         }
     };
-    rejected("owned_http1", &|config| config.session.owned_http1 = false);
-    rejected("owned_http2", &|config| config.session.owned_http2 = false);
     rejected("filter_factories", &|config| {
         config.filter_factories = vec![Arc::new(UnusedFilters)];
-    });
-    rejected("stats_factory", &|config| {
-        config.session.stats_factory = Some(Arc::new(
-            |_: &ConnectionInfo| -> Rc<dyn Http2SessionStats> { unreachable!("rejected") },
-        ));
-    });
-    rejected("lifecycle_observer_factory", &|config| {
-        config.session.lifecycle_observer_factory =
-            Some(Arc::new(|| -> Rc<dyn LifecycleObserver> {
-                unreachable!("rejected")
-            }));
     });
     assert!(
         probe.factory_calls.lock().unwrap().is_empty(),

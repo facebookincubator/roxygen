@@ -2978,7 +2978,9 @@ fn attached_pool_flush_fails_waiters_and_frees_slots_for_later_acquisitions() {
             .await;
             drop(third.reservation);
             drop(fourth.reservation);
-            pool.drain_and_join().await.unwrap();
+            pool.drain_and_join()
+                .await
+                .unwrap_or_else(|e| panic!("{protocol:?}: {e:?}"));
         });
     }
 }

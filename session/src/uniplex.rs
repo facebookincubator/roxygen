@@ -19,6 +19,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::Future;
 use std::future::poll_fn;
+use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::pin::Pin;
@@ -1048,6 +1049,8 @@ struct DriverState {
     bytes_read: u64,
     bytes_scheduled: u64,
     bytes_written: u64,
+    /// The session byte range of the first final GOAWAY this driver generated.
+    final_goaway_range: Option<Range<u64>>,
     reads_closed: bool,
     writes_finished: bool,
     reset_after_draining_writes: bool,
@@ -1414,6 +1417,37 @@ impl DriverState {
             || self.core().has_pending_events()
             || self.core().pending_handler_task_count() != 0
             || self.h1_selected_request_pending()
+    }
+
+    fn egress_end(&self) -> u64 {
+        self.bytes_scheduled
+            .saturating_add(self.egress.chain_length() as u64)
+    }
+
+    fn record_final_goaway(&mut self, start: u64) {
+        let end = self.egress_end();
+        if self.final_goaway_range.is_none() && end > start {
+            self.final_goaway_range = Some(start..end);
+        }
+    }
+
+    /// Whether `batch` is within the final GOAWAY, the egress ends with that
+    /// GOAWAY, and the drain is otherwise finished.
+    fn drained_final_goaway_batch(&self, batch: &Range<u64>) -> bool {
+        self.fatal_error.is_none()
+            && self.reads_closed
+            && self.core().is_draining()
+            && self.core().num_transactions() == 0
+            && self
+                .http2
+                .as_ref()
+                .is_some_and(|http2| http2.sent_final_goaway)
+            && self.final_goaway_range.as_ref().is_some_and(|goaway| {
+                !batch.is_empty()
+                    && goaway.start <= batch.start
+                    && batch.end <= goaway.end
+                    && self.egress_end() == goaway.end
+            })
     }
 
     fn should_continue_writing(&self) -> bool {
@@ -3688,6 +3722,7 @@ impl UniplexSession {
             bytes_read: 0,
             bytes_scheduled: 0,
             bytes_written: 0,
+            final_goaway_range: None,
             reads_closed: false,
             writes_finished: false,
             reset_after_draining_writes: false,
@@ -7152,7 +7187,7 @@ async fn write_loop(
         }
 
         if !state.borrow().egress.is_empty() || state.borrow().zero_byte_write_pending {
-            if let Err(error) = write_one_batch(
+            if let Err(failure) = write_one_batch(
                 WriteBatchContext {
                     state: &state,
                     observer: &observer,
@@ -7167,6 +7202,26 @@ async fn write_loop(
             )
             .await
             {
+                let WriteBatchFailure {
+                    error,
+                    transport_range,
+                } = failure;
+                // A peer that closed on the first GOAWAY of a double-GOAWAY drain
+                // cannot take the final one. A transport write error on a batch
+                // holding that GOAWAY alone is the drain finishing, so its pending
+                // byte events are cancelled and the session ends without a failure.
+                if error.code() == HttpErrorCode::TRANSPORT_WRITE_ERROR
+                    && transport_range
+                        .as_ref()
+                        .is_some_and(|batch| state.borrow().drained_final_goaway_batch(batch))
+                {
+                    state
+                        .borrow_mut()
+                        .byte_event_cancel_error
+                        .get_or_insert(error);
+                    cancel_pending_byte_events(&state, &observer, &context);
+                    break;
+                }
                 let byte_event_error = error.clone();
                 state.borrow_mut().abortive_close = true;
                 fail_connection(&state, write_wake, error, true);
@@ -8763,12 +8818,30 @@ struct WriteBatchContext<'a> {
     body_source_cursor: &'a mut Option<EgressTransferKey>,
 }
 
+/// A write batch failure. `transport_range` holds the batch's session byte
+/// range only when the transport's write itself failed; observer, callback
+/// and short-write failures leave it unset.
+#[derive(Debug)]
+struct WriteBatchFailure {
+    error: HttpError,
+    transport_range: Option<Range<u64>>,
+}
+
+impl From<HttpError> for WriteBatchFailure {
+    fn from(error: HttpError) -> Self {
+        Self {
+            error,
+            transport_range: None,
+        }
+    }
+}
+
 async fn write_one_batch(
     batch: WriteBatchContext<'_>,
     transport: &Rc<dyn SessionTransport>,
     config: SessionConfig,
     cancellation: CancellationToken,
-) -> Result<(), HttpError> {
+) -> Result<(), WriteBatchFailure> {
     let WriteBatchContext {
         state,
         observer,
@@ -8777,7 +8850,7 @@ async fn write_one_batch(
         write_wake,
         body_source_cursor,
     } = batch;
-    let (data, scheduled_end, mut boundary, flags) = {
+    let (data, batch_range, mut boundary, flags) = {
         let mut state = state.borrow_mut();
         state.zero_byte_write_pending = false;
         if state.pending_tx_ack.is_none() {
@@ -8788,9 +8861,7 @@ async fn write_one_batch(
             .as_ref()
             .map(TxAckEvent::session_byte_offset);
         if boundary_offset.is_some_and(|offset| offset < state.bytes_scheduled) {
-            return Err(invalid_transition(
-                b"byte-event boundary was already passed",
-            ));
+            return Err(invalid_transition(b"byte-event boundary was already passed").into());
         }
         let until_boundary = boundary_offset
             .map(|offset| offset.saturating_sub(state.bytes_scheduled) as usize)
@@ -8801,7 +8872,8 @@ async fn write_one_batch(
             .min(config.maximum_write_size)
             .min(until_boundary);
         let data = state.egress.split_at_most(amount);
-        let scheduled_end = state.bytes_scheduled.saturating_add(amount as u64);
+        let scheduled_start = state.bytes_scheduled;
+        let scheduled_end = scheduled_start.saturating_add(amount as u64);
         let boundary = if boundary_offset == Some(scheduled_end) {
             state.pending_tx_ack.take()
         } else {
@@ -8811,8 +8883,9 @@ async fn write_one_batch(
             .as_ref()
             .map_or_else(ByteEventWriteFlags::default, TxAckEvent::write_flags);
         state.bytes_scheduled = scheduled_end;
-        (data, scheduled_end, boundary, flags)
+        (data, scheduled_start..scheduled_end, boundary, flags)
     };
+    let scheduled_end = batch_range.end;
 
     if flags.timestamp_tx || flags.timestamp_ack {
         state
@@ -8827,7 +8900,7 @@ async fn write_one_batch(
             if let Some(boundary) = boundary.take() {
                 boundary.cancel(&error);
             }
-            return Err(error);
+            return Err(error.into());
         }
         let mut pending = 0;
         if flags.timestamp_tx {
@@ -8853,7 +8926,7 @@ async fn write_one_batch(
             if let Some(boundary) = boundary.take() {
                 boundary.cancel(&error);
             }
-            return Err(error);
+            return Err(error.into());
         }
         state.borrow_mut().byte_event_bridges.push(bridge);
     }
@@ -8861,7 +8934,7 @@ async fn write_one_batch(
         if let Some(boundary) = boundary.take() {
             boundary.cancel(&error);
         }
-        return Err(error);
+        return Err(error.into());
     }
     let mut write = transport.write(context, data, flags, config.write_timeout, cancellation);
     let first_write = if state.borrow().http2.is_none() && tokio::task::coop::has_budget_remaining()
@@ -8979,14 +9052,17 @@ async fn write_one_batch(
         if let Some(boundary) = boundary.take() {
             boundary.cancel(&error);
         }
-        return Err(error);
+        return Err(error.into());
     }
     if let Err(error) = result {
         let error = error.error().clone();
         if let Some(boundary) = boundary.take() {
             boundary.cancel(&error);
         }
-        return Err(error);
+        return Err(WriteBatchFailure {
+            error,
+            transport_range: Some(batch_range),
+        });
     }
     let completed_boundary = if written_offset == scheduled_end {
         boundary.take()
@@ -8999,7 +9075,7 @@ async fn write_one_batch(
         if let Some(boundary) = boundary.take() {
             boundary.cancel(&error);
         }
-        return Err(error);
+        return Err(error.into());
     }
     if written_offset != scheduled_end {
         let error = HttpError::with_message(
@@ -9009,7 +9085,7 @@ async fn write_one_batch(
         if let Some(boundary) = boundary.take() {
             boundary.cancel(&error);
         }
-        return Err(error);
+        return Err(error.into());
     }
     {
         let state = state.borrow();
@@ -10337,6 +10413,7 @@ fn generate_goaway(state: &mut DriverState, code: H2ErrorCode) -> Result<(), Htt
             .is_some_and(|http2| http2.sent_initial_goaway),
     );
     let mut callback = NoopCodecCallback;
+    let start = state.egress_end();
     let DriverState { codec, egress, .. } = state;
     codec.generate(
         egress,
@@ -10347,6 +10424,9 @@ fn generate_goaway(state: &mut DriverState, code: H2ErrorCode) -> Result<(), Htt
         },
         &mut callback,
     )?;
+    if state.http2.is_some() && plan.phase == GoawayPhase::Final {
+        state.record_final_goaway(start);
+    }
     if let Some(http2) = &mut state.http2
         && plan.phase.commit(
             SentGoaway {
@@ -10364,6 +10444,7 @@ fn generate_goaway(state: &mut DriverState, code: H2ErrorCode) -> Result<(), Htt
 
 fn generate_header_rate_limit_goaway(state: &mut DriverState) -> Result<(), HttpError> {
     let mut callback = NoopCodecCallback;
+    let start = state.egress_end();
     let DriverState { codec, egress, .. } = state;
     codec.generate(
         egress,
@@ -10374,6 +10455,9 @@ fn generate_header_rate_limit_goaway(state: &mut DriverState) -> Result<(), Http
         },
         &mut callback,
     )?;
+    if state.http2.is_some() {
+        state.record_final_goaway(start);
+    }
     if let Some(http2) = &mut state.http2 {
         http2.sent_initial_goaway = true;
         http2.sent_final_goaway = true;

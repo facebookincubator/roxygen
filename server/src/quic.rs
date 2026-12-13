@@ -19,8 +19,8 @@
 //! QUIC connections go through the connection filter and both connection observers as TCP ones do,
 //! but these TCP features do not apply to them: [`AcceptStats`](crate::AcceptStats),
 //! `stop_accepting`, TLS credential reloads, `tls_observer`, zero copy, the timeouts and options
-//! of [`ServerSessionConfig`](crate::acceptor::ServerSessionConfig) with its `stats_factory` and
-//! `lifecycle_observer_factory`, [`OwnedConnectionControl`](crate::OwnedConnectionControl), and
+//! of [`ServerSessionConfig`](crate::acceptor::ServerSessionConfig),
+//! [`OwnedConnectionControl`](crate::OwnedConnectionControl), and
 //! the TLS facts and client certificate identity of the connection and handler contexts.
 
 use std::cell::Cell;

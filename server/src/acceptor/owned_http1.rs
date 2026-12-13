@@ -5,9 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Serves an accepted HTTP/1.1 connection on the experimental owned driver.
+//! Serves an accepted HTTP/1.1 connection on the owned driver.
 
-use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -60,39 +59,43 @@ impl OwnedHttp1Session<HandlerApplication> {
         io: SessionConfig,
         http1: Http1DriverConfig,
     ) -> Result<(Self, OwnedH1Handle, RunFinished), HttpError> {
-        let mut owner = KeepAliveOwner::new_for_worker((), context.handle())
-            .map_err(|error| failure(error.to_string().as_bytes()))?;
-        let base = HandlerSessionContext::acquire_with_peer_identity(
-            &owner,
-            connection.peer_identity().map(Rc::from),
-        )
-        .map_err(|error| failure(error.to_string().as_bytes()))?
-        .with_connection_context(Arc::clone(connection))?;
-        Self::new_with(
-            context,
-            OwnedH1Options {
-                context: context.clone(),
-                transport,
-                io,
-                http1,
-            },
-            async move { owner.finalize().await },
-            |_| HandlerApplication::new(handler, base),
-        )
+        let options = OwnedH1Options {
+            context: context.clone(),
+            transport,
+            io,
+            http1,
+        };
+        Self::with_cleanup(context, move || {
+            let mut owner = KeepAliveOwner::new_for_worker((), context.handle())
+                .map_err(|error| failure(error.to_string().as_bytes()))?;
+            let base = HandlerSessionContext::acquire_with_peer_identity(
+                &owner,
+                connection.peer_identity().map(Rc::from),
+            )
+            .map_err(|error| failure(error.to_string().as_bytes()))?
+            .with_connection_context(Arc::clone(connection))?;
+            Ok((
+                Some(Box::pin(async move { owner.finalize().await })),
+                move |_: &RunFinished| {
+                    OwnedH1Session::new_with(options, |_| HandlerApplication::new(handler, base))
+                },
+            ))
+        })
     }
 }
 
 impl<A: OwnedApplication> OwnedHttp1Session<A> {
-    /// A session whose application `make` builds from its handle. The cleanup runs `finalize`
-    /// once the run has finished.
+    /// A session whose application `make` builds from its handle, with no finalization for
+    /// its cleanup to run.
     pub(crate) fn new_with(
         context: &WorkerContext,
         options: OwnedH1Options,
-        finalize: impl Future<Output = ()> + 'static,
         make: impl FnOnce(&OwnedH1Handle) -> A,
     ) -> Result<(Self, OwnedH1Handle, RunFinished), HttpError> {
-        Self::with_cleanup(context, finalize, |_| {
-            OwnedH1Session::new_with(options, make)
+        Self::with_cleanup(context, move || {
+            Ok((None, move |_: &RunFinished| {
+                OwnedH1Session::new_with(options, make)
+            }))
         })
     }
 }

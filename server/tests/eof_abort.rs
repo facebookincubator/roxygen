@@ -10,12 +10,9 @@
 //! downstream HTTP/2 peer's EOF
 //! (`ServerSessionConfig::abort_http2_streams_on_eof`).
 //!
-//! Each HTTP/1.1 case runs in every server mode in `HTTP1_MODES`, and each
-//! HTTP/2 case in every mode in `H2_MODES`, on both workers.
-//! `abort_exchanges_on_eof` leaves HTTP/2 connections unchanged, on
-//! `UniplexSession` and on the owned driver
-//! (`ServerSessionConfig::owned_http2`) alike. `abort_http2_streams_on_eof`
-//! aborts their open streams on both drivers.
+//! Each case runs on both workers. `abort_exchanges_on_eof` leaves HTTP/2
+//! connections unchanged; `abort_http2_streams_on_eof` aborts their open
+//! streams.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -67,10 +64,6 @@ const REQUEST: &[u8] = b"GET /held HTTP/1.1\r\nHost: localhost\r\n\r\n";
 const CLOSING_REQUEST: &[u8] =
     b"GET /held HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 const HTTP10_REQUEST: &[u8] = b"GET /held HTTP/1.0\r\nHost: localhost\r\n\r\n";
-
-/// The HTTP/1.1 server modes each case runs in, as `owned_http1` values:
-/// `UniplexSession` and the owned driver.
-const HTTP1_MODES: &[bool] = &[false, true];
 
 fn wait<Work: Future>(future: Work) -> Work::Output {
     tokio::runtime::Builder::new_current_thread()
@@ -133,28 +126,12 @@ where
     assert_eq!(owner.join().expect("physical join").workers_forced, 0);
 }
 
-/// Runs `test` in each HTTP/1.1 server mode in `HTTP1_MODES` (`false` serves
-/// on `UniplexSession`, `true` on the owned driver), each on both workers. Each
-/// mode is printed before it runs, so a failure's output names it.
-fn in_both_modes<Test, Work>(test: Test)
-where
-    Test: FnOnce(WorkerContext, bool) -> Work + Clone + Send + 'static,
-    Work: Future<Output = ()> + 'static,
-{
-    for &owned_http1 in HTTP1_MODES {
-        eprintln!("owned_http1: {owned_http1}");
-        let test = test.clone();
-        on_worker(move |context| test(context, owned_http1));
-    }
-}
-
-/// An untimed server, serving HTTP/1.1 on the owned driver when `owned_http1`.
-fn session(owned_http1: bool, abort_exchanges_on_eof: bool) -> ServerSessionConfig {
+/// An untimed server.
+fn session(abort_exchanges_on_eof: bool) -> ServerSessionConfig {
     ServerSessionConfig {
         stream_read_timeout: Duration::ZERO,
         connection_idle_timeout: Duration::ZERO,
         write_timeout: Duration::ZERO,
-        owned_http1,
         abort_exchanges_on_eof,
         ..ServerSessionConfig::default()
     }
@@ -711,10 +688,8 @@ fn h2_stream_frames(mut wire: &[u8], stream: u32) -> Result<Vec<H2Frame<'_>>, &'
 
 /// Asserts that `wire` holds whole frames and carries on `stream` one complete
 /// response: a HEADERS frame whose block starts with `:status: 200`, then only
-/// DATA frames, which hold exactly `body`, the last ending the stream. After
-/// the end, a RST_STREAM with `NO_ERROR` may follow, as `UniplexSession` sends
-/// in these tests and the owned driver does not; any other frame on the
-/// stream, a RST_STREAM before the end included, fails.
+/// DATA frames, which hold exactly `body`, the last ending the stream. Any
+/// other frame on the stream, a RST_STREAM included, fails.
 fn assert_whole_h2_response(wire: &[u8], stream: u32, body: &[u8]) {
     let frames = h2_stream_frames(wire, stream).expect("the server writes whole frames");
     let Some((head, rest)) = frames.split_first() else {
@@ -753,13 +728,7 @@ fn assert_whole_h2_response(wire: &[u8], stream: u32, body: &[u8]) {
             .is_some_and(|frame| frame.flags & END_STREAM != 0),
         "a DATA frame ends the stream: {frames:?}"
     );
-    assert!(
-        after.len() <= 1
-            && after
-                .iter()
-                .all(|frame| frame.kind == H2_RST_STREAM && frame.payload == [0; 4]),
-        "after the end, at most a RST_STREAM with NO_ERROR follows: {frames:?}"
-    );
+    assert!(after.is_empty(), "no frame follows the end: {frames:?}");
 }
 
 #[test]
@@ -776,8 +745,7 @@ fn h2_stream_frames_rejects_truncated_frames() {
 }
 
 /// A 200 head, then `held` in two DATA frames, the last ending the stream,
-/// with a frame on another stream between them and a RST_STREAM with
-/// `NO_ERROR` after the end.
+/// with a frame on another stream between them.
 #[test]
 fn whole_h2_response_check_accepts_a_head_and_its_body() {
     let wire = [
@@ -785,7 +753,6 @@ fn whole_h2_response_check_accepts_a_head_and_its_body() {
         h2_frame(H2_DATA, 0, 3, b"zz"),
         h2_frame(H2_DATA, 0, 1, b"he"),
         h2_frame(H2_DATA, END_STREAM, 1, b"ld"),
-        h2_frame(H2_RST_STREAM, 0, 1, &[0; 4]),
     ]
     .concat();
     assert_whole_h2_response(&wire, 1, b"held");
@@ -814,12 +781,11 @@ fn whole_h2_response_check_rejects_a_body_without_its_end() {
 }
 
 #[test]
-#[should_panic(expected = "after the end, at most a RST_STREAM with NO_ERROR follows")]
-fn whole_h2_response_check_rejects_two_resets_after_the_end() {
+#[should_panic(expected = "no frame follows the end")]
+fn whole_h2_response_check_rejects_a_reset_after_the_end() {
     let wire = [
         h2_frame(H2_HEADERS, END_HEADERS, 1, &[STATUS_200]),
         h2_frame(H2_DATA, END_STREAM, 1, b"held"),
-        h2_frame(H2_RST_STREAM, 0, 1, &[0; 4]),
         h2_frame(H2_RST_STREAM, 0, 1, &[0; 4]),
     ]
     .concat();
@@ -893,11 +859,11 @@ fn http1_eof_aborts_a_held_exchange_with_a_fin_under_non_abortive_close() {
 /// cancelled, the session does not write to the client, and the transport is
 /// reset, which `non_abortive_close` turns into a FIN.
 fn http1_eof_aborts_a_held_exchange(request: &'static [u8], non_abortive_close: bool) {
-    in_both_modes(move |context, owned| async move {
+    on_worker(move |context| async move {
         let held = Rc::new(Held::default());
         let session = ServerSessionConfig {
             non_abortive_close,
-            ..session(owned, true)
+            ..session(true)
         };
         let (connection, mut client) = serve_loopback(
             &context,
@@ -923,12 +889,12 @@ fn http1_eof_aborts_a_held_exchange(request: &'static [u8], non_abortive_close: 
 
 #[test]
 fn http1_reset_aborts_a_held_closing_exchange_when_enabled() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             Rc::new(HeldHandler(Rc::clone(&held))),
         )
         .await;
@@ -948,12 +914,12 @@ fn http1_reset_aborts_a_held_closing_exchange_when_enabled() {
 
 #[test]
 fn http1_eof_aborts_a_handler_that_read_its_body_when_enabled() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             Rc::new(ConsumingHandler(Rc::clone(&held))),
         )
         .await;
@@ -976,12 +942,12 @@ fn http1_eof_aborts_a_handler_that_read_its_body_when_enabled() {
 /// response, so the EOF aborts it.
 #[test]
 fn http1_eof_aborts_a_no_error_stopped_upload_when_enabled() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             Rc::new(StoppingHandler(Rc::clone(&held))),
         )
         .await;
@@ -1015,7 +981,7 @@ fn owned_http1_staged_close_reads_a_trickled_upload_to_peer_eof_over_tcp() {
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(true, false),
+            session(false),
             Rc::new(StoppingHandler(Rc::clone(&held))),
         )
         .await;
@@ -1049,7 +1015,7 @@ fn owned_http1_staged_close_reads_a_trickled_upload_to_peer_eof_over_tcp() {
 /// response, then the second, open when the EOF is read, is aborted.
 #[test]
 fn http1_eof_behind_a_pipelined_request_answers_the_first_and_aborts_the_second_when_enabled() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let first = Rc::new(Held::default());
         let second = Rc::new(Held::default());
         let handler = RouteHandler(vec![
@@ -1062,7 +1028,7 @@ fn http1_eof_behind_a_pipelined_request_answers_the_first_and_aborts_the_second_
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             Rc::new(handler),
         )
         .await;
@@ -1110,12 +1076,12 @@ fn http1_eof_behind_a_pipelined_request_answers_the_first_and_aborts_the_second_
 
 #[test]
 fn http1_eof_keeps_a_held_closing_exchange_by_default() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, false),
+            session(false),
             Rc::new(HeldHandler(Rc::clone(&held))),
         )
         .await;
@@ -1149,13 +1115,13 @@ fn http1_eof_keeps_a_held_closing_exchange_by_default() {
 
 #[test]
 fn http1_closing_exchange_completes_cleanly_when_enabled() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         held.release.notify_one();
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             Rc::new(HeldHandler(Rc::clone(&held))),
         )
         .await;
@@ -1186,9 +1152,9 @@ fn http1_closing_exchange_completes_cleanly_when_enabled() {
 /// aborts the request.
 #[test]
 fn http1_bytes_after_a_closing_request_are_discarded_and_its_eof_aborts_when_enabled() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
-        let session = session(owned, true);
+        let session = session(true);
         let trailer = vec![b'z'; session.connection_flow_control as usize + (64 << 10)];
         let (connection, mut client) = serve_loopback(
             &context,
@@ -1220,12 +1186,12 @@ fn http1_bytes_after_a_closing_request_are_discarded_and_its_eof_aborts_when_ena
 
 #[test]
 fn http1_eof_keeps_a_held_exchange_by_default() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, false),
+            session(false),
             Rc::new(HeldHandler(Rc::clone(&held))),
         )
         .await;
@@ -1265,12 +1231,12 @@ fn http1_eof_stops_a_closing_streaming_response_when_enabled() {
 }
 
 fn http1_eof_stops_a_streaming_response(request: &'static [u8]) {
-    in_both_modes(move |context, owned| async move {
+    on_worker(move |context| async move {
         let probe = Rc::new(SourceProbe::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             StreamingHandler::new(&probe, false),
         )
         .await;
@@ -1297,12 +1263,12 @@ fn http1_eof_stops_a_streaming_response(request: &'static [u8]) {
 
 #[test]
 fn http1_reset_stops_a_closing_streaming_response_when_enabled() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let probe = Rc::new(SourceProbe::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             StreamingHandler::new(&probe, false),
         )
         .await;
@@ -1326,12 +1292,12 @@ fn http1_reset_stops_a_closing_streaming_response_when_enabled() {
 /// with the EOF's error.
 #[test]
 fn http1_eof_with_a_blocked_write_cancels_the_exchange_at_once_when_enabled() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let probe = Rc::new(SourceProbe::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             StreamingHandler::new(&probe, true),
         )
         .await;
@@ -1369,12 +1335,12 @@ fn http1_eof_keeps_flushing_a_serialized_closing_response_when_enabled() {
 /// the kernel before the EOF, the test could not tell, so it requires a blocked
 /// final write.
 fn http1_eof_keeps_flushing_a_serialized_response(request: &'static [u8]) {
-    in_both_modes(move |context, owned| async move {
+    on_worker(move |context| async move {
         let probe = Rc::new(SourceProbe::default());
         let (connection, mut client) = serve_loopback_with_buffers(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             FinalBatchHandler::new(&probe),
             Some(SMALL_SOCKET_BUFFER),
         )
@@ -1425,12 +1391,12 @@ fn http1_closing_request_and_eof_in_one_write_abort_when_enabled() {
 /// The request and the EOF reach the session together, before it parses the
 /// request.
 fn http1_request_and_eof_in_one_write_abort(request: &'static [u8]) {
-    in_both_modes(move |context, owned| async move {
+    on_worker(move |context| async move {
         let held = Rc::new(Held::default());
         let (connection, client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             Rc::new(HeldHandler(Rc::clone(&held))),
         )
         .await;
@@ -1464,16 +1430,15 @@ fn http1_eof_mid_upload_aborts_without_the_codec_response_when_enabled() {
 /// request with a 400 and resets; with the option the exchange is open, so the
 /// EOF aborts it with no response.
 fn http1_eof_mid_upload_aborts_without_the_codec_response() {
-    let outcomes: Vec<_> = HTTP1_MODES
-        .iter()
-        .flat_map(|&owned| [(owned, false), (owned, true)])
-        .flat_map(|(owned, abort_exchanges_on_eof)| {
+    let outcomes: Vec<_> = [false, true]
+        .into_iter()
+        .flat_map(|abort_exchanges_on_eof| {
             let (sender, receiver) = std::sync::mpsc::channel();
             on_worker(move |context| async move {
                 let (connection, mut client) = serve_loopback(
                     &context,
                     CodecProtocol::Http11,
-                    session(owned, abort_exchanges_on_eof),
+                    session(abort_exchanges_on_eof),
                     Rc::new(UploadHandler),
                 )
                 .await;
@@ -1488,21 +1453,17 @@ fn http1_eof_mid_upload_aborts_without_the_codec_response() {
                 let error = connection.wait_closed().await.err().map(|error| error.code());
                 let status = wire.split(|byte| *byte == b'\r').next().map(<[u8]>::to_vec);
                 sender
-                    .send((owned, abort_exchanges_on_eof, status, reset, error))
+                    .send((abort_exchanges_on_eof, status, reset, error))
                     .expect("outcome recorded");
             });
             receiver.try_iter().collect::<Vec<_>>()
         })
         .collect();
-    assert_eq!(
-        outcomes.len(),
-        4 * HTTP1_MODES.len(),
-        "each setting ran in each mode on both executors"
-    );
+    assert_eq!(outcomes.len(), 4, "each setting ran on both executors");
     assert!(
         outcomes
             .iter()
-            .all(|(_, abort_exchanges_on_eof, status, reset, error)| {
+            .all(|(abort_exchanges_on_eof, status, reset, error)| {
                 let expected: &[u8] = if *abort_exchanges_on_eof {
                     b""
                 } else {
@@ -1524,20 +1485,15 @@ fn http1_eof_mid_upload_aborts_without_the_codec_response() {
 /// alone.
 #[test]
 fn http1_eof_mid_upload_with_an_early_response_is_unchanged_when_enabled() {
-    for &owned in HTTP1_MODES {
-        for hold_request in [true, false] {
-            assert_writes_the_response_then_resets(
-                owned,
-                &http1_eof_mid_upload_with_an_early_response(owned, false, hold_request),
-            );
-        }
+    for hold_request in [true, false] {
+        assert_writes_the_response_then_resets(&http1_eof_mid_upload_with_an_early_response(
+            false,
+            hold_request,
+        ));
     }
 }
 
-fn assert_writes_the_response_then_resets(
-    owned: bool,
-    outcomes: &[(bool, usize, bool, Option<HttpErrorCode>)],
-) {
+fn assert_writes_the_response_then_resets(outcomes: &[(bool, usize, bool, Option<HttpErrorCode>)]) {
     assert!(
         outcomes
             .iter()
@@ -1545,7 +1501,7 @@ fn assert_writes_the_response_then_resets(
                 && *body_written <= FINAL_BATCH
                 && *reset
                 && *error == Some(HttpErrorCode::TRANSPORT_EOF)),
-        "owned_http1 {owned}: the half-closed session writes the response, then resets: \
+        "the half-closed session writes the response, then resets: \
          {outcomes:?}"
     );
 }
@@ -1557,16 +1513,14 @@ fn assert_writes_the_response_then_resets(
 /// EOF, since the session read every byte that the client sent.
 #[test]
 fn http1_eof_mid_upload_with_an_early_response_arrives_whole_when_non_abortive() {
-    for &owned in HTTP1_MODES {
-        for hold_request in [true, false] {
-            let outcomes = http1_eof_mid_upload_with_an_early_response(owned, true, hold_request);
-            assert!(
-                outcomes.iter().all(|outcome| *outcome
-                    == (true, FINAL_BATCH, false, Some(HttpErrorCode::TRANSPORT_EOF))),
-                "owned_http1 {owned} hold_request {hold_request}: the whole response, \
-                 then EOF: {outcomes:?}"
-            );
-        }
+    for hold_request in [true, false] {
+        let outcomes = http1_eof_mid_upload_with_an_early_response(true, hold_request);
+        assert!(
+            outcomes.iter().all(|outcome| *outcome
+                == (true, FINAL_BATCH, false, Some(HttpErrorCode::TRANSPORT_EOF))),
+            "hold_request {hold_request}: the whole response, \
+             then EOF: {outcomes:?}"
+        );
     }
 }
 
@@ -1575,12 +1529,12 @@ fn http1_eof_mid_upload_with_an_early_response_arrives_whole_when_non_abortive()
 /// request is served on the same connection.
 #[test]
 fn http1_a_dropped_upload_drains_and_keeps_the_connection() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let requests = Rc::new(Cell::new(0));
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, false),
+            session(false),
             Rc::new(DroppingHandler(Rc::clone(&requests))),
         )
         .await;
@@ -1619,13 +1573,11 @@ fn http1_a_dropped_upload_drains_and_keeps_the_connection() {
 
 /// Whether the session stayed open after a mid-upload EOF, the response body
 /// bytes the client read, whether the connection was reset and the session's
-/// error, for each `abort_exchanges_on_eof` setting on each executor, with
-/// HTTP/1.1 on the owned driver when `owned_http1`. With `hold_request`, the
-/// handler keeps the request through the EOF and the settle that follows it,
-/// so the upload is open at the EOF, and the test then drops it before it
-/// reads the response's tail; without it, the handler drops the request body.
+/// error, for each `abort_exchanges_on_eof` setting on each executor. With `hold_request`,
+/// the handler keeps the request through the EOF and the settle that follows it, so the
+/// upload is open at the EOF, and the test then drops it before it reads the response's
+/// tail; without it, the handler drops the request body.
 fn http1_eof_mid_upload_with_an_early_response(
-    owned_http1: bool,
     non_abortive_close: bool,
     hold_request: bool,
 ) -> Vec<(bool, usize, bool, Option<HttpErrorCode>)> {
@@ -1637,7 +1589,7 @@ fn http1_eof_mid_upload_with_an_early_response(
                 let probe = Rc::new(SourceProbe::default());
                 let session = ServerSessionConfig {
                     non_abortive_close,
-                    ..session(owned_http1, abort_exchanges_on_eof)
+                    ..session(abort_exchanges_on_eof)
                 };
                 let held_request = Rc::new(RefCell::new(None));
                 let handler = if hold_request {
@@ -1683,13 +1635,13 @@ fn http1_eof_mid_upload_with_an_early_response(
 
 #[test]
 fn http1_eof_after_the_response_closes_cleanly_when_enabled() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         held.release.notify_one();
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             Rc::new(HeldHandler(Rc::clone(&held))),
         )
         .await;
@@ -1718,12 +1670,12 @@ fn http1_eof_after_the_response_closes_cleanly_when_enabled() {
 /// complete once its last chunk arrives.
 #[test]
 fn http1_eof_aborts_a_held_chunked_exchange_after_keep_alive_exchanges_when_enabled() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             Rc::new(KeepAliveHandler(Rc::clone(&held))),
         )
         .await;
@@ -1751,12 +1703,12 @@ fn http1_eof_aborts_a_held_chunked_exchange_after_keep_alive_exchanges_when_enab
 
 #[test]
 fn http1_eof_after_many_keep_alive_exchanges_closes_cleanly_when_enabled() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, true),
+            session(true),
             Rc::new(KeepAliveHandler(Rc::clone(&held))),
         )
         .await;
@@ -1774,12 +1726,12 @@ fn http1_eof_after_many_keep_alive_exchanges_closes_cleanly_when_enabled() {
 
 #[test]
 fn http1_reset_aborts_a_held_exchange_by_default() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let (connection, client) = serve_loopback(
             &context,
             CodecProtocol::Http11,
-            session(owned, false),
+            session(false),
             Rc::new(HeldHandler(Rc::clone(&held))),
         )
         .await;
@@ -1795,31 +1747,11 @@ fn http1_reset_aborts_a_held_exchange_by_default() {
     });
 }
 
-/// The HTTP/2 server modes each HTTP/2 case runs in, as `owned_http2` values:
-/// `UniplexSession` and the owned driver.
-const H2_MODES: &[bool] = &[false, true];
-
-/// Runs `test` in each HTTP/2 server mode in `H2_MODES`, each on both workers.
-/// Each mode is printed before it runs, so a failure's output names it.
-fn in_both_h2_modes<Test, Work>(test: Test)
-where
-    Test: FnOnce(WorkerContext, bool) -> Work + Clone + Send + 'static,
-    Work: Future<Output = ()> + 'static,
-{
-    for &owned_http2 in H2_MODES {
-        eprintln!("owned_http2: {owned_http2}");
-        let test = test.clone();
-        on_worker(move |context| test(context, owned_http2));
-    }
-}
-
-/// An untimed server, serving HTTP/2 on the owned driver when `owned_http2`,
-/// with `abort_http2_streams_on_eof` set to `abort`.
-fn h2_session(owned_http2: bool, abort: bool) -> ServerSessionConfig {
+/// An untimed server with `abort_http2_streams_on_eof` set to `abort`.
+fn h2_session(abort: bool) -> ServerSessionConfig {
     ServerSessionConfig {
-        owned_http2,
         abort_http2_streams_on_eof: abort,
-        ..session(false, false)
+        ..session(false)
     }
 }
 
@@ -1911,15 +1843,14 @@ async fn read_h2_until(client: &mut TcpStream, wire: &mut Vec<u8>, done: impl Fn
 }
 
 #[test]
-fn abort_http2_streams_on_eof_is_off_by_default_and_reaches_both_http2_configs() {
+fn abort_http2_streams_on_eof_is_off_by_default_and_reaches_the_http2_config() {
     assert!(!ServerSessionConfig::default().abort_http2_streams_on_eof);
     assert!(
         !crate::acceptor::http2_session_config(&ServerSessionConfig::default())
             .abort_streams_on_eof
     );
-    let enabled = h2_session(false, true);
+    let enabled = h2_session(true);
     assert!(crate::acceptor::http2_session_config(&enabled).abort_streams_on_eof);
-    assert!(crate::acceptor::owned_http2_session_config(&enabled).abort_streams_on_eof);
 }
 
 /// With `abort_http2_streams_on_eof`, a peer EOF while a stream is open fails
@@ -1928,12 +1859,12 @@ fn abort_http2_streams_on_eof_is_off_by_default_and_reaches_both_http2_configs()
 /// GOAWAY and a FIN.
 #[test]
 fn http2_eof_aborts_a_held_stream_when_enabled() {
-    in_both_h2_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http2,
-            h2_session(owned, true),
+            h2_session(true),
             Rc::new(HeldHandler(Rc::clone(&held))),
         )
         .await;
@@ -1963,7 +1894,7 @@ fn http2_eof_aborts_a_held_stream_when_enabled() {
 /// with its read side still open. Both handlers are cancelled.
 #[test]
 fn http2_eof_aborts_every_open_stream_when_enabled() {
-    in_both_h2_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let first = Rc::new(Held::default());
         let second = Rc::new(Held::default());
         let handler = Rc::new(RouteHandler(vec![
@@ -1973,13 +1904,8 @@ fn http2_eof_aborts_every_open_stream_when_enabled() {
             ),
             (b"/three", Rc::new(HeldHandler(Rc::clone(&second)))),
         ]));
-        let (connection, mut client) = serve_loopback(
-            &context,
-            CodecProtocol::Http2,
-            h2_session(owned, true),
-            handler,
-        )
-        .await;
+        let (connection, mut client) =
+            serve_loopback(&context, CodecProtocol::Http2, h2_session(true), handler).await;
         let mut wire = h2_preface();
         wire.extend(h2_head(1, b"/one", false));
         wire.extend(h2_frame(H2_DATA, END_STREAM, 1, b"{}"));
@@ -2002,12 +1928,12 @@ fn http2_eof_aborts_every_open_stream_when_enabled() {
 
 #[test]
 fn http2_eof_stops_a_streaming_response_when_enabled() {
-    in_both_h2_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let probe = Rc::new(SourceProbe::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http2,
-            h2_session(owned, true),
+            h2_session(true),
             StreamingHandler::new(&probe, false),
         )
         .await;
@@ -2043,20 +1969,19 @@ fn http2_eof_stops_a_streaming_response_when_enabled() {
 }
 
 /// An EOF inside a request body. By default the incomplete request fails with
-/// `TRANSPORT_EOF` and both drivers respond with 500. With the option the
+/// `TRANSPORT_EOF` and the driver responds with 500. With the option the
 /// stream is open, so the EOF aborts it without a response.
 #[test]
 fn http2_eof_mid_upload_aborts_without_the_500_when_enabled() {
-    let outcomes: Vec<_> = H2_MODES
-        .iter()
-        .flat_map(|&owned| [(owned, false), (owned, true)])
-        .flat_map(|(owned, abort)| {
+    let outcomes: Vec<_> = [false, true]
+        .into_iter()
+        .flat_map(|abort| {
             let (sender, receiver) = std::sync::mpsc::channel();
             on_worker(move |context| async move {
                 let (connection, mut client) = serve_loopback(
                     &context,
                     CodecProtocol::Http2,
-                    h2_session(owned, abort),
+                    h2_session(abort),
                     Rc::new(UploadHandler),
                 )
                 .await;
@@ -2080,19 +2005,15 @@ fn http2_eof_mid_upload_aborts_without_the_500_when_enabled() {
                     .find(|frame| frame.kind == H2_HEADERS)
                     .and_then(|frame| frame.payload.first().copied());
                 sender
-                    .send((owned, abort, head, reset, error))
+                    .send((abort, head, reset, error))
                     .expect("outcome recorded");
             });
             receiver.try_iter().collect::<Vec<_>>()
         })
         .collect();
-    assert_eq!(
-        outcomes.len(),
-        4 * H2_MODES.len(),
-        "each setting ran in each mode on both executors"
-    );
+    assert_eq!(outcomes.len(), 4, "each setting ran on both executors");
     assert!(
-        outcomes.iter().all(|(_, abort, head, reset, error)| {
+        outcomes.iter().all(|(abort, head, reset, error)| {
             let served = if *abort {
                 head.is_none() && *error == Some(HttpErrorCode::TRANSPORT_EOF)
             } else {
@@ -2100,7 +2021,7 @@ fn http2_eof_mid_upload_aborts_without_the_500_when_enabled() {
             };
             served && !*reset
         }),
-        "by default both drivers answer 500; with the option the EOF aborts the open \
+        "by default the driver answers 500; with the option the EOF aborts the open \
          stream without a response; either way the connection ends with a FIN: {outcomes:?}"
     );
 }
@@ -2111,12 +2032,12 @@ fn http2_eof_mid_upload_aborts_without_the_500_when_enabled() {
 /// before the EOF, the test could not tell, so it requires a blocked write.
 #[test]
 fn http2_eof_keeps_flushing_a_serialized_response_when_enabled() {
-    in_both_h2_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let probe = Rc::new(SourceProbe::default());
         let (connection, mut client) = serve_loopback_with_buffers(
             &context,
             CodecProtocol::Http2,
-            h2_session(owned, true),
+            h2_session(true),
             FinalBatchHandler::new(&probe),
             Some(SMALL_SOCKET_BUFFER),
         )
@@ -2154,7 +2075,7 @@ fn http2_eof_keeps_flushing_a_serialized_response_when_enabled() {
 #[test]
 fn http2_eof_with_a_serialized_response_and_a_held_stream_writes_the_first_and_aborts_the_second_when_enabled()
  {
-    in_both_h2_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let probe = Rc::new(SourceProbe::default());
         let held = Rc::new(Held::default());
         let handler = Rc::new(RouteHandler(vec![
@@ -2163,7 +2084,7 @@ fn http2_eof_with_a_serialized_response_and_a_held_stream_writes_the_first_and_a
         ]));
         let session = ServerSessionConfig {
             non_abortive_close: true,
-            ..h2_session(owned, true)
+            ..h2_session(true)
         };
         let (connection, mut client) = serve_loopback_with_buffers(
             &context,
@@ -2255,7 +2176,7 @@ impl HttpHandler for PanickingStopHandler {
     }
 }
 
-/// On the owned driver, the EOF abort's cancellation reaches a response source whose
+/// The EOF abort's cancellation reaches a response source whose
 /// `stop_reading` panics. The driver contains the panic and counts it as an exchange panic.
 /// The abort still writes its one GOAWAY and closes with a FIN under `non_abortive_close`,
 /// failing the connection with `TRANSPORT_EOF`. The worker serves the next connection.
@@ -2266,7 +2187,7 @@ fn owned_http2_eof_abort_contains_a_stop_panic_and_ends_with_a_fin_under_non_abo
         let probe = Rc::new(StopProbe::default());
         let session = ServerSessionConfig {
             non_abortive_close: true,
-            ..h2_session(true, true)
+            ..h2_session(true)
         };
         let (connection, mut client) = serve_loopback(
             &context,
@@ -2306,7 +2227,7 @@ fn owned_http2_eof_abort_contains_a_stop_panic_and_ends_with_a_fin_under_non_abo
         let (next, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http2,
-            h2_session(true, true),
+            h2_session(true),
             Rc::new(HeldHandler(Rc::clone(&held))),
         )
         .await;
@@ -2348,13 +2269,13 @@ fn h2_frames_in_order(wire: &[u8]) -> Vec<(u32, u8)> {
 
 #[test]
 fn http2_eof_on_an_idle_connection_closes_cleanly_when_enabled() {
-    in_both_h2_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         held.release.notify_one();
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http2,
-            h2_session(owned, true),
+            h2_session(true),
             Rc::new(HeldHandler(Rc::clone(&held))),
         )
         .await;
@@ -2394,12 +2315,12 @@ fn http2_eof_on_an_idle_connection_closes_cleanly_when_enabled() {
 /// first, so the handler runs, and the EOF then aborts the open stream.
 #[test]
 fn http2_request_and_eof_in_one_write_abort_when_enabled() {
-    in_both_h2_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let (connection, client) = serve_loopback(
             &context,
             CodecProtocol::Http2,
-            h2_session(owned, true),
+            h2_session(true),
             Rc::new(HeldHandler(Rc::clone(&held))),
         )
         .await;
@@ -2431,11 +2352,11 @@ fn http2_request_and_eof_in_one_write_abort_when_enabled() {
 /// GOAWAY: one, with INTERNAL_ERROR and the held stream as the last.
 #[test]
 fn http2_eof_aborts_with_a_goaway_and_a_fin_under_non_abortive_close() {
-    in_both_h2_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let session = ServerSessionConfig {
             non_abortive_close: true,
-            ..h2_session(owned, true)
+            ..h2_session(true)
         };
         let (connection, mut client) = serve_loopback(
             &context,
@@ -2474,11 +2395,11 @@ fn http2_eof_aborts_with_a_goaway_and_a_fin_under_non_abortive_close() {
 #[test]
 fn http2_eof_during_a_drain_aborts_the_open_streams_when_enabled() {
     for abort in [false, true] {
-        in_both_h2_modes(move |context, owned| async move {
+        on_worker(move |context| async move {
             let held = Rc::new(Held::default());
             let session = ServerSessionConfig {
                 non_abortive_close: true,
-                ..h2_session(owned, abort)
+                ..h2_session(abort)
             };
             let (connection, mut client) = serve_loopback(
                 &context,
@@ -2532,12 +2453,12 @@ fn http2_eof_during_a_drain_aborts_the_open_streams_when_enabled() {
 /// send another GOAWAY.
 #[test]
 fn http2_eof_after_the_final_goaway_aborts_without_another_goaway_when_enabled() {
-    in_both_h2_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let session = ServerSessionConfig {
             non_abortive_close: true,
             goaway_timeout: Duration::ZERO,
-            ..h2_session(owned, true)
+            ..h2_session(true)
         };
         let (connection, mut client) = serve_loopback(
             &context,
@@ -2576,12 +2497,12 @@ fn http2_eof_after_the_final_goaway_aborts_without_another_goaway_when_enabled()
 /// finish over a half-closed transport, so the peer's EOF still aborts them.
 #[test]
 fn http2_eof_after_a_peer_goaway_aborts_the_open_streams_when_enabled() {
-    in_both_h2_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http2,
-            h2_session(owned, true),
+            h2_session(true),
             Rc::new(HeldHandler(Rc::clone(&held))),
         )
         .await;
@@ -2611,12 +2532,12 @@ fn http2_eof_after_a_peer_goaway_aborts_the_open_streams_when_enabled() {
 #[test]
 fn http2_eof_inside_a_request_head_aborts_when_enabled() {
     for abort in [false, true] {
-        in_both_h2_modes(move |context, owned| async move {
+        on_worker(move |context| async move {
             let held = Rc::new(Held::default());
             let (connection, mut client) = serve_loopback(
                 &context,
                 CodecProtocol::Http2,
-                h2_session(owned, abort),
+                h2_session(abort),
                 Rc::new(HeldHandler(Rc::clone(&held))),
             )
             .await;
@@ -2652,12 +2573,12 @@ fn http2_eof_inside_a_request_head_aborts_when_enabled() {
 /// h2 server does.
 #[test]
 fn http2_eof_aborts_a_connect_tunnel_when_enabled() {
-    in_both_h2_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let probe = Rc::new(SourceProbe::default());
         let (connection, mut client) = serve_loopback(
             &context,
             CodecProtocol::Http2,
-            h2_session(owned, true),
+            h2_session(true),
             StreamingHandler::new(&probe, false),
         )
         .await;
@@ -2690,11 +2611,11 @@ fn http2_eof_aborts_a_connect_tunnel_when_enabled() {
 /// released.
 #[test]
 fn http1_eof_ignores_abort_http2_streams_on_eof() {
-    in_both_modes(|context, owned| async move {
+    on_worker(|context| async move {
         let held = Rc::new(Held::default());
         let session = ServerSessionConfig {
             abort_http2_streams_on_eof: true,
-            ..session(owned, false)
+            ..session(false)
         };
         let (connection, mut client) = serve_loopback(
             &context,
@@ -2730,27 +2651,14 @@ fn http1_eof_ignores_abort_http2_streams_on_eof() {
 
 #[test]
 fn http2_eof_keeps_open_streams_by_default() {
-    for &owned_http2 in H2_MODES {
-        eprintln!("owned_http2: {owned_http2}");
-        http2_eof_keeps_an_open_stream(h2_session(owned_http2, false));
-    }
+    http2_eof_keeps_an_open_stream(h2_session(false));
 }
 
 /// `abort_exchanges_on_eof` alone leaves HTTP/2 unchanged (the HTTP/2 option
 /// is `abort_http2_streams_on_eof`), so the half-closed stream keeps running.
 #[test]
 fn http2_eof_keeps_open_streams_when_enabled() {
-    http2_eof_keeps_an_open_stream(session(false, true));
-}
-
-/// The owned HTTP/2 driver accepts `abort_exchanges_on_eof` and ignores it, so
-/// the option alone leaves HTTP/2 unchanged there too.
-#[test]
-fn owned_http2_eof_keeps_open_streams_when_enabled() {
-    http2_eof_keeps_an_open_stream(ServerSessionConfig {
-        owned_http2: true,
-        ..session(false, true)
-    });
+    http2_eof_keeps_an_open_stream(session(true));
 }
 
 /// A held h2c stream survives the peer's half-close, and its whole response is

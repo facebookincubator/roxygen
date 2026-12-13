@@ -26,12 +26,10 @@
 //!   context. `ServerConfig` holds the listen addresses, the worker count, the protocol of
 //!   plaintext connections (HTTP/1.1 by default) and TLS. Its [`ServerSessionConfig`] holds
 //!   per-connection limits and timeouts.
-//! - [`ServerSessionConfig::owned_http1`] and [`ServerSessionConfig::owned_http2`] serve
-//!   HTTP/1.1 or HTTP/2 on the experimental owned drivers, which poll each handler from the
+//! - HTTP/1.1 and HTTP/2 run on the owned drivers, which poll each handler from the
 //!   connection's future and do not spawn a task for it. Both apply the session timeouts and
-//!   `ServerSessionConfig::owned_deadlines`. A handled request's context carries an
-//!   exchange completion that retirement signals, and `roxygen_tower_adapter` serves
-//!   on these drivers by default.
+//!   `ServerSessionConfig::owned_deadlines`. A handled request's context carries an exchange
+//!   completion that retirement signals.
 //! - [`HttpServer::drain`] stops accepting connections and drains the open ones.
 //!   [`HttpServer::wait_for_stop`] then blocks until they close and every worker exits. It
 //!   fails if a drain has not started. [`HttpServer::force_stop`] closes the connections
@@ -135,8 +133,6 @@
 //! [`HttpServerControl`]: server::HttpServerControl
 //! [`ServerConfig`]: server::ServerConfig
 //! [`ServerSessionConfig`]: acceptor::ServerSessionConfig
-//! [`ServerSessionConfig::owned_http1`]: acceptor::ServerSessionConfig::owned_http1
-//! [`ServerSessionConfig::owned_http2`]: acceptor::ServerSessionConfig::owned_http2
 //! [`StaticTlsCredentials`]: server::StaticTlsCredentials
 //! [`TlsCredentialProvider`]: server::TlsCredentialProvider
 //! [`serve_transport`]: connection::serve_transport

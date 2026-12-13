@@ -40,7 +40,6 @@ use roxygen_connect::experimental::connect_with_reset_on_cancel;
 use roxygen_connect::session::LocalConnectFuture;
 use roxygen_connect::stream::HttpConnectStream;
 use roxygen_core::connection::TransportEndpoint;
-use roxygen_core::connection::TransportSecurity;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpBodyEventKind;
@@ -57,9 +56,7 @@ use roxygen_core::stream_source::HttpStreamSourceProducer;
 use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::worker::WorkerContext;
-use roxygen_server::connection::ServeTransportOptions;
-use roxygen_server::connection::ServerConnection;
-use roxygen_server::connection::serve_transport;
+use roxygen_server::acceptor::ServerSessionConfig;
 use roxygen_session::http2::stats::Http2SessionStats;
 use roxygen_session::session::LifecycleEvent;
 use roxygen_session::session::LifecycleObserver;
@@ -220,13 +217,13 @@ impl LifecycleObserver for PeerResetRecorder {
     }
 }
 
-/// An h2c `roxygen_server` proxy on the test worker.
+/// An h2c classic-session proxy on the test worker.
 struct Proxy {
     listener: tokio::net::TcpListener,
     address: SocketAddr,
     slots: Rc<TunnelSlots>,
     resets: PeerResets,
-    connections: RefCell<Vec<ServerConnection>>,
+    connections: RefCell<Vec<crate::classic_proxy::ClassicConnection>>,
 }
 
 impl Proxy {
@@ -258,21 +255,23 @@ impl Proxy {
                 ByteStreamLimits::new(256 * 1024, 256 * 1024, 8).expect("proxy limits"),
             )
             .expect("proxy transport");
-            let mut options =
-                ServeTransportOptions::new(CodecProtocol::Http2, TransportSecurity::Plaintext);
-            let mut initial_window = options.session.settings[0];
+            let mut session = ServerSessionConfig::default();
+            let mut initial_window = session.settings[0];
             initial_window.identifier = HTTP2_INITIAL_WINDOW_SIZE;
             initial_window.value = PROXY_WINDOW as u64;
-            options.session.settings = vec![initial_window];
-            let resets = Arc::clone(&self.resets);
-            options.session.lifecycle_observer_factory = Some(Arc::new(move || {
-                Rc::new(PeerResetRecorder(Arc::clone(&resets))) as Rc<dyn LifecycleObserver>
-            }));
+            session.settings = vec![initial_window];
             let handler: HttpHandlerRef = Rc::new(TunnelHandler {
                 slots: Rc::clone(&self.slots),
             });
-            let connection =
-                serve_transport(context, transport, handler, options).expect("proxy session");
+            let connection = crate::classic_proxy::serve_classic(
+                context,
+                transport,
+                CodecProtocol::Http2,
+                handler,
+                &session,
+                Rc::new(PeerResetRecorder(Arc::clone(&self.resets))),
+            )
+            .expect("proxy session");
             self.connections.borrow_mut().push(connection);
         };
         let connect = HttpConnector::connect(

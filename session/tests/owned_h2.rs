@@ -26512,6 +26512,102 @@ fn data_after_a_server_reset_is_ignored_and_credited() {
     }
 }
 
+/// A peer reset returns the connection credit of a started upload's unread buffered
+/// DATA. The exchange holds its request body without reading it and holds its response,
+/// so the 40,000 bytes are still buffered when RST_STREAM(CANCEL) arrives in a later
+/// read. They are more than half of the 65,535-byte connection window, so returning
+/// them draws one connection WINDOW_UPDATE for exactly those bytes, and leaking them
+/// draws none.
+#[test]
+fn a_peer_reset_returns_the_connection_credit_of_unread_buffered_data() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            const UNREAD: usize = 40_000;
+            let mut frames = vec![eof_request(1, false, true)];
+            let mut remaining = UNREAD;
+            while remaining != 0 {
+                let length = remaining.min(16_384);
+                frames.push(eof_frame(FrameType::DATA, 0, 1, &vec![b'u'; length]));
+                remaining -= length;
+            }
+            let send_reset = Arc::new(tokio::sync::Notify::new());
+            let send_eof = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::Data(eof_script(&frames)),
+                FixtureRead::WaitData(Arc::clone(&send_reset), eof_reset(1)),
+                FixtureRead::WaitDataEof(Arc::clone(&send_eof), Vec::new()),
+            ]);
+            let (mut application, probes) = Application::new(vec![Reply::Body(0)]);
+            application.retain_request = true;
+            application.hold_headers = true;
+            let mut config = options(context, transport);
+            config.http2.connection_receive_window = 65_535;
+            config.http2.stream_receive_window = 65_535;
+            let (session, handle) = OwnedH2Session::new(application, config).unwrap();
+            let scenario = async {
+                let buffered = drive_until(DRIVE_LIMIT, || {
+                    !state.borrow().writes.is_empty()
+                        && probes
+                            .borrow()
+                            .first()
+                            .is_some_and(|probe| probe.requested.get() == 1)
+                        && held_body_buffered(&probes, 0, UNREAD as u64)
+                })
+                .await;
+                let before = decode_server_frames(&state.borrow().writes.concat()).window_updates;
+                send_reset.notify_one();
+                let credited = drive_until(DRIVE_LIMIT, || {
+                    !decode_server_frames(&state.borrow().writes.concat())
+                        .window_updates
+                        .is_empty()
+                })
+                .await;
+                send_eof.notify_one();
+                if !buffered || !credited {
+                    handle.cancel();
+                }
+                (buffered, before, credited)
+            };
+            let (result, (buffered, before, credited)) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(session.run(), scenario)
+                })
+                .await
+                .expect("the run returns after EOF");
+            assert!(buffered, "the started exchange holds its unread DATA");
+            assert!(
+                before.is_empty(),
+                "unread DATA earns no credit before the reset: {before:?}"
+            );
+            assert!(
+                credited,
+                "the peer reset returns the buffered DATA's credit"
+            );
+            result.unwrap();
+            let probes = probes.borrow();
+            assert_eq!(probes.len(), 1);
+            assert_eq!(probes[0].requested.get(), 1);
+            assert_eq!(probes[0].request_bytes.get(), 0);
+            assert!(probes[0].held_body.borrow().is_some());
+            assert_eq!(
+                probes[0].cancelled.borrow().as_slice(),
+                &[(HttpErrorCode::CANCEL, true)]
+            );
+            assert_eq!(probes[0].dropped.get(), 1);
+            let decoded = decode_server_frames(&state.borrow().writes.concat());
+            assert_eq!(
+                decoded.window_updates,
+                [(StreamId::UNSPECIFIED, UNREAD as u32)],
+                "exactly the unread bytes come back, as connection credit only"
+            );
+            assert!(decoded.header_statuses.is_empty());
+            assert!(decoded.resets.is_empty(), "{:?}", decoded.resets);
+            assert!(decoded.goaways.is_empty(), "{:?}", decoded.goaways);
+            assert!(decoded.errors.is_empty(), "{:?}", decoded.errors);
+        })
+    });
+}
+
 /// DATA on an idle stream is a connection error of type PROTOCOL_ERROR, on both drivers.
 #[test]
 fn data_on_an_idle_stream_fails_the_connection() {

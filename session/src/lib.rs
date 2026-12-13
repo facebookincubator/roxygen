@@ -32,8 +32,7 @@
 //!   per connection without a task per request. A downstream driver serves each request with an
 //!   [`OwnedExchange`] from the application's [`OwnedApplication`], and
 //!   [`OwnedH1UpstreamSession`] and [`OwnedH2UpstreamSession`] send the requests that a caller
-//!   reserves and submits. `roxygen_server` serves on the downstream drivers when
-//!   `ServerSessionConfig::owned_http1` or `owned_http2` is set, and
+//!   reserves and submits. `roxygen_server` serves on the downstream drivers, and
 //!   `roxygen_client::experimental::owned` runs client connections on the upstream ones.
 //! - [`experimental`] holds unstable additions such as HTTP/2 PING probes and stream aborts.
 //!

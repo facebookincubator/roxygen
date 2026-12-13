@@ -26,15 +26,15 @@ Roxygen is under active development, and its APIs will change before 1.0.
   TLS uses [rustls](https://github.com/rustls/rustls).
 - **Pull-based streaming.** A connection pulls more of a body only when it can
   send it, so a slow peer pauses the producer instead of growing a buffer.
-- **One future per connection.** The experimental owned drivers poll a
+- **One future per connection.** The server's owned drivers poll a
   connection's codec, handlers and bodies from a single future, without a task
-  per request. On the server this is a configuration switch, and an
-  `HttpHandler` runs on it unchanged. See [Session drivers](#session-drivers).
+  per request. See [Session drivers](#session-drivers).
 - **Few copies.** Bodies are queues of shared `bytes::Bytes` segments, so
   forwarding, splitting and trimming a body do not copy it. On Linux the TCP
   transport can send with `MSG_ZEROCOPY`.
-- **Byte events.** A sender can register a callback for when a given byte
-  reaches the transport and when the kernel accepts the write that carries it.
+- **Byte events on HTTP/2.** A sender can register a callback for when a
+  given byte reaches the transport and when the kernel accepts the write that
+  carries it.
 - **Works with the ecosystem.** Optional adapters convert to and from the
   [`http`](https://docs.rs/http) and [`http-body`](https://docs.rs/http-body)
   types, serve a Tower service such as an Axum router, and provide a Tower
@@ -126,28 +126,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Session drivers
 
-Roxygen has two drivers for a connection. The owned variants are recommended
-for higher performance, subject to the limits below.
-
-- **`UniplexSession`** is the default, and `HttpServer` and `ClientSession` use
-  it. On the server, it runs each request's handler as a separate task on the
-  worker.
-- **The owned drivers** (`roxygen_session::owned_h1` and `owned_h2`) are
-  experimental. Each connection runs as one future, which polls the codec, the
-  handlers and the body sources in place and does not spawn a task for each
-  request.
-
-Both drivers keep a connection on one worker thread, so handlers and body
-sources do not need to be `Send` under either.
-
-On the server, each switch moves the connections of one protocol to its owned
-driver, and an `HttpHandler` runs there unchanged:
-
-```rust
-// Both owned drivers apply the session timeouts.
-config.session.owned_http2 = true;
-config.session.owned_http1 = true;
-```
+`HttpServer` serves HTTP/1.1 and HTTP/2 on the owned drivers
+(`roxygen_session::owned_h1` and `owned_h2`). Each connection runs as one
+future, which polls the codec, the handlers and the body sources in place
+and does not spawn a task for each request. The drivers apply the session
+timeouts, and an `HttpHandler` runs on them unchanged.
 
 The server adapts each `HttpHandler` to the drivers' `OwnedApplication` trait,
 so each request still has a boxed handler future and boxed request and
@@ -155,31 +138,28 @@ response sources. A handler that implements `HttpHandler::respond_now` can
 answer a request without a body synchronously with a whole `FixedResponse`,
 which skips the request source, the handler future and the response source. An
 application that implements `OwnedApplication` itself exchanges header and
-body events with the driver directly, but it runs the drivers on connections
-it accepts, and that path does not have an example yet.
+body events with the driver directly, through `HttpServer::start_owned`.
 
-On the client, `roxygen_client::experimental::owned` provides
-`OwnedClientSession` and a pool, `OwnedHttpSessionPool`. You reserve a slot,
+The client still has two drivers. `ClientSession` runs `UniplexSession` by
+default. The experimental `roxygen_client::experimental::owned` provides
+`OwnedClientSession` and a pool, `OwnedHttpSessionPool`: you reserve a slot,
 submit a request head and body, and read the response from the
 `HttpResponseSource` that the submission returns. See
-[`examples/owned_server.rs`][owned-server] and
 [`examples/owned_client.rs`][owned-client].
 
 Current limits of the owned drivers:
 
 - The HTTP/1.1 client driver does not apply timeouts. The HTTP/1.1 drivers
   also cancel byte events instead of firing them.
-- The owned server modes do not record statistics, so `stats_factory` must be
-  `None`, and `owned_http1` does not support lifecycle observers. The Tower
-  adapter's server uses these drivers by default.
+- The server does not record session statistics or support general session
+  lifecycle observers; `ServerConfig::lifecycle_observer` observes each
+  connection's acceptance, handshake and close.
 - `OwnedClientSession::connect` and the pool dial plaintext TCP only. For TLS,
   set up the connection yourself and pass it to `OwnedClientSession::attach`,
   as the example does. Owned client sessions do not support lifecycle
   observers, session statistics or PING probes, and HTTP/2 sessions refuse
   server push. Dropping every handle does not close a session, so call
   `close_when_idle`.
-- `HttpServer` and the owned client reject settings that the owned drivers do
-  not support when they start, and the error names the setting.
 
 ## More examples
 
@@ -189,7 +169,6 @@ The [`examples`][examples-dir] directory has complete programs. Run one with
 | Example | What it shows |
 | --- | --- |
 | [`hello_server`][hello-server] | The handler API, over HTTP/1.1 or HTTP/2 with prior knowledge |
-| [`owned_server`][owned-server] | The `hello_server` handler on the experimental owned drivers, without a task per request |
 | [`streaming_server`][streaming-server] | A streamed response, and echoing a request body as it arrives |
 | [`tls_server`][tls-server] | HTTPS with ALPN choosing HTTP/2 or HTTP/1.1 |
 | [`client_get`][client-get] | Fetching a URL with the client |
@@ -220,7 +199,7 @@ library: depend on `ferroxygen_server` and write `use roxygen_server::...`.
 | `ferroxygen_huffman` | The Huffman code of HPACK and QPACK, shared by the HTTP/2 and HTTP/3 codecs |
 | `ferroxygen_qpack` | QPACK field compression for HTTP/3, with the static table and literals only |
 | `ferroxygen_transport` | TCP and TLS byte streams, byte events, and adoption of connections you established |
-| `ferroxygen_session` | HTTP/1.1 and HTTP/2 connection state machines, including the experimental owned drivers |
+| `ferroxygen_session` | HTTP/1.1 and HTTP/2 connection state machines, including the owned server drivers |
 | `ferroxygen_h3` | HTTP/3 framing, and on Linux an experimental owned HTTP/3 client and an HTTP/3 server session over mvfstr that hosts Roxygen's owned applications |
 | `ferroxygen_client` | Connector, connection pool, a simple request API, and an experimental owned client, which dials HTTP/3 on Linux with the `http3` feature |
 | `ferroxygen_server` | A multi-worker server with TLS, graceful drain and `100-continue`, and HTTP/3 on Linux with the `http3` feature |
@@ -346,7 +325,6 @@ derived from llhttp, which is also MIT licensed.
 [mvfstr]: https://github.com/meta/mvfst/tree/main/mvfstr
 [mvfstr-limits]: https://github.com/meta/mvfst/tree/main/mvfstr#current-limits
 [owned-client]: https://github.com/facebookincubator/roxygen/blob/main/examples/owned_client.rs
-[owned-server]: https://github.com/facebookincubator/roxygen/blob/main/examples/owned_server.rs
 [security]: https://github.com/facebookincubator/roxygen/blob/main/SECURITY.md
 [streaming-server]: https://github.com/facebookincubator/roxygen/blob/main/examples/streaming_server.rs
 [tls-server]: https://github.com/facebookincubator/roxygen/blob/main/examples/tls_server.rs

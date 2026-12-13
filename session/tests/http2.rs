@@ -14490,6 +14490,228 @@ pub mod h2 {
         });
     }
 
+    /// Drives `run` until `ready` holds, failing if the session ends first.
+    async fn drive_session_until<F>(
+        mut run: Pin<&mut F>,
+        what: &str,
+        mut ready: impl FnMut() -> bool,
+    ) where
+        F: Future,
+        F::Output: std::fmt::Debug,
+    {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready() {
+                tokio::select! {
+                    result = run.as_mut() => {
+                        panic!("session ended before {what}: {result:?}")
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    /// Responds with 100 body bytes and records that the handler returned.
+    struct CompletedResponseHandler {
+        completed: Rc<Cell<bool>>,
+    }
+
+    impl HttpHandler for CompletedResponseHandler {
+        fn handle_request(
+            &self,
+            _context: HandlerSessionContext,
+            mut request: HttpSourceHolder,
+        ) -> LocalHandlerFuture {
+            let completed = Rc::clone(&self.completed);
+            Box::pin(async move {
+                let headers = request.read_header_event().await?;
+                assert!(headers.eom());
+                let response = HttpFixedSource::make_fixed_response(200, Some(queue(&[b'r'; 100])))
+                    .expect("fixture response");
+                completed.set(true);
+                Ok(HttpSourceHolder::new(Box::new(response)))
+            })
+        }
+    }
+
+    /// A downstream drain whose response (with a pending NIC byte event) and
+    /// initial GOAWAY are written, whose peer then reaches EOF, and whose
+    /// final-GOAWAY write fails with `code`. That batch holds the final
+    /// GOAWAY alone.
+    fn assert_final_goaway_only_write_error(code: HttpErrorCode) {
+        run_on_worker(move |context| {
+            Box::pin(async move {
+                let release_eof = Arc::new(tokio::sync::Notify::new());
+                let (transport, state) = FixtureTransport::with_capability(
+                    [
+                        FixtureRead::Data(peer_request_bytes(
+                            HttpMethod::Get,
+                            &[],
+                            None,
+                            PeerControl::None,
+                        )),
+                        FixtureRead::WaitDataEof(Arc::clone(&release_eof), Vec::new()),
+                    ],
+                    ByteEventCapability::TransportEvents,
+                    false,
+                );
+                let probe = Rc::new(ByteEventProbe::default());
+                let handler: Rc<dyn HttpHandler> = Rc::new(RegisteredResponseHandler {
+                    probe: Rc::clone(&probe),
+                    kind: RegisteredResponseKind::NativeOnly,
+                });
+                let (session, handle) = UniplexSession::new_http2(
+                    context,
+                    TransportDirection::Downstream,
+                    transport,
+                    Some(handler),
+                    SessionConfig::default(),
+                    Http2SessionConfig {
+                        goaway_timeout: Duration::from_secs(60),
+                        ..Http2SessionConfig::default()
+                    },
+                )
+                .expect("downstream H2 session");
+                let mut run = Box::pin(session.run());
+                drive_session_until(run.as_mut(), "the response and its byte event", || {
+                    state.borrow().registrations.len() == 1
+                        && decode_server_frames_with_requests(&state.borrow().writes.concat(), 1)
+                            .header_streams
+                            .contains(&StreamId::new(1))
+                })
+                .await;
+                assert!(handle.initiate_drain().expect("drain accepted"));
+                drive_session_until(run.as_mut(), "the initial GOAWAY", || {
+                    decode_server_frames_with_requests(&state.borrow().writes.concat(), 1)
+                        .goaways
+                        .len()
+                        == 1
+                })
+                .await;
+                state.borrow_mut().write_error = Some(code);
+                release_eof.notify_one();
+                let result = tokio::time::timeout(Duration::from_secs(5), run.as_mut())
+                    .await
+                    .expect("the final GOAWAY write error ends the session");
+                let cancelled = probe.cancelled.borrow();
+                assert_eq!(cancelled.len(), 1, "the pending byte event is cancelled");
+                assert_eq!(cancelled[0].0.event_type, ByteEventType::NicTx);
+                assert_eq!(cancelled[0].1, code);
+                drop(cancelled);
+                assert_eq!(
+                    decode_server_frames_with_requests(&state.borrow().writes.concat(), 1)
+                        .goaways
+                        .len(),
+                    1,
+                    "the final GOAWAY did not reach the wire"
+                );
+                if code == HttpErrorCode::TRANSPORT_WRITE_ERROR {
+                    let summary = result.expect("a peer that closed finishes the drain");
+                    assert!(!summary.reset);
+                    assert_eq!(state.borrow().close, FixtureClose::ShutdownWrite);
+                } else {
+                    let error = result.expect_err("the write error fails the session");
+                    assert_eq!(error.code(), code);
+                    assert_eq!(state.borrow().close, FixtureClose::Reset);
+                }
+            })
+        });
+    }
+
+    /// The writer is held while a completed response waits unserialized and
+    /// the peer reaches EOF, then a close-when-idle drain queues the final
+    /// GOAWAY. Releasing the writer serializes the response behind that
+    /// GOAWAY, so the failing batch holds more than the GOAWAY.
+    fn assert_queued_response_with_final_goaway_write_error_fails() {
+        run_on_worker(|context| {
+            Box::pin(async move {
+                let mut request = peer_request_bytes(HttpMethod::Get, &[], None, PeerControl::None);
+                // The connection preface and the client's SETTINGS frame, so
+                // that the server's settings and acknowledgement are written
+                // before the request arrives.
+                let settings_length = (usize::from(request[24]) << 16)
+                    | (usize::from(request[25]) << 8)
+                    | usize::from(request[26]);
+                let headers = request.split_off(24 + 9 + settings_length);
+                let release_request = Arc::new(tokio::sync::Notify::new());
+                let release_eof = Arc::new(tokio::sync::Notify::new());
+                let (transport, state) = FixtureTransport::new([
+                    FixtureRead::Data(request),
+                    FixtureRead::WaitData(Arc::clone(&release_request), headers),
+                    FixtureRead::WaitDataEof(Arc::clone(&release_eof), Vec::new()),
+                ]);
+                let completed = Rc::new(Cell::new(false));
+                let handler: Rc<dyn HttpHandler> = Rc::new(CompletedResponseHandler {
+                    completed: Rc::clone(&completed),
+                });
+                let (session, handle) = UniplexSession::new_http2(
+                    context,
+                    TransportDirection::Downstream,
+                    transport,
+                    Some(handler),
+                    SessionConfig::default(),
+                    Http2SessionConfig::default(),
+                )
+                .expect("downstream H2 session");
+                let events = Rc::new(RefCell::new(Vec::new()));
+                session
+                    .add_lifecycle_observer(Rc::new(LifecycleProbe {
+                        events: Rc::clone(&events),
+                    }))
+                    .expect("lifecycle observer");
+                let mut run = Box::pin(session.run());
+                drive_session_until(run.as_mut(), "the settings acknowledgement", || {
+                    decode_server_frames_with_requests(&state.borrow().writes.concat(), 0)
+                        .settings_acks
+                        == 1
+                })
+                .await;
+                let release_writer = Rc::new(tokio::sync::Notify::new());
+                handle.hold_writer_for_test(Rc::clone(&release_writer));
+                release_request.notify_one();
+                drive_session_until(run.as_mut(), "the completed handler", || completed.get())
+                    .await;
+                release_eof.notify_one();
+                drive_session_until(run.as_mut(), "the peer EOF", || {
+                    events.borrow().contains(&LifecycleEvent::Http2IngressEof)
+                })
+                .await;
+                assert!(handle.close_when_idle().expect("close when idle accepted"));
+                state.borrow_mut().write_error = Some(HttpErrorCode::TRANSPORT_WRITE_ERROR);
+                release_writer.notify_one();
+                let error = tokio::time::timeout(Duration::from_secs(5), run.as_mut())
+                    .await
+                    .expect("the queued response write error ends the session")
+                    .expect_err("a batch holding a response is not a finished drain");
+                assert_eq!(error.code(), HttpErrorCode::TRANSPORT_WRITE_ERROR);
+                assert_eq!(state.borrow().close, FixtureClose::Reset);
+                assert!(
+                    decode_server_frames_with_requests(&state.borrow().writes.concat(), 1)
+                        .header_streams
+                        .is_empty(),
+                    "the response did not reach the wire"
+                );
+            })
+        });
+    }
+
+    #[test]
+    fn h2_peer_closed_final_goaway_only_finishes_the_drain() {
+        assert_final_goaway_only_write_error(HttpErrorCode::TRANSPORT_WRITE_ERROR);
+    }
+
+    #[test]
+    fn h2_final_goaway_write_timeout_fails_the_session() {
+        assert_final_goaway_only_write_error(HttpErrorCode::WRITE_TIMEOUT);
+    }
+
+    #[test]
+    fn h2_queued_response_with_the_final_goaway_fails_the_session() {
+        assert_queued_response_with_final_goaway_write_error_fails();
+    }
+
     fn assert_real_stream_after_final_goaway_is_not_admitted() {
         run_on_worker(|context| {
             Box::pin(async move {

@@ -5,9 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Serves an accepted HTTP/2 connection on the experimental owned driver.
+//! Serves an accepted HTTP/2 connection on the owned driver.
 
-use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -24,8 +23,6 @@ use roxygen_session::owned::OwnedApplication;
 use roxygen_session::owned_h2::OwnedH2Handle;
 use roxygen_session::owned_h2::OwnedH2Options;
 use roxygen_session::owned_h2::OwnedH2Session;
-use roxygen_session::session::LifecycleObserver;
-use roxygen_session::session::LifecycleObserverId;
 
 use super::handler_application::HandlerApplication;
 use super::handler_application::failure;
@@ -62,47 +59,44 @@ impl OwnedHttp2Session<HandlerApplication> {
         io: SessionConfig,
         http2: Http2SessionConfig,
     ) -> Result<(Self, OwnedH2Handle, RunFinished), HttpError> {
-        let mut owner = KeepAliveOwner::new_for_worker((), context.handle())
-            .map_err(|error| failure(error.to_string().as_bytes()))?;
-        let base = HandlerSessionContext::acquire_with_peer_identity(
-            &owner,
-            connection.peer_identity().map(Rc::from),
-        )
-        .map_err(|error| failure(error.to_string().as_bytes()))?
-        .with_connection_context(Arc::clone(connection))?;
-        Self::new_with(
-            context,
-            OwnedH2Options {
-                context: context.clone(),
-                transport,
-                io,
-                http2,
-            },
-            async move { owner.finalize().await },
-            |_, _| HandlerApplication::new(handler, base),
-        )
+        let options = OwnedH2Options {
+            context: context.clone(),
+            transport,
+            io,
+            http2,
+        };
+        Self::with_cleanup(context, move || {
+            let mut owner = KeepAliveOwner::new_for_worker((), context.handle())
+                .map_err(|error| failure(error.to_string().as_bytes()))?;
+            let base = HandlerSessionContext::acquire_with_peer_identity(
+                &owner,
+                connection.peer_identity().map(Rc::from),
+            )
+            .map_err(|error| failure(error.to_string().as_bytes()))?
+            .with_connection_context(Arc::clone(connection))?;
+            Ok((
+                Some(Box::pin(async move { owner.finalize().await })),
+                move |_: &RunFinished| {
+                    OwnedH2Session::new_with(options, |_| HandlerApplication::new(handler, base))
+                },
+            ))
+        })
     }
 }
 
 impl<A: OwnedApplication> OwnedHttp2Session<A> {
     /// A session whose application `make` builds from its handle and its finished flag, which
-    /// is set once the run has ended, however it ended. The cleanup runs `finalize` once the
-    /// run has finished.
+    /// is set once the run has ended, however it ended, with no finalization for its cleanup
+    /// to run.
     pub(crate) fn new_with(
         context: &WorkerContext,
         options: OwnedH2Options,
-        finalize: impl Future<Output = ()> + 'static,
         make: impl FnOnce(&OwnedH2Handle, &RunFinished) -> A,
     ) -> Result<(Self, OwnedH2Handle, RunFinished), HttpError> {
-        Self::with_cleanup(context, finalize, |finished| {
-            OwnedH2Session::new_with(options, |handle| make(handle, finished))
+        Self::with_cleanup(context, move || {
+            Ok((None, move |finished: &RunFinished| {
+                OwnedH2Session::new_with(options, |handle| make(handle, finished))
+            }))
         })
-    }
-
-    pub(crate) fn add_lifecycle_observer(
-        &mut self,
-        observer: Rc<dyn LifecycleObserver>,
-    ) -> Result<LifecycleObserverId, HttpError> {
-        self.session.add_lifecycle_observer(observer)
     }
 }

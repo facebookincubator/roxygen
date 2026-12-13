@@ -854,7 +854,6 @@ dependencies = [
  "ferroxygen_hyper_adapter",
  "ferroxygen_runtime",
  "ferroxygen_server",
- "ferroxygen_session",
  "ferroxygen_transport",
  "futures",
  "http",

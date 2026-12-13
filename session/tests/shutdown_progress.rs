@@ -63,6 +63,7 @@ use tokio::sync::Notify;
 use tokio::task::LocalSet;
 
 use super::WriteBatchContext;
+use super::WriteBatchFailure;
 use super::WriteWakeReason;
 use super::WriterWaitHooks;
 use super::catch_future_unwind;
@@ -993,7 +994,7 @@ async fn first_poll<F: Future>(future: Pin<&mut F>, spend_budget: bool) -> First
 /// transport write polls during that poll and in total, and the writer counts
 /// around the batch.
 struct H1BatchRun {
-    first: FirstPoll<Result<(), HttpError>>,
+    first: FirstPoll<Result<(), WriteBatchFailure>>,
     write_polls_in_first_poll: usize,
     write_polls: usize,
     before: writer_probe::WriterCounts,

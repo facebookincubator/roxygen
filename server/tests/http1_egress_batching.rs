@@ -581,7 +581,6 @@ pub(crate) fn timers_off() -> ServerSessionConfig {
 
 /// A token response as `serve_tokens` observed it.
 struct ServedTokens {
-    /// Heap allocations on the worker thread from the request to the response's end.
     allocations: usize,
     writes: usize,
     body: Vec<u8>,
@@ -652,44 +651,41 @@ fn token_chunks(events: usize) -> Vec<u8> {
     expected
 }
 
-/// Allocations per body event, from the difference between two response
-/// lengths, so that per-response costs cancel.
-fn token_allocations_per_event() -> usize {
+/// The heap allocations of 200 more body events, from the difference between
+/// two response lengths, so that per-response costs cancel. The driver's own
+/// allocations are not a whole number per event, so the budget is on the total.
+fn token_allocations_for_200_events() -> usize {
+    // A first connection takes the path's one-time allocations.
+    serve_tokens(1);
     let short = serve_tokens(200);
     let long = serve_tokens(400);
     assert_eq!(short.body, token_chunks(200));
     assert_eq!(long.body, token_chunks(400));
-    let (short, long) = (short.allocations, long.allocations);
-    assert_eq!(
-        (long - short) % 200,
-        0,
-        "a whole number of allocations per event ({short}, {long})"
-    );
-    (long - short) / 200
+    long.allocations - short.allocations
 }
 
-/// Batching tries the next event without waiting while bytes are queued. For a
-/// token stream the source is pending at that attempt before each flush, and
-/// the attempt must not cost an allocation per event.
 #[test]
 #[cfg_attr(
     fbcode_build,
     ignore = "allocation counts cover only the test crate in Buck's shared-library test builds"
 )]
 fn a_token_stream_stays_within_its_allocation_budget() {
-    let allocations = token_allocations_per_event();
+    let allocations = token_allocations_for_200_events();
     assert!(
-        allocations <= 14,
-        "{allocations} allocations per body event"
+        allocations <= 14 * 200,
+        "{allocations} allocations for 200 body events"
     );
 }
 
+/// A source that wakes itself after one `Pending` per token is polled again
+/// in the same turn, so the head goes out alone and every token and the end
+/// share the next write.
 #[test]
-fn a_token_stream_writes_its_last_token_with_its_end() {
+fn a_token_stream_writes_its_tokens_with_its_end() {
     const EVENTS: usize = 50;
     let served = serve_tokens(EVENTS);
     assert_eq!(served.body, token_chunks(EVENTS));
-    assert_eq!(served.writes, 1 + EVENTS, "head and one write per token");
+    assert_eq!(served.writes, 2, "the head, then the tokens and the end");
 }
 
 /// The tokens a producer pushed that the response has not taken yet, and the

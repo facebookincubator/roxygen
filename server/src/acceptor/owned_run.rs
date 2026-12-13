@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Runs an accepted connection on an experimental owned driver, and retires it in a worker
+//! Runs an accepted connection on an owned driver, and retires it in a worker
 //! cleanup task.
 
 use std::cell::Cell;
@@ -67,10 +67,16 @@ struct Cleanup<D: OwnedDriver> {
     context: WorkerContext,
 }
 
+/// The application's finalization, which the cleanup task runs once the run has finished.
+pub(super) type Finalization = Option<Pin<Box<dyn Future<Output = ()>>>>;
+
 /// The state that a run, its cleanup task and its `RunFinished` handles share.
 struct RunShared {
     /// A cancelled run that the cleanup task finishes.
     abandoned: Cell<Option<RunFuture>>,
+    /// The finalization that `OwnedSession::with_cleanup` installs after it reserves the
+    /// cleanup task, which takes it when it runs.
+    finalization: Cell<Finalization>,
     /// Whether the cleanup task has been dropped, finished or not. A run abandoned after that
     /// is dropped at once.
     cleanup_dropped: Cell<bool>,
@@ -95,19 +101,26 @@ impl Drop for CleanupShare {
     fn drop(&mut self) {
         self.0.cleanup_dropped.set(true);
         drop(self.0.abandoned.take());
+        drop(self.0.finalization.take());
     }
 }
 
 impl<D: OwnedDriver> OwnedSession<D> {
-    /// A session whose driver and handle `driver` builds from the run's finished flag. The
-    /// cleanup runs `finalize` once the run has finished.
-    pub(super) fn with_cleanup(
+    /// A session whose cleanup task is reserved before `setup` builds its finalization and
+    /// the closure that builds its driver and handle from the run's finished flag. Reserving
+    /// first means a worker that is no longer open rejects the session before `setup` creates
+    /// state whose finalization only the cleanup task can run. The cleanup runs the
+    /// finalization once the run has finished.
+    pub(super) fn with_cleanup<Make>(
         context: &WorkerContext,
-        finalize: impl Future<Output = ()> + 'static,
-        driver: impl FnOnce(&RunFinished) -> Result<(D, D::Handle), HttpError>,
-    ) -> Result<(Self, D::Handle, RunFinished), HttpError> {
+        setup: impl FnOnce() -> Result<(Finalization, Make), HttpError>,
+    ) -> Result<(Self, D::Handle, RunFinished), HttpError>
+    where
+        Make: FnOnce(&RunFinished) -> Result<(D, D::Handle), HttpError>,
+    {
         let shared = Rc::new(RunShared {
             abandoned: Cell::new(None),
+            finalization: Cell::new(None),
             cleanup_dropped: Cell::new(false),
             finished: Cell::new(false),
         });
@@ -131,12 +144,16 @@ impl<D: OwnedDriver> OwnedSession<D> {
                         .await;
                         share.0.finished.set(true);
                     }
-                    finalize.await;
+                    if let Some(finalize) = share.0.finalization.take() {
+                        finalize.await;
+                    }
                 }
             })
             .map_err(|error| failure(error.to_string().as_bytes()))?;
+        let (finalization, make) = setup()?;
+        shared.finalization.set(finalization);
         let finished = RunFinished(shared);
-        let (session, handle) = driver(&finished)?;
+        let (session, handle) = make(&finished)?;
         Ok((
             Self {
                 session,
@@ -360,14 +377,15 @@ mod tests {
             .call_local(|context| async move {
                 let mut noop = Context::from_waker(Waker::noop());
                 let finalized = Rc::new(Cell::new(false));
-                let (session, _, finished) = OwnedSession::with_cleanup(
-                    &context,
-                    {
-                        let finalized = Rc::clone(&finalized);
-                        async move { finalized.set(true) }
-                    },
-                    |_| Ok((ReadyDriver, CancelFlag::default())),
-                )
+                let (session, _, finished) = OwnedSession::with_cleanup(&context, {
+                    let finalized = Rc::clone(&finalized);
+                    move || {
+                        Ok((
+                            Some(Box::pin(async move { finalized.set(true) })),
+                            |_: &RunFinished| Ok((ReadyDriver, CancelFlag::default())),
+                        ))
+                    }
+                })
                 .expect("the session is built");
                 let mut run = session.run();
                 assert!(matches!(
@@ -377,13 +395,14 @@ mod tests {
                 assert!(finished.get() && finalized.get());
 
                 let (release, released) = tokio::sync::oneshot::channel::<()>();
-                let (session, _, _) = OwnedSession::with_cleanup(
-                    &context,
-                    async move {
-                        let _ = released.await;
-                    },
-                    |_| Ok((ReadyDriver, CancelFlag::default())),
-                )
+                let (session, _, _) = OwnedSession::with_cleanup(&context, move || {
+                    Ok((
+                        Some(Box::pin(async move {
+                            let _ = released.await;
+                        })),
+                        |_: &RunFinished| Ok((ReadyDriver, CancelFlag::default())),
+                    ))
+                })
                 .expect("the session is built");
                 let active = context.handle().poll_stats().cleanups_active;
                 let mut run = session.run();
@@ -411,6 +430,7 @@ mod tests {
     fn a_dropped_cleanup_task_drops_its_abandoned_run() {
         let shared = Rc::new(RunShared {
             abandoned: Cell::new(None),
+            finalization: Cell::new(None),
             cleanup_dropped: Cell::new(false),
             finished: Cell::new(false),
         });
@@ -439,15 +459,20 @@ mod tests {
             .call_local(|context| async move {
                 let dropped = Rc::new(Cell::new(false));
                 let cancelled = CancelFlag::default();
-                let (session, _, finished) =
-                    OwnedSession::with_cleanup(&context, async {}, |finished| {
-                        let run = HeldRun {
-                            _finished: finished.clone(),
-                            dropped: Rc::clone(&dropped),
-                        };
-                        Ok((HeldDriver(run), cancelled.clone()))
-                    })
-                    .expect("the session is built");
+                let (session, _, finished) = OwnedSession::with_cleanup(&context, {
+                    let dropped = Rc::clone(&dropped);
+                    let cancelled = cancelled.clone();
+                    move || {
+                        Ok((None, move |finished: &RunFinished| {
+                            let run = HeldRun {
+                                _finished: finished.clone(),
+                                dropped: Rc::clone(&dropped),
+                            };
+                            Ok((HeldDriver(run), cancelled.clone()))
+                        }))
+                    }
+                })
+                .expect("the session is built");
                 let mut run = session.run();
                 let cleanup = run
                     .cleanup

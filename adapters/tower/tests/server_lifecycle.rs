@@ -11,7 +11,6 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::panic::panic_any;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -41,8 +40,6 @@ use roxygen_runtime::driver::WorkerDriver;
 use roxygen_runtime::worker::SubmitError;
 use roxygen_runtime::worker::WorkerCleanupObservationError;
 use roxygen_runtime::worker::WorkerHandle;
-use roxygen_session::session::LifecycleEvent;
-use roxygen_session::session::LifecycleObserver;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::Builder;
@@ -102,16 +99,6 @@ fn server_serves_on_the_owned_session_drivers() {
     for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
         run_test(|worker, _| async move {
             let configured = options(protocol, 1);
-            assert_eq!(
-                (
-                    configured.session.owned_http1,
-                    configured.session.owned_http2
-                ),
-                (
-                    protocol == CodecProtocol::Http11,
-                    protocol == CodecProtocol::Http2
-                )
-            );
             let (sender, mut exchanges) = mpsc::channel(2);
             let service = service(Probe::new(), move |request| {
                 sender
@@ -1791,25 +1778,9 @@ impl HttpSource for HeadOverride {
     }
 }
 
-struct DrainFailure(Arc<AtomicUsize>);
-impl LifecycleObserver for DrainFailure {
-    fn on_event(&self, event: LifecycleEvent) {
-        if matches!(event, LifecycleEvent::DrainStarted(_)) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            panic_any("initiating drain failure");
-        }
-    }
-}
-
 #[test]
 fn server_initiating_errors_survive_cancellation() {
-    for phase in [
-        "native",
-        "header",
-        "projection",
-        "drain",
-        "earlier application",
-    ] {
+    for phase in ["native", "header", "projection", "earlier application"] {
         run_test(move |worker, _| async move {
             if matches!(phase, "header" | "projection") {
                 worker
@@ -1825,13 +1796,7 @@ fn server_initiating_errors_survive_cancellation() {
                     .await
                     .unwrap();
             }
-            let mut configured = options(CodecProtocol::Http2, 2);
-            let drains = Arc::new(AtomicUsize::new(0));
-            if phase == "drain" {
-                let calls = Arc::clone(&drains);
-                configured.session.lifecycle_observer_factory =
-                    Some(Arc::new(move || Rc::new(DrainFailure(Arc::clone(&calls)))));
-            }
+            let configured = options(CodecProtocol::Http2, 2);
             let io = Probe::new();
             let probe = Probe::new();
             let (mut established, stream) = sockets(io.clone(), None).await;
@@ -1907,11 +1872,7 @@ fn server_initiating_errors_survive_cancellation() {
                 connection.cancel();
             } else {
                 pending.entered().await;
-                if phase == "drain" {
-                    connection.begin_drain();
-                } else {
-                    native_error.release();
-                }
+                native_error.release();
             }
             release.entered().await;
             assert_eq!(io.count("io drop"), 0);
@@ -1953,7 +1914,6 @@ fn server_initiating_errors_survive_cancellation() {
                             HttpErrorCode::TRANSPORT_READ_ERROR,
                             b"initiating native header marker",
                         ),
-                        "drain" => (HttpErrorCode::INTERNAL_ERROR, b"owned H2 callback panicked"),
                         _ => unreachable!(),
                     };
                     assert_eq!(error.code(), code);
@@ -1967,9 +1927,6 @@ fn server_initiating_errors_survive_cancellation() {
             assert!(parent.tasks.is_empty());
             assert_eq!(io.count("io drop"), 1);
             io.assert_native("io drop");
-            if phase == "drain" {
-                assert_eq!(drains.load(Ordering::SeqCst), 1);
-            }
             if !matches!(phase, "header" | "projection") {
                 assert_eq!(
                     probe.count("service future drop"),

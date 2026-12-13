@@ -339,12 +339,12 @@ fn assert_probe_timeout(error: &HttpError) {
     assert!(is_ping_probe_timeout(error), "{error:?}");
 }
 
-/// Counts the PING acknowledgements a server session sent.
+/// Counts the PING acknowledgements a client session received.
 struct PingsAnswered(Arc<AtomicUsize>);
 
 impl LifecycleObserver for PingsAnswered {
     fn on_event(&self, event: LifecycleEvent) {
-        if matches!(event, LifecycleEvent::Http2PingReplySent { .. }) {
+        if matches!(event, LifecycleEvent::Http2PingReplyReceived) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -366,18 +366,14 @@ impl HttpHandler for Ok200 {
     }
 }
 
-/// Starts a Roxygen server, over TLS with ALPN h2 or over h2c, that counts the
-/// PINGs it acknowledges. Returns the server and the certificate it presents.
-fn start_server(tls: bool, pings: &Arc<AtomicUsize>) -> (ScopedHttpServer, Option<Vec<u8>>) {
+/// Starts a Roxygen server, over TLS with ALPN h2 or over h2c. Returns the
+/// server and the certificate it presents.
+fn start_server(tls: bool) -> (ScopedHttpServer, Option<Vec<u8>>) {
     let mut config = ServerConfig {
         plaintext_protocol: CodecProtocol::Http2,
         shutdown_on_signals: Vec::new(),
         ..ServerConfig::default()
     };
-    let observed = Arc::clone(pings);
-    config.session.lifecycle_observer_factory = Some(Arc::new(move || {
-        Rc::new(PingsAnswered(Arc::clone(&observed))) as Rc<dyn LifecycleObserver>
-    }));
     let certificate = tls.then(|| {
         let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
             .expect("test certificate");
@@ -399,6 +395,10 @@ fn start_server(tls: bool, pings: &Arc<AtomicUsize>) -> (ScopedHttpServer, Optio
         ScopedHttpServer::start(config, Arc::new(|_| Rc::new(Ok200) as HttpHandlerRef), None)
             .expect("server starts");
     (server, certificate)
+}
+
+fn pings_answered(pings: &Arc<AtomicUsize>) -> Option<Rc<dyn LifecycleObserver>> {
+    Some(Rc::new(PingsAnswered(Arc::clone(pings))))
 }
 
 fn connection_params(certificate: Option<Vec<u8>>) -> ConnectionParams {
@@ -465,11 +465,12 @@ fn attach_options_enable_probes_on_an_http2_session() {
 fn connector_session_params_enable_probes() {
     for tls in [true, false] {
         let pings = Arc::new(AtomicUsize::new(0));
-        let (server, certificate) = start_server(tls, &pings);
+        let (server, certificate) = start_server(tls);
         let address = server.address().expect("server address");
         run_on_worker(move |context| async move {
             let session_params = SessionParams {
                 ping_probes: Some(probes(ACK_TIMEOUT)),
+                lifecycle_observer: pings_answered(&pings),
                 ..SessionParams::default()
             };
             let session = HttpConnector::connect(
@@ -646,7 +647,7 @@ fn default_session_params_send_no_probe() {
     });
 
     let pings = Arc::new(AtomicUsize::new(0));
-    let (server, _) = start_server(false, &pings);
+    let (server, _) = start_server(false);
     let address = server.address().expect("server address");
     run_on_worker(move |context| async move {
         let session = HttpConnector::connect(
@@ -654,7 +655,10 @@ fn default_session_params_send_no_probe() {
             socket_address(address),
             DEADLINE,
             connection_params(None),
-            SessionParams::default(),
+            SessionParams {
+                lifecycle_observer: pings_answered(&pings),
+                ..SessionParams::default()
+            },
             CancellationToken::never(),
         )
         .await

@@ -726,8 +726,7 @@ pub struct ServerConfig {
     pub tls_observer: Option<Arc<dyn TlsHandshakeObserver>>,
     pub connection_observer: Option<Arc<dyn AcceptedConnectionObserver>>,
     /// Observes every accepted connection, from the start of its session task on a worker to
-    /// its close, under a `ConnectionId`. Unlike `ServerSessionConfig::stats_factory`, every
-    /// session mode accepts it. `None`, the default, observes nothing.
+    /// its close, under a `ConnectionId`. `None`, the default, observes nothing.
     pub lifecycle_observer: Option<Arc<dyn ConnectionLifecycleObserver>>,
     pub zero_copy_enable_threshold: usize,
     /// Limits on each worker's blocking pool. The default keeps Tokio's,
@@ -830,7 +829,6 @@ pub enum ServerCallbackStage {
     FilterConstruction,
     TlsHandshakeObserver,
     AcceptedConnectionObserver,
-    LifecycleObserverFactory,
     ObserverStart,
     FilterStart,
     SessionDrain,
@@ -1261,9 +1259,8 @@ impl HttpServer {
     /// Starts the workers with the owned application. Returns the owner; keep it on this
     /// thread.
     ///
-    /// `config` must enable `owned_http1` and `owned_http2`, and must set no filter factories,
-    /// statistics factory or session lifecycle observer factory; the server-level
-    /// `lifecycle_observer` is allowed.
+    /// `config` must not set filter factories; the server-level `lifecycle_observer` is
+    /// allowed.
     pub fn start_owned(
         config: ServerConfig,
         factory: OwnedApplicationFactory,
@@ -1283,10 +1280,6 @@ impl HttpServer {
                 "command capacity must be nonzero",
             ));
         }
-        config
-            .session
-            .check_owned()
-            .map_err(HttpServerError::InvalidConfig)?;
         if config.socket.accept_distribution == AcceptDistribution::PerWorkerReusePort
             && (!config.socket.reuse_port || !config.socket.prebound_listeners.is_empty())
         {
@@ -2600,24 +2593,11 @@ pub(crate) fn accept_retry_delay(error: &io::Error) -> Option<Duration> {
     (!per_connection).then_some(ACCEPT_ERROR_BACKOFF)
 }
 
-/// Rejects a configuration that `HttpServer::start_owned` does not support: an owned
-/// application serves both protocols on the owned drivers, and the classic per-session hooks
-/// apply only to the built-in sessions around a handler.
+/// Rejects a configuration that `HttpServer::start_owned` does not support: filter factories
+/// wrap a handler, which an owned application does not have.
 fn check_owned_application(config: &ServerConfig) -> Result<(), &'static str> {
-    if !config.session.owned_http1 {
-        return Err("start_owned requires owned_http1");
-    }
-    if !config.session.owned_http2 {
-        return Err("start_owned requires owned_http2");
-    }
     if !config.filter_factories.is_empty() {
         return Err("start_owned does not support filter_factories");
-    }
-    if config.session.stats_factory.is_some() {
-        return Err("start_owned does not support stats_factory");
-    }
-    if config.session.lifecycle_observer_factory.is_some() {
-        return Err("start_owned does not support lifecycle_observer_factory");
     }
     Ok(())
 }

@@ -86,14 +86,12 @@ use roxygen_core::handler::HttpHandlerRef;
 use roxygen_core::handler::LocalHandlerFuture;
 use roxygen_core::http::CodecProtocol;
 use roxygen_core::ids::StreamId;
+use roxygen_core::ingress_completion::IngressCompletion;
 use roxygen_core::message::HttpMessage;
 use roxygen_core::message::SocketAddress;
 use roxygen_core::source::HttpSource;
 use roxygen_core::source::LocalSourceFuture;
 use roxygen_core::source_holder::HttpSourceHolder;
-use roxygen_session::http2::stats::Http2SessionStats;
-use roxygen_session::session::LifecycleEvent;
-use roxygen_session::session::LifecycleObserver;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::tls::TlsServerOptions;
 use roxygen_transport::tls::builtin_crypto_provider;
@@ -120,7 +118,10 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use crate::acceptor::AcceptedConnectionObserver;
+use crate::acceptor::ConnectionId;
 use crate::acceptor::ConnectionInfo;
+use crate::acceptor::ConnectionLifecycleObserver;
+use crate::acceptor::ConnectionOutcome;
 use crate::server::HandlerFactory;
 use crate::server::HttpServer;
 use crate::server::HttpServerState;
@@ -579,7 +580,6 @@ impl PressureWake {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct H1IngressBound {
     flow: i64,
-    segment: i64,
     ceiling: i64,
 }
 
@@ -602,9 +602,6 @@ impl H1IngressBound {
         let maximum = (session.stream_flow_control as usize)
             .min(session.byte_stream_limits.maximum_read_size());
         let allocation = session.read_allocation_size.min(maximum);
-        // Read continuations double their buffer, so a TCP read's largest buffer is its first
-        // offer or at most half the read.
-        let segment = i64::try_from(allocation.max(maximum / 2))?;
         // The body event that crosses the pause at F (`stream_flow_control`) carries the
         // unread body less than one allocation past F.
         let ceiling = flow
@@ -612,14 +609,10 @@ impl H1IngressBound {
             .and_then(|sum| sum.checked_sub(1))
             .ok_or(FixtureError::Assertion("checked BODY-credit ceiling"))?;
         require(
-            segment == 131_072 && ceiling == 266_143,
+            ceiling == 266_143,
             "prospective F plus one allocation minus one, not an observed allowance",
         )?;
-        Ok(Self {
-            flow,
-            segment,
-            ceiling,
-        })
+        Ok(Self { flow, ceiling })
     }
 }
 
@@ -635,7 +628,6 @@ struct EnvelopeIngressBound {
     route: Route,
     stream: i64,
     connection: i64,
-    segment: i64,
     ceiling: i64,
 }
 
@@ -655,20 +647,16 @@ impl EnvelopeIngressBound {
         )?;
         let stream = i64::from(session.stream_flow_control);
         let connection = i64::from(session.connection_flow_control);
-        let (segment, ceiling) = match route.protocol {
+        let ceiling = match route.protocol {
             Protocol::H1 => {
                 let maximum = (session.stream_flow_control as usize)
                     .min(session.byte_stream_limits.maximum_read_size());
-                let segment = i64::try_from(maximum)?;
                 let ceiling = stream
                     .checked_add(i64::try_from(session.read_allocation_size.min(maximum))?)
                     .and_then(|sum| sum.checked_sub(1))
                     .ok_or(FixtureError::Assertion("checked H1 ingress envelope"))?;
-                require(
-                    segment == 262_144 && ceiling == 266_143,
-                    "fixed H1 BODY-credit envelope",
-                )?;
-                (segment, ceiling)
+                require(ceiling == 266_143, "fixed H1 BODY-credit envelope")?;
+                ceiling
             }
             Protocol::H2 => {
                 let http2 = crate::acceptor::http2_session_config(session);
@@ -695,14 +683,13 @@ impl EnvelopeIngressBound {
                         && streams.next().is_none(),
                     "effective H2 connection, stream and advertised frame bounds",
                 )?;
-                (16_384, i64::from(http2.connection_receive_window))
+                i64::from(http2.connection_receive_window)
             }
         };
         Ok(Self {
             route,
             stream,
             connection,
-            segment,
             ceiling,
         })
     }
@@ -731,11 +718,8 @@ struct EnvelopeIngressCredit {
 #[derive(Clone, Copy, Debug, Default)]
 struct PressureQueue {
     read: i64,
-    write: i64,
     received: usize,
     opened: usize,
-    closed: usize,
-    drops: usize,
     invalid: bool,
     ingress: Option<H1IngressCredit>,
     envelope: Option<EnvelopeIngressCredit>,
@@ -753,11 +737,8 @@ impl PressureQueue {
         if self.envelope.is_some()
             || self.invalid
             || self.read != 0
-            || self.write != 0
             || self.received != 0
             || self.opened != 0
-            || self.closed != 0
-            || self.drops != 0
         {
             self.fail("nonfresh connection envelope");
             return Err(
@@ -775,8 +756,6 @@ impl PressureQueue {
     fn envelope_valid(self, bound: EnvelopeIngressBound) -> bool {
         !self.invalid
             && self.read >= 0
-            && self.drops <= 1
-            && self.closed <= self.opened
             && self.envelope.is_some_and(|envelope| {
                 envelope.bound == bound
                     && envelope.first_failure.is_none()
@@ -802,11 +781,8 @@ impl PressureQueue {
         self.invalid |= self.ingress.is_some()
             || !(1..=2).contains(&target)
             || self.read != 0
-            || self.write != 0
             || self.received != 0
-            || self.opened != 0
-            || self.closed != 0
-            || self.drops != 0;
+            || self.opened != 0;
         require(
             !self.invalid,
             "bind a fresh single-upload BODY-credit recorder before request traffic",
@@ -819,36 +795,29 @@ impl PressureQueue {
         Ok(())
     }
 
-    fn delta(&mut self, read: bool, delta: i64) {
-        let balance = if read {
-            &mut self.read
-        } else {
-            &mut self.write
-        };
-        match balance.checked_add(delta) {
-            Some(next) if next >= 0 => *balance = next,
+    fn delta(&mut self, delta: i64) {
+        self.sampled(usize::try_from(delta).unwrap_or(0), delta);
+    }
+
+    /// Applies one sample: `received` newly accepted bytes and the net change
+    /// in accepted bytes that the handler has not consumed. The peak sees the
+    /// net balance, so consumption in the same sample does not inflate it.
+    fn sampled(&mut self, received: usize, delta: i64) {
+        match self.read.checked_add(delta) {
+            Some(next) if next >= 0 => self.read = next,
             _ => self.fail("callback balance arithmetic"),
         }
-        if read && delta > 0 {
-            match usize::try_from(delta)
-                .ok()
-                .and_then(|delta| self.received.checked_add(delta))
-            {
-                Some(next) => self.received = next,
-                None => self.fail("received-byte arithmetic"),
-            }
+        match self.received.checked_add(received) {
+            Some(next) => self.received = next,
+            None => self.fail("received-byte arithmetic"),
         }
-        if read && let Some(ingress) = &mut self.ingress {
+        if let Some(ingress) = &mut self.ingress {
             ingress.peak = ingress.peak.max(self.read);
-            self.invalid |= self.opened != 1
-                || delta > ingress.bound.segment
-                || ingress.peak > ingress.bound.ceiling;
+            self.invalid |= self.opened != 1 || ingress.peak > ingress.bound.ceiling;
         }
-        if read && let Some(envelope) = &mut self.envelope {
+        if let Some(envelope) = &mut self.envelope {
             envelope.peak = envelope.peak.max(self.read);
-            let failure = if delta > envelope.bound.segment {
-                Some("positive callback segment bound")
-            } else if envelope.peak > envelope.bound.ceiling {
+            let failure = if envelope.peak > envelope.bound.ceiling {
                 Some("connection BODY-credit ceiling")
             } else if self.invalid {
                 Some("ordered callback accounting")
@@ -873,8 +842,6 @@ impl PressureQueue {
     fn ingress_valid(self, bound: H1IngressBound, target: usize) -> bool {
         !self.invalid
             && self.opened == 1
-            && self.closed <= 1
-            && self.drops <= 1
             && self.read >= 0
             && self.ingress.is_some_and(|ingress| {
                 ingress.bound == bound
@@ -903,18 +870,13 @@ struct H1IngressRecovery {
 impl H1IngressRecovery {
     fn admitted(self, bound: H1IngressBound, target: usize) -> bool {
         self.queue.ingress_pressure(bound, target)
-            && self.queue.read == 0
             && self.running
             && self.starts == 1
             && self.stops == 0
     }
 
     fn envelope_admitted(self, bound: EnvelopeIngressBound) -> bool {
-        self.queue.envelope_pressure(bound)
-            && self.queue.read == 0
-            && self.running
-            && self.starts == 1
-            && self.stops == 0
+        self.queue.envelope_pressure(bound) && self.running && self.starts == 1 && self.stops == 0
     }
 }
 
@@ -951,9 +913,6 @@ impl PressureLedger {
         let current = current_identity();
         let mut queue = self.queue.lock().expect("pressure queue");
         queue.check_owner(self.owner, current);
-        if queue.envelope.is_some() && queue.drops != 0 {
-            queue.fail("callback after recorder destruction");
-        }
         update(&mut queue);
         if queue.invalid {
             queue.fail("session counter invariant");
@@ -962,8 +921,8 @@ impl PressureLedger {
         self.changed.wake();
     }
 
-    fn delta(&self, read: bool, delta: i64) {
-        self.update(|queue| queue.delta(read, delta));
+    fn sampled(&self, received: usize, delta: i64) {
+        self.update(|queue| queue.sampled(received, delta));
     }
 
     fn snapshot(&self) -> PressureQueue {
@@ -971,35 +930,43 @@ impl PressureLedger {
     }
 }
 
-struct PressureStats(Arc<PressureLedger>);
+/// Samples a pressured upload's ingress completion into its connection ledger: the bytes
+/// the driver accepted less the bytes the handler consumed. That sampled balance is not
+/// driver credit after the upload ends, so retirement is shown by the exchange receipt,
+/// the destroyed guards and a healthy exchange, and the balance keeps its last sample.
+struct PressureProbe {
+    ledger: Arc<PressureLedger>,
+    target: Arc<PressureTarget>,
+    completion: IngressCompletion,
+    received: usize,
+    consumed: usize,
+}
 
-impl Http2SessionStats for PressureStats {
-    fn record_buffered_read_bytes(&self, delta: i64) {
-        self.0.delta(true, delta);
-    }
-
-    fn record_buffered_write_bytes(&self, delta: i64) {
-        self.0.delta(false, delta);
-    }
-
-    fn record_transaction_opened(&self) {
-        self.0.update(PressureQueue::opened);
-    }
-
-    fn record_transaction_closed(&self) {
-        self.0.update(|queue| match queue.closed.checked_add(1) {
-            Some(next) if next <= queue.opened => queue.closed = next,
-            _ => queue.invalid = true,
-        });
+impl PressureProbe {
+    fn sample(&mut self) {
+        let received = usize::try_from(self.completion.body_bytes_received())
+            .expect("accepted body bytes fit usize")
+            .max(self.received);
+        let consumed = self
+            .target
+            .consumed
+            .load(Ordering::Acquire)
+            .max(self.consumed);
+        if received == self.received && consumed == self.consumed {
+            return;
+        }
+        let received_delta = received - self.received;
+        let net = i64::try_from(received_delta).expect("received delta fits i64")
+            - i64::try_from(consumed - self.consumed).expect("consumed delta fits i64");
+        self.ledger.sampled(received_delta, net);
+        self.received = received;
+        self.consumed = consumed;
     }
 }
 
-impl Drop for PressureStats {
+impl Drop for PressureProbe {
     fn drop(&mut self) {
-        self.0.update(|queue| {
-            queue.invalid |= queue.drops != 0 || queue.read != 0 || queue.write != 0;
-            queue.drops = 1;
-        });
+        self.sample();
     }
 }
 
@@ -1082,7 +1049,7 @@ impl PressureTarget {
             .expect("pressure ledger")
             .clone()
             .ok_or_else(|| {
-                FixtureError::Assertion("target has an actual accepted statistics recorder").into()
+                FixtureError::Assertion("target has an actual accepted connection ledger").into()
             })
     }
 
@@ -1129,11 +1096,20 @@ impl PressureTarget {
                 && self.completed.load(Ordering::Acquire) == 2,
             "actual pending and sticky completed pressure receipts",
         )?;
-        let queue = self.ledger()?.snapshot();
+        // A later target on the same connection samples into the ledger, so a
+        // retained checkpoint is this target's queue at its retirement.
+        let queue = match *self
+            .ingress_recovery
+            .lock()
+            .expect("live-worker checkpoint")
+        {
+            Some(recovery) => recovery.queue,
+            None => self.ledger()?.snapshot(),
+        };
         self.check_ingress(queue, "retired")?;
         require(
-            !queue.invalid && queue.read == 0,
-            "target ingress reconciles after actual retirement",
+            !queue.invalid && queue.received >= self.baseline,
+            "valid sampled target ingress at or past its baseline",
         )
     }
 }
@@ -1205,7 +1181,7 @@ impl PressureState {
         Ok(state)
     }
 
-    fn recorder(&self, connection: &ConnectionInfo) -> Rc<dyn Http2SessionStats> {
+    fn recorder(&self, connection: &ConnectionInfo) {
         let socket_profile = if self.socket_profile_enabled {
             self.socket_profiles
                 .lock()
@@ -1244,7 +1220,6 @@ impl PressureState {
         if self.ingress_bound.is_some() || self.envelope_bound.is_some() {
             self.changed.wake();
         }
-        Rc::new(PressureStats(ledger))
     }
 
     async fn bind_ingress_target(
@@ -1314,7 +1289,7 @@ impl PressureState {
             queue.check_owner(owner, ledger.owner);
             require(
                 queue.read == 0 && queue.received == target.baseline,
-                "target starts at its unchanged connection credit baseline",
+                "target starts at its unchanged sampled connection baseline",
             )?;
             if let Some(bound) = self.ingress_bound {
                 queue.bind_ingress(bound, target.id)?;
@@ -1472,7 +1447,7 @@ impl PressureState {
                         .lock()
                         .expect("BODY-credit live recovery")
                         .is_some_and(|recovery| recovery.admitted(bound, target.id)),
-                    "each bounded target recorded zero BODY credit while its worker was live",
+                    "each bounded target recorded its pressure peak while its worker was live",
                 )?;
             }
             if let Some(bound) = target.envelope_bound {
@@ -1482,7 +1457,7 @@ impl PressureState {
                         .lock()
                         .expect("envelope live recovery")
                         .is_some_and(|recovery| recovery.envelope_admitted(bound)),
-                    "each route-bound target recovered on its original live worker",
+                    "each route-bound target retired on its original live worker",
                 )?;
             }
         }
@@ -1505,14 +1480,7 @@ impl PressureState {
                     ledger.context.peer_endpoint()
                 );
             }
-            require(
-                !queue.invalid
-                    && queue.drops == 1
-                    && queue.read == 0
-                    && queue.write == 0
-                    && queue.opened == queue.closed,
-                "joined sessions destroy recorders with zero balanced queues and transactions",
-            )?;
+            require(!queue.invalid, "joined sessions leave valid sampled queues")?;
         }
         let profiles = self
             .socket_profiles
@@ -2353,12 +2321,10 @@ struct Shared {
     starts: AtomicUsize,
     stops: AtomicUsize,
     handler_drops: AtomicUsize,
-    lifecycle_drops: AtomicUsize,
     destroyed: AtomicUsize,
     wrong_thread: AtomicBool,
     accepted: Mutex<Vec<ConnectionInfo>>,
     requests: Mutex<Vec<ObservedRequest>>,
-    resets: Mutex<Vec<(StreamId, HttpErrorCode)>>,
     targets: Mutex<Vec<Arc<TargetEvidence>>>,
     plan: Mutex<Option<TargetPlan>>,
     errors: Mutex<Vec<BoxError>>,
@@ -2375,12 +2341,10 @@ impl Shared {
             starts: AtomicUsize::new(0),
             stops: AtomicUsize::new(0),
             handler_drops: AtomicUsize::new(0),
-            lifecycle_drops: AtomicUsize::new(0),
             destroyed: AtomicUsize::new(0),
             wrong_thread: AtomicBool::new(false),
             accepted: Mutex::new(Vec::with_capacity(MAX_CONNECTIONS)),
             requests: Mutex::new(Vec::with_capacity(MAX_REQUESTS)),
-            resets: Mutex::new(Vec::with_capacity(MAX_TARGETS)),
             targets: Mutex::new(Vec::with_capacity(MAX_TARGETS)),
             plan: Mutex::new(None),
             errors: Mutex::new(Vec::with_capacity(MAX_REQUESTS)),
@@ -2571,11 +2535,7 @@ impl Shared {
         let accepted = self.accepted.lock().expect("accepted metadata").len();
         require(
             accepted == self.destroyed.load(Ordering::Acquire),
-            "all accepted native sessions emitted destruction",
-        )?;
-        require(
-            accepted == self.lifecycle_drops.load(Ordering::Acquire),
-            "all native lifecycle observers destroyed",
+            "all accepted native sessions reported their close",
         )?;
         for target in self.targets.lock().expect("target history").iter() {
             target.retired()?;
@@ -2628,6 +2588,17 @@ impl AcceptedConnectionObserver for Shared {
             "bounded accepted observations"
         );
         accepted.push(connection.clone());
+        drop(accepted);
+        if let Some(pressure) = &self.pressure {
+            pressure.recorder(connection);
+        }
+    }
+}
+
+impl ConnectionLifecycleObserver for Shared {
+    fn on_socket_closed(&self, _id: ConnectionId, _outcome: &ConnectionOutcome<'_>) {
+        self.check_owner();
+        self.destroyed.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -2644,32 +2615,6 @@ impl ServerObserver for Shared {
         assert_eq!(worker, 0, "one native worker");
         self.check_owner();
         self.stops.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-struct SessionObserver(Arc<Shared>);
-
-impl LifecycleObserver for SessionObserver {
-    fn on_event(&self, event: LifecycleEvent) {
-        self.0.check_owner();
-        match event {
-            LifecycleEvent::PeerReset { stream, code } => {
-                let mut resets = self.0.resets.lock().expect("native reset observations");
-                assert!(resets.len() < MAX_TARGETS, "bounded reset observations");
-                resets.push((stream, code));
-            }
-            LifecycleEvent::Destroy => {
-                self.0.destroyed.fetch_add(1, Ordering::AcqRel);
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Drop for SessionObserver {
-    fn drop(&mut self) {
-        self.0.check_owner();
-        self.0.lifecycle_drops.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -2781,9 +2726,11 @@ impl HttpSource for PressureSource {
 async fn pressure_read(
     request: &mut HttpSourceHolder,
     target: &Arc<PressureTarget>,
+    probe: &mut PressureProbe,
     end: usize,
 ) -> TestResult<()> {
     loop {
+        probe.sample();
         let offset = target.consumed.load(Ordering::Acquire);
         if offset == end && (end != PRESSURE_BYTES || target.eom.load(Ordering::Acquire)) {
             return Ok(());
@@ -2910,6 +2857,17 @@ async fn native_pressure_request(
         *target.ledger.lock().expect("pressure ledger") = Some(actual_ledger);
     }
     let _handler = PressureGuard::new(&target, 0);
+    let ledger = target.ledger()?;
+    ledger.update(PressureQueue::opened);
+    let mut probe = PressureProbe {
+        ledger,
+        target: Arc::clone(&target),
+        completion: request.ingress_completion().ok_or(FixtureError::Assertion(
+            "pressure upload ingress completion",
+        ))?,
+        received: 0,
+        consumed: 0,
+    };
     let mut request = HttpSourceHolder::new(Box::new(PressureSource {
         inner: request,
         guard: PressureGuard::new(&target, 2),
@@ -2928,7 +2886,7 @@ async fn native_pressure_request(
         receipt: receipt.clone(),
         target: Arc::clone(&target),
     });
-    pressure_read(&mut request, &target, CHUNK).await?;
+    pressure_read(&mut request, &target, &mut probe, CHUNK).await?;
     let mut observation = receipt.wait();
     require(
         poll_fn(|context| Poll::Ready(observation.as_mut().poll(context).is_pending())).await,
@@ -2938,18 +2896,20 @@ async fn native_pressure_request(
     target.increment(&target.pending);
     let mut action = Box::pin(plan.action);
     let mut held = None;
-    let action_result = within(
-        "native pressure action wait",
-        poll_fn(|context| {
-            let result = action.as_mut().poll(context);
-            if result.is_pending() && held.is_none() {
+    let action_result = within("native pressure action wait", async {
+        loop {
+            probe.sample();
+            if held.is_none() {
                 held = Some(PressureGuard::new(&target, 1));
                 target.entered.store(true, Ordering::Release);
                 target.changed.wake();
             }
-            result
-        }),
-    )
+            match timeout(Duration::from_millis(1), action.as_mut()).await {
+                Ok(result) => break result,
+                Err(_) => {}
+            }
+        }
+    })
     .await??;
     drop(action);
     drop(held);
@@ -2959,7 +2919,7 @@ async fn native_pressure_request(
     )?;
     match action_result {
         PressureAction::Release => {
-            pressure_read(&mut request, &target, PRESSURE_BYTES).await?;
+            pressure_read(&mut request, &target, &mut probe, PRESSURE_BYTES).await?;
             healthy_response()
         }
         PressureAction::NativeCancel => {
@@ -4495,7 +4455,6 @@ async fn finish_target(
     if cancelling {
         evidence.cancelling.store(true, Ordering::Release);
     }
-    let mut expected_reset_stream = None;
     match wire {
         TargetWire::H1(mut io) => {
             if cancelling {
@@ -4506,9 +4465,6 @@ async fn finish_target(
         }
         TargetWire::H2(mut exchange) => {
             if cancelling {
-                expected_reset_stream = Some(StreamId::new(u64::from(
-                    exchange.stream.stream_id().as_u32(),
-                )));
                 exchange.stream.send_reset(h2::Reason::CANCEL);
                 let error = if let Some(response) = exchange.response.take() {
                     match within("cancelled H2 response future", response).await? {
@@ -4544,21 +4500,6 @@ async fn finish_target(
     healthy
         .exchange(endpoint.route, &format!("/retired/{}", evidence.id))
         .await?;
-    if let Some(stream) = expected_reset_stream {
-        let resets = endpoint
-            .shared
-            .resets
-            .lock()
-            .expect("native reset observations");
-        require(
-            resets
-                .iter()
-                .filter(|entry| **entry == (stream, HttpErrorCode::CANCEL))
-                .count()
-                == 1,
-            "native peer reset observed exactly once for the target stream",
-        )?;
-    }
     evidence.retired()?;
     drop(entered);
     drop(release);
@@ -7844,15 +7785,18 @@ async fn pressure_retired(
         .await?;
     let ledger = target.ledger()?;
     within(
-        "pressure queue reconciliation after actual receipt",
+        "pressure guards destroyed after actual receipt",
         poll_fn(|context| {
             target.changed.register(context.waker());
-            let queue = ledger.snapshot();
-            if queue.invalid {
+            if ledger.snapshot().invalid {
                 Poll::Ready(Err(FixtureError::Assertion(
                     "invalid retired pressure queue",
                 )))
-            } else if queue.read == 0 {
+            } else if target
+                .dropped
+                .iter()
+                .all(|count| count.load(Ordering::Acquire) == 1)
+            {
                 Poll::Ready(Ok(()))
             } else {
                 Poll::Pending
@@ -7863,7 +7807,7 @@ async fn pressure_retired(
     target.retired()?;
     if target.ingress_bound.is_some() || target.envelope_bound.is_some() {
         let queue = ledger.snapshot();
-        target.check_ingress(queue, "live-worker zero")?;
+        target.check_ingress(queue, "live worker")?;
         let recovery = H1IngressRecovery {
             queue,
             running: server.state() == HttpServerState::Running
@@ -7878,7 +7822,7 @@ async fn pressure_retired(
                 && target
                     .envelope_bound
                     .is_none_or(|bound| recovery.envelope_admitted(bound)),
-            "zero target BODY credit after actual receipt, before native worker drain",
+            "pressured target retired after actual receipt, before native worker drain",
         )?;
         let mut slot = target
             .ingress_recovery
@@ -7886,7 +7830,7 @@ async fn pressure_retired(
             .expect("BODY-credit live recovery");
         require(
             slot.is_none(),
-            "one retained live-worker zero checkpoint per target",
+            "one retained live-worker checkpoint per target",
         )?;
         *slot = Some(recovery);
     }
@@ -7945,7 +7889,7 @@ async fn pressure_matrix(
             let queue = ledger.snapshot();
             require(
                 !queue.invalid && queue.read == 0,
-                "healthy zero-ingress H2 baseline before each target",
+                "sampled H2 baseline before each target",
             )?;
             queue.received
         } else {
@@ -8060,7 +8004,6 @@ async fn pressure_matrix(
                 else {
                     return Err(FixtureError::Assertion("peer cancellation route is H2").into());
                 };
-                let stream = StreamId::new(u64::from(exchange.stream.stream_id().as_u32()));
                 exchange.stream.send_reset(h2::Reason::CANCEL);
                 let result = within(
                     "actual peer-cancelled H2 response",
@@ -8075,18 +8018,6 @@ async fn pressure_matrix(
                     "actual H2 target reset result",
                 )?;
                 pressure_retired(endpoint, &mut healthy, &target, server).await?;
-                let resets = endpoint.shared.resets.lock().expect("native resets");
-                require(
-                    resets
-                        .iter()
-                        .filter(|(observed, code)| {
-                            *observed == stream && *code == HttpErrorCode::CANCEL
-                        })
-                        .count()
-                        == 1,
-                    "native session observed exactly one peer CANCEL on the pressured stream",
-                )?;
-                drop(resets);
                 drop(action);
                 drop(upload);
                 continue;
@@ -8312,17 +8243,10 @@ async fn egress_release(
     )
 }
 
-async fn egress_cancel(
-    wire: TargetWire,
-    evidence: &Arc<EgressEvidence>,
-) -> TestResult<Option<StreamId>> {
+async fn egress_cancel(wire: TargetWire, evidence: &Arc<EgressEvidence>) -> TestResult<()> {
     match wire {
-        TargetWire::H1(io) => {
-            io.reset()?;
-            Ok(None)
-        }
+        TargetWire::H1(io) => io.reset(),
         TargetWire::H2(mut exchange) => {
-            let stream = StreamId::new(u64::from(exchange.stream.stream_id().as_u32()));
             exchange.stream.send_reset(h2::Reason::CANCEL);
             let body = exchange.body.as_mut().expect("cancelled egress body owner");
             let mut offset = evidence.peer_bytes.load(Ordering::Acquire);
@@ -8354,7 +8278,7 @@ async fn egress_cancel(
                     }
                 }
             }
-            Ok(Some(stream))
+            Ok(())
         }
     }
 }
@@ -8415,32 +8339,17 @@ async fn egress_matrix(
         evidence
             .action
             .store(if cancel { 2 } else { 1 }, Ordering::Release);
-        let reset = if cancel {
-            producer.during(egress_cancel(wire, &evidence)).await?
+        if cancel {
+            producer.during(egress_cancel(wire, &evidence)).await?;
         } else {
             producer
                 .during(egress_release(wire, endpoint.route, addresses, &evidence))
                 .await?;
-            None
-        };
+        }
         producer
             .during(healthy.exchange(endpoint.route, &format!("/egress-retired/{}", evidence.id)))
             .await?;
         producer.finish().await?;
-        if let Some(stream) = reset {
-            require(
-                endpoint
-                    .shared
-                    .resets
-                    .lock()
-                    .expect("native egress resets")
-                    .iter()
-                    .filter(|entry| **entry == (stream, HttpErrorCode::CANCEL))
-                    .count()
-                    == 1,
-                "native observed the actual target-stream peer CANCEL exactly once",
-            )?;
-        }
         evidence.retired(endpoint.route)?;
         require(
             evidence.peer_bytes.load(Ordering::Acquire) == EGRESS_BYTES || cancel,
@@ -8553,7 +8462,7 @@ fn run_case_observed(route: Route, exercise: Exercise) -> TestResult<Option<Rete
     config.session.stream_read_timeout = NATIVE_TIMEOUT;
     config.session.connection_idle_timeout = NATIVE_TIMEOUT;
     config.session.write_timeout = NATIVE_TIMEOUT;
-    if let Some(pressure) = &shared.pressure {
+    if shared.pressure.is_some() {
         let http2 = crate::acceptor::http2_session_config(&config.session);
         require(
             config.session.stream_flow_control == 256 * 1024
@@ -8561,9 +8470,6 @@ fn run_case_observed(route: Route, exercise: Exercise) -> TestResult<Option<Rete
                 && http2.connection_receive_window == 20 * 256 * 1024,
             "pressure oracle binds unchanged native queue and window defaults",
         )?;
-        let pressure = Arc::clone(pressure);
-        config.session.stats_factory =
-            Some(Arc::new(move |connection| pressure.recorder(connection)));
     }
     if matches!(exercise, Exercise::Pressure) && route.protocol == Protocol::H1 {
         config.session.accepted_socket_profile = Some(Arc::new({
@@ -8581,10 +8487,7 @@ fn run_case_observed(route: Route, exercise: Exercise) -> TestResult<Option<Rete
             }
         }));
     }
-    config.session.lifecycle_observer_factory = Some(Arc::new({
-        let shared = Arc::clone(&shared);
-        move || Rc::new(SessionObserver(Arc::clone(&shared))) as Rc<dyn LifecycleObserver>
-    }));
+    config.lifecycle_observer = Some(Arc::clone(&shared) as Arc<dyn ConnectionLifecycleObserver>);
     if matches!(exercise, Exercise::Egress) && route.protocol == Protocol::H1 {
         config.session.accepted_socket_profile = Some(Arc::new({
             let shared = Arc::clone(&shared);
@@ -9444,8 +9347,8 @@ fn envelope_ingress_controls() -> TestResult<()> {
                 && bound.stream == 262_144
                 && bound.connection == 5_242_880
                 && match route.protocol {
-                    Protocol::H1 => bound.segment == 262_144 && bound.ceiling == 266_143,
-                    Protocol::H2 => bound.segment == 16_384 && bound.ceiling == 5_242_880,
+                    Protocol::H1 => bound.ceiling == 266_143,
+                    Protocol::H2 => bound.ceiling == 5_242_880,
                 },
             "fixed route-specific BODY credit domains",
         )?;
@@ -9554,36 +9457,40 @@ fn envelope_ingress_controls() -> TestResult<()> {
             rebound.bind_envelope(bound).is_err() && !rebound.envelope_valid(bound),
             "no lifetime envelope reset",
         )?;
-        for changed in 0..7 {
+        for changed in 0..4 {
             let mut dirty = PressureQueue::default();
             match changed {
                 0 => dirty.read = 1,
-                1 => dirty.write = 1,
-                2 => dirty.received = 1,
-                3 => dirty.opened = 1,
-                4 => dirty.closed = 1,
-                5 => dirty.drops = 1,
-                6 => dirty.invalid = true,
+                1 => dirty.received = 1,
+                2 => dirty.opened = 1,
+                3 => dirty.invalid = true,
                 _ => unreachable!(),
             }
             require(
                 dirty.bind_envelope(bound).is_err(),
-                "binding must precede every connection callback",
+                "binding must precede sampled traffic",
             )?;
         }
         fresh.opened();
         let mut boundary = fresh;
-        for _ in 0..bound.ceiling / bound.segment {
-            boundary.delta(true, bound.segment);
-        }
-        boundary.delta(true, bound.ceiling % bound.segment);
+        boundary.delta(bound.ceiling);
         require(
             boundary.read == bound.ceiling && boundary.envelope_pressure(bound),
             "exact prospective ceiling is inclusive",
         )?;
+        let mut net = fresh;
+        net.sampled(2 * CHUNK, CHUNK as i64);
+        require(
+            net.read == CHUNK as i64
+                && net.received == 2 * CHUNK
+                && net
+                    .envelope
+                    .is_some_and(|credit| credit.peak == CHUNK as i64),
+            "one net sample keeps received bytes without inflating the peak",
+        )?;
         let mut exceeded = boundary;
-        exceeded.delta(true, 1);
-        exceeded.delta(true, -bound.ceiling - 1);
+        exceeded.delta(1);
+        exceeded.delta(-bound.ceiling - 1);
         require(
             exceeded.read == 0
                 && !exceeded.envelope_valid(bound)
@@ -9591,40 +9498,26 @@ fn envelope_ingress_controls() -> TestResult<()> {
                     credit.peak == bound.ceiling + 1
                         && credit.first_failure == Some("connection BODY-credit ceiling")
                 }),
-            "one-byte excursion stays rejected after complete credit reconciliation",
+            "one-byte excursion stays rejected after the sampled balance returns to zero",
         )?;
         exceeded.fail("later secondary failure");
         require(
             exceeded.envelope.is_some_and(|credit| {
                 credit.first_failure == Some("connection BODY-credit ceiling")
             }),
-            "later callback failures retain the original envelope violation",
+            "later failures retain the original envelope violation",
         )?;
-        let mut oversized = fresh;
-        oversized.delta(true, bound.segment + 1);
-        oversized.delta(true, -bound.segment - 1);
-        require(
-            !oversized.envelope_valid(bound)
-                && oversized.envelope.is_some_and(|credit| {
-                    credit.first_failure == Some("positive callback segment bound")
-                }),
-            "oversized callback cannot be erased by its balancing negative",
-        )?;
-        for changed in 0..4 {
+        for changed in 0..3 {
             let mut arithmetic = fresh;
             match changed {
-                0 => arithmetic.delta(true, -1),
+                0 => arithmetic.delta(-1),
                 1 => {
                     arithmetic.read = i64::MAX;
-                    arithmetic.delta(true, 1);
+                    arithmetic.delta(1);
                 }
                 2 => {
                     arithmetic.received = usize::MAX;
-                    arithmetic.delta(true, 1);
-                }
-                3 => {
-                    arithmetic.write = i64::MAX;
-                    arithmetic.delta(false, 1);
+                    arithmetic.delta(1);
                 }
                 _ => unreachable!(),
             }
@@ -9642,16 +9535,9 @@ fn envelope_ingress_controls() -> TestResult<()> {
                 && wrong_worker
                     .envelope
                     .is_some_and(|credit| credit.first_failure == Some("callback worker identity")),
-            "the actual original callback worker cannot be substituted then restored",
+            "the actual original worker cannot be substituted then restored",
         )?;
-        let mut write_domain = fresh;
-        write_domain.delta(false, bound.ceiling + 1);
-        write_domain.delta(false, -bound.ceiling - 1);
-        require(
-            write_domain.envelope_valid(bound),
-            "BODY read ceiling is not a fabricated native-write or allocation ceiling",
-        )?;
-        boundary.delta(true, -bound.ceiling);
+        boundary.delta(-bound.ceiling);
         let recovery = H1IngressRecovery {
             queue: boundary,
             running: true,
@@ -9660,7 +9546,7 @@ fn envelope_ingress_controls() -> TestResult<()> {
         };
         require(
             recovery.envelope_admitted(bound),
-            "balanced credit recovers on the live original worker",
+            "a pressured envelope is admitted on the live original worker",
         )?;
         for invalid in [
             H1IngressRecovery {
@@ -9682,7 +9568,7 @@ fn envelope_ingress_controls() -> TestResult<()> {
         ] {
             require(
                 !invalid.envelope_admitted(bound),
-                "stopped, substituted or idle workers cannot provide recovery",
+                "stopped, substituted or idle workers are not admitted",
             )?;
         }
         let context = Arc::new(ConnectionContext::new(
@@ -9722,12 +9608,7 @@ fn envelope_ingress_controls() -> TestResult<()> {
                 _ => unreachable!(),
             }
             let state = PressureState::configured(route, &config)?;
-            let recorder = state.recorder(&wrong);
-            recorder.record_transaction_opened();
-            recorder.record_buffered_read_bytes(1);
-            recorder.record_buffered_read_bytes(-1);
-            recorder.record_transaction_closed();
-            drop(recorder);
+            state.recorder(&wrong);
             let queue = state.ledger(&wrong.context)?.snapshot();
             require(
                 !bound.matches(&wrong)
@@ -9735,52 +9616,9 @@ fn envelope_ingress_controls() -> TestResult<()> {
                     && queue.envelope.is_some_and(|credit| {
                         credit.first_failure == Some("actual accepted protocol and security")
                     }),
-                "later balanced callbacks cannot legitimize an incorrectly attributed accepted connection",
+                "an incorrectly attributed accepted connection stays invalid",
             )?;
         }
-        let state = PressureState::configured(route, &config)?;
-        let recorder = state.recorder(&connection);
-        let ledger = state.ledger(&connection.context)?;
-        recorder.record_transaction_opened();
-        if route.protocol == Protocol::H2 {
-            recorder.record_transaction_opened();
-            for _ in 0..bound.stream / bound.segment {
-                recorder.record_buffered_read_bytes(bound.segment);
-            }
-            recorder.record_buffered_read_bytes(1);
-            require(
-                ledger.snapshot().read == bound.stream + 1
-                    && ledger.snapshot().envelope_valid(bound),
-                "raw connection callbacks can transiently exceed one stream window before stream rejection",
-            )?;
-            recorder.record_buffered_read_bytes(-bound.stream - 1);
-            recorder.record_transaction_closed();
-        }
-        recorder.record_transaction_closed();
-        recorder.record_transaction_opened();
-        recorder.record_buffered_read_bytes(1);
-        recorder.record_buffered_read_bytes(-1);
-        recorder.record_transaction_closed();
-        drop(recorder);
-        let retired = ledger.snapshot();
-        require(
-            retired.envelope_valid(bound)
-                && retired.drops == 1
-                && retired.read == 0
-                && retired.write == 0
-                && retired.opened == retired.closed
-                && retired.opened == if route.protocol == Protocol::H2 { 3 } else { 2 },
-            "connection lifetime accounting admits healthy siblings and reuse then actual recorder destruction",
-        )?;
-        ledger.delta(true, 1);
-        ledger.delta(true, -1);
-        require(
-            !ledger.snapshot().envelope_valid(bound)
-                && ledger.snapshot().envelope.is_some_and(|credit| {
-                    credit.first_failure == Some("callback after recorder destruction")
-                }),
-            "balanced callbacks after destruction cannot resurrect an accepted recorder",
-        )?;
     }
     Ok(())
 }
@@ -9800,7 +9638,6 @@ fn native_transport_backpressure_predicate_controls() {
     };
     let bound = H1IngressBound::from_config(route, &config).unwrap();
     assert_eq!(bound.flow, 262_144);
-    assert_eq!(bound.segment, 131_072);
     assert_eq!(bound.ceiling, 266_143);
     for other in ROUTES
         .into_iter()
@@ -9836,23 +9673,17 @@ fn native_transport_backpressure_predicate_controls() {
     fresh.opened();
     let mut unbounded = PressureQueue::default();
     unbounded.opened();
-    unbounded.delta(true, bound.ceiling + 1);
+    unbounded.delta(bound.ceiling + 1);
     assert!(!unbounded.invalid);
     assert!(
         unbounded.ingress.is_none(),
         "other recorders retain their original accounting"
     );
     let mut ceiling_queue = fresh;
-    for _ in 0..(bound.flow - 1) / bound.segment {
-        ceiling_queue.delta(true, bound.segment);
-    }
-    ceiling_queue.delta(true, (bound.flow - 1) % bound.segment);
+    ceiling_queue.delta(bound.flow - 1);
     assert_eq!(ceiling_queue.read, bound.flow - 1);
     assert!(!ceiling_queue.ingress_pressure(bound, 1));
-    ceiling_queue.delta(
-        true,
-        i64::try_from(config.session.read_allocation_size).unwrap(),
-    );
+    ceiling_queue.delta(i64::try_from(config.session.read_allocation_size).unwrap());
     assert_eq!(ceiling_queue.read, 266_143);
     assert_eq!(ceiling_queue.ingress.unwrap().peak, 266_143);
     assert!(ceiling_queue.ingress_pressure(bound, 1));
@@ -9865,10 +9696,10 @@ fn native_transport_backpressure_predicate_controls() {
         1,
     ));
     let mut exceeded = ceiling_queue;
-    exceeded.delta(true, 1);
+    exceeded.delta(1);
     assert_eq!(exceeded.ingress.unwrap().peak, 266_144);
     assert!(exceeded.invalid);
-    exceeded.delta(true, -266_144);
+    exceeded.delta(-266_144);
     assert_eq!(exceeded.read, 0);
     assert_eq!(exceeded.ingress.unwrap().peak, 266_144);
     assert!(
@@ -9876,25 +9707,19 @@ fn native_transport_backpressure_predicate_controls() {
         "zero cannot erase an excursion"
     );
     assert!(exceeded.bind_ingress(bound, 1).is_err());
-    let mut oversized_callback = fresh;
-    oversized_callback.delta(true, bound.segment + 1);
-    assert!(
-        oversized_callback.invalid,
-        "one callback cannot exceed one TCP read buffer"
-    );
     let mut underflow = ceiling_queue;
-    underflow.delta(true, -bound.ceiling - 1);
+    underflow.delta(-bound.ceiling - 1);
     assert!(underflow.invalid);
-    underflow.delta(true, -bound.ceiling);
+    underflow.delta(-bound.ceiling);
     assert_eq!(underflow.read, 0);
     assert!(!underflow.ingress_pressure(bound, 1));
     let mut overflow = ceiling_queue;
     overflow.read = i64::MAX;
-    overflow.delta(true, 1);
+    overflow.delta(1);
     assert!(overflow.invalid);
     let mut received_overflow = fresh;
     received_overflow.received = usize::MAX;
-    received_overflow.delta(true, 1);
+    received_overflow.delta(1);
     assert!(received_overflow.invalid);
     let mut wrong_worker = ceiling_queue;
     let owner = current_identity();
@@ -9906,7 +9731,6 @@ fn native_transport_backpressure_predicate_controls() {
     );
     assert!(!wrong_worker.ingress_pressure(bound, 1));
     let mut second_transaction = ceiling_queue;
-    second_transaction.closed = 1;
     second_transaction.opened();
     assert!(second_transaction.invalid);
     assert!(!second_transaction.ingress_pressure(bound, 1));
@@ -9935,7 +9759,7 @@ fn native_transport_backpressure_predicate_controls() {
         );
     }
     let mut recovered_queue = ceiling_queue;
-    recovered_queue.delta(true, -bound.ceiling);
+    recovered_queue.delta(-bound.ceiling);
     let recovery = H1IngressRecovery {
         queue: recovered_queue,
         running: true,
@@ -9948,10 +9772,6 @@ fn native_transport_backpressure_predicate_controls() {
     for invalid in [
         H1IngressRecovery {
             queue: fresh,
-            ..recovery
-        },
-        H1IngressRecovery {
-            queue: ceiling_queue,
             ..recovery
         },
         H1IngressRecovery {
@@ -10322,7 +10142,7 @@ fn native_transport_backpressure_predicate_controls() {
                     ..positive
                 }
                 .admitted(),
-                "zero recovery alone is not pressure"
+                "a pressure peak alone is not current pressure"
             );
         }
         let negatives = [
@@ -10445,11 +10265,8 @@ fn native_transport_backpressure_predicate_controls() {
 
     let queue = PressureQueue {
         read: 31,
-        write: 37,
         received: 41,
         opened: 2,
-        closed: 1,
-        drops: 0,
         invalid: true,
         ingress: None,
         envelope: None,

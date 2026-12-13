@@ -1064,8 +1064,6 @@ fn start_owned_http3(
             stream_read_timeout: Duration::ZERO,
             connection_idle_timeout: Duration::ZERO,
             write_timeout: Duration::ZERO,
-            owned_http1: true,
-            owned_http2: true,
             ..ServerSessionConfig::default()
         },
         shutdown_on_signals: Vec::new(),
@@ -1120,8 +1118,6 @@ fn an_owned_application_without_attach_http3_refuses_quic_connections() {
             stream_read_timeout: Duration::ZERO,
             connection_idle_timeout: Duration::ZERO,
             write_timeout: Duration::ZERO,
-            owned_http1: true,
-            owned_http2: true,
             ..ServerSessionConfig::default()
         },
         shutdown_on_signals: Vec::new(),
@@ -1244,8 +1240,6 @@ fn an_owned_application_echoes_a_datagram_over_http3() {
             stream_read_timeout: Duration::ZERO,
             connection_idle_timeout: Duration::ZERO,
             write_timeout: Duration::ZERO,
-            owned_http1: true,
-            owned_http2: true,
             ..ServerSessionConfig::default()
         },
         shutdown_on_signals: Vec::new(),

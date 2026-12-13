@@ -13,6 +13,8 @@ use std::net::TcpStream;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::task::Poll;
 use std::thread;
@@ -94,6 +96,23 @@ fn ok_factory() -> HandlerFactory {
     Arc::new(|_| Rc::new(OkHandler) as HttpHandlerRef)
 }
 
+/// [`OkHandler`], counting the requests each worker serves.
+struct CountingOkHandler {
+    requests: Arc<[AtomicUsize; 2]>,
+    worker: usize,
+}
+
+impl HttpHandler for CountingOkHandler {
+    fn handle_request(
+        &self,
+        context: HandlerSessionContext,
+        request: HttpSourceHolder,
+    ) -> LocalHandlerFuture {
+        self.requests[self.worker].fetch_add(1, Ordering::AcqRel);
+        OkHandler.handle_request(context, request)
+    }
+}
+
 fn connect(address: SocketAddr) -> TcpStream {
     let stream = TcpStream::connect_timeout(&address, TIMEOUT).expect("client connects");
     stream
@@ -141,7 +160,17 @@ fn worker_poll_stats_cover_each_worker_and_outlive_the_workers() {
         num_io_threads: 2,
         ..ServerConfig::default()
     };
-    let server = ScopedHttpServer::start(config, ok_factory(), None).expect("server starts");
+    let requests = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let factory: HandlerFactory = {
+        let requests = Arc::clone(&requests);
+        Arc::new(move |worker| {
+            Rc::new(CountingOkHandler {
+                requests: Arc::clone(&requests),
+                worker,
+            }) as HttpHandlerRef
+        })
+    };
+    let server = ScopedHttpServer::start(config, factory, None).expect("server starts");
     let control = server.control();
     let started = server.worker_poll_stats();
     assert_eq!(started.len(), 2);
@@ -156,16 +185,27 @@ fn worker_poll_stats_cover_each_worker_and_outlive_the_workers() {
             .all(|stats| stats.command_polls > 0)
     });
 
+    let baseline = server.worker_poll_stats();
     let address = server.address().expect("one listener");
     for _ in 0..4 {
         closing_request(address);
     }
-    eventually("each worker polled the cleanups of its sessions", || {
+    assert!(
+        requests
+            .iter()
+            .all(|count| count.load(Ordering::Acquire) > 0),
+        "each worker served a request: {:?}",
+        requests
+            .iter()
+            .map(|count| count.load(Ordering::Acquire))
+            .collect::<Vec<_>>()
+    );
+    eventually("each worker polled commands for its sessions", || {
         server
             .worker_poll_stats()
             .iter()
-            .zip(&started)
-            .all(|(served, before)| served.since(before).cleanup_polls > 0)
+            .zip(&baseline)
+            .all(|(served, before)| served.since(before).command_polls > 0)
     });
 
     assert!(server.drain());
@@ -175,7 +215,6 @@ fn worker_poll_stats_cover_each_worker_and_outlive_the_workers() {
     assert_eq!(stopped.len(), 2, "stats outlive the joined workers");
     assert_eq!(control.worker_poll_stats(), stopped);
     for stats in &stopped {
-        assert!(stats.ready_entries > 0, "{stats:?}");
         assert_eq!(
             (stats.cleanups_registered, stats.cleanups_active),
             (0, 0),
@@ -241,7 +280,7 @@ const TIMED_OUT: usize = 9;
 const ABORTED: usize = 10;
 const SESSIONS: usize = ABORTED + 1;
 
-/// Many Uniplex sessions on one worker, whose cleanups wake each other only
+/// Many sessions on one worker, whose cleanups wake each other only
 /// through their own wakers: keep-alive exchanges before and after sibling
 /// sessions end, an idle timeout, a peer abort mid-request, and a drain.
 #[test]
@@ -386,8 +425,8 @@ fn active_exchanges_beside_idle_connections(idle: usize, requests: usize) -> Wor
     }
     let after = server.worker_poll_stats()[0];
     assert!(
-        after.cleanups_active > idle as u64,
-        "every connection's session cleanup is active: {after:?}"
+        after.cleanups_registered > idle as u64 && after.cleanups_active == 0,
+        "every connection registered a cleanup that stays dormant while it runs: {after:?}"
     );
     after.since(&before)
 }
@@ -397,12 +436,12 @@ fn woken_exchanges_do_not_poll_idle_connections() {
     const IDLE: usize = 64;
     const REQUESTS: u64 = 20;
     let woken = active_exchanges_beside_idle_connections(IDLE, REQUESTS as usize);
-    assert!(
-        woken.cleanup_polls <= 4 * REQUESTS + 8,
-        "Woken polls stay independent of the idle connections: {woken:?}"
+    assert_eq!(
+        woken.cleanup_polls, 0,
+        "exchanges poll no cleanup, however many connections idle: {woken:?}"
     );
     let few_idle = active_exchanges_beside_idle_connections(2, REQUESTS as usize);
-    assert!(few_idle.cleanup_polls <= 4 * REQUESTS + 8, "{few_idle:?}");
+    assert_eq!(few_idle.cleanup_polls, 0, "{few_idle:?}");
 }
 
 /// Reports the id of each connection that closes.
@@ -423,7 +462,6 @@ fn owned_http1_server(factory: HandlerFactory) -> (ScopedHttpServer, mpsc::Recei
             stream_read_timeout: Duration::ZERO,
             connection_idle_timeout: Duration::ZERO,
             write_timeout: Duration::ZERO,
-            owned_http1: true,
             ..ServerSessionConfig::default()
         },
         lifecycle_observer: Some(Arc::new(ClosedConnections(closed_tx))),
@@ -627,7 +665,7 @@ struct IdleAndInflight {
     inflight: thread::JoinHandle<std::io::Result<Vec<u8>>>,
 }
 
-fn woken_server_with_idle_and_inflight(owned_http1: bool) -> IdleAndInflight {
+fn woken_server_with_idle_and_inflight() -> IdleAndInflight {
     let (started_tx, started_rx) = mpsc::sync_channel(1);
     let release = Arc::new(tokio::sync::Notify::new());
     let factory: HandlerFactory = Arc::new({
@@ -644,7 +682,6 @@ fn woken_server_with_idle_and_inflight(owned_http1: bool) -> IdleAndInflight {
             stream_read_timeout: Duration::ZERO,
             connection_idle_timeout: Duration::ZERO,
             write_timeout: Duration::ZERO,
-            owned_http1,
             ..ServerSessionConfig::default()
         },
         ..ServerConfig::default()
@@ -695,78 +732,71 @@ fn assert_closed_by_shutdown(client: thread::JoinHandle<std::io::Result<Vec<u8>>
 
 #[test]
 fn woken_drain_finishes_the_inflight_exchange_and_closes_the_idle_connection() {
-    for owned_http1 in [false, true] {
-        let IdleAndInflight {
-            server,
-            release,
-            idle,
-            inflight,
-        } = woken_server_with_idle_and_inflight(owned_http1);
-        assert!(server.drain());
-        let rest = idle
-            .join()
-            .expect("idle client joins")
-            .expect("drain closes the idle connection");
-        assert!(rest.is_empty(), "owned_http1={owned_http1}");
-        release.notify_one();
-        let response = inflight
-            .join()
-            .expect("in-flight client joins")
-            .expect("drain finishes the in-flight request, then closes");
-        assert!(
-            response.starts_with(b"HTTP/1.1 200 OK\r\n"),
-            "owned_http1={owned_http1}"
-        );
-        assert!(
-            response
-                .windows(b"Connection: close\r\n".len())
-                .any(|window| window == b"Connection: close\r\n")
-        );
-        assert!(response.ends_with(b"\r\n\r\nOK"));
-        assert!(server.wait_for_stop().expect("workers join"));
-        assert_eq!(server.state(), HttpServerState::Stopped);
-        let stats = server.worker_poll_stats();
-        assert!(
-            stats
-                .iter()
-                .all(|stats| (stats.cleanups_registered, stats.cleanups_active) == (0, 0)),
-            "{stats:?}"
-        );
-    }
+    let IdleAndInflight {
+        server,
+        release,
+        idle,
+        inflight,
+    } = woken_server_with_idle_and_inflight();
+    assert!(server.drain());
+    let rest = idle
+        .join()
+        .expect("idle client joins")
+        .expect("drain closes the idle connection");
+    assert!(rest.is_empty());
+    release.notify_one();
+    let response = inflight
+        .join()
+        .expect("in-flight client joins")
+        .expect("drain finishes the in-flight request, then closes");
+    assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(
+        response
+            .windows(b"Connection: close\r\n".len())
+            .any(|window| window == b"Connection: close\r\n")
+    );
+    assert!(response.ends_with(b"\r\n\r\nOK"));
+    assert!(server.wait_for_stop().expect("workers join"));
+    assert_eq!(server.state(), HttpServerState::Stopped);
+    let stats = server.worker_poll_stats();
+    assert!(
+        stats
+            .iter()
+            .all(|stats| (stats.cleanups_registered, stats.cleanups_active) == (0, 0)),
+        "{stats:?}"
+    );
 }
 
 #[test]
 fn woken_force_stop_and_drop_close_idle_and_inflight_connections() {
-    for owned_http1 in [false, true] {
-        let IdleAndInflight {
-            server,
-            release: _release,
-            idle,
-            inflight,
-        } = woken_server_with_idle_and_inflight(owned_http1);
-        assert!(server.force_stop().expect("server stops"));
-        assert_eq!(server.state(), HttpServerState::Stopped);
-        assert_closed_by_shutdown(idle);
-        assert_closed_by_shutdown(inflight);
+    let IdleAndInflight {
+        server,
+        release: _release,
+        idle,
+        inflight,
+    } = woken_server_with_idle_and_inflight();
+    assert!(server.force_stop().expect("server stops"));
+    assert_eq!(server.state(), HttpServerState::Stopped);
+    assert_closed_by_shutdown(idle);
+    assert_closed_by_shutdown(inflight);
 
-        let IdleAndInflight {
-            server,
-            release: _release,
-            idle,
-            inflight,
-        } = woken_server_with_idle_and_inflight(owned_http1);
-        let control = server.control();
-        drop(server);
-        assert_eq!(control.state(), HttpServerState::Stopped);
-        assert_closed_by_shutdown(idle);
-        assert_closed_by_shutdown(inflight);
-        let stats = control.worker_poll_stats();
-        assert_eq!(
-            (stats[0].cleanups_registered, stats[0].cleanups_active),
-            (0, 0),
-            "owned_http1={owned_http1}: {stats:?}"
-        );
-    }
+    let IdleAndInflight {
+        server,
+        release: _release,
+        idle,
+        inflight,
+    } = woken_server_with_idle_and_inflight();
+    let control = server.control();
+    drop(server);
+    assert_eq!(control.state(), HttpServerState::Stopped);
+    assert_closed_by_shutdown(idle);
+    assert_closed_by_shutdown(inflight);
+    let stats = control.worker_poll_stats();
+    assert_eq!(
+        (stats[0].cleanups_registered, stats[0].cleanups_active),
+        (0, 0),
+        "{stats:?}"
+    );
 }
 
 /// A self-signed `localhost` server identity, and a TLS 1.3 client

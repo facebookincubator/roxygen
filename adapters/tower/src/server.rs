@@ -150,9 +150,7 @@ pub struct ServerOptions {
     pub protocol: CodecProtocol,
     pub security: TransportSecurity,
     pub upstream_origin: Option<UpstreamOrigin>,
-    /// The connection's session settings. `ServerOptions::new` enables the owned
-    /// driver for the connection's protocol, `owned_http1` or `owned_http2`, so the
-    /// owned modes' limits on `stats_factory` and `lifecycle_observer_factory` apply.
+    /// The connection's session settings.
     pub session: ServerSessionConfig,
     pub max_exchanges: NonZeroUsize,
     pub dispatch_capacity: NonZeroUsize,
@@ -173,11 +171,7 @@ impl ServerOptions {
             protocol,
             security,
             upstream_origin: None,
-            session: ServerSessionConfig {
-                owned_http1: protocol == CodecProtocol::Http11,
-                owned_http2: protocol == CodecProtocol::Http2,
-                ..ServerSessionConfig::default()
-            },
+            session: ServerSessionConfig::default(),
             max_exchanges: NonZeroUsize::new(100).expect("fixed nonzero capacity"),
             dispatch_capacity: NonZeroUsize::new(100).expect("fixed nonzero capacity"),
             request_body: LocalBodyOptions::default(),

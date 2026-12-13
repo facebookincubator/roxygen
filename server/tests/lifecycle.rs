@@ -67,8 +67,6 @@ use roxygen_session::driver::SessionTransport;
 use roxygen_session::http2::Http2SessionConfig;
 use roxygen_session::http2::rate_limit::Http2RateLimitConfig;
 use roxygen_session::http2::rate_limit::RateLimitConfig;
-use roxygen_session::session::LifecycleEvent;
-use roxygen_session::session::LifecycleObserver;
 use roxygen_session::uniplex::UniplexSession;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::byte_stream::TransportRetirement;
@@ -100,7 +98,6 @@ use crate::acceptor::ConnectionInfo;
 use crate::acceptor::ServerSessionConfig;
 use crate::acceptor::TlsHandshakeObserver;
 use crate::acceptor::http2_session_config;
-use crate::acceptor::owned_http2_session_config;
 use crate::scoped_server::ScopedHttpServer;
 use crate::server::ADMISSION_EVENT_LIMIT;
 use crate::server::AdmissionAttempt;
@@ -377,6 +374,11 @@ fn h1_response_body(response: &[u8]) -> &[u8] {
         response.starts_with(b"HTTP/1.1 200 OK\r\n"),
         "H1 response succeeds"
     );
+    h1_framed_body(response)
+}
+
+/// The body after the head, checked against its `Content-Length` framing.
+fn h1_framed_body(response: &[u8]) -> &[u8] {
     let header_end = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -807,20 +809,22 @@ fn registration_precedes_requests_and_counts_connections_not_requests() {
 
 #[test]
 fn accepted_but_rejected_session_does_not_report_registration() {
-    struct CloseOnAttach {
-        worker: WorkerHandle,
-        attached: Arc<AtomicUsize>,
-        destroyed: Arc<AtomicUsize>,
+    struct CloseOnAccepted {
+        observed: Arc<RegistrationObserver>,
+        worker: Arc<Mutex<Option<WorkerHandle>>>,
     }
-    impl LifecycleObserver for CloseOnAttach {
-        fn on_attached(&self) {
-            self.attached.fetch_add(1, Ordering::Relaxed);
-            self.worker.begin_shutdown();
+    impl AcceptedConnectionObserver for CloseOnAccepted {
+        fn on_accepted(&self, connection: &ConnectionInfo) {
+            self.observed.on_accepted(connection);
+            self.worker
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap()
+                .begin_shutdown();
         }
-        fn on_event(&self, event: LifecycleEvent) {
-            if matches!(event, LifecycleEvent::Destroy) {
-                self.destroyed.fetch_add(1, Ordering::Relaxed);
-            }
+        fn on_registered(&self) {
+            self.observed.on_registered();
         }
     }
 
@@ -828,24 +832,18 @@ fn accepted_but_rejected_session_does_not_report_registration() {
         let observer = Arc::new(RegistrationObserver::default());
         let stats = Arc::new(HandlerStats::default());
         let worker = Arc::new(Mutex::new(None::<WorkerHandle>));
-        let attached = Arc::new(AtomicUsize::new(0));
-        let destroyed = Arc::new(AtomicUsize::new(0));
+        let recorder = Arc::new(LifecycleRecorder::default());
         let mut config = ServerConfig {
             connection_observer: Some(observer.clone()),
+            lifecycle_observer: Some(Arc::clone(&recorder) as Arc<dyn ConnectionLifecycleObserver>),
             num_io_threads: 1,
             shutdown_on_signals: Vec::new(),
             ..ServerConfig::default()
         };
         if late_rejection {
-            let worker = Arc::clone(&worker);
-            let attached = Arc::clone(&attached);
-            let destroyed = Arc::clone(&destroyed);
-            config.session.lifecycle_observer_factory = Some(Arc::new(move || {
-                Rc::new(CloseOnAttach {
-                    worker: worker.lock().unwrap().clone().unwrap(),
-                    attached: Arc::clone(&attached),
-                    destroyed: Arc::clone(&destroyed),
-                })
+            config.connection_observer = Some(Arc::new(CloseOnAccepted {
+                observed: Arc::clone(&observer),
+                worker: Arc::clone(&worker),
             }));
         } else {
             config.session.read_allocation_size = 0;
@@ -872,13 +870,20 @@ fn accepted_but_rejected_session_does_not_report_registration() {
         assert_eq!(observer.accepted.load(Ordering::Relaxed), 1);
         assert_eq!(observer.registered.load(Ordering::Relaxed), 0);
         assert_eq!(stats.requests.load(Ordering::Relaxed), 0);
+        let records = recorder.records();
         assert_eq!(
-            attached.load(Ordering::Relaxed),
-            usize::from(late_rejection)
+            records.len(),
+            2,
+            "late_rejection={late_rejection}: one accepted and one closed callback: {records:?}"
         );
-        assert_eq!(
-            destroyed.load(Ordering::Relaxed),
-            usize::from(late_rejection)
+        assert_eq!(records[0], LifecycleRecord::Accepted(FIRST_CONNECTION));
+        assert!(
+            matches!(
+                records[1],
+                LifecycleRecord::Closed(FIRST_CONNECTION, RecordedOutcome::Rejected(_))
+            ),
+            "late_rejection={late_rejection}: the connection is torn down as rejected, \
+             exactly once: {records:?}"
         );
     }
 }
@@ -908,11 +913,9 @@ fn registration_panic_or_worker_close_joins_without_serving() {
         }
     }
     struct Destroyed(Arc<AtomicUsize>);
-    impl LifecycleObserver for Destroyed {
-        fn on_event(&self, event: LifecycleEvent) {
-            if matches!(event, LifecycleEvent::Destroy) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
+    impl ConnectionLifecycleObserver for Destroyed {
+        fn on_socket_closed(&self, _id: ConnectionId, _outcome: &ConnectionOutcome<'_>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -944,10 +947,7 @@ fn registration_panic_or_worker_close_joins_without_serving() {
             if panic {
                 config.session_retirement_probe = Some(Arc::clone(&trace.probe));
             }
-            let destruction = Arc::clone(&destroyed);
-            config.session.lifecycle_observer_factory = Some(Arc::new(move || {
-                Rc::new(Destroyed(Arc::clone(&destruction)))
-            }));
+            config.lifecycle_observer = Some(Arc::new(Destroyed(Arc::clone(&destroyed))));
             let handler_stats = Arc::clone(&stats);
             let server = HttpServer::start_with_worker_factory(
                 config,
@@ -1165,14 +1165,6 @@ fn assert_silent_client_times_out(
 /// A handshake deadline that a real handshake meets even in a sanitized build.
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(2);
 
-/// An untimed session configuration with the given owned modes on.
-fn untimed_owned_session(owned_http1: bool, owned_http2: bool) -> ServerSessionConfig {
-    ServerSessionConfig {
-        owned_http2,
-        ..untimed_session(owned_http1)
-    }
-}
-
 #[test]
 fn tls_handshake_timeout_is_independent_of_connection_idle_timeout() {
     for idle in [Duration::ZERO, Duration::from_secs(10)] {
@@ -1281,31 +1273,11 @@ fn tls_handshake_timeout_lets_a_prompt_handshake_serve() {
 }
 
 #[test]
-fn owned_modes_accept_a_tls_handshake_timeout() {
-    for (owned_http1, owned_http2) in [(true, false), (false, true), (true, true)] {
-        let session = ServerSessionConfig {
-            tls_handshake_timeout: Duration::from_millis(200),
-            ..untimed_owned_session(owned_http1, owned_http2)
-        };
-        assert_eq!(session.check_owned(), Ok(()));
-        let (options, _) = generated_tls();
-        let config = ServerConfig {
-            session,
-            ..tls_config(options)
-        };
-        assert!(
-            ScopedHttpServer::start(config, handler_factory(Arc::default(), false), None).is_ok(),
-            "owned_http1={owned_http1} owned_http2={owned_http2}"
-        );
-    }
-}
-
-#[test]
 fn owned_http2_tls_handshake_timeout_bounds_a_silent_client() {
     let (server, observer, certificate) = start_tls_observed(
         ServerSessionConfig {
             tls_handshake_timeout: HANDSHAKE_DEADLINE,
-            ..untimed_owned_session(false, true)
+            ..untimed_session()
         },
         b"h2",
     );
@@ -1321,7 +1293,7 @@ fn owned_http1_tls_handshake_timeout_bounds_a_silent_client() {
     let (server, observer, certificate) = start_tls_observed(
         ServerSessionConfig {
             tls_handshake_timeout: HANDSHAKE_DEADLINE,
-            ..untimed_owned_session(true, false)
+            ..untimed_session()
         },
         b"http/1.1",
     );
@@ -1341,7 +1313,7 @@ fn owned_drain_finishes_within_the_tls_handshake_timeout() {
     let (accepted_tx, accepted_rx) = mpsc::sync_channel(1);
     let mut session = ServerSessionConfig {
         tls_handshake_timeout: deadline,
-        ..untimed_owned_session(false, true)
+        ..untimed_session()
     };
     session.accepted_socket_profile = Some(Arc::new(move |_| {
         let _ = accepted_tx.try_send(());
@@ -1378,41 +1350,6 @@ fn owned_drain_finishes_within_the_tls_handshake_timeout() {
     );
 }
 
-/// A client HTTP/2 preface and an empty SETTINGS frame, which open a connection without a
-/// request.
-const H2_PREFACE_AND_SETTINGS: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
-
-/// Opens a plaintext HTTP/2 connection that sends no request and holds it open.
-fn idle_h2_connection(address: SocketAddr) -> TcpStream {
-    let mut stream = TcpStream::connect_timeout(&address, REQUEST_TIMEOUT).unwrap();
-    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
-    stream.write_all(H2_PREFACE_AND_SETTINGS).unwrap();
-    stream
-}
-
-/// Sends the preface on a plaintext HTTP/2 connection that the server drops abortively, and
-/// reads until it closes. The reset can surface at the connect, the write or the read.
-fn refused_h2_connection(address: SocketAddr) {
-    let reset = |error: std::io::Error| {
-        assert!(
-            matches!(
-                error.kind(),
-                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
-            ),
-            "the refused connection fails only by a reset: {error}"
-        );
-    };
-    let mut stream = match TcpStream::connect_timeout(&address, REQUEST_TIMEOUT) {
-        Ok(stream) => stream,
-        Err(error) => return reset(error),
-    };
-    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
-    if let Err(error) = stream.write_all(H2_PREFACE_AND_SETTINGS) {
-        return reset(error);
-    }
-    let _ = stream.read_to_end(&mut Vec::new());
-}
-
 /// Waits up to `REQUEST_TIMEOUT` for `condition`.
 fn wait_until(condition: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
@@ -1425,215 +1362,8 @@ fn wait_until(condition: impl Fn() -> bool) -> bool {
     true
 }
 
-/// Counts of an open-connection gauge as a proxy might keep one: up when its observer attaches,
-/// down at `Destroy`.
-#[derive(Default)]
-struct GaugeCounts {
-    open: AtomicUsize,
-    attached: AtomicUsize,
-    requests: AtomicUsize,
-    destroyed: AtomicUsize,
-    alive: AtomicUsize,
-}
-
-struct ConnectionGauge(Arc<GaugeCounts>);
-
-impl ConnectionGauge {
-    fn new(counts: &Arc<GaugeCounts>) -> Self {
-        counts.alive.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::clone(counts))
-    }
-}
-
-impl LifecycleObserver for ConnectionGauge {
-    fn on_attached(&self) {
-        self.0.attached.fetch_add(1, Ordering::Relaxed);
-        self.0.open.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn on_event(&self, event: LifecycleEvent) {
-        match event {
-            LifecycleEvent::RequestBegin { .. } => {
-                self.0.requests.fetch_add(1, Ordering::Relaxed);
-            }
-            LifecycleEvent::Destroy => {
-                self.0.destroyed.fetch_add(1, Ordering::Relaxed);
-                self.0.open.fetch_sub(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Drop for ConnectionGauge {
-    fn drop(&mut self) {
-        self.0.alive.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-fn owned_http2_gauge_config(counts: &Arc<GaugeCounts>) -> ServerConfig {
-    let mut session = untimed_owned_session(false, true);
-    let counts = Arc::clone(counts);
-    session.lifecycle_observer_factory = Some(Arc::new(move || {
-        Rc::new(ConnectionGauge::new(&counts)) as Rc<dyn LifecycleObserver>
-    }));
-    ServerConfig {
-        plaintext_protocol: CodecProtocol::Http2,
-        session,
-        num_io_threads: 1,
-        shutdown_on_signals: Vec::new(),
-        ..ServerConfig::default()
-    }
-}
-
 #[test]
-fn owned_http2_lifecycle_observer_lives_as_long_as_the_connection() {
-    let counts = Arc::new(GaugeCounts::default());
-    let stats = Arc::new(HandlerStats::default());
-    let server = start_plain(owned_http2_gauge_config(&counts), Arc::clone(&stats));
-    let address = server.address().unwrap();
-    let idle = idle_h2_connection(address);
-    assert!(wait_until(|| counts.attached.load(Ordering::Relaxed) == 1));
-    assert_eq!(h2_plain_request(address), b"OK");
-    assert!(
-        wait_until(|| counts.destroyed.load(Ordering::Relaxed) == 1),
-        "the served connection reports Destroy when it closes"
-    );
-    assert_eq!(counts.attached.load(Ordering::Relaxed), 2);
-    assert_eq!(counts.requests.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        counts.open.load(Ordering::Relaxed),
-        1,
-        "the idle connection stays counted while it is open"
-    );
-    assert_eq!(counts.alive.load(Ordering::Relaxed), 1);
-    drop(idle);
-    assert!(
-        wait_until(|| counts.open.load(Ordering::Relaxed) == 0),
-        "the idle connection reports Destroy at its peer's EOF"
-    );
-    assert!(wait_until(|| counts.alive.load(Ordering::Relaxed) == 0));
-    assert_eq!(counts.destroyed.load(Ordering::Relaxed), 2);
-    assert_eq!(stats.requests.load(Ordering::Relaxed), 1);
-    server.force_stop().unwrap();
-}
-
-#[test]
-fn owned_http2_late_rejection_reports_destroy() {
-    struct CloseOnAttach {
-        worker: WorkerHandle,
-        events: Arc<Mutex<Vec<LifecycleEvent>>>,
-        alive: Arc<AtomicUsize>,
-    }
-    impl LifecycleObserver for CloseOnAttach {
-        fn on_attached(&self) {
-            self.worker.begin_shutdown();
-        }
-        fn on_event(&self, event: LifecycleEvent) {
-            self.events.lock().unwrap().push(event);
-        }
-    }
-    impl Drop for CloseOnAttach {
-        fn drop(&mut self) {
-            self.alive.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-
-    let observer = Arc::new(RegistrationObserver::default());
-    let stats = Arc::new(HandlerStats::default());
-    let worker = Arc::new(Mutex::new(None::<WorkerHandle>));
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let alive = Arc::new(AtomicUsize::new(0));
-    let mut session = untimed_owned_session(false, true);
-    session.lifecycle_observer_factory = Some(Arc::new({
-        let worker = Arc::clone(&worker);
-        let events = Arc::clone(&events);
-        let alive = Arc::clone(&alive);
-        move || {
-            alive.fetch_add(1, Ordering::Relaxed);
-            Rc::new(CloseOnAttach {
-                worker: worker.lock().unwrap().clone().unwrap(),
-                events: Arc::clone(&events),
-                alive: Arc::clone(&alive),
-            })
-        }
-    }));
-    let config = ServerConfig {
-        plaintext_protocol: CodecProtocol::Http2,
-        session,
-        connection_observer: Some(observer.clone()),
-        num_io_threads: 1,
-        shutdown_on_signals: Vec::new(),
-        ..ServerConfig::default()
-    };
-    let handler_stats = Arc::clone(&stats);
-    let server = HttpServer::start_with_worker_factory(
-        config,
-        Arc::new(move |context, _| {
-            *worker.lock().unwrap() = Some(context.handle().clone());
-            Rc::new(TestHandler {
-                stats: Arc::clone(&handler_stats),
-                fail: false,
-                response_body: Bytes::from_static(b"OK"),
-            })
-        }),
-        None,
-    )
-    .unwrap();
-    let mut client = idle_h2_connection(server.address().unwrap());
-    let _ = client.read_to_end(&mut Vec::new());
-    server.force_stop().unwrap();
-    assert_eq!(observer.accepted.load(Ordering::Relaxed), 1);
-    assert_eq!(observer.registered.load(Ordering::Relaxed), 0);
-    assert_eq!(stats.requests.load(Ordering::Relaxed), 0);
-    assert_eq!(
-        events.lock().unwrap().as_slice(),
-        [LifecycleEvent::Destroy],
-        "a session rejected after construction reports only its destruction"
-    );
-    assert_eq!(alive.load(Ordering::Relaxed), 0, "the observer is released");
-}
-
-#[test]
-fn owned_http2_factory_panic_is_contained() {
-    let counts = Arc::new(GaugeCounts::default());
-    let mut config = owned_http2_gauge_config(&counts);
-    let panicked = Arc::new(AtomicBool::new(false));
-    config.session.lifecycle_observer_factory = Some(Arc::new({
-        let counts = Arc::clone(&counts);
-        let panicked = Arc::clone(&panicked);
-        move || {
-            if !panicked.swap(true, Ordering::Relaxed) {
-                panic!("lifecycle observer factory");
-            }
-            Rc::new(ConnectionGauge::new(&counts)) as Rc<dyn LifecycleObserver>
-        }
-    }));
-    let stats = Arc::new(HandlerStats::default());
-    let server = start_plain(config, Arc::clone(&stats));
-    let address = server.address().unwrap();
-    refused_h2_connection(address);
-    assert!(panicked.load(Ordering::Relaxed));
-    assert_eq!(server.state(), HttpServerState::Running);
-    assert_eq!(
-        h2_plain_request(address),
-        b"OK",
-        "the worker keeps serving after the factory panics"
-    );
-    assert!(wait_until(|| counts.destroyed.load(Ordering::Relaxed) == 1));
-    assert_eq!(counts.attached.load(Ordering::Relaxed), 1);
-    assert_eq!(stats.requests.load(Ordering::Relaxed), 1);
-    assert!(matches!(
-        server.force_stop(),
-        Err(HttpServerError::CallbackPanic {
-            worker_index: 0,
-            stage: ServerCallbackStage::LifecycleObserverFactory,
-        })
-    ));
-}
-
-#[test]
-fn http2_rate_limits_match_for_both_drivers() {
+fn http2_rate_limits_reach_the_driver() {
     let default = ServerSessionConfig::default();
     let defaults = Http2RateLimitConfig::default();
     assert!(!defaults.is_unbounded());
@@ -1657,17 +1387,16 @@ fn http2_rate_limits_match_for_both_drivers() {
             ..default.clone()
         };
         assert_eq!(http2_session_config(&config).rate_limits, limits);
-        assert_eq!(owned_http2_session_config(&config).rate_limits, limits);
     }
 }
 
 #[test]
-fn goaway_timeout_defaults_to_the_managed_sessions_and_reaches_both_drivers() {
+fn goaway_timeout_defaults_and_reaches_the_driver() {
     let default = ServerSessionConfig::default();
     assert_eq!(
         default.goaway_timeout,
         Http2SessionConfig::default().goaway_timeout,
-        "the default is UniplexSession's"
+        "the server default is the session default"
     );
     for goaway_timeout in [
         default.goaway_timeout,
@@ -1676,19 +1405,12 @@ fn goaway_timeout_defaults_to_the_managed_sessions_and_reaches_both_drivers() {
     ] {
         let config = ServerSessionConfig {
             goaway_timeout,
-            owned_http2: true,
             ..ServerSessionConfig::default()
         };
-        assert_eq!(http2_session_config(&config).goaway_timeout, goaway_timeout);
         assert_eq!(
-            owned_http2_session_config(&config).goaway_timeout,
+            http2_session_config(&config).goaway_timeout,
             goaway_timeout,
-            "owned_http2 honors the configured GOAWAY timeout"
-        );
-        assert_eq!(
-            config.check_owned_http2(),
-            Ok(()),
-            "owned_http2 accepts {goaway_timeout:?}"
+            "the driver honors the configured GOAWAY timeout"
         );
     }
 }
@@ -2529,31 +2251,12 @@ fn http2_defaults_match_server_session_limits() {
 }
 
 #[test]
-fn http2_first_initial_window_setting_takes_precedence() {
+fn http2_stream_window_is_stream_flow_control_unless_settings_set_it() {
     let mut server = crate::acceptor::ServerSessionConfig::default();
-    server.settings.extend([
-        CodecSetting {
-            identifier: 4,
-            value: 111,
-        },
-        CodecSetting {
-            identifier: 4,
-            value: 222,
-        },
-    ]);
-    assert_eq!(http2_session_config(&server).stream_receive_window, 111);
-}
-
-#[test]
-fn owned_http2_stream_window_is_stream_flow_control_unless_settings_set_it() {
-    let mut server = crate::acceptor::ServerSessionConfig {
-        owned_http2: true,
-        ..crate::acceptor::ServerSessionConfig::default()
-    };
     assert_eq!(
-        owned_http2_session_config(&server).stream_receive_window,
+        http2_session_config(&server).stream_receive_window,
         server.stream_flow_control,
-        "without INITIAL_WINDOW_SIZE in settings, the window matches the default driver's"
+        "without INITIAL_WINDOW_SIZE in settings"
     );
 
     server.settings.extend([
@@ -2567,14 +2270,14 @@ fn owned_http2_stream_window_is_stream_flow_control_unless_settings_set_it() {
         },
     ]);
     assert_eq!(
-        owned_http2_session_config(&server).stream_receive_window,
+        http2_session_config(&server).stream_receive_window,
         222,
-        "the owned driver's window must equal the last advertised value"
+        "the driver's window must equal the last advertised value"
     );
 }
 
 #[test]
-fn tls_alpn_h2_runs_real_uniplex_exchange() {
+fn tls_alpn_h2_runs_a_real_exchange() {
     let (options, certificate) = generated_tls_with_alpn([b"h2".as_slice()]);
     let stats = Arc::new(HandlerStats::default());
     let server = start_tls(tls_config(options), Arc::clone(&stats), None);
@@ -3819,13 +3522,12 @@ fn echo_factory(receipts: Arc<Mutex<Vec<(bool, bool)>>>) -> HandlerFactory {
     })
 }
 
-/// A session configuration both HTTP/1.1 modes accept: every timeout zero.
-fn untimed_session(owned_http1: bool) -> crate::acceptor::ServerSessionConfig {
+/// An untimed session configuration: every timeout zero.
+fn untimed_session() -> crate::acceptor::ServerSessionConfig {
     crate::acceptor::ServerSessionConfig {
         stream_read_timeout: Duration::ZERO,
         connection_idle_timeout: Duration::ZERO,
         write_timeout: Duration::ZERO,
-        owned_http1,
         ..crate::acceptor::ServerSessionConfig::default()
     }
 }
@@ -3869,10 +3571,10 @@ fn normalize_date(wire: &[u8]) -> Vec<u8> {
 /// Sends three keep-alive requests with bodies on one connection, the last one closing it,
 /// and returns every response byte and whether each handler context had an exchange
 /// completion and a response proposer.
-fn serve_three_requests(owned_http1: bool) -> (Vec<u8>, Vec<(bool, bool)>) {
+fn serve_three_requests() -> (Vec<u8>, Vec<(bool, bool)>) {
     let receipts = Arc::new(Mutex::new(Vec::new()));
     let config = ServerConfig {
-        session: untimed_session(owned_http1),
+        session: untimed_session(),
         ..ServerConfig::default()
     };
     let server = ScopedHttpServer::start(config, echo_factory(Arc::clone(&receipts)), None)
@@ -3909,65 +3611,31 @@ fn serve_three_requests(owned_http1: bool) -> (Vec<u8>, Vec<(bool, bool)>) {
 
 #[test]
 fn owned_http1_serves_requests_through_the_handler() {
-    let (default_wire, default_receipts) = serve_three_requests(false);
-    let (owned_wire, owned_receipts) = serve_three_requests(true);
-    assert!(default_wire.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert!(default_wire.ends_with(b"third"));
-    assert_eq!(
-        String::from_utf8_lossy(&owned_wire),
-        String::from_utf8_lossy(&default_wire)
-    );
-    // The owned driver gives the handler an exchange completion but does not give it a response
-    // proposer.
-    assert_eq!(default_receipts, [(true, true); 3]);
-    assert_eq!(owned_receipts, [(true, false); 3]);
-}
-
-fn start_error(session: crate::acceptor::ServerSessionConfig) -> &'static str {
-    let config = ServerConfig {
-        session,
-        ..ServerConfig::default()
-    };
-    match ScopedHttpServer::start(config, echo_factory(Arc::default()), None) {
-        Err(HttpServerError::InvalidConfig(message)) => message,
-        Err(error) => panic!("unexpected server error: {error}"),
-        Ok(_) => panic!("the server started with an unsupported owned HTTP/1.1 configuration"),
+    let (wire, receipts) = serve_three_requests();
+    assert!(wire.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(wire.ends_with(b"third"));
+    for body in [&b"first"[..], &b"second body"[..], &b"third"[..]] {
+        assert!(
+            wire.windows(body.len()).any(|window| window == body),
+            "each body is echoed: {}",
+            String::from_utf8_lossy(&wire)
+        );
     }
+    // The driver gives the handler an exchange completion but does not give it a response
+    // proposer.
+    assert_eq!(receipts, [(true, false); 3]);
 }
 
-#[test]
-fn owned_http1_rejects_unsupported_factories() {
-    let mut session = untimed_session(true);
-    session.stats_factory = Some(Arc::new(
-        |_: &ConnectionInfo| -> Rc<dyn roxygen_session::http2::stats::Http2SessionStats> {
-            unreachable!("a refused configuration builds no recorder")
-        },
-    ));
-    assert_eq!(
-        start_error(session),
-        "owned_http1 does not support stats_factory"
-    );
-    let mut session = untimed_session(true);
-    session.lifecycle_observer_factory = Some(Arc::new(|| -> Rc<dyn LifecycleObserver> {
-        unreachable!("a refused configuration builds no observer")
-    }));
-    assert_eq!(
-        start_error(session),
-        "owned_http1 does not support lifecycle_observer_factory"
-    );
-}
-
-/// `owned_http1` accepts the default session timeouts and applies `stream_read_timeout`: a
-/// handler blocked on a request body that stalls gets a 408 that closes the connection, as
-/// under `UniplexSession`.
+/// The HTTP/1.1 driver accepts the default session timeouts and applies
+/// `stream_read_timeout`: a handler blocked on a request body that stalls gets a 408 that
+/// closes the connection.
 #[test]
 fn owned_http1_answers_a_stalled_request_body_with_408() {
     let receipts = Arc::new(Mutex::new(Vec::new()));
-    let mut session = crate::acceptor::ServerSessionConfig {
-        owned_http1: true,
+    let session = crate::acceptor::ServerSessionConfig {
+        stream_read_timeout: Duration::from_millis(100),
         ..crate::acceptor::ServerSessionConfig::default()
     };
-    session.stream_read_timeout = Duration::from_millis(100);
     let config = ServerConfig {
         session,
         ..ServerConfig::default()
@@ -3985,29 +3653,6 @@ fn owned_http1_answers_a_stalled_request_body_with_408() {
     let text = String::from_utf8_lossy(&response);
     assert!(text.contains("HTTP/1.1 408"), "{text:?}");
     assert!(text.contains("Connection: close"), "{text:?}");
-}
-
-#[test]
-fn owned_http1_leaves_http2_unchanged() {
-    use crate::acceptor::ServerSessionKind;
-    use crate::attachment_tests::session_kind_on_worker;
-    assert_eq!(
-        session_kind_on_worker(CodecProtocol::Http11, untimed_session(true)),
-        ServerSessionKind::OwnedHttp1
-    );
-    assert_eq!(
-        session_kind_on_worker(CodecProtocol::Http2, untimed_session(true)),
-        ServerSessionKind::Uniplex
-    );
-    let stats = Arc::new(HandlerStats::default());
-    let config = ServerConfig {
-        plaintext_protocol: CodecProtocol::Http2,
-        session: untimed_session(true),
-        ..ServerConfig::default()
-    };
-    let server = start_plain(config, Arc::clone(&stats));
-    assert_eq!(h2_plain_request(server.address().unwrap()), b"OK");
-    assert_eq!(stats.requests.load(Ordering::Relaxed), 1);
 }
 
 /// Responds to `/gated` only once released, and to every other request immediately.
@@ -4061,7 +3706,7 @@ fn owned_server_with_idle_and_inflight() -> (
         }
     });
     let config = ServerConfig {
-        session: untimed_session(true),
+        session: untimed_session(),
         ..ServerConfig::default()
     };
     let server = ScopedHttpServer::start(config, factory, None).expect("server starts");
@@ -4170,14 +3815,14 @@ impl HttpHandler for FailingHandler {
     }
 }
 
-fn failure_wire(owned_http1: bool, path: &'static str) -> Vec<u8> {
+fn failure_wire(path: &'static str) -> Vec<u8> {
     let factory: HandlerFactory = Arc::new(move |_| {
         Rc::new(FailingHandler {
             panic_call: path == "/panic-call",
         }) as HttpHandlerRef
     });
     let config = ServerConfig {
-        session: untimed_session(owned_http1),
+        session: untimed_session(),
         ..ServerConfig::default()
     };
     let server = ScopedHttpServer::start(config, factory, None).expect("server starts");
@@ -4188,19 +3833,38 @@ fn failure_wire(owned_http1: bool, path: &'static str) -> Vec<u8> {
 }
 
 #[test]
-fn owned_http1_answers_handler_failures_as_the_default_mode() {
-    for (path, status) in [
-        ("/error", &b"HTTP/1.1 500 "[..]),
-        ("/timeout", &b"HTTP/1.1 408 "[..]),
-        ("/panic", &b"HTTP/1.1 500 "[..]),
-        ("/panic-call", &b"HTTP/1.1 500 "[..]),
+fn owned_http1_answers_handler_failures() {
+    for (path, status, body) in [
+        ("/error", &b"HTTP/1.1 500 "[..], &b"handler failure"[..]),
+        ("/timeout", &b"HTTP/1.1 408 "[..], &b""[..]),
+        (
+            "/panic",
+            &b"HTTP/1.1 500 "[..],
+            &b"request handler panicked"[..],
+        ),
+        (
+            "/panic-call",
+            &b"HTTP/1.1 500 "[..],
+            &b"request handler panicked"[..],
+        ),
     ] {
-        let default_wire = failure_wire(false, path);
-        assert!(default_wire.starts_with(status), "{path}");
+        let wire = failure_wire(path);
+        assert!(
+            wire.starts_with(status),
+            "{path}: {}",
+            String::from_utf8_lossy(&wire)
+        );
+        assert!(
+            wire.windows(17)
+                .any(|window| window == b"Connection: close"),
+            "{path}: {}",
+            String::from_utf8_lossy(&wire)
+        );
         assert_eq!(
-            String::from_utf8_lossy(&failure_wire(true, path)),
-            String::from_utf8_lossy(&default_wire),
-            "{path}"
+            h1_framed_body(&wire),
+            body,
+            "{path}: {}",
+            String::from_utf8_lossy(&wire)
         );
     }
 }
@@ -4252,11 +3916,11 @@ impl HttpHandler for DropPanickingHandler {
     }
 }
 
-fn drop_panic_wire(owned_http1: bool, timeout: bool) -> Vec<u8> {
+fn drop_panic_wire(timeout: bool) -> Vec<u8> {
     let factory: HandlerFactory =
         Arc::new(move |_| Rc::new(DropPanickingHandler { timeout }) as HttpHandlerRef);
     let config = ServerConfig {
-        session: untimed_session(owned_http1),
+        session: untimed_session(),
         ..ServerConfig::default()
     };
     let server = ScopedHttpServer::start(config, factory, None).expect("server starts");
@@ -4269,22 +3933,27 @@ fn drop_panic_wire(owned_http1: bool, timeout: bool) -> Vec<u8> {
 }
 
 #[test]
-fn owned_http1_answers_a_handler_future_drop_panic_as_the_default_mode() {
-    let default_wire = drop_panic_wire(false, false);
-    assert!(default_wire.starts_with(b"HTTP/1.1 500 "));
-    assert_eq!(
-        String::from_utf8_lossy(&drop_panic_wire(true, false)),
-        String::from_utf8_lossy(&default_wire)
+fn owned_http1_answers_a_handler_future_drop_panic() {
+    let wire = drop_panic_wire(false);
+    assert!(
+        wire.starts_with(b"HTTP/1.1 500 "),
+        "{}",
+        String::from_utf8_lossy(&wire)
+    );
+    assert!(
+        wire.ends_with(b"request handler panicked"),
+        "{}",
+        String::from_utf8_lossy(&wire)
     );
 }
 
 #[test]
 fn owned_http1_keeps_a_handler_error_when_its_future_drop_panics() {
-    let default_wire = drop_panic_wire(false, true);
-    assert!(default_wire.starts_with(b"HTTP/1.1 408 "));
-    assert_eq!(
-        String::from_utf8_lossy(&drop_panic_wire(true, true)),
-        String::from_utf8_lossy(&default_wire)
+    let wire = drop_panic_wire(true);
+    assert!(
+        wire.starts_with(b"HTTP/1.1 408 "),
+        "{}",
+        String::from_utf8_lossy(&wire)
     );
 }
 
@@ -4330,10 +3999,10 @@ impl HttpHandler for ResponsePanicHandler {
 
 /// Starts a server on its one worker and sends a request whose response source panics,
 /// which tears the connection down without a response.
-fn server_after_a_response_panic(owned_http1: bool) -> ScopedHttpServer {
+fn server_after_a_response_panic() -> ScopedHttpServer {
     let factory: HandlerFactory = Arc::new(|_| Rc::new(ResponsePanicHandler) as HttpHandlerRef);
     let config = ServerConfig {
-        session: untimed_session(owned_http1),
+        session: untimed_session(),
         ..ServerConfig::default()
     };
     let server = ScopedHttpServer::start(config, factory, None).expect("server starts");
@@ -4355,15 +4024,7 @@ fn server_after_a_response_panic(owned_http1: bool) -> ScopedHttpServer {
 
 #[test]
 fn owned_http1_response_source_panic_keeps_the_worker_serving() {
-    // `UniplexSession` fails the worker with the panic.
-    let server = server_after_a_response_panic(false);
-    assert!(server.drain());
-    assert!(matches!(
-        server.wait_for_stop(),
-        Err(HttpServerError::Worker(_))
-    ));
-
-    let server = server_after_a_response_panic(true);
+    let server = server_after_a_response_panic();
     for _ in 0..3 {
         let wire = plain_request(
             server.address().unwrap(),
@@ -4613,13 +4274,13 @@ impl Drop for ProducerTasks {
     }
 }
 
-/// A server with 256 KiB stream and 5 MiB connection windows, untimed so both modes accept it.
-fn streaming_server(owned_http1: bool, producers: &ProducerTasks) -> ScopedHttpServer {
+/// A server with 256 KiB stream and 5 MiB connection windows, untimed.
+fn streaming_server(producers: &ProducerTasks) -> ScopedHttpServer {
     let config = ServerConfig {
         session: crate::acceptor::ServerSessionConfig {
             stream_flow_control: 262_144,
             connection_flow_control: 5_242_880,
-            ..untimed_session(owned_http1)
+            ..untimed_session()
         },
         ..ServerConfig::default()
     };
@@ -4663,9 +4324,9 @@ fn read_until_end(stream: &mut TcpStream, end: impl Fn(&[u8]) -> bool) -> Vec<u8
 
 /// Requests the pushed response twice on one connection and returns each response's head and
 /// decoded body: events the session reads together share a chunk.
-fn serve_pushed_response(owned_http1: bool) -> Vec<(String, Vec<u8>)> {
+fn serve_pushed_response() -> Vec<(String, Vec<u8>)> {
     let producers = ProducerTasks::default();
-    let server = streaming_server(owned_http1, &producers);
+    let server = streaming_server(&producers);
     let mut stream = streaming_client(&server);
     let mut responses = Vec::new();
     for _ in 0..2 {
@@ -4686,21 +4347,21 @@ fn serve_pushed_response(owned_http1: bool) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn owned_http1_serves_a_pushed_chunked_response() {
-    let native = serve_pushed_response(false);
-    let owned = serve_pushed_response(true);
-    for (head, body) in &native {
+    let owned = serve_pushed_response();
+    for (head, body) in &owned {
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head:?}");
         assert!(head.contains("Transfer-Encoding: chunked\r\n"), "{head:?}");
         assert!(*body == [b'e'; PUSHED_EVENTS * PUSHED_EVENT_SIZE]);
     }
-    assert_eq!(owned, native);
+    assert_eq!(owned.len(), 2);
+    assert_eq!(owned[0], owned[1], "each response is the same");
 }
 
 /// Echoes a 1 MB request body, written by another thread while the response is read, and
 /// returns the response. A `chunked` request is sent in 64 KiB chunks, and its echo is chunked.
-fn serve_large_echo(owned_http1: bool, body: &Arc<Vec<u8>>, chunked: bool) -> Vec<u8> {
+fn serve_large_echo(body: &Arc<Vec<u8>>, chunked: bool) -> Vec<u8> {
     let producers = ProducerTasks::default();
-    let server = streaming_server(owned_http1, &producers);
+    let server = streaming_server(&producers);
     let mut stream = streaming_client(&server);
     let mut writer = stream.try_clone().unwrap();
     let request_body = Arc::clone(body);
@@ -4775,43 +4436,41 @@ fn dechunk(wire: &[u8]) -> (&[u8], Vec<u8>) {
 #[test]
 fn owned_http1_echoes_a_large_body_as_it_arrives() {
     let body = echo_body();
-    let native = serve_large_echo(false, &body, false);
-    let owned = serve_large_echo(true, &body, false);
-    assert!(native.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    assert!(native.ends_with(&body[..]));
-    assert_eq!(owned.len(), native.len());
+    let owned = serve_large_echo(&body, false);
+    assert!(owned.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let head_end = owned
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("a response head")
+        + 4;
     assert!(
-        owned == native,
-        "the owned echo differs from the native one"
+        String::from_utf8_lossy(&owned[..head_end])
+            .contains(&format!("Content-Length: {}\r\n", body.len())),
+        "{:?}",
+        String::from_utf8_lossy(&owned[..head_end])
+    );
+    assert!(
+        owned[head_end..] == body[..],
+        "the echo is the request body"
     );
 }
 
 /// As `owned_http1_echoes_a_large_body_as_it_arrives`, for a chunked request; the echo's chunk
-/// sizes follow the reads, so the bodies are compared decoded.
+/// sizes follow the reads, so the body is compared decoded.
 #[test]
 fn owned_http1_echoes_a_large_chunked_body_as_it_arrives() {
     let body = echo_body();
-    let native = serve_large_echo(false, &body, true);
-    let owned = serve_large_echo(true, &body, true);
-    let (native_head, native_body) = dechunk(&native);
+    let owned = serve_large_echo(&body, true);
     let (owned_head, owned_body) = dechunk(&owned);
-    assert!(native_head.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(owned_head.starts_with(b"HTTP/1.1 200 OK\r\n"));
     assert!(
-        String::from_utf8_lossy(native_head).contains("Transfer-Encoding: chunked\r\n"),
+        String::from_utf8_lossy(owned_head).contains("Transfer-Encoding: chunked\r\n"),
         "{:?}",
-        String::from_utf8_lossy(native_head)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(owned_head),
-        String::from_utf8_lossy(native_head)
-    );
-    assert!(
-        native_body == body[..],
-        "the native echo differs from the request body"
+        String::from_utf8_lossy(owned_head)
     );
     assert!(
         owned_body == body[..],
-        "the owned echo differs from the request body"
+        "the echo differs from the request body"
     );
 }
 
@@ -4984,7 +4643,7 @@ fn lifecycle_balances_on_tls_failure() {
 fn owned_http2_lifecycle_server(recorder: &Arc<LifecycleRecorder>) -> ScopedHttpServer {
     let config = ServerConfig {
         plaintext_protocol: CodecProtocol::Http2,
-        session: untimed_owned_session(false, true),
+        session: untimed_session(),
         ..lifecycle_config(recorder)
     };
     start_plain(config, Arc::new(HandlerStats::default()))
@@ -5175,7 +4834,7 @@ fn lifecycle_balances_on_force_stop() {
     let (options, certificate) = generated_tls();
     let mut config = ServerConfig {
         num_io_threads: 2,
-        session: untimed_owned_session(true, false),
+        session: untimed_session(),
         tls_credentials: tls_config(options).tls_credentials,
         ..lifecycle_config(&recorder)
     };
@@ -5283,7 +4942,7 @@ fn live_sessions_leave_server_wide_reference_counts_unchanged() {
     let recorder = Arc::new(LifecycleRecorder::default());
     let (options, certificate) = generated_tls();
     let config = ServerConfig {
-        session: untimed_session(true),
+        session: untimed_session(),
         tls_credentials: tls_config(options).tls_credentials,
         ..lifecycle_config(&recorder)
     };
@@ -5344,7 +5003,7 @@ fn lifecycle_observer_panic_is_contained() {
     let config = ServerConfig {
         num_io_threads: 1,
         shutdown_on_signals: Vec::new(),
-        session: untimed_session(true),
+        session: untimed_session(),
         lifecycle_observer: Some(Arc::clone(&observer) as Arc<dyn ConnectionLifecycleObserver>),
         ..ServerConfig::default()
     };
@@ -5380,7 +5039,7 @@ fn lifecycle_hooks_fire_on_serving_worker_in_both_accept_modes() {
         let recorder = Arc::new(LifecycleRecorder::default());
         let mut config = ServerConfig {
             num_io_threads: 2,
-            session: untimed_session(true),
+            session: untimed_session(),
             ..lifecycle_config(&recorder)
         };
         config.socket.accept_distribution = mode;
@@ -5476,33 +5135,4 @@ fn lifecycle_hooks_fire_on_serving_worker_in_both_accept_modes() {
         assert_accept_balance(&server, &recorder);
         assert!(server.force_stop().unwrap());
     }
-}
-
-#[test]
-fn lifecycle_classic_session_reports_no_handshake() {
-    let recorder = Arc::new(LifecycleRecorder::default());
-    let server = start_plain(
-        lifecycle_config(&recorder),
-        Arc::new(HandlerStats::default()),
-    );
-
-    assert_ok_response(&get_request(server.address().unwrap()));
-    assert!(recorder.wait_closed(1), "{:?}", recorder.records());
-    let records = recorder.records();
-    assert_eq!(records.len(), 2, "no protocol is established: {records:?}");
-    assert_eq!(records[0], LifecycleRecord::Accepted(FIRST_CONNECTION));
-    assert!(
-        matches!(
-            records[1],
-            LifecycleRecord::Closed(
-                FIRST_CONNECTION,
-                RecordedOutcome::Closed {
-                    protocol: CodecProtocol::Http11,
-                    handshake_complete: false,
-                    ..
-                }
-            )
-        ),
-        "{records:?}"
-    );
 }

@@ -55,8 +55,6 @@ use roxygen_runtime::worker::WorkerHandle;
 use roxygen_runtime::worker::WorkerState;
 use roxygen_session::http2::rate_limit::Http2RateLimitConfig;
 use roxygen_session::http2::rate_limit::RateLimitConfig;
-use roxygen_session::session::LifecycleEvent;
-use roxygen_session::session::LifecycleObserver;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::byte_stream::PeerIdentity;
 use roxygen_transport::established::EstablishedIo;
@@ -172,16 +170,6 @@ impl AcceptedConnectionObserver for AcceptedObserver {
     }
 }
 
-struct SessionObserver(Arc<Evidence>);
-
-impl LifecycleObserver for SessionObserver {
-    fn on_event(&self, event: LifecycleEvent) {
-        if matches!(event, LifecycleEvent::Destroy) {
-            self.0.events.lock().expect("events").push("destroy");
-        }
-    }
-}
-
 #[test]
 fn server_attachment() {
     for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
@@ -248,15 +236,6 @@ fn server_attachment() {
                 options.connection_observer =
                     Some(Arc::new(AcceptedObserver(Arc::clone(&server_evidence))));
                 options.zero_copy_enable_threshold = 1;
-                let lifecycle_evidence = Arc::clone(&server_evidence);
-                options.session.lifecycle_observer_factory = Some(Arc::new(move || {
-                    lifecycle_evidence
-                        .events
-                        .lock()
-                        .expect("events")
-                        .push("lifecycle");
-                    Rc::new(SessionObserver(Arc::clone(&lifecycle_evidence)))
-                }));
                 let connection = serve_transport(
                     &context,
                     transport,
@@ -324,7 +303,7 @@ fn server_attachment() {
         assert_eq!(evidence.handler_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             *evidence.events.lock().expect("events"),
-            ["filter", "accepted", "lifecycle", "destroy"]
+            ["filter", "accepted"]
         );
         let contexts = evidence.contexts.lock().expect("contexts");
         let connection = &contexts[0];
@@ -1326,29 +1305,22 @@ fn attach_for_test(
 }
 
 #[test]
-fn owned_http1_is_off_by_default() {
-    let mut owner = RuntimeOwner::start(RuntimeConfig {
-        workers: 1,
-        command_capacity: 4,
-    })
-    .expect("owner starts");
-    let runtime = owner.handle();
-    let worker = runtime.worker(0).expect("worker exists");
-    wait(
-        worker
-            .call_local(move |context| async move {
-                let session = crate::acceptor::ServerSessionConfig::default();
-                assert!(!session.owned_http1);
-                assert_eq!(
-                    attached_session_kind(&context, CodecProtocol::Http11, session),
-                    crate::acceptor::ServerSessionKind::Uniplex
-                );
-            })
-            .expect("initializer admitted"),
-    )
-    .expect("initializer finishes");
-    wait(runtime.quiesce(TIMEOUT)).expect("cleanup joins");
-    assert_eq!(owner.join().expect("physical join").workers_forced, 0);
+fn a_default_session_dispatches_to_the_owned_drivers_by_protocol() {
+    use crate::acceptor::ServerSessionKind;
+    assert_eq!(
+        session_kind_on_worker(
+            CodecProtocol::Http11,
+            crate::acceptor::ServerSessionConfig::default()
+        ),
+        ServerSessionKind::OwnedHttp1
+    );
+    assert_eq!(
+        session_kind_on_worker(
+            CodecProtocol::Http2,
+            crate::acceptor::ServerSessionConfig::default()
+        ),
+        ServerSessionKind::OwnedHttp2
+    );
 }
 
 /// Attaches a session on a fresh worker and reports its kind.
@@ -1432,7 +1404,6 @@ fn owned_http1_abandoned_run_finishes_on_the_worker() {
                     stream_read_timeout: Duration::ZERO,
                     connection_idle_timeout: Duration::ZERO,
                     write_timeout: Duration::ZERO,
-                    owned_http1: true,
                     ..crate::acceptor::ServerSessionConfig::default()
                 };
                 let accepted = attach_for_test(
@@ -1453,76 +1424,6 @@ fn owned_http1_abandoned_run_finishes_on_the_worker() {
                 assert!(rest.is_empty(), "the cancelled request gets no response");
                 while !control.is_finished() {
                     tokio::task::yield_now().await;
-                }
-            })
-            .expect("initializer admitted"),
-    )
-    .expect("initializer finishes");
-    wait(runtime.quiesce(TIMEOUT)).expect("cleanup joins");
-    assert_eq!(owner.join().expect("physical join").workers_forced, 0);
-}
-
-#[test]
-fn owned_http1_attachment_rejects_unsupported_configuration() {
-    let mut owner = RuntimeOwner::start(RuntimeConfig {
-        workers: 1,
-        command_capacity: 4,
-    })
-    .expect("owner starts");
-    let runtime = owner.handle();
-    let worker = runtime.worker(0).expect("worker exists");
-    wait(
-        worker
-            .call_local(move |context| async move {
-                let untimed = || crate::acceptor::ServerSessionConfig {
-                    stream_read_timeout: Duration::ZERO,
-                    connection_idle_timeout: Duration::ZERO,
-                    write_timeout: Duration::ZERO,
-                    owned_http1: true,
-                    ..crate::acceptor::ServerSessionConfig::default()
-                };
-                let mut stats = untimed();
-                stats.stats_factory = Some(Arc::new(|_: &ConnectionInfo| {
-                    unreachable!("a refused configuration builds no recorder")
-                }));
-                let mut lifecycle = untimed();
-                lifecycle.lifecycle_observer_factory = Some(Arc::new(|| {
-                    unreachable!("a refused configuration builds no observer")
-                }));
-                for (session, message) in [
-                    (stats, &b"owned_http1 does not support stats_factory"[..]),
-                    (
-                        lifecycle,
-                        &b"owned_http1 does not support lifecycle_observer_factory"[..],
-                    ),
-                ] {
-                    let (io, _peer) = tokio::io::duplex(64);
-                    let transport = adopt_local(
-                        &context,
-                        EstablishedIo::new(
-                            io,
-                            TransportEndpoint::Unknown,
-                            TransportEndpoint::Unknown,
-                            None,
-                        ),
-                        limits(),
-                    )
-                    .expect("I/O adopted");
-                    let mut options = ServeTransportOptions::new(
-                        CodecProtocol::Http11,
-                        TransportSecurity::Plaintext,
-                    );
-                    options.session = session;
-                    let error = serve_transport(
-                        &context,
-                        transport,
-                        Rc::new(RecordingHandler(Arc::new(Evidence::default()))),
-                        options,
-                    )
-                    .err()
-                    .expect("the unsupported configuration is refused");
-                    assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
-                    assert_eq!(error.message(), message);
                 }
             })
             .expect("initializer admitted"),
@@ -1563,7 +1464,6 @@ fn owned_http1_attachment_cancel_ends_a_pending_exchange() {
                     stream_read_timeout: Duration::ZERO,
                     connection_idle_timeout: Duration::ZERO,
                     write_timeout: Duration::ZERO,
-                    owned_http1: true,
                     ..crate::acceptor::ServerSessionConfig::default()
                 };
                 let invoked = Rc::new(std::cell::Cell::new(false));
@@ -1647,7 +1547,6 @@ fn owned_http1_cancel_contains_a_handler_future_drop_panic() {
                     stream_read_timeout: Duration::ZERO,
                     connection_idle_timeout: Duration::ZERO,
                     write_timeout: Duration::ZERO,
-                    owned_http1: true,
                     ..crate::acceptor::ServerSessionConfig::default()
                 };
                 let accepted = attach_for_test(
@@ -1768,7 +1667,6 @@ fn owned_http1_abandoned_run_contains_a_retained_callback_panic() {
                     stream_read_timeout: Duration::ZERO,
                     connection_idle_timeout: Duration::ZERO,
                     write_timeout: Duration::ZERO,
-                    owned_http1: true,
                     ..crate::acceptor::ServerSessionConfig::default()
                 };
                 let accepted = attach_for_test(
@@ -1824,14 +1722,12 @@ fn owned_http1_abandoned_run_contains_a_retained_callback_panic() {
     assert_eq!(owner.join().expect("physical join").workers_forced, 0);
 }
 
-/// An untimed session configuration with the given owned modes on.
-fn untimed_owned(owned_http1: bool, owned_http2: bool) -> crate::acceptor::ServerSessionConfig {
+/// An untimed session configuration.
+fn untimed() -> crate::acceptor::ServerSessionConfig {
     crate::acceptor::ServerSessionConfig {
         stream_read_timeout: Duration::ZERO,
         connection_idle_timeout: Duration::ZERO,
         write_timeout: Duration::ZERO,
-        owned_http1,
-        owned_http2,
         ..crate::acceptor::ServerSessionConfig::default()
     }
 }
@@ -1846,7 +1742,7 @@ fn owned_http2_abandoned_run_finishes_on_the_worker() {
         let accepted = attach_for_test(
             &context,
             CodecProtocol::Http2,
-            untimed_owned(false, true),
+            untimed(),
             io,
             Rc::new(PendingHandler(Rc::clone(&invoked))),
         );
@@ -1881,12 +1777,12 @@ fn an_owned_run_allocates_one_box() {
     for (protocol, session, kind) in [
         (
             CodecProtocol::Http11,
-            untimed_owned(true, false),
+            untimed(),
             ServerSessionKind::OwnedHttp1,
         ),
         (
             CodecProtocol::Http2,
-            untimed_owned(false, true),
+            untimed(),
             ServerSessionKind::OwnedHttp2,
         ),
     ] {
@@ -1935,8 +1831,8 @@ fn adopting_an_accepted_tcp_socket_makes_fourteen_allocations() {
 #[test]
 fn a_faulted_owned_run_reports_a_contained_panic() {
     for (protocol, session) in [
-        (CodecProtocol::Http11, untimed_owned(true, false)),
-        (CodecProtocol::Http2, untimed_owned(false, true)),
+        (CodecProtocol::Http11, untimed()),
+        (CodecProtocol::Http2, untimed()),
     ] {
         on_worker(move |context, _runtime| async move {
             use tokio::io::AsyncReadExt;
@@ -1995,85 +1891,7 @@ fn a_connection_task_holds_its_accept_and_run_boxed() {
     assert!(size <= bound, "the session task's future is {size} bytes");
 }
 
-#[test]
-fn owned_http2_dispatches_by_protocol() {
-    use crate::acceptor::ServerSessionKind;
-    assert_eq!(
-        session_kind_on_worker(CodecProtocol::Http2, untimed_owned(false, true)),
-        ServerSessionKind::OwnedHttp2
-    );
-    // Each owned flag leaves the other protocol on `UniplexSession`.
-    assert_eq!(
-        session_kind_on_worker(CodecProtocol::Http11, untimed_owned(false, true)),
-        ServerSessionKind::Uniplex
-    );
-    assert_eq!(
-        session_kind_on_worker(CodecProtocol::Http2, untimed_owned(true, false)),
-        ServerSessionKind::Uniplex
-    );
-    assert_eq!(
-        session_kind_on_worker(CodecProtocol::Http11, untimed_owned(true, true)),
-        ServerSessionKind::OwnedHttp1
-    );
-    assert_eq!(
-        session_kind_on_worker(CodecProtocol::Http2, untimed_owned(true, true)),
-        ServerSessionKind::OwnedHttp2
-    );
-}
-
-#[test]
-fn owned_http2_attachment_rejects_unsupported_configuration() {
-    let mut owner = RuntimeOwner::start(RuntimeConfig {
-        workers: 1,
-        command_capacity: 4,
-    })
-    .expect("owner starts");
-    let runtime = owner.handle();
-    let worker = runtime.worker(0).expect("worker exists");
-    wait(
-        worker
-            .call_local(move |context| async move {
-                let mut stats = untimed_owned(false, true);
-                stats.stats_factory = Some(Arc::new(|_: &ConnectionInfo| {
-                    unreachable!("a refused configuration builds no recorder")
-                }));
-                let (io, _peer) = tokio::io::duplex(64);
-                let transport = adopt_local(
-                    &context,
-                    EstablishedIo::new(
-                        io,
-                        TransportEndpoint::Unknown,
-                        TransportEndpoint::Unknown,
-                        None,
-                    ),
-                    limits(),
-                )
-                .expect("I/O adopted");
-                let mut options =
-                    ServeTransportOptions::new(CodecProtocol::Http2, TransportSecurity::Plaintext);
-                options.session = stats;
-                let error = serve_transport(
-                    &context,
-                    transport,
-                    Rc::new(RecordingHandler(Arc::new(Evidence::default()))),
-                    options,
-                )
-                .err()
-                .expect("the unsupported configuration is refused");
-                assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
-                assert_eq!(
-                    error.message(),
-                    b"owned_http2 does not support stats_factory".as_slice()
-                );
-            })
-            .expect("initializer admitted"),
-    )
-    .expect("initializer finishes");
-    wait(runtime.quiesce(TIMEOUT)).expect("cleanup joins");
-    assert_eq!(owner.join().expect("physical join").workers_forced, 0);
-}
-
-/// `owned_http2` applies `connection_idle_timeout`: an idle HTTP/2 connection gets the drain's
+/// The HTTP/2 driver applies `connection_idle_timeout`: an idle HTTP/2 connection gets the drain's
 /// GOAWAYs and is closed, and the session ends cleanly.
 #[test]
 fn owned_http2_reaps_an_idle_connection() {
@@ -2091,7 +1909,7 @@ fn owned_http2_reaps_an_idle_connection() {
                     context.host().wheel_timer().is_some(),
                     "a managed worker drives a wheel timer"
                 );
-                let mut session = untimed_owned(false, true);
+                let mut session = untimed();
                 session.connection_idle_timeout = Duration::from_millis(100);
                 let (io, peer) = tokio::io::duplex(64 * 1024);
                 let accepted = attach_for_test(
@@ -2136,9 +1954,9 @@ fn owned_http2_reaps_an_idle_connection() {
     assert_eq!(owner.join().expect("physical join").workers_forced, 0);
 }
 
-/// `owned_http2` applies `stream_read_timeout`. When a handler is blocked on a request body
-/// that stalls, the client gets a 408, as under `UniplexSession`. The stream is not reset after
-/// it, and the connection then drains cleanly.
+/// The HTTP/2 driver applies `stream_read_timeout`. When a handler is blocked on a request
+/// body that stalls, the client gets a 408. The stream is not reset after it, and the
+/// connection then drains cleanly.
 #[test]
 fn owned_http2_answers_a_stalled_request_body_with_408() {
     let mut owner = RuntimeOwner::start(RuntimeConfig {
@@ -2151,7 +1969,7 @@ fn owned_http2_answers_a_stalled_request_body_with_408() {
     wait(
         worker
             .call_local(move |context| async move {
-                let mut session = untimed_owned(false, true);
+                let mut session = untimed();
                 session.stream_read_timeout = Duration::from_millis(100);
                 let (io, peer) = tokio::io::duplex(64 * 1024);
                 let accepted = attach_for_test(
@@ -2212,10 +2030,10 @@ fn owned_http2_answers_a_stalled_request_body_with_408() {
 }
 
 /// A handler that catches its request body's read timeout, awaits a cleanup and then responds
-/// with its own 408 keeps that work and that response on `owned_http2`. `UniplexSession` does
-/// the same: it waits for an active handler and keeps the handler's 408.
+/// with its own 408 keeps that work and that response: the driver waits for an active handler
+/// and keeps the handler's 408.
 #[test]
-fn owned_http2_keeps_a_handlers_own_408_after_its_cleanup_like_the_managed_mode() {
+fn owned_http2_keeps_a_handlers_own_408_after_its_cleanup() {
     let mut owner = RuntimeOwner::start(RuntimeConfig {
         workers: 1,
         command_capacity: 4,
@@ -2223,76 +2041,65 @@ fn owned_http2_keeps_a_handlers_own_408_after_its_cleanup_like_the_managed_mode(
     .expect("owner starts");
     let runtime = owner.handle();
     let worker = runtime.worker(0).expect("worker exists");
-    let outcomes = wait(
+    let outcome = wait(
         worker
             .call_local(move |context| async move {
-                let mut outcomes = Vec::new();
-                for owned in [false, true] {
-                    let cleaned = Rc::new(std::cell::Cell::new(false));
-                    let mut session = untimed_owned(false, owned);
-                    session.stream_read_timeout = Duration::from_millis(100);
-                    let (io, peer) = tokio::io::duplex(64 * 1024);
-                    let accepted = attach_for_test(
-                        &context,
-                        CodecProtocol::Http2,
-                        session,
-                        io,
-                        Rc::new(CleanupThen408 {
-                            cleaned: Rc::clone(&cleaned),
-                        }),
-                    );
-                    let control = accepted.control;
-                    let run = tokio::task::spawn_local(accepted.run);
-                    let (client, connection) =
-                        h2::client::handshake(peer).await.expect("H2 handshake");
-                    let connection = tokio::task::spawn_local(connection);
-                    let mut client = client.ready().await.expect("H2 client ready");
-                    let request = http::Request::builder()
-                        .method("POST")
-                        .uri("http://localhost/upload")
-                        .body(())
-                        .expect("request builds");
-                    let (response, mut upload) =
-                        client.send_request(request, false).expect("request sent");
-                    upload
-                        .send_data(Bytes::from_static(b"part"), false)
-                        .expect("partial body sent");
-                    let response = tokio::time::timeout(Duration::from_secs(5), response)
-                        .await
-                        .expect("the stalled request is answered")
-                        .expect("response head");
-                    let status = response.status().as_u16();
-                    let mut body = response.into_body();
-                    let mut bytes = Vec::new();
-                    while let Some(chunk) = body.data().await {
-                        bytes.extend_from_slice(&chunk.expect("response body"));
-                    }
-                    outcomes.push((owned, status, bytes, cleaned.get()));
-                    control.drain();
-                    drop(upload);
-                    drop(client);
-                    connection.abort();
-                    let _ = connection.await;
-                    let _ = run.await;
+                let cleaned = Rc::new(std::cell::Cell::new(false));
+                let mut session = untimed();
+                session.stream_read_timeout = Duration::from_millis(100);
+                let (io, peer) = tokio::io::duplex(64 * 1024);
+                let accepted = attach_for_test(
+                    &context,
+                    CodecProtocol::Http2,
+                    session,
+                    io,
+                    Rc::new(CleanupThen408 {
+                        cleaned: Rc::clone(&cleaned),
+                    }),
+                );
+                let control = accepted.control;
+                let run = tokio::task::spawn_local(accepted.run);
+                let (client, connection) = h2::client::handshake(peer).await.expect("H2 handshake");
+                let connection = tokio::task::spawn_local(connection);
+                let mut client = client.ready().await.expect("H2 client ready");
+                let request = http::Request::builder()
+                    .method("POST")
+                    .uri("http://localhost/upload")
+                    .body(())
+                    .expect("request builds");
+                let (response, mut upload) =
+                    client.send_request(request, false).expect("request sent");
+                upload
+                    .send_data(Bytes::from_static(b"part"), false)
+                    .expect("partial body sent");
+                let response = tokio::time::timeout(Duration::from_secs(5), response)
+                    .await
+                    .expect("the stalled request is answered")
+                    .expect("response head");
+                let status = response.status().as_u16();
+                let mut body = response.into_body();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = body.data().await {
+                    bytes.extend_from_slice(&chunk.expect("response body"));
                 }
-                outcomes
+                let outcome = (status, bytes, cleaned.get());
+                control.drain();
+                drop(upload);
+                drop(client);
+                connection.abort();
+                let _ = connection.await;
+                let _ = run.await;
+                outcome
             })
             .expect("initializer admitted"),
     )
     .expect("initializer finishes");
     wait(runtime.quiesce(TIMEOUT)).expect("cleanup joins");
     assert_eq!(owner.join().expect("physical join").workers_forced, 0);
-    let managed = &outcomes[0];
     assert_eq!(
-        (managed.1, managed.2.as_slice(), managed.3),
+        (outcome.0, outcome.1.as_slice(), outcome.2),
         (408, &b"late"[..], true),
-        "managed {outcomes:?}"
-    );
-    let owned = &outcomes[1];
-    assert_eq!(
-        (owned.1, owned.2.as_slice(), owned.3),
-        (managed.1, managed.2.as_slice(), managed.3),
-        "owned against managed: {outcomes:?}"
+        "{outcome:?}"
     );
 }
 
@@ -2376,52 +2183,48 @@ fn serve_transport_ignores_tls_handshake_timeout() {
             .call_local(move |context| async move {
                 use tokio::io::AsyncReadExt;
                 use tokio::io::AsyncWriteExt;
-                for owned_http1 in [false, true] {
-                    let (io, mut peer) = tokio::io::duplex(4096);
-                    let transport = adopt_local(
-                        &context,
-                        EstablishedIo::new(
-                            io,
-                            TransportEndpoint::Unknown,
-                            TransportEndpoint::Unknown,
-                            None,
-                        ),
-                        limits(),
-                    )
-                    .expect("I/O adopted");
-                    let mut options = ServeTransportOptions::new(
-                        CodecProtocol::Http11,
-                        TransportSecurity::Plaintext,
-                    );
-                    options.session = crate::acceptor::ServerSessionConfig {
-                        tls_handshake_timeout: Duration::from_millis(1),
-                        ..untimed_owned(owned_http1, false)
-                    };
-                    let connection =
-                        serve_transport(&context, transport, Rc::new(FixedHandler), options)
-                            .expect("the established transport is served");
-                    // Far past the 1 ms handshake deadline, which an established transport
-                    // never starts.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    peer.write_all(
-                        b"GET /fixed HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                    )
+                let (io, mut peer) = tokio::io::duplex(4096);
+                let transport = adopt_local(
+                    &context,
+                    EstablishedIo::new(
+                        io,
+                        TransportEndpoint::Unknown,
+                        TransportEndpoint::Unknown,
+                        None,
+                    ),
+                    limits(),
+                )
+                .expect("I/O adopted");
+                let mut options =
+                    ServeTransportOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
+                options.session = crate::acceptor::ServerSessionConfig {
+                    tls_handshake_timeout: Duration::from_millis(1),
+                    ..untimed()
+                };
+                let connection =
+                    serve_transport(&context, transport, Rc::new(FixedHandler), options)
+                        .expect("the established transport is served");
+                // Far past the 1 ms handshake deadline, which an established transport
+                // never starts.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                peer.write_all(
+                    b"GET /fixed HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("request written");
+                let mut response = Vec::new();
+                peer.read_to_end(&mut response)
                     .await
-                    .expect("request written");
-                    let mut response = Vec::new();
-                    peer.read_to_end(&mut response)
-                        .await
-                        .expect("response read");
-                    assert!(
-                        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
-                        "owned_http1={owned_http1}: {}",
-                        String::from_utf8_lossy(&response)
-                    );
-                    connection
-                        .wait_closed()
-                        .await
-                        .expect("server session joins");
-                }
+                    .expect("response read");
+                assert!(
+                    response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+                    "{}",
+                    String::from_utf8_lossy(&response)
+                );
+                connection
+                    .wait_closed()
+                    .await
+                    .expect("server session joins");
             })
             .expect("initializer admitted"),
     )
@@ -2448,7 +2251,7 @@ fn owned_http1_handler_cleanup_then_408_is_sent_as_written() {
         worker
             .call_local(move |context| async move {
                 let (io, mut peer) = tokio::io::duplex(64 * 1024);
-                let mut session = untimed_owned(true, false);
+                let mut session = untimed();
                 session.stream_read_timeout = Duration::from_millis(30);
                 let cleaned = Rc::new(std::cell::Cell::new(false));
                 let accepted = attach_for_test(
@@ -2506,7 +2309,7 @@ fn owned_http2_serves_a_fixed_get_and_drains() {
                 let accepted = attach_for_test(
                     &context,
                     CodecProtocol::Http2,
-                    untimed_owned(false, true),
+                    untimed(),
                     io,
                     Rc::new(FixedHandler),
                 );
@@ -2570,21 +2373,6 @@ impl std::task::Wake for WakeCount {
     }
 }
 
-/// The session configuration of a served connection, owned or not.
-fn served_session(owned_http1: bool) -> crate::acceptor::ServerSessionConfig {
-    if owned_http1 {
-        crate::acceptor::ServerSessionConfig {
-            stream_read_timeout: Duration::ZERO,
-            connection_idle_timeout: Duration::ZERO,
-            write_timeout: Duration::ZERO,
-            owned_http1: true,
-            ..crate::acceptor::ServerSessionConfig::default()
-        }
-    } else {
-        crate::acceptor::ServerSessionConfig::default()
-    }
-}
-
 /// Runs `test` on the owner thread of a fresh one-worker runtime, then joins it.
 fn on_worker<Test, Work>(test: Test)
 where
@@ -2614,58 +2402,56 @@ where
 /// waking the run several times, leave one update per listener.
 #[test]
 fn a_served_connection_updates_its_cancellation_listeners_once() {
-    for owned_http1 in [false, true] {
-        on_worker(move |context, _runtime| async move {
-            use tokio::io::AsyncReadExt;
-            use tokio::io::AsyncWriteExt;
-            let (io, mut peer) = tokio::io::duplex(4096);
-            let transport = adopt_local(
-                &context,
-                EstablishedIo::new(
-                    io,
-                    TransportEndpoint::Unknown,
-                    TransportEndpoint::Unknown,
-                    None,
-                ),
-                limits(),
-            )
-            .expect("I/O adopted");
-            let mut options =
-                ServeTransportOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
-            options.session = served_session(owned_http1);
-            let before = cancellation_listener_updates_for_test();
-            let connection = serve_transport(
-                &context,
-                transport,
-                Rc::new(CompletionResponseHandler),
-                options,
-            )
-            .expect("connection attaches");
-            for _ in 0..3 {
-                peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                    .await
-                    .expect("request written");
-                let mut response = Vec::new();
-                while !response.ends_with(b"response") {
-                    let mut chunk = [0; 1024];
-                    let read = peer.read(&mut chunk).await.expect("response read");
-                    assert_ne!(read, 0, "the connection stays open between exchanges");
-                    response.extend_from_slice(&chunk[..read]);
-                }
-                assert!(response.starts_with(b"HTTP/1.1 200"));
-            }
-            drop(peer);
-            connection
-                .wait_closed()
+    on_worker(move |context, _runtime| async move {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let transport = adopt_local(
+            &context,
+            EstablishedIo::new(
+                io,
+                TransportEndpoint::Unknown,
+                TransportEndpoint::Unknown,
+                None,
+            ),
+            limits(),
+        )
+        .expect("I/O adopted");
+        let mut options =
+            ServeTransportOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
+        options.session = untimed();
+        let before = cancellation_listener_updates_for_test();
+        let connection = serve_transport(
+            &context,
+            transport,
+            Rc::new(CompletionResponseHandler),
+            options,
+        )
+        .expect("connection attaches");
+        for _ in 0..3 {
+            peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .await
-                .expect("the peer's close ends the session");
-            assert_eq!(
-                cancellation_listener_updates_for_test() - before,
-                2,
-                "owned_http1={owned_http1}: each cancellation listener is updated once",
-            );
-        });
-    }
+                .expect("request written");
+            let mut response = Vec::new();
+            while !response.ends_with(b"response") {
+                let mut chunk = [0; 1024];
+                let read = peer.read(&mut chunk).await.expect("response read");
+                assert_ne!(read, 0, "the connection stays open between exchanges");
+                response.extend_from_slice(&chunk[..read]);
+            }
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+        }
+        drop(peer);
+        connection
+            .wait_closed()
+            .await
+            .expect("the peer's close ends the session");
+        assert_eq!(
+            cancellation_listener_updates_for_test() - before,
+            2,
+            "each cancellation listener is updated once",
+        );
+    });
 }
 
 /// A served HTTP/1.1 connection whose handler dropped its request unread, which stops
@@ -2887,124 +2673,6 @@ fn a_server_run_cancellation_wakes_its_latest_waker() {
     }
 }
 
-/// Records every lifecycle event of the session it observes.
-struct RecordedLifecycle(Arc<Mutex<Vec<LifecycleEvent>>>);
-
-impl LifecycleObserver for RecordedLifecycle {
-    fn on_event(&self, event: LifecycleEvent) {
-        self.0.lock().expect("events").push(event);
-    }
-}
-
-#[test]
-fn owned_http2_attachment_accepts_a_lifecycle_observer_factory() {
-    let mut owner = RuntimeOwner::start(RuntimeConfig {
-        workers: 1,
-        command_capacity: 4,
-    })
-    .expect("owner starts");
-    let runtime = owner.handle();
-    let worker = runtime.worker(0).expect("worker exists");
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let observers = Arc::new(AtomicUsize::new(0));
-    let recorded = Arc::clone(&events);
-    let built = Arc::clone(&observers);
-    wait(
-        worker
-            .call_local(move |context| async move {
-                let mut session = untimed_owned(false, true);
-                session.lifecycle_observer_factory = Some(Arc::new(move || {
-                    built.fetch_add(1, Ordering::Relaxed);
-                    Rc::new(RecordedLifecycle(Arc::clone(&recorded)))
-                }));
-                assert_eq!(session.check_owned(), Ok(()));
-                let (io, peer) = tokio::io::duplex(64 * 1024);
-                let accepted = attach_for_test(
-                    &context,
-                    CodecProtocol::Http2,
-                    session,
-                    io,
-                    Rc::new(FixedHandler),
-                );
-                assert_eq!(
-                    accepted.kind,
-                    crate::acceptor::ServerSessionKind::OwnedHttp2
-                );
-                let run = tokio::task::spawn_local(accepted.run);
-                let (client, connection) = h2::client::handshake(peer).await.expect("H2 handshake");
-                let connection = tokio::task::spawn_local(connection);
-                let mut client = client.ready().await.expect("H2 client ready");
-                let request = http::Request::builder()
-                    .method("GET")
-                    .uri("http://localhost/fixed")
-                    .body(())
-                    .expect("request builds");
-                let (response, _stream) = client.send_request(request, true).expect("request sent");
-                let response = response.await.expect("response head");
-                assert_eq!(response.status(), http::StatusCode::OK);
-                let mut body = response.into_body();
-                while let Some(chunk) = body.data().await {
-                    let chunk = chunk.expect("response chunk");
-                    body.flow_control()
-                        .release_capacity(chunk.len())
-                        .expect("capacity released");
-                }
-                accepted.control.drain();
-                drop(client);
-                connection.abort();
-                run.await
-                    .expect("owned run task joins")
-                    .expect("owned run completes");
-            })
-            .expect("initializer admitted"),
-    )
-    .expect("initializer finishes");
-    wait(runtime.quiesce(TIMEOUT)).expect("cleanup joins");
-    assert_eq!(owner.join().expect("physical join").workers_forced, 0);
-    assert_eq!(
-        observers.load(Ordering::Relaxed),
-        1,
-        "one observer per connection"
-    );
-    let events = events.lock().expect("events");
-    let stream = roxygen_core::ids::StreamId::new(1);
-    let expected = [
-        LifecycleEvent::RequestBegin {
-            stream,
-            sequence_number: 0,
-        },
-        LifecycleEvent::ActivateConnection,
-        LifecycleEvent::TransactionAttached,
-        LifecycleEvent::Http2IngressMessage { stream },
-        LifecycleEvent::RequestEnd { stream },
-        LifecycleEvent::TransactionDetached {
-            stream: Some(stream),
-        },
-        LifecycleEvent::DeactivateConnection,
-        LifecycleEvent::Destroy,
-    ];
-    let observed: Vec<_> = events
-        .iter()
-        .copied()
-        .filter(|event| expected.contains(event))
-        .collect();
-    assert_eq!(observed, expected, "{events:?}");
-    // The drain races the stream's retirement, so only its count and the end are fixed.
-    let drains: Vec<_> = events
-        .iter()
-        .filter(|event| matches!(event, LifecycleEvent::DrainStarted(_)))
-        .copied()
-        .collect();
-    assert_eq!(
-        drains,
-        [LifecycleEvent::DrainStarted(
-            roxygen_session::shutdown::DrainTrigger::Local
-        )],
-        "{events:?}"
-    );
-    assert_eq!(events.last(), Some(&LifecycleEvent::Destroy));
-}
-
 /// Counts the PING acknowledgements in a server's frames.
 fn ping_acknowledgements(mut wire: &[u8]) -> usize {
     let mut count = 0;
@@ -3040,7 +2708,7 @@ fn owned_http2_enforces_configured_rate_limits() {
                     input.extend([0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, data]);
                 }
                 for limited in [false, true] {
-                    let mut session = untimed_owned(false, true);
+                    let mut session = untimed();
                     if limited {
                         session.http2_rate_limits =
                             roxygen_session::http2::rate_limit::Http2RateLimitConfig {
@@ -3123,7 +2791,7 @@ impl HttpHandler for LargeHandler {
     }
 }
 
-/// `owned_http2` applies `write_timeout`. A response blocked on a stream window that the client
+/// The HTTP/2 driver applies `write_timeout`. A response blocked on a stream window that the client
 /// never reopens is reset with FLOW_CONTROL_ERROR, and the connection keeps serving.
 #[test]
 fn owned_http2_resets_a_flow_blocked_stream_at_its_write_timeout() {
@@ -3138,7 +2806,7 @@ fn owned_http2_resets_a_flow_blocked_stream_at_its_write_timeout() {
     wait(
         worker
             .call_local(move |context| async move {
-                let mut session = untimed_owned(false, true);
+                let mut session = untimed();
                 session.write_timeout = Duration::from_millis(100);
                 let (io, peer) = tokio::io::duplex(64 * 1024);
                 let accepted = attach_for_test(
@@ -3390,7 +3058,7 @@ async fn raw_owned_h2(
     (accepted.control, run, peer)
 }
 
-/// `owned_http2` applies `goaway_timeout`, as `UniplexSession` does: a drain sends GOAWAY(2^31-1)
+/// The HTTP/2 driver applies `goaway_timeout`: a drain sends GOAWAY(2^31-1)
 /// and holds the final GOAWAY for the timeout, so a request that races the drain, here one sent
 /// after the first GOAWAY, is served instead of refused. The final GOAWAY covers it.
 #[test]
@@ -3399,7 +3067,7 @@ fn owned_http2_drain_serves_a_request_inside_the_goaway_timeout() {
     on_worker(|context, _runtime| async move {
         let session = crate::acceptor::ServerSessionConfig {
             goaway_timeout: GRACE,
-            ..untimed_owned(false, true)
+            ..untimed()
         };
         let (control, run, mut peer) = raw_owned_h2(&context, session, Rc::new(FixedHandler)).await;
         let drained = Instant::now();
@@ -3445,7 +3113,7 @@ fn owned_http2_zero_goaway_timeout_sends_both_goaways_at_once() {
         let before = wheel.stats();
         let session = crate::acceptor::ServerSessionConfig {
             goaway_timeout: Duration::ZERO,
-            ..untimed_owned(false, true)
+            ..untimed()
         };
         let (control, run, mut peer) = raw_owned_h2(&context, session, Rc::new(FixedHandler)).await;
         peer.write(&raw_h2_get(1)).await;
@@ -3465,7 +3133,7 @@ fn owned_http2_zero_goaway_timeout_sends_both_goaways_at_once() {
     });
 }
 
-/// `owned_http2` applies the default `goaway_timeout` of one second, as `UniplexSession` does. It
+/// The HTTP/2 driver applies the default `goaway_timeout` of one second. It
 /// does not arm a timer until a drain, so a connection with every other timeout zero serves
 /// requests without a timer. The drain arms the one GOAWAY slot, and the final GOAWAY follows
 /// the default timeout.
@@ -3476,7 +3144,7 @@ fn owned_http2_default_goaway_timeout_arms_no_timer_until_a_drain() {
             .host()
             .wheel_timer()
             .expect("a managed worker drives a wheel timer");
-        let session = untimed_owned(false, true);
+        let session = untimed();
         let timeout = session.goaway_timeout;
         assert_eq!(timeout, Duration::from_secs(1));
         let before = wheel.stats();
@@ -3521,7 +3189,7 @@ fn owned_http2_drain_completes_an_active_stream_after_the_goaway_timeout() {
         };
         let session = crate::acceptor::ServerSessionConfig {
             goaway_timeout: GRACE,
-            ..untimed_owned(false, true)
+            ..untimed()
         };
         let (control, run, mut peer) = raw_owned_h2(&context, session, Rc::new(handler)).await;
         peer.write(&raw_h2_get(1)).await;
@@ -3575,7 +3243,7 @@ fn owned_http2_header_rate_breach_skips_the_goaway_timeout() {
                 header_frames: RateLimitConfig::new(1, Duration::from_secs(60), 0),
                 ..Http2RateLimitConfig::default()
             },
-            ..untimed_owned(false, true)
+            ..untimed()
         };
         let (control, run, mut peer) = raw_owned_h2(&context, session, Rc::new(FixedHandler)).await;
         let requests = [raw_h2_get(1), raw_h2_get(3)].concat();

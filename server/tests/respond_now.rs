@@ -160,8 +160,6 @@ where
         stream_read_timeout: Duration::ZERO,
         connection_idle_timeout: Duration::ZERO,
         write_timeout: Duration::ZERO,
-        owned_http1: true,
-        owned_http2: true,
         add_date_header_to_response: false,
         ..ServerSessionConfig::default()
     };
@@ -1026,8 +1024,6 @@ fn contexts_seen(protocol: CodecProtocol, tls: Option<&MutualTls>) -> Vec<SeenCo
                 stream_read_timeout: Duration::ZERO,
                 connection_idle_timeout: Duration::ZERO,
                 write_timeout: Duration::ZERO,
-                owned_http1: true,
-                owned_http2: true,
                 add_date_header_to_response: false,
                 ..ServerSessionConfig::default()
             },

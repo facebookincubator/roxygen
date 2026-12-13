@@ -26,6 +26,7 @@ use crate::stream_source::ResidentRead;
 pub struct HttpHybridSource {
     header_event: Option<HttpHeaderEvent>,
     upstream: Option<HttpSourceHolder>,
+    stream_id: Option<StreamId>,
 }
 
 impl HttpHybridSource {
@@ -43,6 +44,7 @@ impl HttpHybridSource {
         Self {
             header_event: Some(header_event),
             upstream: Some(upstream),
+            stream_id: None,
         }
     }
 
@@ -52,7 +54,15 @@ impl HttpHybridSource {
         Self {
             header_event: Some(header_event),
             upstream: None,
+            stream_id: None,
         }
+    }
+
+    /// Names the stream that this source belongs to. This id takes precedence over the
+    /// upstream's stream id.
+    pub fn with_stream_id(mut self, stream_id: StreamId) -> Self {
+        self.stream_id = Some(stream_id);
+        self
     }
 
     pub const fn filter_name(&self) -> &'static str {
@@ -102,7 +112,8 @@ impl HttpSource for HttpHybridSource {
     }
 
     fn get_stream_id(&self) -> Option<StreamId> {
-        self.upstream.as_ref()?.get_stream_id()
+        self.stream_id
+            .or_else(|| self.upstream.as_ref()?.get_stream_id())
     }
 
     fn ingress_completion(&self) -> Option<IngressCompletion> {

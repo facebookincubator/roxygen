@@ -436,113 +436,109 @@ fn queue_without_yielding(
 /// read gathers a 16_384-byte burst in doubling buffers of 1_000, 1_000, 2_000, 4_000, 8_000 and
 /// 384 bytes. The first four take the unread body to 16_000 bytes, under the pause at 16_384. The
 /// next event stops in the 8_000-byte buffer at the window or at 17_383 bytes (999 past the
-/// pause), whichever comes first. So with margins of 0, 998 and 999 bytes, both HTTP/1.1 drivers
-/// pause with exactly 16_384 plus the margin buffered, then respond once the request is released.
+/// pause), whichever comes first. So with margins of 0, 998 and 999 bytes, the HTTP/1.1 driver
+/// pauses with exactly 16_384 plus the margin buffered, then responds once the request is released.
 #[test]
 fn http1_request_body_events_stop_within_the_window_and_one_allocation_of_the_pause() {
-    for owned_http1 in [true, false] {
-        for margin in [0, 998, 999] {
-            on_worker(move |context| async move {
-                let session = ServerSessionConfig {
-                    owned_http1,
-                    stream_flow_control: 16_384,
-                    connection_flow_control: 16_384 + margin,
-                    read_allocation_size: 1_000,
-                    byte_stream_limits: ByteStreamLimits::new(16_384, 16_384, 1_024)
-                        .expect("nonzero limits"),
-                    ..router_session()
-                };
-                let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-                let (client, accepted) = tokio::join!(
-                    TcpStream::connect(listener.local_addr().expect("listener address")),
-                    listener.accept()
-                );
-                let client = client
-                    .expect("client connects")
-                    .into_std()
-                    .expect("standard client");
-                client.set_nodelay(true).expect("client disables Nagle");
-                let mut writer = client.try_clone().expect("client clone");
-                let mut client = TcpStream::from_std(client).expect("client registers");
-                let (accepted, _) = accepted.expect("connection accepted");
-                let accepted = accepted.into_std().expect("standard stream");
-                let observer = accepted.try_clone().expect("accepted clone");
+    for margin in [0, 998, 999] {
+        on_worker(move |context| async move {
+            let session = ServerSessionConfig {
+                stream_flow_control: 16_384,
+                connection_flow_control: 16_384 + margin,
+                read_allocation_size: 1_000,
+                byte_stream_limits: ByteStreamLimits::new(16_384, 16_384, 1_024)
+                    .expect("nonzero limits"),
+                ..router_session()
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+            let (client, accepted) = tokio::join!(
+                TcpStream::connect(listener.local_addr().expect("listener address")),
+                listener.accept()
+            );
+            let client = client
+                .expect("client connects")
+                .into_std()
+                .expect("standard client");
+            client.set_nodelay(true).expect("client disables Nagle");
+            let mut writer = client.try_clone().expect("client clone");
+            let mut client = TcpStream::from_std(client).expect("client registers");
+            let (accepted, _) = accepted.expect("connection accepted");
+            let accepted = accepted.into_std().expect("standard stream");
+            let observer = accepted.try_clone().expect("accepted clone");
 
-                let body = vec![b'x'; 24_384];
-                let mut first = format!(
-                    "POST /generate HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
-                    body.len()
-                )
-                .into_bytes();
-                first.extend_from_slice(&body[..8_000]);
-                queue_without_yielding(&mut writer, &observer, &first, first.len());
-                let held = Rc::new(RefCell::new(Vec::new()));
-                let respond = Rc::new(Notify::new());
-                let handler = HoldingHandler {
-                    held: Rc::clone(&held),
-                    respond: Rc::clone(&respond),
-                };
-                let connection = serve_accepted(
-                    &context,
-                    accepted,
-                    Rc::new(handler),
-                    CodecProtocol::Http11,
-                    session,
-                );
-                within("the request is held", async {
-                    while held.borrow().is_empty() {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await;
-                assert_eq!(
-                    queued(&observer),
-                    0,
-                    "one read took the head and 8_000 body bytes"
-                );
+            let body = vec![b'x'; 24_384];
+            let mut first = format!(
+                "POST /generate HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            first.extend_from_slice(&body[..8_000]);
+            queue_without_yielding(&mut writer, &observer, &first, first.len());
+            let held = Rc::new(RefCell::new(Vec::new()));
+            let respond = Rc::new(Notify::new());
+            let handler = HoldingHandler {
+                held: Rc::clone(&held),
+                respond: Rc::clone(&respond),
+            };
+            let connection = serve_accepted(
+                &context,
+                accepted,
+                Rc::new(handler),
+                CodecProtocol::Http11,
+                session,
+            );
+            within("the request is held", async {
+                while held.borrow().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert_eq!(
+                queued(&observer),
+                0,
+                "one read took the head and 8_000 body bytes"
+            );
 
-                queue_without_yielding(&mut writer, &observer, &body[8_000..], 16_384);
-                within("the second read", async {
-                    while queued(&observer) != 0 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await;
-                drop(observer);
-                let expected = 16_384 + u64::from(margin);
-                let completion = held.borrow()[0]
-                    .ingress_completion()
-                    .expect("the request counts its body bytes");
-                within("the session pauses", async {
-                    while completion.body_bytes_received() < expected
-                        && completion.snapshot().is_none()
-                    {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await;
-                assert_eq!(
-                    completion.body_bytes_received(),
-                    expected,
-                    "the session paused {margin} bytes past 16_384"
-                );
+            queue_without_yielding(&mut writer, &observer, &body[8_000..], 16_384);
+            within("the second read", async {
+                while queued(&observer) != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            drop(observer);
+            let expected = 16_384 + u64::from(margin);
+            let completion = held.borrow()[0]
+                .ingress_completion()
+                .expect("the request counts its body bytes");
+            within("the session pauses", async {
+                while completion.body_bytes_received() < expected && completion.snapshot().is_none()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert_eq!(
+                completion.body_bytes_received(),
+                expected,
+                "the session paused {margin} bytes past 16_384"
+            );
 
-                held.borrow_mut().clear();
-                respond.notify_one();
-                let mut wire = Vec::new();
-                within("the response", read_until(&mut client, &mut wire, HEAD_END)).await;
-                assert!(
-                    wire.starts_with(b"HTTP/1.1 200 "),
-                    "{}",
-                    wire.escape_ascii()
-                );
-                writer
-                    .shutdown(std::net::Shutdown::Write)
-                    .expect("client half-closes");
-                let result = within("the session ends", connection.wait_closed()).await;
-                assert!(result.is_ok(), "{result:?}");
-            });
-        }
+            held.borrow_mut().clear();
+            respond.notify_one();
+            let mut wire = Vec::new();
+            within("the response", read_until(&mut client, &mut wire, HEAD_END)).await;
+            assert!(
+                wire.starts_with(b"HTTP/1.1 200 "),
+                "{}",
+                wire.escape_ascii()
+            );
+            writer
+                .shutdown(std::net::Shutdown::Write)
+                .expect("client half-closes");
+            let result = within("the session ends", connection.wait_closed()).await;
+            assert!(result.is_ok(), "{result:?}");
+        });
     }
 }
 
@@ -608,20 +604,6 @@ fn router_ingress_reads_llhttp_methods_and_writes_verbatim_response_values_over_
 fn router_ingress_reads_exact_methods_and_writes_verbatim_response_values_over_h2c() {
     on_worker(move |context| async move {
         exact_methods_and_verbatim_values_over_h2c(&context, router_session()).await;
-    });
-}
-
-/// As `router_ingress_reads_exact_methods_and_writes_verbatim_response_values_over_h2c`,
-/// with h2c on the owned HTTP/2 driver (`owned_http2`), which applies both options as
-/// `UniplexSession` does.
-#[test]
-fn router_ingress_reads_exact_methods_and_writes_verbatim_response_values_over_owned_h2c() {
-    on_worker(move |context| async move {
-        let session = ServerSessionConfig {
-            owned_http2: true,
-            ..router_session()
-        };
-        exact_methods_and_verbatim_values_over_h2c(&context, session).await;
     });
 }
 
