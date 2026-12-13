@@ -344,10 +344,13 @@ pub struct ServerSessionConfig {
     /// of `UniplexSession`, with no task per request. Experimental; off by default. HTTP/2
     /// connections are unchanged.
     ///
-    /// The owned mode applies `owned_deadlines` and no other session timeout.
-    /// `stream_read_timeout`, `connection_idle_timeout` and `write_timeout` must be zero,
-    /// which also leaves HTTP/2 sessions without them. TLS handshakes still use
-    /// `tls_handshake_timeout`. The mode records no statistics and observes no
+    /// The owned mode applies the session timeouts and `owned_deadlines`.
+    /// `connection_idle_timeout` bounds each transport read, whose expiry drains the
+    /// connection, and an ingress pause behind an unread request body or an unresolved
+    /// upgrade, whose expiry fails it. `stream_read_timeout` bounds a request head still
+    /// arriving and each wait for request body, and sends 408 if the final response head is
+    /// not yet sent. `write_timeout` bounds a stalled transport write. TLS handshakes still
+    /// use `tls_handshake_timeout`. The mode does not record statistics or observe the
     /// lifecycle, so `stats_factory` and `lifecycle_observer_factory` must be `None`. Server
     /// construction rejects any other configuration with `HttpServerError::InvalidConfig`
     /// (`INVALID_STATE_TRANSITION` from `serve_transport`), naming the reason.
@@ -381,9 +384,8 @@ pub struct ServerSessionConfig {
     /// source of the drivers' deadlines: it replaces `Http1DriverConfig::deadlines` and
     /// `Http2SessionConfig::deadlines`.
     ///
-    /// On `owned_http2`, `connection_idle_timeout` still drains an idle connection with GOAWAY
-    /// on its own schedule, and whichever expires first acts. To apply only these deadlines,
-    /// set `connection_idle_timeout` to zero.
+    /// The session timeouts still apply on their own schedules on both owned modes, and
+    /// whichever expires first acts. To apply only these deadlines, set them to zero.
     pub owned_deadlines: OwnedConnectionDeadlines,
     /// Fails a downstream HTTP/1.1 connection, as a reset does, when the peer's EOF arrives
     /// while a transaction other than an established tunnel is open. Experimental; off by
@@ -520,15 +522,6 @@ impl ServerSessionConfig {
         }
         if self.lifecycle_observer_factory.is_some() {
             return Err("owned_http1 does not support lifecycle_observer_factory");
-        }
-        if !self.stream_read_timeout.is_zero() {
-            return Err("owned_http1 is untimed: stream_read_timeout must be zero");
-        }
-        if !self.connection_idle_timeout.is_zero() {
-            return Err("owned_http1 is untimed: connection_idle_timeout must be zero");
-        }
-        if !self.write_timeout.is_zero() {
-            return Err("owned_http1 is untimed: write_timeout must be zero");
         }
         Ok(())
     }

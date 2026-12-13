@@ -774,16 +774,22 @@ fn http1_ready_body_error_abandons_unwritten_output_when_non_abortive() {
 /// the abortive reset.
 #[test]
 fn http1_ready_body_error_waits_for_the_peer_by_default() {
-    on_worker(|context| async move {
-        let (closed, wire, reset) =
-            ready_body_failure(context, session(false, false), Duration::from_millis(300)).await;
-        assert!(!closed, "the session waits for the peer to read");
-        assert!(reset, "the connection ends with a reset");
-        assert!(
-            !wire.ends_with(b"0\r\n\r\n"),
-            "the failed body has no last chunk"
-        );
-    });
+    for owned in [false, true] {
+        on_worker(move |context| async move {
+            let (closed, wire, reset) =
+                ready_body_failure(context, session(false, owned), Duration::from_millis(300))
+                    .await;
+            assert!(
+                !closed,
+                "owned {owned}: the session waits for the peer to read"
+            );
+            assert!(reset, "owned {owned}: the connection ends with a reset");
+            assert!(
+                !wire.ends_with(b"0\r\n\r\n"),
+                "owned {owned}: the failed body does not end with a last chunk"
+            );
+        });
+    }
 }
 
 /// Waits until `done` holds, within `TIMEOUT`.

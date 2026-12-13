@@ -50,7 +50,8 @@ use crate::driver::SessionTransport;
 /// retired, and its writes have completed. The owned drivers make one exception. A downstream
 /// exchange that has received its whole request and registered no byte event does not wait for
 /// its writes if the write queue is not saturated when its end of message is serialized. On
-/// HTTP/2 the stream must also not be reset and must have no trailing RST_STREAM pending.
+/// HTTP/1.1 the write timeout must also be zero. On HTTP/2 the stream must also not be reset
+/// and must have no trailing RST_STREAM pending.
 pub trait OwnedExchange: 'static {
     /// Supplies a validated owned request head and its existing body source.
     /// `eom` implies the terminal empty-body read was consumed before handoff.

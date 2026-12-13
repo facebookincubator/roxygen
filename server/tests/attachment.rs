@@ -1489,17 +1489,11 @@ fn owned_http1_attachment_rejects_unsupported_configuration() {
                 lifecycle.lifecycle_observer_factory = Some(Arc::new(|| {
                     unreachable!("a refused configuration builds no observer")
                 }));
-                let mut timed = untimed();
-                timed.write_timeout = Duration::from_secs(1);
                 for (session, message) in [
                     (stats, &b"owned_http1 does not support stats_factory"[..]),
                     (
                         lifecycle,
                         &b"owned_http1 does not support lifecycle_observer_factory"[..],
-                    ),
-                    (
-                        timed,
-                        &b"owned_http1 is untimed: write_timeout must be zero"[..],
                     ),
                 ] {
                     let (io, _peer) = tokio::io::duplex(64);
@@ -2428,6 +2422,66 @@ fn serve_transport_ignores_tls_handshake_timeout() {
                         .await
                         .expect("server session joins");
                 }
+            })
+            .expect("initializer admitted"),
+    )
+    .expect("initializer finishes");
+    wait(runtime.quiesce(TIMEOUT)).expect("cleanup joins");
+    assert_eq!(owner.join().expect("physical join").workers_forced, 0);
+}
+
+/// An owned HTTP/1.1 handler whose request body read times out and which responds with 408
+/// after an awaited cleanup has its response sent as written, and the connection closes.
+#[test]
+fn owned_http1_handler_cleanup_then_408_is_sent_as_written() {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut owner = RuntimeOwner::start(RuntimeConfig {
+        workers: 1,
+        command_capacity: 4,
+    })
+    .expect("owner starts");
+    let runtime = owner.handle();
+    let worker = runtime.worker(0).expect("worker exists");
+    wait(
+        worker
+            .call_local(move |context| async move {
+                let (io, mut peer) = tokio::io::duplex(64 * 1024);
+                let mut session = untimed_owned(true, false);
+                session.stream_read_timeout = Duration::from_millis(30);
+                let cleaned = Rc::new(std::cell::Cell::new(false));
+                let accepted = attach_for_test(
+                    &context,
+                    CodecProtocol::Http11,
+                    session,
+                    io,
+                    Rc::new(CleanupThen408 {
+                        cleaned: Rc::clone(&cleaned),
+                    }),
+                );
+                assert_eq!(
+                    accepted.kind,
+                    crate::acceptor::ServerSessionKind::OwnedHttp1
+                );
+                let run = tokio::task::spawn_local(accepted.run);
+                peer.write_all(
+                    b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\npart",
+                )
+                .await
+                .expect("request written");
+                let mut response = Vec::new();
+                peer.read_to_end(&mut response)
+                    .await
+                    .expect("response read");
+                assert!(cleaned.get(), "the handler's awaited cleanup ran");
+                let text = String::from_utf8_lossy(&response);
+                assert!(text.contains("HTTP/1.1 408"), "{text:?}");
+                assert!(text.ends_with("late"), "{text:?}");
+                assert!(text.contains("Connection: close"), "{text:?}");
+                run.await
+                    .expect("owned run task joins")
+                    .expect("owned run completes");
             })
             .expect("initializer admitted"),
     )

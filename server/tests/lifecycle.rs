@@ -3957,35 +3957,34 @@ fn owned_http1_rejects_unsupported_factories() {
     );
 }
 
+/// `owned_http1` accepts the default session timeouts and applies `stream_read_timeout`: a
+/// handler blocked on a request body that stalls gets a 408 that closes the connection, as
+/// under `UniplexSession`.
 #[test]
-fn owned_http1_rejects_nonzero_timeouts() {
-    let defaults = crate::acceptor::ServerSessionConfig {
+fn owned_http1_answers_a_stalled_request_body_with_408() {
+    let receipts = Arc::new(Mutex::new(Vec::new()));
+    let mut session = crate::acceptor::ServerSessionConfig {
         owned_http1: true,
         ..crate::acceptor::ServerSessionConfig::default()
     };
-    assert_eq!(
-        start_error(defaults),
-        "owned_http1 is untimed: stream_read_timeout must be zero"
-    );
-    let second = Duration::from_secs(1);
-    let mut session = untimed_session(true);
-    session.stream_read_timeout = second;
-    assert_eq!(
-        start_error(session),
-        "owned_http1 is untimed: stream_read_timeout must be zero"
-    );
-    let mut session = untimed_session(true);
-    session.connection_idle_timeout = second;
-    assert_eq!(
-        start_error(session),
-        "owned_http1 is untimed: connection_idle_timeout must be zero"
-    );
-    let mut session = untimed_session(true);
-    session.write_timeout = second;
-    assert_eq!(
-        start_error(session),
-        "owned_http1 is untimed: write_timeout must be zero"
-    );
+    session.stream_read_timeout = Duration::from_millis(100);
+    let config = ServerConfig {
+        session,
+        ..ServerConfig::default()
+    };
+    let server = ScopedHttpServer::start(config, echo_factory(receipts), None)
+        .expect("the default timeouts start an owned HTTP/1.1 server");
+    let mut stream =
+        TcpStream::connect_timeout(&server.address().unwrap(), REQUEST_TIMEOUT).unwrap();
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+    stream
+        .write_all(b"POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\npart")
+        .unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.contains("HTTP/1.1 408"), "{text:?}");
+    assert!(text.contains("Connection: close"), "{text:?}");
 }
 
 #[test]

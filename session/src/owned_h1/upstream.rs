@@ -56,6 +56,9 @@
 //! with these differences:
 //!
 //! - `drain_request_body_on_drop` must be false.
+//! - `read_timeout`, `stream_read_timeout` and `write_timeout` must be zero, and
+//!   `wait_for_http1_response_on_drain` false: this driver does not run timers, and its drains
+//!   do not wait for a response.
 //! - `unframed_bodiless_http1_requests` is supported: a request whose head ends it and that has
 //!   no framing header is sent without body framing, as through `UniplexSession`.
 //! - `deliver_ingress_before_abort` is supported: a response that fails keeps its received head
@@ -2458,8 +2461,8 @@ impl UpstreamDriver {
             http1,
         } = options;
         let io = io.validate()?;
-        // As `OwnedH1Session::new`, except that an upstream request body is never drained
-        // on drop (the rule of `OwnedH2Session::new` upstream).
+        // As `OwnedH1Session::new`, except that this driver does not run timers and an upstream
+        // request body is never drained on drop (the rule of `OwnedH2Session::new` upstream).
         if !context.is_owner_thread()
             || context.is_cancelled()
             || io.maximum_write_size > io.buffer_limit
@@ -3250,6 +3253,7 @@ impl UpstreamDriver {
         let signals = Rc::new(IngressSignals {
             source_complete: Cell::new(false),
             completed: Cell::new(None),
+            read_timed_out: Cell::new(false),
             stream: Arc::clone(&self.stream_wake),
             owner: Rc::clone(&self.shared.owner),
             drive: pull_through

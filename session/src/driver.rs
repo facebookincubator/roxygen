@@ -441,7 +441,9 @@ pub struct SessionConfig {
     /// drop, including when an early HTTP/1 response selects connection closure.
     pub drain_request_body_on_drop: bool,
     /// Keep downstream HTTP/1 admission open during a local drain until the next
-    /// response can carry `Connection: close`.
+    /// response can carry `Connection: close`. The owned HTTP/1.1 downstream driver applies
+    /// it by the same rules, the owned HTTP/1.1 upstream driver rejects it, and owned HTTP/2
+    /// ignores it.
     pub wait_for_http1_response_on_drain: bool,
     /// Fail a downstream HTTP/1.1 connection, as a reset does, when the peer's EOF
     /// arrives while a transaction other than an established tunnel is open. Reads continue
@@ -471,7 +473,8 @@ pub struct SessionConfig {
     /// After the head is serialized, a body-source error drops the output that is not yet
     /// written and the session closes immediately, as hyper drops its unflushed buffer and
     /// the I/O. Without it, that output drains to a peer that may have stopped reading.
-    /// HTTP/2 sessions and the owned drivers ignore it.
+    /// HTTP/2 sessions and the owned upstream drivers ignore it, and the owned HTTP/1.1
+    /// downstream driver applies it by the same rules.
     pub non_abortive_close: bool,
     /// Keep HTTP/2 request methods as exact, case-sensitive RFC tokens. Off by default.
     /// HTTP/1 always uses llhttp's recognized method table, independently of this option.

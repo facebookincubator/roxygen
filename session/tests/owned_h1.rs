@@ -2851,30 +2851,10 @@ fn cancel_tears_down_cleanly() {
 #[test]
 fn owned_h1_rejects_unsupported_config() {
     type Change = fn(&mut SessionConfig);
-    let cases: [(&str, Change, ByteEventCapability); 10] = [
-        (
-            "read_timeout",
-            |io| io.read_timeout = Duration::from_secs(1),
-            ByteEventCapability::Unsupported,
-        ),
-        (
-            "stream_read_timeout",
-            |io| io.stream_read_timeout = Duration::from_secs(1),
-            ByteEventCapability::Unsupported,
-        ),
-        (
-            "write_timeout",
-            |io| io.write_timeout = Duration::from_secs(1),
-            ByteEventCapability::Unsupported,
-        ),
+    let cases: [(&str, Change, ByteEventCapability); 6] = [
         (
             "drain_request_body_on_drop",
             |io| io.drain_request_body_on_drop = false,
-            ByteEventCapability::Unsupported,
-        ),
-        (
-            "wait_for_http1_response_on_drain",
-            |io| io.wait_for_http1_response_on_drain = true,
             ByteEventCapability::Unsupported,
         ),
         (
@@ -3731,6 +3711,8 @@ struct WriteFence {
     saturation_queries: Cell<usize>,
     /// The write queue's `can_write` calls.
     capacity_checks: Cell<usize>,
+    /// The timeouts the driver gave its reads, its write queue and its direct writes.
+    timeouts: RefCell<Vec<(&'static str, Duration)>>,
     /// Run once, from inside the transport, by the named callback: `read` (a read completes),
     /// `write_complete` (a write completes) or `can_write` (the write queue's capacity check).
     reentry: RefCell<Option<(&'static str, Box<dyn Fn()>)>>,
@@ -3868,9 +3850,10 @@ impl SessionTransport for FencedTransport {
         &self,
         _context: &WorkerContext,
         _maximum_write_size: usize,
-        _timeout: Duration,
+        timeout: Duration,
         _cancellation: CancellationToken,
     ) -> Result<Option<Box<dyn SessionWriteQueue>>, HttpError> {
+        self.fence.timeouts.borrow_mut().push(("queue", timeout));
         Ok(self.queued.then(|| {
             Box::new(FenceQueue {
                 fence: Rc::clone(&self.fence),
@@ -3887,6 +3870,7 @@ impl SessionTransport for FencedTransport {
         timeout: Duration,
         cancellation: CancellationToken,
     ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
+        self.fence.timeouts.borrow_mut().push(("read", timeout));
         let read = self
             .inner
             .read(context, maximum, allocation_size, timeout, cancellation);
@@ -3903,9 +3887,10 @@ impl SessionTransport for FencedTransport {
         _context: &WorkerContext,
         data: BufQueue,
         _flags: ByteEventWriteFlags,
-        _timeout: Duration,
+        timeout: Duration,
         _cancellation: CancellationToken,
     ) -> LocalTransportFuture<Result<WriteInfo, TransportWriteError>> {
+        self.fence.timeouts.borrow_mut().push(("write", timeout));
         let length = record_write(&self.state, data);
         self.fence
             .direct_writes
@@ -7125,6 +7110,10 @@ struct PushedBody {
     on_pending: RefCell<Option<Box<dyn FnOnce()>>>,
     /// `response_complete` calls.
     response_completes: Cell<usize>,
+    /// Exchanges created, and how each ended.
+    exchanges: Cell<usize>,
+    cancelled: RefCell<Vec<(HttpErrorCode, bool)>>,
+    completed: Cell<usize>,
 }
 
 impl PushedBody {
@@ -7152,6 +7141,7 @@ impl OwnedApplication for PushedApp {
     type Exchange = PushedExchange;
 
     fn new_exchange(&self, _stream: StreamId, _ingress: IngressCompletion) -> PushedExchange {
+        self.body.exchanges.set(self.body.exchanges.get() + 1);
         let mut message = HttpMessage::new();
         message.set_status_code(200).unwrap();
         message.set_http_version(1, 1);
@@ -7201,7 +7191,12 @@ impl OwnedExchange for PushedExchange {
         Poll::Pending
     }
 
-    fn cancel(&mut self, _error: &HttpError, _peer_reset: bool) {}
+    fn cancel(&mut self, error: &HttpError, peer_reset: bool) {
+        self.body
+            .cancelled
+            .borrow_mut()
+            .push((error.code(), peer_reset));
+    }
 
     fn response_complete(&mut self) {
         self.body
@@ -7209,7 +7204,9 @@ impl OwnedExchange for PushedExchange {
             .set(self.body.response_completes.get() + 1);
     }
 
-    fn complete(self) {}
+    fn complete(self) {
+        self.body.completed.set(self.body.completed.get() + 1);
+    }
 }
 
 /// Serves a keep-alive GET whose chunked response head is written immediately, then pushes each
@@ -9801,4 +9798,1656 @@ fn polls_with_a_stable_waker_register_it_once() {
         ((0, 0), (0, 1)),
         "the cancel wakes the waker that the last poll registered"
     );
+}
+
+/// The session timeout of the timer tests.
+const TIMER: Duration = Duration::from_secs(6);
+const CUSTOM_TIMEOUT_BODY: &[u8] = b"custom response generated";
+
+/// The owned session's options on `transport`, with `change` applied to its configuration.
+fn timed_options(
+    context: WorkerContext,
+    transport: Rc<dyn SessionTransport>,
+    change: impl FnOnce(&mut SessionConfig),
+) -> OwnedH1Options {
+    let mut options = owned_options(context, transport);
+    change(&mut options.io);
+    options
+}
+
+fn timer_head(status: u16, length: Option<usize>) -> HttpHeaderEvent {
+    let mut message = HttpMessage::new();
+    message.set_status_code(status).unwrap();
+    message.set_http_version(1, 1);
+    if let Some(length) = length {
+        message
+            .headers_mut()
+            .set(HttpHeaderCode::ContentLength, length.to_string().as_bytes());
+    }
+    message.headers_mut().set(HttpHeaderCode::Date, DATE);
+    HttpHeaderEvent::new(message, length == Some(0)).unwrap()
+}
+
+/// What a timer test's exchange does.
+#[derive(Clone)]
+enum TimerMode {
+    /// Reads the request body in its handler, then answers with this status and a custom body,
+    /// whether the read ended or timed out.
+    Custom(u16),
+    /// Sends `100 Continue`, then reads the request body and never answers.
+    Continue,
+    /// Sends the response head at once, then reads the request body before its body.
+    HeadThenUpload,
+    /// Sends a head and one body event, then fails the body.
+    BodyError,
+    /// Answers only once the gate is notified.
+    GatedHead(Arc<tokio::sync::Notify>),
+    /// Sends the head at once; the first exchange's body waits for the gate.
+    GatedBody(Arc<tokio::sync::Notify>),
+    /// Reads the request body in its handler, then waits for the gate before answering with a
+    /// custom 408, as a handler whose response source is not ready at once does.
+    DelayedCustom(Arc<tokio::sync::Notify>),
+    /// Reads 50 request body bytes each time the gate is notified, then answers.
+    SteppedUpload(Arc<tokio::sync::Notify>),
+    /// Reads the request body and answers. While the flag is set, a body poll that pends clears
+    /// it and runs the hook, which lets the rest of the input arrive in the next turn.
+    ReleaseOnPending(Rc<Cell<bool>>, Rc<dyn Fn()>),
+}
+
+struct TimerApp {
+    mode: TimerMode,
+    probes: Rc<RefCell<Vec<Rc<H1Probe>>>>,
+}
+
+impl TimerApp {
+    fn new(mode: TimerMode) -> (Self, Rc<RefCell<Vec<Rc<H1Probe>>>>) {
+        let probes = Rc::new(RefCell::new(Vec::new()));
+        (
+            Self {
+                mode,
+                probes: Rc::clone(&probes),
+            },
+            probes,
+        )
+    }
+}
+
+struct TimerExchange {
+    mode: TimerMode,
+    ordinal: usize,
+    probe: Rc<H1Probe>,
+    upload: Option<LocalSourceFuture<Result<(), HttpError>>>,
+    gate: Option<Pin<Box<dyn Future<Output = ()>>>>,
+    stage: usize,
+}
+
+impl OwnedApplication for TimerApp {
+    type Exchange = TimerExchange;
+
+    fn new_exchange(&self, _stream: StreamId, _ingress: IngressCompletion) -> TimerExchange {
+        let probe = Rc::new(H1Probe::default());
+        let ordinal = self.probes.borrow().len();
+        self.probes.borrow_mut().push(Rc::clone(&probe));
+        let gate = match &self.mode {
+            TimerMode::GatedHead(gate)
+            | TimerMode::GatedBody(gate)
+            | TimerMode::DelayedCustom(gate) => {
+                let gate = Arc::clone(gate);
+                Some(Box::pin(async move { gate.notified().await })
+                    as Pin<Box<dyn Future<Output = ()>>>)
+            }
+            _ => None,
+        };
+        TimerExchange {
+            mode: self.mode.clone(),
+            ordinal,
+            probe,
+            upload: None,
+            gate,
+            stage: 0,
+        }
+    }
+}
+
+impl TimerExchange {
+    fn poll_upload(&mut self, context: &mut Context<'_>) -> Poll<Result<(), HttpError>> {
+        let Some(upload) = &mut self.upload else {
+            return Poll::Ready(Ok(()));
+        };
+        let result = std::task::ready!(upload.as_mut().poll(context));
+        self.upload.take();
+        Poll::Ready(result)
+    }
+
+    fn poll_gate(&mut self, context: &mut Context<'_>) -> Poll<()> {
+        let Some(gate) = &mut self.gate else {
+            return Poll::Ready(());
+        };
+        std::task::ready!(gate.as_mut().poll(context));
+        self.gate.take();
+        Poll::Ready(())
+    }
+}
+
+impl OwnedExchange for TimerExchange {
+    fn request(&mut self, mut head: Box<HttpMessage>, body: HttpStreamSourceOwner, eom: bool) {
+        record_head(&self.probe, &mut head, eom);
+        if !eom {
+            let probe = Rc::clone(&self.probe);
+            let mut body = body.into_source_holder();
+            self.upload = Some(match &self.mode {
+                TimerMode::SteppedUpload(gate) => {
+                    let gate = Arc::clone(gate);
+                    Box::pin(async move {
+                        loop {
+                            gate.notified().await;
+                            let event = body.read_body_event(50).await?;
+                            if let Some(bytes) = event.as_body() {
+                                let length = bytes.chain_length();
+                                probe
+                                    .request_body
+                                    .borrow_mut()
+                                    .extend_from_slice(&bytes.coalesce(length).unwrap());
+                            }
+                            if event.eom() {
+                                return Ok(());
+                            }
+                        }
+                    })
+                }
+                _ => Box::pin(async move { read_request_body(&probe, &mut body, u32::MAX).await }),
+            });
+        }
+    }
+
+    fn poll_headers(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<HttpHeaderEvent, HttpError>> {
+        match &self.mode {
+            TimerMode::Custom(status) => {
+                let status = *status;
+                let _ = std::task::ready!(self.poll_upload(context));
+                Poll::Ready(Ok(timer_head(status, Some(CUSTOM_TIMEOUT_BODY.len()))))
+            }
+            TimerMode::Continue => {
+                if self.stage == 0 {
+                    self.stage = 1;
+                    return Poll::Ready(Ok(timer_head(100, None)));
+                }
+                let _ = self.poll_upload(context);
+                Poll::Pending
+            }
+            TimerMode::HeadThenUpload | TimerMode::GatedBody(_) => {
+                Poll::Ready(Ok(timer_head(200, Some(5))))
+            }
+            TimerMode::BodyError => Poll::Ready(Ok(timer_head(200, Some(10)))),
+            TimerMode::GatedHead(_) => {
+                std::task::ready!(self.poll_gate(context));
+                Poll::Ready(Ok(timer_head(200, Some(5))))
+            }
+            TimerMode::DelayedCustom(_) => {
+                if self.stage == 0 {
+                    let _ = std::task::ready!(self.poll_upload(context));
+                    self.stage = 1;
+                }
+                std::task::ready!(self.poll_gate(context));
+                Poll::Ready(Ok(timer_head(408, Some(CUSTOM_TIMEOUT_BODY.len()))))
+            }
+            TimerMode::SteppedUpload(_) => {
+                std::task::ready!(self.poll_upload(context))?;
+                Poll::Ready(Ok(timer_head(200, Some(5))))
+            }
+            TimerMode::ReleaseOnPending(flag, hook) => {
+                let (flag, hook) = (Rc::clone(flag), Rc::clone(hook));
+                match self.poll_upload(context) {
+                    Poll::Pending => {
+                        if flag.replace(false) {
+                            hook();
+                        }
+                        Poll::Pending
+                    }
+                    Poll::Ready(result) => {
+                        result?;
+                        Poll::Ready(Ok(timer_head(200, Some(5))))
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_body(
+        &mut self,
+        context: &mut Context<'_>,
+        _maximum: u32,
+    ) -> Poll<Result<HttpBodyEvent, HttpError>> {
+        match &self.mode {
+            TimerMode::Custom(_) | TimerMode::DelayedCustom(_) => {
+                Poll::Ready(Ok(HttpBodyEvent::body(queue(CUSTOM_TIMEOUT_BODY), true)))
+            }
+            TimerMode::HeadThenUpload => {
+                std::task::ready!(self.poll_upload(context))?;
+                Poll::Ready(Ok(HttpBodyEvent::body(queue(b"hello"), true)))
+            }
+            TimerMode::BodyError => {
+                if self.stage == 0 {
+                    self.stage = 1;
+                    Poll::Ready(Ok(HttpBodyEvent::body(queue(b"hello"), false)))
+                } else {
+                    Poll::Ready(Err(HttpError::with_message(
+                        HttpErrorCode::INTERNAL_ERROR,
+                        b"response body failed",
+                    )))
+                }
+            }
+            TimerMode::GatedBody(_) if self.ordinal == 0 => {
+                std::task::ready!(self.poll_gate(context));
+                Poll::Ready(Ok(HttpBodyEvent::body(queue(b"hello"), true)))
+            }
+            _ => Poll::Ready(Ok(HttpBodyEvent::body(queue(b"hello"), true))),
+        }
+    }
+
+    fn handler_active(&self) -> bool {
+        matches!(
+            self.mode,
+            TimerMode::Custom(_) | TimerMode::DelayedCustom(_)
+        ) && self.upload.is_some()
+    }
+
+    fn cancel(&mut self, error: &HttpError, peer_reset: bool) {
+        self.probe
+            .cancelled
+            .borrow_mut()
+            .push((error.code(), peer_reset));
+    }
+
+    fn response_complete(&mut self) {
+        self.probe
+            .response_complete
+            .set(self.probe.response_complete.get() + 1);
+    }
+
+    fn complete(self) {
+        self.probe.completed.set(self.probe.completed.get() + 1);
+    }
+}
+
+/// `read_timeout` bounds each transport read and drains on expiry, as `UniplexSession`'s does:
+/// an idle connection closes gracefully, and a request whose body arrives after the expiry is
+/// still served, with `Connection: close`.
+#[test]
+fn h1_read_timeout_drains_idle_and_active_connections() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let (transport, state) =
+                ScriptedTransport::new([ReadAction::Data(KEEP_ALIVE_GET.to_vec())]);
+            let (application, _probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context.clone(), transport, |io| io.read_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert!(state.borrow().writes.concat().ends_with(b"hello"));
+                host.advance(TIMER - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the timer fired early"
+                );
+                host.advance(Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::ShutdownWrite,
+                    "the idle connection drains at the expiry"
+                );
+            });
+            result.expect("an idle read timeout closes cleanly");
+            assert!(
+                !String::from_utf8_lossy(&state.borrow().writes.concat())
+                    .contains("Connection: close"),
+                "the response was written before the drain"
+            );
+
+            let body = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([
+                ReadAction::Data(
+                    b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n".to_vec(),
+                ),
+                ReadAction::WaitData(Arc::clone(&body), b"abc".to_vec()),
+            ]);
+            let (application, probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.read_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                host.advance(TIMER);
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the expiry drains without aborting the live request"
+                );
+                body.notify_one();
+            });
+            result.expect("the drained request finishes cleanly");
+            let text = String::from_utf8(state.borrow().writes.concat()).unwrap();
+            assert!(text.contains("HTTP/1.1 200"), "{text:?}");
+            assert!(text.contains("Connection: close"), "{text:?}");
+            assert_eq!(*probes.borrow()[0].request_body.borrow(), b"abc");
+            assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+        })
+    });
+}
+
+/// A read that returns data starts a fresh `read_timeout` for the next read: a request head
+/// trickling in within the timeout is served, and the connection then drains one timeout after
+/// the last read was issued.
+#[test]
+fn h1_read_timeout_starts_again_for_each_read() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let gates: Vec<_> = (0..2)
+                .map(|_| Arc::new(tokio::sync::Notify::new()))
+                .collect();
+            let (transport, state) = ScriptedTransport::new([
+                ReadAction::Data(b"GET / HTTP/1.1\r\n".to_vec()),
+                ReadAction::WaitData(Arc::clone(&gates[0]), b"Host: a\r\n".to_vec()),
+                ReadAction::WaitData(Arc::clone(&gates[1]), b"\r\n".to_vec()),
+            ]);
+            let (application, _probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.read_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                for gate in &gates {
+                    host.advance(TIMER - Duration::from_millis(1));
+                    gate.notify_one();
+                    settle().await;
+                    assert_eq!(state.borrow().close, CloseKind::Open);
+                }
+                assert!(state.borrow().writes.concat().ends_with(b"hello"));
+                host.advance(TIMER - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(state.borrow().close, CloseKind::Open);
+                host.advance(Duration::from_millis(1));
+                settle().await;
+                assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+            });
+            result.expect("the connection drains cleanly");
+        })
+    });
+}
+
+/// `read_timeout` also bounds an ingress pause, as in `UniplexSession`: a request body the
+/// exchange does not consume once parsing pauses at `ingress_buffer_limit`, and an upgrade
+/// whose final response head does not arrive, each fail the connection with `READ_TIMEOUT`.
+#[test]
+fn h1_read_timeout_fails_a_paused_ingress() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let more = Arc::new(tokio::sync::Notify::new());
+            let mut first = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 850\r\n\r\n".to_vec();
+            first.extend_from_slice(&[b'x'; 300]);
+            let (transport, state) = ScriptedTransport::new([
+                ReadAction::Data(first),
+                ReadAction::WaitData(Arc::clone(&more), vec![b'x'; 300]),
+            ]);
+            let (mut application, _probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            application.body_gate = Some(Rc::new(tokio::sync::Notify::new()));
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context.clone(), transport, |io| {
+                    io.read_timeout = TIMER;
+                    io.ingress_buffer_limit = 500;
+                }),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                more.notify_one();
+                settle().await;
+                host.advance(TIMER - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the timer fired early"
+                );
+                host.advance(Duration::from_millis(1));
+                settle().await;
+                assert_eq!(state.borrow().close, CloseKind::Reset);
+            });
+            assert_eq!(
+                result.expect_err("the pause times out").code(),
+                HttpErrorCode::READ_TIMEOUT
+            );
+
+            let (transport, state) =
+                ScriptedTransport::new([ReadAction::Data(CONNECT_HEAD.to_vec())]);
+            let (application, _probes) =
+                TimerApp::new(TimerMode::GatedHead(Arc::new(tokio::sync::Notify::new())));
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.read_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                host.advance(TIMER);
+                settle().await;
+                assert_eq!(state.borrow().close, CloseKind::Reset);
+            });
+            assert_eq!(
+                result.expect_err("the upgrade pause times out").code(),
+                HttpErrorCode::READ_TIMEOUT
+            );
+        })
+    });
+}
+
+/// A pause expiry writes the bytes already serialized before resetting, as `UniplexSession`
+/// drains its egress first. The exchange keeps the unread upload, a response chunk is
+/// serialized behind its fenced head, and the upload's rest and a pipelined request that
+/// arrive after the expiry are not admitted.
+#[test]
+fn h1_pause_timeout_writes_serialized_output_before_resetting() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let late = Arc::new(tokio::sync::Notify::new());
+            let mut request = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 850\r\n\r\n".to_vec();
+            request.extend_from_slice(&[b'x'; 600]);
+            let mut rest = vec![b'x'; 250];
+            rest.extend_from_slice(NEXT_GET);
+            let (transport, state, fence) = FencedTransport::new(
+                [
+                    ReadAction::Data(request),
+                    ReadAction::WaitData(Arc::clone(&late), rest),
+                ],
+                false,
+            );
+            let body = Rc::new(PushedBody {
+                keep_request: true,
+                ..PushedBody::default()
+            });
+            let (session, _handle) = OwnedH1Session::new(
+                PushedApp {
+                    body: Rc::clone(&body),
+                },
+                timed_options(context, transport, |io| {
+                    io.read_timeout = TIMER;
+                    io.ingress_buffer_limit = 500;
+                }),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert_eq!(state.borrow().writes.len(), 1, "the fenced head");
+                body.push(HttpBodyEvent::body(queue(b"ok"), false));
+                settle().await;
+                assert_eq!(
+                    state.borrow().writes.len(),
+                    1,
+                    "the chunk is serialized behind the fenced head"
+                );
+                host.advance(TIMER - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the timer fired early"
+                );
+                assert!(body.cancelled.borrow().is_empty());
+                host.advance(Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    *body.cancelled.borrow(),
+                    [(HttpErrorCode::READ_TIMEOUT, false)]
+                );
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the serialized output is written first"
+                );
+                late.notify_one();
+                settle().await;
+                assert_eq!(body.exchanges.get(), 1, "late input is not admitted");
+                host.advance(TIMER);
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the pause timer does not fire again while the writes drain"
+                );
+                fence.open();
+            });
+            assert_eq!(
+                result.expect_err("the pause times out").code(),
+                HttpErrorCode::READ_TIMEOUT
+            );
+            assert_eq!(state.borrow().close, CloseKind::Reset);
+            assert_eq!(body.exchanges.get(), 1);
+            assert_eq!(body.completed.get(), 0);
+            let text = String::from_utf8(state.borrow().writes.concat()).unwrap();
+            assert_eq!(text.matches("HTTP/1.1 200").count(), 1, "{text:?}");
+            assert!(text.ends_with("2\r\nok\r\n"), "{text:?}");
+        })
+    });
+}
+
+/// `stream_read_timeout` bounds a request head still arriving and each wait for request body,
+/// as `UniplexSession`'s stream source does. Either expiry before the final response head gets
+/// a bare 408 that closes the connection.
+#[test]
+fn h1_stream_read_timeout_answers_408() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            for (name, request) in [
+                ("partial head", &b"GET / HTTP/1.1\r\nHost: a"[..]),
+                (
+                    "incomplete body",
+                    &b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n"[..],
+                ),
+            ] {
+                let (transport, state) =
+                    ScriptedTransport::new([ReadAction::Data(request.to_vec())]);
+                let (application, probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+                let (session, _handle) = OwnedH1Session::new(
+                    application,
+                    timed_options(context.clone(), transport, |io| {
+                        io.stream_read_timeout = TIMER;
+                    }),
+                )
+                .unwrap();
+                let (result, ()) = futures::join!(session.run(), async {
+                    settle().await;
+                    host.advance(TIMER - Duration::from_millis(1));
+                    settle().await;
+                    assert_eq!(state.borrow().close, CloseKind::Open, "{name}: fired early");
+                    host.advance(Duration::from_millis(1));
+                    settle().await;
+                });
+                result.unwrap_or_else(|error| panic!("{name}: the 408 closes cleanly: {error:?}"));
+                let text = String::from_utf8(state.borrow().writes.concat()).unwrap();
+                assert!(text.contains("HTTP/1.1 408"), "{name}: {text:?}");
+                assert!(text.contains("Connection: close"), "{name}: {text:?}");
+                assert_eq!(state.borrow().close, CloseKind::ShutdownWrite, "{name}");
+                assert_eq!(
+                    *probes.borrow()[0].cancelled.borrow(),
+                    [(HttpErrorCode::READ_TIMEOUT, false)],
+                    "{name}"
+                );
+            }
+        })
+    });
+}
+
+/// An informational head does not end the stream timeout's 408, a running handler's own 408 is
+/// sent as written, and any other final response from that handler becomes a bare 408.
+#[test]
+fn h1_stream_read_timeout_keeps_only_a_handlers_408() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let upload = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+            for (mode, expected, custom) in [
+                (TimerMode::Continue, "HTTP/1.1 100", false),
+                (TimerMode::Custom(408), "HTTP/1.1 408", true),
+                (TimerMode::Custom(500), "HTTP/1.1 408", false),
+            ] {
+                let (transport, state) =
+                    ScriptedTransport::new([ReadAction::Data(upload.to_vec())]);
+                let (application, _probes) = TimerApp::new(mode);
+                let (session, _handle) = OwnedH1Session::new(
+                    application,
+                    timed_options(context.clone(), transport, |io| {
+                        io.stream_read_timeout = TIMER;
+                    }),
+                )
+                .unwrap();
+                let (result, ()) = futures::join!(session.run(), async {
+                    settle().await;
+                    host.advance(TIMER);
+                    settle().await;
+                });
+                result.expect("the 408 closes cleanly");
+                let text = String::from_utf8(state.borrow().writes.concat()).unwrap();
+                assert!(text.contains(expected), "{text:?}");
+                assert!(text.contains("HTTP/1.1 408"), "{text:?}");
+                assert!(!text.contains("HTTP/1.1 500"), "{text:?}");
+                assert_eq!(
+                    text.contains("custom response generated"),
+                    custom,
+                    "{text:?}"
+                );
+                assert!(text.contains("Connection: close"), "{text:?}");
+                assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+            }
+        })
+    });
+}
+
+/// A stream read timeout after the final response head resets the connection once the head is
+/// written, because HTTP/1.1 cannot reset one request.
+#[test]
+fn h1_stream_read_timeout_after_the_head_resets() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let (transport, state) = ScriptedTransport::new([ReadAction::Data(
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n".to_vec(),
+            )]);
+            let (application, _probes) = TimerApp::new(TimerMode::HeadThenUpload);
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.stream_read_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert!(
+                    String::from_utf8_lossy(&state.borrow().writes.concat())
+                        .contains("HTTP/1.1 200"),
+                    "the head is written first"
+                );
+                host.advance(TIMER);
+                settle().await;
+            });
+            assert_eq!(
+                result.expect_err("the timeout fails the connection").code(),
+                HttpErrorCode::READ_TIMEOUT
+            );
+            assert_eq!(state.borrow().close, CloseKind::Reset);
+            assert!(
+                !String::from_utf8_lossy(&state.borrow().writes.concat()).contains("408"),
+                "a 408 does not follow a final head"
+            );
+        })
+    });
+}
+
+/// `write_timeout` goes to the transport's write queue or its direct write, which time the
+/// write, and a timed-out write resets the connection. Reads stay untimed at the transport,
+/// because the driver times them itself.
+#[test]
+fn h1_write_timeout_times_the_transport_write() {
+    for queued in [false, true] {
+        let (error, close, timeouts) = run_on_host(move |context| {
+            Box::pin(async move {
+                let (transport, state, fence) = FencedTransport::new(
+                    [ReadAction::Data(KEEP_ALIVE_GET.to_vec()), ReadAction::Eof],
+                    queued,
+                );
+                fence.outcomes.borrow_mut().push_back(WriteOutcome::Fail);
+                fence.open();
+                let (application, _probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+                let (session, _handle) = OwnedH1Session::new(
+                    application,
+                    timed_options(context, transport, |io| {
+                        io.read_timeout = TIMER;
+                        io.write_timeout = TIMER + Duration::from_secs(1);
+                    }),
+                )
+                .unwrap();
+                let result = session.run().await;
+                (
+                    result.err().map(|error| error.code()),
+                    state.borrow().close,
+                    fence.timeouts.borrow().clone(),
+                )
+            })
+        });
+        assert_eq!(error, Some(HttpErrorCode::WRITE_TIMEOUT), "queued {queued}");
+        assert_eq!(close, CloseKind::Reset, "queued {queued}");
+        let write = if queued { "queue" } else { "write" };
+        assert!(
+            timeouts.contains(&(write, TIMER + Duration::from_secs(1))),
+            "queued {queued}: {timeouts:?}"
+        );
+        assert!(
+            timeouts
+                .iter()
+                .filter(|(kind, _)| *kind == "read")
+                .all(|(_, timeout)| timeout.is_zero()),
+            "queued {queued}: {timeouts:?}"
+        );
+    }
+}
+
+/// Zero session timeouts do not create host timers, including while a request head is still
+/// arriving behind a drained reader and while parsing waits behind an unread request body, the
+/// waits the driver reconciles as each poll ends.
+#[test]
+fn h1_zero_timeouts_do_not_create_timers() {
+    let timers = run_on_host_with(|host, context| {
+        Box::pin(async move {
+            let (inner, _state) =
+                ScriptedTransport::new([ReadAction::Data(b"GET / HTTP/1.1\r\nHost: a".to_vec())]);
+            let (transport, gate) = GatedReaderTransport::new(inner);
+            gate.open_one();
+            let (application, probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, handle) =
+                OwnedH1Session::new(application, owned_options(context.clone(), transport))
+                    .unwrap();
+            let (_result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert_eq!(probes.borrow().len(), 1, "the partial head is pending");
+                assert_eq!(host.timers_created(), 0, "the head wait created a timer");
+                handle.cancel();
+            });
+
+            let mut request = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 850\r\n\r\n".to_vec();
+            request.extend_from_slice(&[b'x'; 600]);
+            let (transport, _state) = ScriptedTransport::new([ReadAction::Data(request)]);
+            let (mut application, _probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            application.body_gate = Some(Rc::new(tokio::sync::Notify::new()));
+            let (session, handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.ingress_buffer_limit = 500),
+            )
+            .unwrap();
+            let (_result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert_eq!(
+                    host.timers_created(),
+                    0,
+                    "the ingress pause created a timer"
+                );
+                handle.cancel();
+            });
+            host.timers_created()
+        })
+    });
+    assert_eq!(timers, 0);
+}
+
+/// With `wait_for_http1_response_on_drain`, a local drain of an idle connection keeps admission
+/// open until the next request, whose response carries `Connection: close`. A drain after a
+/// response head was already written does the same for the request after it.
+#[test]
+fn h1_drain_waits_for_the_next_response_when_enabled() {
+    let (text, close, error) = run_on_host(|context| {
+        Box::pin(async move {
+            let next = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([
+                ReadAction::Data(KEEP_ALIVE_GET.to_vec()),
+                ReadAction::WaitData(Arc::clone(&next), NEXT_GET.to_vec()),
+            ]);
+            let (application, probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| {
+                    io.wait_for_http1_response_on_drain = true;
+                }),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert_eq!(probes.borrow()[0].completed.get(), 1);
+                assert!(handle.initiate_drain().unwrap());
+                assert!(!handle.initiate_drain().unwrap());
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the drain waits for a request"
+                );
+                next.notify_one();
+            });
+            (
+                String::from_utf8(state.borrow().writes.concat()).unwrap(),
+                state.borrow().close,
+                result.err().map(|error| error.code()),
+            )
+        })
+    });
+    assert_eq!(error, None);
+    assert_eq!(text.matches("HTTP/1.1 200").count(), 2, "{text:?}");
+    assert_eq!(text.matches("Connection: close").count(), 1, "{text:?}");
+    assert!(text.ends_with("hello"), "{text:?}");
+    assert_eq!(close, CloseKind::ShutdownWrite);
+
+    let (text, close, error) = run_on_host(|context| {
+        Box::pin(async move {
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let next = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([
+                ReadAction::Data(KEEP_ALIVE_GET.to_vec()),
+                ReadAction::WaitData(Arc::clone(&next), NEXT_GET.to_vec()),
+            ]);
+            let (application, _probes) = TimerApp::new(TimerMode::GatedBody(Arc::clone(&gate)));
+            let (session, handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| {
+                    io.wait_for_http1_response_on_drain = true;
+                }),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert!(
+                    String::from_utf8_lossy(&state.borrow().writes.concat())
+                        .contains("HTTP/1.1 200"),
+                    "the first head is written before the drain"
+                );
+                assert!(handle.initiate_drain().unwrap());
+                gate.notify_one();
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "that response could not carry the close, so admission stays open"
+                );
+                next.notify_one();
+            });
+            (
+                String::from_utf8(state.borrow().writes.concat()).unwrap(),
+                state.borrow().close,
+                result.err().map(|error| error.code()),
+            )
+        })
+    });
+    assert_eq!(error, None);
+    assert_eq!(text.matches("HTTP/1.1 200").count(), 2, "{text:?}");
+    assert_eq!(text.matches("Connection: close").count(), 1, "{text:?}");
+    assert_eq!(close, CloseKind::ShutdownWrite);
+}
+
+/// A waiting drain does not outlive the connection: a read timeout closes it gracefully
+/// without a further request, and a read error resets it.
+#[test]
+fn h1_waiting_drain_ends_at_a_timeout_or_error() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let (transport, state) = ScriptedTransport::new([]);
+            let (application, _probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, handle) = OwnedH1Session::new(
+                application,
+                timed_options(context.clone(), transport, |io| {
+                    io.read_timeout = TIMER;
+                    io.wait_for_http1_response_on_drain = true;
+                }),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert!(handle.initiate_drain().unwrap());
+                settle().await;
+                assert_eq!(state.borrow().close, CloseKind::Open);
+                host.advance(TIMER);
+                settle().await;
+            });
+            result.expect("the timeout closes the waiting drain cleanly");
+            assert!(state.borrow().writes.is_empty());
+            assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+
+            let failure = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([ReadAction::WaitError(
+                Arc::clone(&failure),
+                HttpErrorCode::TRANSPORT_READ_ERROR,
+            )]);
+            let (application, _probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| {
+                    io.wait_for_http1_response_on_drain = true;
+                }),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert!(handle.initiate_drain().unwrap());
+                failure.notify_one();
+            });
+            assert_eq!(
+                result
+                    .expect_err("the read error fails the connection")
+                    .code(),
+                HttpErrorCode::TRANSPORT_READ_ERROR
+            );
+            assert_eq!(state.borrow().close, CloseKind::Reset);
+        })
+    });
+}
+
+/// A response body error writes what was already serialized before resetting by default. With
+/// `non_abortive_close` the unwritten output is discarded and the connection closes at once.
+#[test]
+fn h1_body_error_discards_unwritten_output_only_when_non_abortive() {
+    for non_abortive in [false, true] {
+        let (text, close, error) = run_on_host(move |context| {
+            Box::pin(async move {
+                let (transport, state) =
+                    ScriptedTransport::new([ReadAction::Data(KEEP_ALIVE_GET.to_vec())]);
+                let (application, _probes) = TimerApp::new(TimerMode::BodyError);
+                let (session, _handle) = OwnedH1Session::new(
+                    application,
+                    timed_options(context, transport, move |io| {
+                        io.non_abortive_close = non_abortive;
+                    }),
+                )
+                .unwrap();
+                let result = session.run().await;
+                (
+                    String::from_utf8(state.borrow().writes.concat()).unwrap(),
+                    state.borrow().close,
+                    result.err().map(|error| error.code()),
+                )
+            })
+        });
+        assert_eq!(error, Some(HttpErrorCode::INTERNAL_ERROR), "{non_abortive}");
+        assert_eq!(close, CloseKind::Reset, "{non_abortive}");
+        if non_abortive {
+            assert!(
+                text.is_empty(),
+                "the serialized output is not written: {text:?}"
+            );
+        } else {
+            assert!(text.contains("HTTP/1.1 200"), "{text:?}");
+            assert!(text.ends_with("hello"), "{text:?}");
+        }
+    }
+}
+
+/// A read timeout ends a staged close whose peer stays silent: the stopped upload's response
+/// is written and the write side shut down, and the run ends at the expiry instead of reading
+/// until a peer EOF that may never come.
+#[test]
+fn h1_read_timeout_ends_a_staged_close() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let (transport, state) =
+                ScriptedTransport::new([ReadAction::Data(OPEN_UPLOAD.to_vec())]);
+            let (mut application, _probes) = H1App::new(vec![trailered_response()]);
+            application.stop_request = Some((HttpErrorCode::NO_ERROR, StopAt::Head));
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.read_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::ShutdownWrite,
+                    "the staged close shut the write side down and still reads"
+                );
+                host.advance(TIMER);
+                settle().await;
+            });
+            result.expect("the staged close ends cleanly at the timeout");
+            assert!(
+                String::from_utf8_lossy(&state.borrow().writes.concat()).ends_with(TRAILERED_END)
+            );
+        })
+    });
+}
+
+/// A drained reader's next read is timed from when it began waiting, before any read starts:
+/// an idle connection on the native reader path drains at the expiry.
+#[test]
+fn h1_read_timeout_bounds_a_drained_reader() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let (inner, state) =
+                ScriptedTransport::new([ReadAction::Data(KEEP_ALIVE_GET.to_vec())]);
+            let (transport, gate) = GatedReaderTransport::new(inner);
+            gate.open_one();
+            let (application, _probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.read_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert!(state.borrow().writes.concat().ends_with(b"hello"));
+                assert_eq!(
+                    gate.reads.get(),
+                    1,
+                    "a read is not started behind the drained reader"
+                );
+                host.advance(TIMER - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(state.borrow().close, CloseKind::Open);
+                host.advance(Duration::from_millis(1));
+                settle().await;
+                assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+            });
+            result.expect("the drained reader's read drains cleanly");
+        })
+    });
+}
+
+/// An ingress pause gets a fresh deadline when the driver observes request body progress.
+/// The handler here runs in the driver, so consuming part of the buffered body counts while
+/// the rest stays above the limit, and so does the parsing that refills it once the pause
+/// lifts, all in the poll that pauses again. A pause that then does not progress times out
+/// one `read_timeout` after the last step. A pause that still holds at an expiry after
+/// progress that the driver had not observed is rearmed there and does not fail, so it can
+/// last longer than one `read_timeout` after progress that did not wake the driver.
+#[test]
+fn h1_pause_timeout_rearms_on_driver_observed_body_progress() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let mut request =
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2000\r\n\r\n".to_vec();
+            request.extend_from_slice(&[b'x'; 2000]);
+            let (transport, state) = ScriptedTransport::new([ReadAction::Data(request)]);
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (application, probes) = TimerApp::new(TimerMode::SteppedUpload(Arc::clone(&gate)));
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| {
+                    io.read_timeout = TIMER;
+                    io.ingress_buffer_limit = 500;
+                    // The body ceiling is 600, so parsing pauses with 600 bytes buffered and
+                    // 50-byte steps stay above the limit before one takes it below.
+                    io.read_allocation_size = 101;
+                }),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                for step in 1..=4 {
+                    host.advance(Duration::from_secs(4));
+                    gate.notify_one();
+                    settle().await;
+                    assert_eq!(
+                        state.borrow().close,
+                        CloseKind::Open,
+                        "step {step} is past the first pause's deadline and still progressing"
+                    );
+                    assert_eq!(probes.borrow()[0].request_body.borrow().len(), step * 50);
+                }
+                host.advance(TIMER - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the stalled pause has not reached its deadline"
+                );
+                host.advance(Duration::from_millis(1));
+                settle().await;
+                assert_eq!(state.borrow().close, CloseKind::Reset);
+            });
+            assert_eq!(
+                result.expect_err("the stalled pause times out").code(),
+                HttpErrorCode::READ_TIMEOUT
+            );
+        })
+    });
+}
+
+/// Each request head gets its own `stream_read_timeout`, including a pipelined head that starts
+/// in the poll that retires the request before it.
+#[test]
+fn h1_stream_read_timeout_gives_each_head_its_own_deadline() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let rest = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([
+                ReadAction::Data(b"GET / HTTP/1.1\r\nHost: a".to_vec()),
+                ReadAction::WaitData(
+                    Arc::clone(&rest),
+                    b"\r\n\r\nGET /2 HTTP/1.1\r\nHost: a".to_vec(),
+                ),
+            ]);
+            let (application, probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.stream_read_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                host.advance(TIMER - Duration::from_secs(1));
+                rest.notify_one();
+                settle().await;
+                assert_eq!(probes.borrow().len(), 2, "the second head started");
+                assert!(state.borrow().writes.concat().ends_with(b"hello"));
+                host.advance(TIMER - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the second head did not inherit the first head's deadline"
+                );
+                host.advance(Duration::from_millis(1));
+                settle().await;
+                assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+            });
+            result.expect("the second head's 408 closes cleanly");
+            let text = String::from_utf8(state.borrow().writes.concat()).unwrap();
+            assert!(text.contains("HTTP/1.1 408"), "{text:?}");
+        })
+    });
+}
+
+/// A drained reader that wakes without data and pends keeps the deadline of the read that is
+/// outstanding, and the read after its data gets a fresh `read_timeout`. Without data, the
+/// connection closes at that first deadline.
+#[test]
+fn h1_read_timeout_after_a_drained_reader_pends() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let next = Arc::new(tokio::sync::Notify::new());
+            let (inner, state) = ScriptedTransport::new([
+                ReadAction::Data(KEEP_ALIVE_GET.to_vec()),
+                ReadAction::WaitData(Arc::clone(&next), NEXT_GET.to_vec()),
+            ]);
+            let (transport, gate) = GatedReaderTransport::new(inner);
+            gate.open_one();
+            let (application, _probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context.clone(), transport, |io| io.read_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                host.advance(Duration::from_secs(2));
+                // The reader wakes, starts its read and pends, as a spurious readability wake
+                // leaves the native reader.
+                gate.open_one();
+                settle().await;
+                host.advance(Duration::from_secs(2));
+                next.notify_one();
+                settle().await;
+                assert_eq!(
+                    String::from_utf8_lossy(&state.borrow().writes.concat())
+                        .matches("HTTP/1.1 200")
+                        .count(),
+                    2,
+                    "the pending read returned the second request"
+                );
+                host.advance(TIMER - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the drained reader did not keep the pending read's deadline"
+                );
+                host.advance(Duration::from_millis(1));
+                settle().await;
+                assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+            });
+            result.expect("the drained reader's read drains cleanly");
+
+            let (inner, state) = ScriptedTransport::new([
+                ReadAction::Data(KEEP_ALIVE_GET.to_vec()),
+                ReadAction::WaitDataOrCancellation(
+                    Arc::new(tokio::sync::Notify::new()),
+                    NEXT_GET.to_vec(),
+                ),
+            ]);
+            let (transport, gate) = GatedReaderTransport::new(inner);
+            gate.open_one();
+            let (application, _probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.read_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert_eq!(state.borrow().reads.len(), 1, "the next read waits");
+                host.advance(Duration::from_secs(2));
+                gate.open_one();
+                settle().await;
+                assert!(
+                    state.borrow().reads.is_empty(),
+                    "the spurious wake started the pending read"
+                );
+                host.advance(TIMER - Duration::from_secs(2) - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the pending read has not reached the drained reader's deadline"
+                );
+                host.advance(Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::ShutdownWrite,
+                    "the spurious wake did not give the read a fresh deadline"
+                );
+            });
+            result.expect("the pending read's timeout drains cleanly");
+        })
+    });
+}
+
+/// A drained read that fills the ingress buffer is timed once parsing makes room, and an empty
+/// drained read is timed too, although neither leaves a further turn to start a read in. Each
+/// run is polled by hand, as a runtime polls it only at a wake, and the empty read's expiry
+/// wakes the session between polls.
+#[test]
+fn h1_read_timeout_after_a_drained_reader_fills_or_empties() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let mut request =
+                b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000\r\n\r\n".to_vec();
+            request.resize(256, b'x');
+            let (inner, state) = ScriptedTransport::new([ReadAction::Data(request)]);
+            let (transport, gate) = GatedReaderTransport::new(inner);
+            gate.open_one();
+            let head = Arc::new(tokio::sync::Notify::new());
+            let (application, _probes) = TimerApp::new(TimerMode::GatedHead(Arc::clone(&head)));
+            let (session, handle) = OwnedH1Session::new(
+                application,
+                timed_options(context.clone(), transport, |io| {
+                    io.read_timeout = TIMER;
+                    io.buffer_limit = 256;
+                    io.ingress_buffer_limit = 256;
+                    io.maximum_read_size = 256;
+                    io.read_allocation_size = 256;
+                    io.maximum_write_size = 256;
+                }),
+            )
+            .unwrap();
+            let wakes = Arc::new(PollWakes::default());
+            let mut run = std::pin::pin!(session.run());
+            assert!(wakes.poll(run.as_mut()).is_pending());
+            host.advance(TIMER);
+            assert!(wakes.poll(run.as_mut()).is_pending());
+            head.notify_one();
+            assert!(wakes.poll(run.as_mut()).is_pending());
+            assert!(
+                String::from_utf8_lossy(&state.borrow().writes.concat())
+                    .contains("Connection: close"),
+                "the read timeout drained the connection after the full buffer was parsed"
+            );
+            handle.cancel();
+            let _ = run.await;
+
+            let (inner, state) = ScriptedTransport::new([ReadAction::Data(Vec::new())]);
+            let (transport, gate) = GatedReaderTransport::new(inner);
+            gate.open_one();
+            let (application, _probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.read_timeout = TIMER),
+            )
+            .unwrap();
+            let wakes = Arc::new(PollWakes::default());
+            let mut run = std::pin::pin!(session.run());
+            assert!(wakes.poll(run.as_mut()).is_pending());
+            host.advance(TIMER - Duration::from_millis(1));
+            assert!(wakes.poll(run.as_mut()).is_pending());
+            assert_eq!(state.borrow().close, CloseKind::Open);
+            let between_polls = wakes.counts().1;
+            host.advance(Duration::from_millis(1));
+            assert_eq!(
+                wakes.counts().1,
+                between_polls + 1,
+                "the timer woke the session between polls"
+            );
+            let Poll::Ready(result) = wakes.poll(run.as_mut()) else {
+                panic!("the empty drained read was not timed");
+            };
+            result.expect("the empty read's timeout closes cleanly");
+            assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+        })
+    });
+}
+
+/// A bare 408 ends the pauses that held the input behind it, so a pipelined request and the
+/// peer's EOF that were already read do not keep the graceful close from running under
+/// `abort_exchanges_on_eof`, and an unresolved upgrade's pause does not abort the 408 while it
+/// is still being written.
+#[test]
+fn h1_408_ends_the_pauses_behind_it() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let mut rest = b"0123456789".to_vec();
+            rest.extend_from_slice(NEXT_GET);
+            let (inner, state) = ScriptedTransport::new([
+                ReadAction::Data(
+                    b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n".to_vec(),
+                ),
+                ReadAction::DataEof(rest),
+            ]);
+            let (transport, gate) = GatedReaderTransport::new(inner);
+            gate.open_one();
+            let release = Rc::new(Cell::new(false));
+            let opened = Rc::clone(&gate);
+            let (application, probes) = TimerApp::new(TimerMode::ReleaseOnPending(
+                Rc::clone(&release),
+                Rc::new(move || opened.open_one()),
+            ));
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context.clone(), transport, |io| {
+                    io.stream_read_timeout = TIMER;
+                    io.abort_exchanges_on_eof = true;
+                }),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                // The body wait expires first; its rest, the pipelined request and the EOF
+                // arrive and are parsed before the driver takes the timeout.
+                release.set(true);
+                host.advance(TIMER);
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::ShutdownWrite,
+                    "the 408 closed the connection instead of waiting behind the EOF"
+                );
+            });
+            result.expect("the 408 closes cleanly");
+            assert_eq!(
+                probes.borrow().len(),
+                1,
+                "the pipelined request was not admitted"
+            );
+            let text = String::from_utf8(state.borrow().writes.concat()).unwrap();
+            assert!(text.contains("HTTP/1.1 408"), "{text:?}");
+
+            let (transport, state, fence) =
+                FencedTransport::new([ReadAction::Data(CONNECT_HEAD.to_vec())], false);
+            let (application, _probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| {
+                    io.stream_read_timeout = TIMER;
+                    io.read_timeout = TIMER + Duration::from_secs(2);
+                }),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                host.advance(TIMER);
+                settle().await;
+                assert!(
+                    String::from_utf8_lossy(&state.borrow().writes.concat())
+                        .contains("HTTP/1.1 408"),
+                    "the 408 is being written behind the fence"
+                );
+                host.advance(Duration::from_secs(2));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the upgrade pause did not abort the 408"
+                );
+                fence.open();
+            });
+            result.expect("the upgrade's 408 closes cleanly");
+            assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+        })
+    });
+}
+
+/// A running handler's custom 408 is kept even when its response head is not ready in the poll
+/// that observes the body timeout.
+#[test]
+fn h1_stream_read_timeout_keeps_a_delayed_handler_408() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let (transport, state) = ScriptedTransport::new([ReadAction::Data(
+                b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
+            )]);
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (application, _probes) = TimerApp::new(TimerMode::DelayedCustom(Arc::clone(&gate)));
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.stream_read_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                host.advance(TIMER);
+                settle().await;
+                assert!(
+                    state.borrow().writes.is_empty(),
+                    "the driver waits for the handler's head instead of sending a bare 408"
+                );
+                gate.notify_one();
+                settle().await;
+            });
+            result.expect("the custom 408 closes cleanly");
+            let text = String::from_utf8(state.borrow().writes.concat()).unwrap();
+            assert!(text.contains("HTTP/1.1 408"), "{text:?}");
+            assert!(text.contains("custom response generated"), "{text:?}");
+            assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+        })
+    });
+}
+
+/// A stream read timeout on an established tunnel cancels its handler and closes the connection
+/// once the serialized bytes are written, without a reset, as the session core leaves an
+/// upgraded stream unreset for a `READ_TIMEOUT`.
+#[test]
+fn h1_stream_read_timeout_closes_an_established_tunnel_without_reset() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let (transport, state, fence) =
+                FencedTransport::new([ReadAction::Data(CONNECT_HEAD.to_vec())], false);
+            let (application, probes) = H1App::new(vec![Response::tunnel(200, b"bye", false)]);
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.stream_read_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert!(
+                    String::from_utf8_lossy(&state.borrow().writes.concat())
+                        .contains("HTTP/1.1 200"),
+                    "the accepting head is being written behind the fence"
+                );
+                host.advance(TIMER);
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the tunnel timeout did not reset the connection"
+                );
+                fence.open();
+            });
+            let summary = result.expect("the tunnel timeout closes cleanly");
+            assert!(!summary.reset);
+            assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+            assert_eq!(
+                *probes.borrow()[0].cancelled.borrow(),
+                [(HttpErrorCode::READ_TIMEOUT, false)]
+            );
+            assert!(
+                !String::from_utf8_lossy(&state.borrow().writes.concat()).contains("408"),
+                "a 408 does not follow the tunnel's head"
+            );
+        })
+    });
+}
+
+/// A request source error after the response ended, while the upload is still open, ends the
+/// connection once the serialized response is written. The exchange keeps its request body,
+/// its response ends behind a fenced head, and the test then reads or stops that body by
+/// itself, as a task that retained it does, with `read_timeout` zero. A stream read timeout
+/// and a `CANCEL` reset an ordinary connection and do not admit the next request; a tunnel's
+/// timeout closes it without a reset.
+#[test]
+fn h1_request_source_error_after_the_response_ended_ends_the_connection() {
+    on_both_hosts(|host, context| {
+        Box::pin(async move {
+            for (name, tunnel, stop) in [
+                ("stream read timeout", false, None),
+                ("cancel", false, Some(HttpErrorCode::CANCEL)),
+                ("tunnel stream read timeout", true, None),
+            ] {
+                let late = Arc::new(tokio::sync::Notify::new());
+                let (request, rest) = if tunnel {
+                    (CONNECT_HEAD.to_vec(), b"late".to_vec())
+                } else {
+                    let mut rest = b"0123456789".to_vec();
+                    rest.extend_from_slice(NEXT_GET);
+                    (
+                        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n".to_vec(),
+                        rest,
+                    )
+                };
+                let (transport, state, fence) = FencedTransport::new(
+                    [
+                        ReadAction::Data(request),
+                        ReadAction::WaitData(Arc::clone(&late), rest),
+                    ],
+                    false,
+                );
+                let body = Rc::new(PushedBody {
+                    keep_request: true,
+                    ..PushedBody::default()
+                });
+                let (session, _handle) = OwnedH1Session::new(
+                    PushedApp {
+                        body: Rc::clone(&body),
+                    },
+                    timed_options(context.clone(), transport, |io| {
+                        io.read_timeout = Duration::ZERO;
+                        io.stream_read_timeout = TIMER;
+                    }),
+                )
+                .unwrap();
+                let (result, ()) = futures::join!(session.run(), async {
+                    settle().await;
+                    assert_eq!(state.borrow().writes.len(), 1, "{name}: the fenced head");
+                    body.push(HttpBodyEvent::body(queue(b"ok"), true));
+                    settle().await;
+                    assert_eq!(body.response_completes.get(), 1, "{name}");
+                    assert_eq!(
+                        state.borrow().writes.len(),
+                        1,
+                        "{name}: the response end is serialized behind the fenced head"
+                    );
+                    let mut held = body
+                        .request
+                        .borrow_mut()
+                        .take()
+                        .expect("the exchange kept its request body");
+                    if let Some(code) = stop {
+                        held.stop_reading(Some(code));
+                    } else {
+                        // The first empty read suspends; the next waits for the upload.
+                        let mut read = loop {
+                            let mut read = held.read_body_event(10);
+                            match poll_once(read.as_mut()) {
+                                Poll::Pending => break read,
+                                Poll::Ready(Ok(event))
+                                    if matches!(event.kind(), HttpBodyEventKind::Suspend(_)) => {}
+                                Poll::Ready(_) => panic!("{name}: the retained upload waits"),
+                            }
+                        };
+                        host.advance(TIMER - Duration::from_millis(1));
+                        assert!(
+                            poll_once(read.as_mut()).is_pending(),
+                            "{name}: the upload has not reached its deadline"
+                        );
+                        host.advance(Duration::from_millis(1));
+                        // An expired wait wakes its poller and completes on the next poll.
+                        let read = match poll_once(read.as_mut()) {
+                            Poll::Ready(read) => read,
+                            Poll::Pending => match poll_once(read.as_mut()) {
+                                Poll::Ready(read) => read,
+                                Poll::Pending => panic!("{name}: the retained upload times out"),
+                            },
+                        };
+                        let Err(error) = read else {
+                            panic!("{name}: the retained upload times out");
+                        };
+                        assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT, "{name}");
+                    }
+                    settle().await;
+                    assert_eq!(
+                        *body.cancelled.borrow(),
+                        [(stop.unwrap_or(HttpErrorCode::READ_TIMEOUT), false)],
+                        "{name}"
+                    );
+                    assert_eq!(body.completed.get(), 0, "{name}");
+                    assert_eq!(
+                        state.borrow().close,
+                        CloseKind::Open,
+                        "{name}: the serialized response is written first"
+                    );
+                    late.notify_one();
+                    settle().await;
+                    assert_eq!(
+                        body.exchanges.get(),
+                        1,
+                        "{name}: late input is not admitted"
+                    );
+                    fence.open();
+                });
+                let text = String::from_utf8(state.borrow().writes.concat()).unwrap();
+                assert_eq!(body.exchanges.get(), 1, "{name}: {text:?}");
+                assert_eq!(body.completed.get(), 0, "{name}");
+                if tunnel {
+                    let summary = result.expect("the tunnel timeout closes cleanly");
+                    assert!(!summary.reset, "{name}");
+                    assert_eq!(state.borrow().close, CloseKind::ShutdownWrite, "{name}");
+                    assert!(text.ends_with("\r\n\r\nok"), "{name}: {text:?}");
+                } else {
+                    assert_eq!(
+                        result
+                            .expect_err("the source error fails the connection")
+                            .code(),
+                        stop.unwrap_or(HttpErrorCode::READ_TIMEOUT),
+                        "{name}"
+                    );
+                    assert_eq!(state.borrow().close, CloseKind::Reset, "{name}");
+                    assert_eq!(text.matches("HTTP/1.1 200").count(), 1, "{name}: {text:?}");
+                    assert!(text.ends_with("2\r\nok\r\n0\r\n\r\n"), "{name}: {text:?}");
+                }
+            }
+        })
+    });
+}
+
+/// A nonzero `write_timeout` keeps an exchange until its write completes even when a custom
+/// write queue reports itself unsaturated, so the write's failure still cancels that exchange.
+#[test]
+fn h1_write_timeout_keeps_an_exchange_on_an_unsaturated_queue() {
+    let (error, close, completed, cancelled) = run_on_host(|context| {
+        Box::pin(async move {
+            let (transport, state, fence) =
+                FencedTransport::new([ReadAction::Data(KEEP_ALIVE_GET.to_vec())], true);
+            fence.unsaturated.set(true);
+            fence.outcomes.borrow_mut().push_back(WriteOutcome::Fail);
+            let (application, probes) = H1App::new(vec![Response::fixed(200, b"hello")]);
+            let (session, _handle) = OwnedH1Session::new(
+                application,
+                timed_options(context, transport, |io| io.write_timeout = TIMER),
+            )
+            .unwrap();
+            let (result, ()) = futures::join!(session.run(), async {
+                settle().await;
+                assert_eq!(
+                    probes.borrow()[0].completed.get(),
+                    0,
+                    "the exchange did not retire at serialization"
+                );
+                fence.open();
+            });
+            (
+                result.err().map(|error| error.code()),
+                state.borrow().close,
+                probes.borrow()[0].completed.get(),
+                probes.borrow()[0].cancelled.borrow().clone(),
+            )
+        })
+    });
+    assert_eq!(error, Some(HttpErrorCode::WRITE_TIMEOUT));
+    assert_eq!(close, CloseKind::Reset);
+    assert_eq!(completed, 0);
+    assert_eq!(cancelled, [(HttpErrorCode::WRITE_TIMEOUT, false)]);
 }

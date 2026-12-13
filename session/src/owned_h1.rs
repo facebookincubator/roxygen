@@ -13,8 +13,8 @@
 //! request. Streams are serial. The parser pauses once a request is complete and resumes when
 //! its exchange retires. An exchange retires once its response's last byte is written. It
 //! retires as soon as its end of message is serialized if its request is complete, it
-//! registered no byte event, and the transport's write queue is not saturated. The owned
-//! HTTP/2 driver applies the same rule.
+//! registered no byte event, the write timeout is zero, and the transport's write queue is
+//! not saturated.
 //!
 //! [`OwnedH1Session::new`] supports these [`SessionConfig`] fields:
 //!
@@ -28,15 +28,27 @@
 //!   as it does under `UniplexSession`. The EOF is judged at the point where `UniplexSession`
 //!   would read it.
 //! - `add_date_header_to_response`.
+//! - `read_timeout`: bounds each transport read, whose expiry drains the connection, and an
+//!   ingress pause behind an unread request body or an unresolved upgrade, whose expiry fails
+//!   the connection with `READ_TIMEOUT`, as in `UniplexSession`.
+//! - `stream_read_timeout`: bounds a request head still arriving and each wait for request body.
+//!   An expiry before the final response head gets a 408, from a running handler when it
+//!   responds with one and otherwise a bare 408; a later expiry resets the connection once the
+//!   serialized bytes are written, except on an established tunnel, whose handler is cancelled
+//!   and whose connection then closes without a reset once those bytes are written.
+//! - `write_timeout`: bounds a stalled transport write. Exchanges do not retire at serialization
+//!   under a nonzero write timeout, whatever the write queue reports.
+//! - `wait_for_http1_response_on_drain`: a local drain keeps admission open until the next
+//!   response can carry `Connection: close`.
+//! - `non_abortive_close`: a response body error discards the unwritten output and closes at
+//!   once, instead of writing what was serialized before resetting.
 //!
-//! HTTP/1 parsing uses llhttp's method table, so `exact_method_tokens` affects only HTTP/2.
-//! `new` fails with `INVALID_STATE_TRANSITION` for anything else:
+//! Zero timeouts do not create timers. The connection deadlines
+//! (`Http1DriverConfig::deadlines`) apply alongside the session timeouts. HTTP/1 parsing uses
+//! llhttp's method table, so `exact_method_tokens` affects only HTTP/2. `new` fails with
+//! `INVALID_STATE_TRANSITION` for anything else:
 //!
-//! - a nonzero `read_timeout`, `stream_read_timeout` or `write_timeout`. The driver's only
-//!   timers are its connection deadlines (`Http1DriverConfig::deadlines`), so other timeouts are
-//!   up to the caller.
-//! - `drain_request_body_on_drop` false, or `wait_for_http1_response_on_drain` or
-//!   `deliver_ingress_before_abort` true.
+//! - `drain_request_body_on_drop` false, or `deliver_ingress_before_abort` true.
 //! - a `maximum_write_size` above `buffer_limit`, or too small to carry a chunk's framing
 //!   beside one body byte.
 //! - a transport with byte-event capability.
@@ -53,8 +65,8 @@
 //!
 //! If a request's reader stops it with `NO_ERROR` before it ends, the request still gets its
 //! whole response, but the rest of its upload is not parsed. After the response the connection
-//! closes in stages: the write side first, then the read side at peer EOF or once
-//! `buffer_limit` bytes are read after the write side shuts down.
+//! closes in stages: the write side first, then the read side at peer EOF, at a read
+//! timeout, or once `buffer_limit` bytes are read after the write side shuts down.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -73,6 +85,7 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use roxygen_codec::CodecCallbackAction;
@@ -104,7 +117,10 @@ use roxygen_core::stream_source::HttpStreamSourceProducer;
 use roxygen_core::stream_source::HttpStreamSourceSharedCallback;
 use roxygen_http1::Http1xCodec;
 use roxygen_runtime::cancellation::CancellationSource;
+use roxygen_runtime::host::Host;
 use roxygen_runtime::host::LocalFuture;
+use roxygen_runtime::host::timer::Expiry;
+use roxygen_runtime::host::timer::Timeout;
 use roxygen_runtime::panic::discard_panic;
 use roxygen_runtime::task_group::in_forced_teardown;
 use roxygen_runtime::worker::WorkerContext;
@@ -629,7 +645,8 @@ pub struct OwnedH1Handle(Rc<Control>);
 
 impl OwnedH1Handle {
     /// Makes the next response carry `Connection: close` and closes the connection once it is
-    /// idle. Returns whether this call changed the session's state.
+    /// idle. With `wait_for_http1_response_on_drain`, an idle connection instead waits for that
+    /// response. Returns whether this call changed the session's state.
     pub fn initiate_drain(&self) -> Result<bool, HttpError> {
         if self.0.complete.get() {
             return Ok(false);
@@ -664,6 +681,8 @@ impl OwnedH1Handle {
 struct IngressSignals {
     source_complete: Cell<bool>,
     completed: Cell<Option<Result<(), HttpError>>>,
+    /// The source completed with `READ_TIMEOUT`: a stream read timeout.
+    read_timed_out: Cell<bool>,
     stream: Arc<Signal>,
     owner: Rc<OwnerWake>,
     /// The connection of a pull-through exchange. The source's completion returns the drive to
@@ -714,6 +733,11 @@ impl HttpStreamSourceSharedCallback for IngressSignals {
 
     fn source_complete(&self, id: StreamId, error: Option<HttpError>) {
         self.source_complete.set(true);
+        self.read_timed_out.set(
+            error
+                .as_ref()
+                .is_some_and(|error| error.code() == HttpErrorCode::READ_TIMEOUT),
+        );
         self.completed.set(Some(error.map_or(Ok(()), Err)));
         if let Some(drive) = &self.drive {
             drive.hand_back(id);
@@ -760,6 +784,12 @@ fn cancel_byte_events(registrations: Vec<HttpByteEventRegistration>) {
 /// The one live exchange and its request source. A request without a source has a detached
 /// producer, and no signals or drain.
 struct Exchange<E: OwnedExchange> {
+    /// Which exchange of the connection this is, counting from one. The session timers compare
+    /// it so a wait never keeps the deadline of the exchange before it.
+    generation: u64,
+    /// Request body bytes parsed so far. The pause timer compares it with the bytes still
+    /// buffered to detect body progress.
+    body_parsed: u64,
     application: Option<E>,
     signals: Option<Rc<IngressSignals>>,
     source: Option<HttpIngressBody>,
@@ -791,6 +821,13 @@ struct Exchange<E: OwnedExchange> {
     registered_byte_events: bool,
     /// Skips the write fence under the early-retirement rule. Set when the response ends.
     retires_at_serialization: bool,
+    /// A request body read timed out while the handler ran, so its final response must be 408.
+    expects_408: bool,
+    /// A response head polled in the poll that observed a stream read timeout, held until the
+    /// timeout is taken at the next exchange poll.
+    timeout_head: Option<Result<HttpHeaderEvent, HttpError>>,
+    /// Whether the handler ran when that head was polled, and so when the read timed out.
+    timeout_handler_active: Option<bool>,
 }
 
 impl<E: OwnedExchange> Drop for Exchange<E> {
@@ -801,6 +838,7 @@ impl<E: OwnedExchange> Drop for Exchange<E> {
         capture(&mut panic, || drop(self.drain.take()));
         capture(&mut panic, || drop(self.resume.take()));
         capture(&mut panic, || drop(self.held_head.take()));
+        capture(&mut panic, || drop(self.timeout_head.take()));
         capture(&mut panic, || drop(self.head.take()));
         if let Some(panic) = panic {
             if std::thread::panicking() {
@@ -826,6 +864,16 @@ impl<E: OwnedExchange> Exchange<E> {
         self.signals
             .as_ref()
             .is_some_and(|signals| signals.stopped())
+    }
+
+    /// Whether the request source completed with a stream read timeout the driver has yet to
+    /// take.
+    fn read_timed_out(&self) -> bool {
+        !self.consumed
+            && self
+                .signals
+                .as_ref()
+                .is_some_and(|signals| signals.read_timed_out.get())
     }
 
     fn attach_source(&mut self, source: RequestSource) {
@@ -856,6 +904,7 @@ fn request_source(
     let signals = Rc::new(IngressSignals {
         source_complete: Cell::new(false),
         completed: Cell::new(None),
+        read_timed_out: Cell::new(false),
         stream: Arc::clone(stream_wake),
         owner: Rc::clone(&control.owner),
         drive: None,
@@ -869,6 +918,9 @@ fn request_source(
     )
     .expect("the driver validated its buffer limit");
     let producer = body.producer();
+    if !config.stream_read_timeout.is_zero() {
+        producer.set_read_timeout(config.stream_read_timeout);
+    }
     // Parsing resumes once the unread body is below the limit it paused at.
     producer.set_resume_threshold(Some(config.ingress_buffer_limit));
     let drain = body.drain_on_drop();
@@ -973,10 +1025,20 @@ impl HttpCodecCallback for NoopCallback {
 }
 
 /// As `UniplexSession`'s HTTP/1.1 drain: the codec stops keep-alive, so the next response
-/// carries `Connection: close`, and the idle connection closes.
+/// carries `Connection: close`, and the idle connection closes. With `wait`, a reusable codec
+/// only marks keep-alive to stop at the next response head, so admission stays open until then
+/// (`wait_for_http1_response_on_drain`).
 #[cold]
-fn drain_codec(codec: &mut Http1xCodec, egress: &mut BufQueue) -> Result<(), HttpError> {
-    let last_stream = codec.last_incoming_stream_id();
+fn drain_codec(
+    codec: &mut Http1xCodec,
+    egress: &mut BufQueue,
+    wait: bool,
+) -> Result<(), HttpError> {
+    let last_stream = if wait {
+        StreamId::MAX
+    } else {
+        codec.last_incoming_stream_id()
+    };
     codec
         .generate(
             egress,
@@ -998,6 +1060,81 @@ fn drain_codec(codec: &mut Http1xCodec, egress: &mut BufQueue) -> Result<(), Htt
 fn stop_request_ingress(codec: &mut Http1xCodec, ingress_stopped: &mut bool) {
     *ingress_stopped = true;
     codec.generate_immediate_goaway();
+}
+
+/// The connection's session timeouts, installed when the first one is armed, so a session with
+/// zero read and stream read timeouts never creates them. The write timeout is the transport's.
+struct ConnectionTimers {
+    /// Set when a slot fires; each turn takes it once.
+    wake: Arc<Signal>,
+    waker: Waker,
+    /// The connection read timeout, which bounds each transport read. Stamped when a read is
+    /// issued or begins waiting behind a drained reader, and checked only while that read is
+    /// outstanding.
+    read_idle: Timeout,
+    /// The same timeout on an ingress pause, armed while the pause holds.
+    ingress_pause: Timeout,
+    /// The stream read timeout on a request head still arriving, armed while it arrives. A
+    /// request body is timed by its source, as on HTTP/2.
+    head: Timeout,
+    /// The pause `ingress_pause` was armed for, when one is.
+    pause_wait: Option<PauseWait>,
+    /// The exchange whose head `head` was armed for, when one is.
+    head_wait: Option<u64>,
+}
+
+/// One ingress pause as its timer was armed for it: the exchange, whether parsing waits for
+/// its upgrade's final response head rather than behind its unread body, and the body progress
+/// then. A later pause that differs in any of these is a different wait, including one entered
+/// in the poll that lifted the pause before it, and a body that was consumed or parsed further
+/// has progressed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PauseWait {
+    exchange: u64,
+    upgrade: bool,
+    body_parsed: u64,
+    buffered: Option<u32>,
+}
+
+impl ConnectionTimers {
+    #[cold]
+    #[inline(never)]
+    fn new(host: &Host, task: &Arc<TaskWaker>) -> Box<Self> {
+        let wake = Signal::new(task);
+        Box::new(Self {
+            waker: Waker::from(Arc::clone(&wake)),
+            wake,
+            read_idle: Timeout::new(host),
+            ingress_pause: Timeout::new(host),
+            head: Timeout::new(host),
+            pause_wait: None,
+            head_wait: None,
+        })
+    }
+}
+
+/// A failure an exchange poll selected, applied once that poll ends and the exchange is no
+/// longer borrowed.
+enum ExchangeFailure {
+    /// A response body source error.
+    Body(HttpError),
+    /// A bare 408 in place of the exchange's response.
+    Bare408(HttpError),
+}
+
+/// Whether a head a running handler returned after a stream read timeout is not the 408 the
+/// timeout requires: an error, or a final head with another status.
+fn timeout_head_rejected(head: &mut Result<HttpHeaderEvent, HttpError>) -> bool {
+    match head {
+        Err(_) => true,
+        Ok(headers) => {
+            matches!(headers.is_final(), Ok(true))
+                && !headers
+                    .headers_mut()
+                    .status_code()
+                    .is_ok_and(|status| status == 408)
+        }
+    }
 }
 
 /// A connection's codec, and whether a parse could act on its input. The flag is set by new
@@ -1172,6 +1309,13 @@ struct Driver<A: OwnedApplication> {
     started: bool,
     /// `Http1DriverConfig::deadlines`, when one is set.
     deadline: Option<Box<DeadlineTimer<Signal>>>,
+    timers: Option<Box<ConnectionTimers>>,
+    /// The generation of the last exchange the codec opened.
+    exchange_generation: u64,
+    /// A drained reader's next read waits for its waker, with its `read_idle` deadline already
+    /// stamped. A read is not outstanding while this holds.
+    read_parked: bool,
+    pending_failure: Option<ExchangeFailure>,
 }
 
 /// The codec callback: borrows what one `on_ingress` call may change.
@@ -1181,6 +1325,7 @@ struct CodecInput<'a, A: OwnedApplication> {
     control: &'a Control,
     config: &'a SessionConfig,
     exchange: &'a mut Option<Box<Exchange<A::Exchange>>>,
+    exchange_generation: &'a mut u64,
     stream_wake: &'a Arc<Signal>,
     exchange_pause: &'a mut bool,
     flow_pause: &'a mut bool,
@@ -1223,7 +1368,10 @@ impl<A: OwnedApplication> CodecInput<'_, A> {
             built = Some(source);
             receipt
         });
+        *self.exchange_generation = self.exchange_generation.wrapping_add(1);
         let mut exchange = Box::new(Exchange {
+            generation: *self.exchange_generation,
+            body_parsed: 0,
             application: Some(application),
             signals: None,
             source: None,
@@ -1245,6 +1393,9 @@ impl<A: OwnedApplication> CodecInput<'_, A> {
             write_boundary: 0,
             registered_byte_events: false,
             retires_at_serialization: false,
+            expects_408: false,
+            timeout_head: None,
+            timeout_handler_active: None,
         });
         if let Some(source) = built {
             exchange.attach_source(source);
@@ -1321,6 +1472,9 @@ impl<A: OwnedApplication> HttpCodecCallback for CodecInput<'_, A> {
                     return actions;
                 };
                 exchange.body_events = true;
+                exchange.body_parsed = exchange
+                    .body_parsed
+                    .saturating_add(body.chain_length() as u64);
                 match exchange.producer.body(body, padding, false) {
                     // Not a window overrun: the body limit keeps body events within the window.
                     FlowControlState::Error => self.fail(failure(
@@ -1413,11 +1567,7 @@ impl<A: OwnedApplication> Driver<A> {
             || context.is_cancelled()
             || io.maximum_write_size > io.buffer_limit
             || io.maximum_write_size <= CHUNK_OVERHEAD
-            || !io.read_timeout.is_zero()
-            || !io.stream_read_timeout.is_zero()
-            || !io.write_timeout.is_zero()
             || !io.drain_request_body_on_drop
-            || io.wait_for_http1_response_on_drain
             || io.deliver_ingress_before_abort
             || transport.byte_event_capability(&context)? != ByteEventCapability::Unsupported
         {
@@ -1445,10 +1595,11 @@ impl<A: OwnedApplication> Driver<A> {
             io.write_timeout,
             write_cancellation.token(),
         )?;
+        // The driver times reads itself (`read_timeout`'s slots), so the reader is untimed.
         let read = ReadSlot::new(
             transport.as_ref(),
             &context,
-            io.read_timeout,
+            Duration::ZERO,
             cancellation.token(),
         )?;
         let mut codec = Http1xCodec::with_options(
@@ -1512,6 +1663,10 @@ impl<A: OwnedApplication> Driver<A> {
                 budget_yield: None,
                 started: false,
                 deadline,
+                timers: None,
+                exchange_generation: 0,
+                read_parked: false,
+                pending_failure: None,
             },
             handle,
         ))
@@ -1532,6 +1687,7 @@ impl<A: OwnedApplication> Driver<A> {
             if self.deadline.is_some() {
                 self.sync_deadline();
             }
+            self.sync_timers();
             #[cfg(test)]
             poll_exit();
             exit.finish(|| self.local_wake_left());
@@ -1593,6 +1749,15 @@ impl<A: OwnedApplication> Driver<A> {
                 self.fail_read(error);
                 progress = true;
             }
+            // Data the read and parse phases just observed beats an expiry in the same turn.
+            if self
+                .timers
+                .as_ref()
+                .is_some_and(|timers| timers.wake.take_ready())
+                && self.poll_timers()
+            {
+                progress = true;
+            }
             if self.fatal.is_none() && self.stream_wake.take_ready() {
                 progress = true;
                 match self.poll_exchange(&mut turn) {
@@ -1604,6 +1769,12 @@ impl<A: OwnedApplication> Driver<A> {
                         continue;
                     }
                     Err(error) => self.abort(error),
+                }
+                if let Some(failure) = self.pending_failure.take() {
+                    match failure {
+                        ExchangeFailure::Body(error) => self.body_failed(error),
+                        ExchangeFailure::Bare408(error) => self.fail_with_408(&error),
+                    }
                 }
             }
             if self.fatal.is_none() && self.retire_exchange() {
@@ -1636,13 +1807,13 @@ impl<A: OwnedApplication> Driver<A> {
                 }
                 progress = true;
             }
-            if self.fatal.is_none() && self.closing_error.is_some() && self.egress.is_empty() {
+            if self.fatal.is_none() && self.egress.is_empty() {
                 if let Some(status) = self.held_error_status.take() {
                     if let Err(error) = self.queue_error_response(status) {
                         self.abort(error);
                     }
                     progress = true;
-                } else if !self.writes_pending() {
+                } else if self.closing_error.is_some() && !self.writes_pending() {
                     let error = self.closing_error.take().expect("checked above");
                     self.abort(error);
                 }
@@ -1723,6 +1894,7 @@ impl<A: OwnedApplication> Driver<A> {
         self.transport_reset
             || self.fatal.is_some()
             || self.closing_error.is_some()
+            || self.held_error_status.is_some()
             || self.phases_due_before_write()
             || if self.egress.is_empty() {
                 self.exchange.is_none() && (self.eof_processed || !self.codec.is_reusable())
@@ -1762,6 +1934,10 @@ impl<A: OwnedApplication> Driver<A> {
                 .deadline
                 .as_ref()
                 .is_some_and(|deadline| deadline.wake.is_ready())
+            || self
+                .timers
+                .as_ref()
+                .is_some_and(|timers| timers.wake.is_ready())
     }
 
     /// Whether this turn, right after the exchange serialized a body event that does not end the
@@ -1802,7 +1978,7 @@ impl<A: OwnedApplication> Driver<A> {
             && self.fatal.is_none()
             && self.closing_error.is_none()
             && !self.ingress_paused()
-            && !(self.draining && self.exchange.is_none())
+            && !(self.draining && self.exchange.is_none() && !self.codec.is_waiting_to_drain())
             && (!self.ingress.is_empty()
                 || self.codec.is_busy()
                 // Under `abort_exchanges_on_eof`, the codec takes the EOF only once it is judged.
@@ -1956,9 +2132,177 @@ impl<A: OwnedApplication> Driver<A> {
     #[cold]
     fn start_drain(&mut self) {
         self.draining = true;
-        if let Err(error) = drain_codec(self.codec.get_mut(), &mut self.egress) {
+        let wait = self.config.wait_for_http1_response_on_drain && self.codec.is_reusable();
+        if let Err(error) = drain_codec(self.codec.get_mut(), &mut self.egress, wait) {
             self.abort(error);
         }
+    }
+
+    fn timers(&mut self) -> &mut ConnectionTimers {
+        self.timers.get_or_insert_with(|| {
+            ConnectionTimers::new(self.context.host(), &self.control.owner.task)
+        })
+    }
+
+    /// Arms the read idle timeout for the read just issued, or for a drained reader's next read.
+    fn stamp_read_idle(&mut self) {
+        let deadline = self.context.host().deadline_after(self.config.read_timeout);
+        let ConnectionTimers {
+            read_idle, waker, ..
+        } = self.timers();
+        read_idle.schedule_at(deadline, waker);
+    }
+
+    /// The ingress pause the read timeout bounds, when one holds: parsing waits behind an unread
+    /// request body at its limit, or for an upgrade's final response head. A complete request
+    /// awaiting its exchange's retirement is not such a pause, as in `UniplexSession`, whose
+    /// anti-pipelining pause this serial driver does not have.
+    fn pause_wait(&self) -> Option<PauseWait> {
+        if self.fatal.is_some()
+            || self.closing_error.is_some()
+            || !(self.upgrade_pending || self.flow_pause)
+        {
+            return None;
+        }
+        let exchange = self.exchange.as_ref()?;
+        let buffered = exchange.producer.body_bytes_buffered();
+        if !self.upgrade_pending
+            && !buffered.is_some_and(|buffered| buffered >= self.config.ingress_buffer_limit)
+        {
+            return None;
+        }
+        Some(PauseWait {
+            exchange: exchange.generation,
+            upgrade: self.upgrade_pending,
+            body_parsed: exchange.body_parsed,
+            buffered,
+        })
+    }
+
+    /// The exchange whose request head is still arriving, when one is.
+    fn head_wait(&self) -> Option<u64> {
+        if self.fatal.is_some() || self.closing_error.is_some() {
+            return None;
+        }
+        self.exchange
+            .as_ref()
+            .filter(|exchange| !exchange.started && exchange.head.is_none())
+            .map(|exchange| exchange.generation)
+    }
+
+    /// Reconciles the read, pause and head slots as the poll ends. A drained reader's next read
+    /// is timed here when a turn did not start it, as after a read that filled the ingress
+    /// buffer or returned empty. The pause and head slots are armed for the wait that holds now,
+    /// so a wait entered in this poll, and a pause whose body progressed in it, get a fresh
+    /// deadline.
+    fn sync_timers(&mut self) {
+        if !self.config.read_timeout.is_zero() {
+            if self.read.is_reading() {
+                self.read_parked = false;
+            } else if self.read.is_drained() && self.read_capacity() != 0 {
+                if !self.read_parked {
+                    self.read_parked = true;
+                    self.stamp_read_idle();
+                }
+            } else {
+                self.read_parked = false;
+            }
+        }
+        let pause = (!self.config.read_timeout.is_zero())
+            .then(|| self.pause_wait())
+            .flatten();
+        let head = (!self.config.stream_read_timeout.is_zero())
+            .then(|| self.head_wait())
+            .flatten();
+        if self.timers.is_none() && pause.is_none() && head.is_none() {
+            return;
+        }
+        let pause_deadline = pause
+            .is_some()
+            .then(|| self.context.host().deadline_after(self.config.read_timeout));
+        let head_deadline = head.is_some().then(|| {
+            self.context
+                .host()
+                .deadline_after(self.config.stream_read_timeout)
+        });
+        let reading = self.read.is_reading() || self.read_parked;
+        let timers = self.timers();
+        if !reading {
+            timers.read_idle.cancel();
+        }
+        if timers.pause_wait != pause {
+            timers.pause_wait = pause;
+            match pause_deadline {
+                Some(deadline) => timers.ingress_pause.schedule_at(deadline, &timers.waker),
+                None => timers.ingress_pause.cancel(),
+            }
+        }
+        if timers.head_wait != head {
+            timers.head_wait = head;
+            match head_deadline {
+                Some(deadline) => timers.head.schedule_at(deadline, &timers.waker),
+                None => timers.head.cancel(),
+            }
+        }
+    }
+
+    /// Handles a session timeout slot firing, and returns whether one had passed for the wait
+    /// that still holds. A pause whose body progressed since it was armed, and a head wait that
+    /// has been replaced, are rearmed as the poll ends instead. A pause or head expiry is more
+    /// specific than the read's, so it acts first.
+    #[cold]
+    #[inline(never)]
+    fn poll_timers(&mut self) -> bool {
+        if self.fatal.is_some() {
+            return false;
+        }
+        let (pause, head, idle, pause_wait, head_wait) = {
+            let Some(timers) = self.timers.as_deref_mut() else {
+                return false;
+            };
+            (
+                timers.ingress_pause.take_expired() == Some(Expiry::Elapsed),
+                timers.head.take_expired() == Some(Expiry::Elapsed),
+                timers.read_idle.take_expired() == Some(Expiry::Elapsed),
+                timers.pause_wait,
+                timers.head_wait,
+            )
+        };
+        if pause && pause_wait.is_some() && self.pause_wait() == pause_wait {
+            self.fail_after_writes(
+                failure(HttpErrorCode::READ_TIMEOUT, b"ingress backpressure timeout"),
+                false,
+            );
+        } else if head && head_wait.is_some() && self.head_wait() == head_wait {
+            let error = failure(HttpErrorCode::READ_TIMEOUT, b"request head read timeout");
+            self.fail_with_408(&error);
+        } else if idle && (self.read.is_reading() || self.read_parked) {
+            self.read_idle_timeout();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Handles a timed-out outstanding read. The connection drains at once, ending a waiting
+    /// drain's admission and a staged close whose exchange has ended, and otherwise keeps reading
+    /// with a fresh deadline, as on HTTP/2.
+    #[cold]
+    #[inline(never)]
+    fn read_idle_timeout(&mut self) {
+        if self.fatal.is_none() && (!self.draining || self.codec.is_waiting_to_drain()) {
+            self.draining = true;
+            if let Err(error) = drain_codec(self.codec.get_mut(), &mut self.egress, false) {
+                self.abort(error);
+                return;
+            }
+        }
+        if self.exchange.is_none() {
+            // The peer was silent for the whole timeout, so a staged close need not read
+            // further to keep its response from a reset.
+            self.ingress_stopped = false;
+        }
+        self.stamp_read_idle();
     }
 
     fn parse_input(&mut self) -> Result<bool, HttpError> {
@@ -1968,6 +2312,7 @@ impl<A: OwnedApplication> Driver<A> {
             control: &self.control,
             config: &self.config,
             exchange: &mut self.exchange,
+            exchange_generation: &mut self.exchange_generation,
             stream_wake: &self.stream_wake,
             exchange_pause: &mut self.exchange_pause,
             flow_pause: &mut self.flow_pause,
@@ -2081,6 +2426,113 @@ impl<A: OwnedApplication> Driver<A> {
             })
     }
 
+    /// Takes the request source's completion, and returns whether it ended the exchange: a
+    /// bare 408 for a stream read timeout before the final response head without a running
+    /// handler, or a reset once the serialized bytes are written for a later timeout, except on
+    /// an established tunnel, which closes without a reset. A timeout while the handler ran
+    /// expects its 408 and closes the connection after it, as the session core does. Another
+    /// source error fails the connection, once the serialized bytes are written if the
+    /// response has ended. A reader that stopped without error does not fail an ordinary
+    /// request, whose response still finishes, or a request whose response has ended, and an
+    /// error after both messages ended does not change the outcome.
+    fn take_source_completion(&mut self) -> Result<bool, HttpError> {
+        enum Action {
+            Continue,
+            Expect408,
+            Bare408(HttpError),
+            Reset(HttpError),
+            CloseTunnel(HttpError),
+        }
+        let action = {
+            let Some(exchange) = self.exchange.as_mut() else {
+                return Ok(false);
+            };
+            if exchange.consumed || !exchange.source_complete() {
+                return Ok(false);
+            }
+            exchange.consumed = true;
+            let Some(Err(error)) = exchange
+                .signals
+                .as_ref()
+                .and_then(|signals| signals.completed.take())
+            else {
+                return Ok(false);
+            };
+            if exchange.response_complete && exchange.ingress_complete {
+                return Ok(false);
+            }
+            if error.code() == HttpErrorCode::READ_TIMEOUT {
+                if exchange.tunnel {
+                    Action::CloseTunnel(error)
+                } else if exchange.response_headers {
+                    Action::Reset(error)
+                } else if exchange.timeout_handler_active.take().unwrap_or_else(|| {
+                    exchange
+                        .application
+                        .as_ref()
+                        .is_some_and(|application| application.handler_active())
+                }) {
+                    exchange.expects_408 = true;
+                    Action::Expect408
+                } else {
+                    Action::Bare408(error)
+                }
+            } else if exchange.response_complete {
+                if error.code() == HttpErrorCode::NO_ERROR {
+                    Action::Continue
+                } else {
+                    Action::Reset(error)
+                }
+            } else if error.code() != HttpErrorCode::NO_ERROR || exchange.upgrade {
+                return Err(error);
+            } else {
+                if !exchange.ingress_complete {
+                    stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
+                }
+                Action::Continue
+            }
+        };
+        match action {
+            Action::Continue => Ok(false),
+            Action::Expect408 => {
+                self.draining = true;
+                drain_codec(self.codec.get_mut(), &mut self.egress, false)?;
+                Ok(false)
+            }
+            Action::Bare408(error) => {
+                self.fail_with_408(&error);
+                Ok(true)
+            }
+            Action::Reset(error) => {
+                self.fail_after_writes(error, false);
+                Ok(true)
+            }
+            Action::CloseTunnel(error) => {
+                self.close_tunnel(&error);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Whether a head held from the poll that observed a stream read timeout is not the 408 the
+    /// timeout requires, in which case a bare 408 replaces it.
+    fn timeout_head_settled(&mut self) -> bool {
+        let rejected = self.exchange.as_mut().is_some_and(|exchange| {
+            exchange.expects_408
+                && exchange
+                    .timeout_head
+                    .as_mut()
+                    .is_some_and(timeout_head_rejected)
+        });
+        if rejected {
+            self.fail_with_408(&failure(
+                HttpErrorCode::CANCEL,
+                b"handler answered a request body read timeout without 408",
+            ));
+        }
+        rejected
+    }
+
     /// Hands the request to the exchange and serializes what its response produces.
     ///
     /// After a response body event that does not end the response, if the rest of the turn
@@ -2090,6 +2542,9 @@ impl<A: OwnedApplication> Driver<A> {
     /// each such poll as a turn. Otherwise it ends the turn there and returns `true`, meaning
     /// that this turn's write decision has run.
     fn poll_exchange(&mut self, turn: &mut usize) -> Result<bool, HttpError> {
+        if self.take_source_completion()? || self.timeout_head_settled() {
+            return Ok(false);
+        }
         let Some(exchange) = self.exchange.as_mut() else {
             return Ok(false);
         };
@@ -2097,22 +2552,6 @@ impl<A: OwnedApplication> Driver<A> {
         {
             self.flow_pause = false;
             self.codec.get_mut().set_parser_paused(self.exchange_pause);
-        }
-        if !exchange.consumed && exchange.source_complete() {
-            exchange.consumed = true;
-            if let Some(signals) = &exchange.signals
-                && let Some(Err(error)) = signals.completed.take()
-                && !exchange.response_complete
-            {
-                // If the reader stopped an ordinary request without error, its response still
-                // finishes.
-                if error.code() != HttpErrorCode::NO_ERROR || exchange.upgrade {
-                    return Err(error);
-                }
-                if !exchange.ingress_complete {
-                    stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
-                }
-            }
         }
         let mut context = Context::from_waker(&self.stream_waker);
         if !exchange.started
@@ -2167,19 +2606,47 @@ impl<A: OwnedApplication> Driver<A> {
             .as_mut()
             .expect("the application remains owned");
         let eom = if !exchange.response_headers {
-            let headers = match exchange.held_head.take() {
-                Some(headers) => Ok(headers),
-                None => {
-                    let Poll::Ready(headers) = application.poll_headers(&mut context) else {
-                        return Ok(false);
-                    };
-                    check_cancel(&self.control, &self.context)?;
-                    headers
-                }
+            let headers = match exchange.timeout_head.take() {
+                Some(headers) => headers,
+                None => match exchange.held_head.take() {
+                    Some(headers) => Ok(headers),
+                    None => {
+                        let handler_active = application.handler_active();
+                        let Poll::Ready(headers) = application.poll_headers(&mut context) else {
+                            // The handler may have finished in this poll and left its response
+                            // head pending, so whether it ran at the timeout is kept now.
+                            if exchange.read_timed_out() {
+                                exchange
+                                    .timeout_handler_active
+                                    .get_or_insert(handler_active);
+                            }
+                            return Ok(false);
+                        };
+                        check_cancel(&self.control, &self.context)?;
+                        // The timeout determines the outcome, as on HTTP/2: the head is held
+                        // until the next exchange poll takes the source's completion.
+                        if exchange.read_timed_out() {
+                            exchange
+                                .timeout_handler_active
+                                .get_or_insert(handler_active);
+                            exchange.timeout_head = Some(headers);
+                            return Ok(false);
+                        }
+                        headers
+                    }
+                },
             };
             if eof_due {
                 drop(headers);
                 self.judge_eof();
+                return Ok(false);
+            }
+            let mut headers = headers;
+            if exchange.expects_408 && timeout_head_rejected(&mut headers) {
+                self.pending_failure = Some(ExchangeFailure::Bare408(failure(
+                    HttpErrorCode::CANCEL,
+                    b"handler answered a request body read timeout without 408",
+                )));
                 return Ok(false);
             }
             let mut headers: HttpHeaderEvent = headers?;
@@ -2193,7 +2660,8 @@ impl<A: OwnedApplication> Driver<A> {
             // A drain requested from an exchange callback applies to this response.
             if self.control.drain.get() && !self.draining {
                 self.draining = true;
-                drain_codec(self.codec.get_mut(), &mut self.egress)?;
+                let wait = self.config.wait_for_http1_response_on_drain && self.codec.is_reusable();
+                drain_codec(self.codec.get_mut(), &mut self.egress, wait)?;
             }
             // So does a stop that the exchange's callbacks reported.
             if !exchange.ingress_complete && exchange.stopped() {
@@ -2224,6 +2692,7 @@ impl<A: OwnedApplication> Driver<A> {
                 Err(error) => return Err(error),
             };
             exchange.response_headers = final_headers;
+            exchange.expects_408 &= !final_headers;
             if final_headers && self.upgrade_pending {
                 // As `UniplexSession`: the final head accepts or rejects the upgrade, and parsing
                 // resumes, into the tunnel or on to the request's end.
@@ -2280,7 +2749,18 @@ impl<A: OwnedApplication> Driver<A> {
                     self.judge_eof();
                     return Ok(false);
                 }
-                let mut event = event?;
+                // As with a head, a stream read timeout this poll observed determines the
+                // outcome at the next exchange poll.
+                if exchange.read_timed_out() {
+                    return Ok(false);
+                }
+                let mut event = match event {
+                    Ok(event) => event,
+                    Err(error) => {
+                        self.pending_failure = Some(ExchangeFailure::Body(error));
+                        return Ok(false);
+                    }
+                };
                 let registrations = event.take_byte_event_registrations();
                 exchange.registered_byte_events |= !registrations.is_empty();
                 refuse_byte_events(registrations, &self.control, &self.context)?;
@@ -2365,10 +2845,11 @@ impl<A: OwnedApplication> Driver<A> {
                 .as_mut()
                 .expect("nothing above removes the exchange");
             exchange.response_complete = true;
-            // The early-retirement rule, as OwnedH2 applies it downstream. The terms run in this
-            // order so that only an otherwise eligible exchange queries the queue.
+            // OwnedH2's downstream early-retirement rule, plus H1's zero `write_timeout` term.
+            // Only an otherwise eligible exchange queries the queue.
             exchange.retires_at_serialization = exchange.ingress_complete
                 && !exchange.registered_byte_events
+                && self.config.write_timeout.is_zero()
                 && self
                     .write_queue
                     .as_ref()
@@ -2453,8 +2934,15 @@ impl<A: OwnedApplication> Driver<A> {
         #[cfg(test)]
         count(&READ_POLLS);
         // Until a drained reader's waker fires, a call checks only that waker, as for an
-        // outstanding read.
-        if self.read.is_drained() && !self.read_wake.is_ready() {
+        // outstanding read. The call that first holds the next read stamps its deadline. A read
+        // that pended after a drained one is outstanding, with the drained state still cached,
+        // so it keeps its own deadline.
+        if !self.read.is_reading() && self.read.is_drained() && !self.read_wake.is_ready() {
+            if !self.read_parked && !self.config.read_timeout.is_zero() && self.read_capacity() != 0
+            {
+                self.read_parked = true;
+                self.stamp_read_idle();
+            }
             return None;
         }
         let polled = if self.read.is_reading() {
@@ -2465,10 +2953,15 @@ impl<A: OwnedApplication> Driver<A> {
         } else {
             #[cfg(test)]
             count(&READ_START_CHECKS);
+            let parked = std::mem::take(&mut self.read_parked);
             let maximum = self.read_capacity();
             // A drained reader's next read waits for its waker (`ReadSlot::is_drained`).
             if maximum == 0 || (!self.read_wake.take_ready() && self.read.is_drained()) {
                 return None;
+            }
+            // A held read was issued when it began waiting, so its start at the waker is not new.
+            if !parked && !self.config.read_timeout.is_zero() {
+                self.stamp_read_idle();
             }
             self.read.poll_start(
                 self.transport.as_ref(),
@@ -2811,6 +3304,70 @@ impl<A: OwnedApplication> Driver<A> {
         if self.closing_error.is_none() {
             self.failed_read = Some(error.clone());
             self.closing_error = Some(error);
+        }
+    }
+
+    /// Like `fail_read`, for a failure of the live exchange: the transport resets once the bytes
+    /// already serialized are written.
+    #[cold]
+    fn fail_after_writes(&mut self, error: HttpError, peer: bool) {
+        if self.egress.is_empty() && !self.writes_pending() {
+            self.fail(error, peer);
+            return;
+        }
+        self.cancel_exchange(&error, peer);
+        if self.closing_error.is_none() {
+            self.closing_error = Some(error);
+        }
+    }
+
+    /// A response body source error. With `non_abortive_close` the unwritten output is discarded
+    /// and the connection closes at once, as hyper drops its unflushed buffer with the
+    /// connection; otherwise what was serialized is written before the reset.
+    #[cold]
+    fn body_failed(&mut self, error: HttpError) {
+        if self.config.non_abortive_close {
+            self.abort(error);
+        } else {
+            self.fail_after_writes(error, false);
+        }
+    }
+
+    /// Ends the pauses that held the input behind a cancelled exchange. The draining connection
+    /// does not admit another request, so what was read stays unparsed, while a failed read or the
+    /// peer's EOF behind it is handled and the pause timer does not outlive the exchange.
+    fn end_pauses(&mut self) {
+        self.upgrade_pending = false;
+        self.flow_pause = false;
+        self.exchange_pause = false;
+    }
+
+    /// Cancels the live exchange and queues a bare 408 that closes the connection gracefully,
+    /// as the session core's error response for a stream read timeout does.
+    #[cold]
+    fn fail_with_408(&mut self, error: &HttpError) {
+        self.cancel_exchange(error, false);
+        self.end_pauses();
+        self.draining = true;
+        if let Err(error) = drain_codec(self.codec.get_mut(), &mut self.egress, false) {
+            self.abort(error);
+            return;
+        }
+        if let Err(error) = self.queue_error_response(408) {
+            self.abort(error);
+        }
+    }
+
+    /// Cancels an established tunnel's handler for a stream read timeout and drains the
+    /// connection, so the serialized bytes are written and it closes without a reset, as the
+    /// session core leaves an upgraded stream unreset for a `READ_TIMEOUT`.
+    #[cold]
+    fn close_tunnel(&mut self, error: &HttpError) {
+        self.cancel_exchange(error, false);
+        self.end_pauses();
+        self.draining = true;
+        if let Err(error) = drain_codec(self.codec.get_mut(), &mut self.egress, false) {
+            self.abort(error);
         }
     }
 

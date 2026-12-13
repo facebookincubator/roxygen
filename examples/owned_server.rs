@@ -23,7 +23,6 @@
 use std::error::Error;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use roxygen_core::buf_queue::BufQueue;
 use roxygen_core::error::HttpError;
@@ -73,15 +72,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     config.socket.bind_addresses = vec!["127.0.0.1:3100".parse()?];
     if std::env::args().any(|arg| arg == "--h2c") {
         config.plaintext_protocol = CodecProtocol::Http2;
-        // The owned HTTP/2 driver applies the session timeouts.
         config.session.owned_http2 = true;
     } else {
-        // The owned HTTP/1.1 driver does not apply timeouts, so `HttpServer::start`
-        // rejects `owned_http1` unless the three session timeouts are zero.
         config.session.owned_http1 = true;
-        config.session.stream_read_timeout = Duration::ZERO;
-        config.session.connection_idle_timeout = Duration::ZERO;
-        config.session.write_timeout = Duration::ZERO;
     }
     let handlers: HandlerFactory = Arc::new(|_worker_index| Rc::new(Hello) as HttpHandlerRef);
     let server = HttpServer::start(config, handlers, None)?;
@@ -95,8 +88,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .build()?;
     runtime.block_on(tokio::signal::ctrl_c())?;
     server.drain();
-    // A drain waits for open requests, and the owned HTTP/1.1 driver does not
-    // time out a client that stalls mid-request.
+    // A drain waits for open requests.
     let control = server.control();
     std::thread::spawn(move || {
         if runtime.block_on(tokio::signal::ctrl_c()).is_ok() {

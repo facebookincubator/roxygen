@@ -144,14 +144,9 @@ On the server, each switch moves the connections of one protocol to its owned
 driver, and an `HttpHandler` runs there unchanged:
 
 ```rust
-// The owned HTTP/2 driver applies the session timeouts.
+// Both owned drivers apply the session timeouts.
 config.session.owned_http2 = true;
-// The owned HTTP/1.1 driver does not apply timeouts, so these must be zero.
-// HTTP/2 connections use the same fields, so this leaves them untimed too.
 config.session.owned_http1 = true;
-config.session.stream_read_timeout = Duration::ZERO;
-config.session.connection_idle_timeout = Duration::ZERO;
-config.session.write_timeout = Duration::ZERO;
 ```
 
 The server adapts each `HttpHandler` to the drivers' `OwnedApplication` trait,
@@ -172,11 +167,8 @@ submit a request head and body, and read the response from the
 
 Current limits of the owned drivers:
 
-- The HTTP/1.1 driver does not apply timeouts in either direction. On a
-  server, an idle HTTP/1.1 connection stays open until the client closes it or
-  the server drains, and a drain waits for a stalled request until the client
-  leaves or `force_stop` runs. The driver also cancels byte events instead of
-  firing them.
+- The HTTP/1.1 client driver does not apply timeouts. The HTTP/1.1 drivers
+  also cancel byte events instead of firing them.
 - The owned server modes do not record statistics, so `stats_factory` must be
   `None`, and `owned_http1` does not support lifecycle observers. The Tower
   adapter rejects both modes, because the owned drivers do not yet report when
