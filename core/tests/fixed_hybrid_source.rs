@@ -654,6 +654,34 @@ mod hybrid_source {
     }
 
     #[test]
+    fn an_explicit_stream_id_takes_precedence_over_the_upstreams() {
+        let upstream = HttpSourceHolder::new(Box::new(ObservedBodySource {
+            observations: Rc::new(RefCell::new(SourceObservations::default())),
+            body: Some(HttpBodyEvent::body(queue(b"body"), true)),
+            stream_id: StreamId::new(91),
+        }));
+        assert_eq!(upstream.get_stream_id(), Some(StreamId::new(91)));
+        let mut hybrid = HttpHybridSource::new(request(b"/"), Some(upstream))
+            .unwrap()
+            .with_stream_id(StreamId::new(7));
+
+        assert_eq!(hybrid.get_stream_id(), Some(StreamId::new(7)));
+        assert!(!ready(hybrid.read_header_event()).unwrap().eom());
+        assert_eq!(hybrid.get_stream_id(), Some(StreamId::new(7)));
+    }
+
+    #[test]
+    fn a_header_only_source_keeps_its_explicit_stream_id() {
+        let header = HttpHeaderEvent::new(request(b"/"), true).unwrap();
+        let mut hybrid =
+            HttpHybridSource::from_header_event_only(header).with_stream_id(StreamId::new(7));
+
+        assert_eq!(hybrid.get_stream_id(), Some(StreamId::new(7)));
+        assert!(ready(hybrid.read_header_event()).unwrap().eom());
+        assert_eq!(hybrid.get_stream_id(), Some(StreamId::new(7)));
+    }
+
+    #[test]
     fn later_header_reads_forward_to_upstream() {
         let upstream = HttpSourceHolder::new(Box::new(
             HttpFixedSource::make_get_request(b"/upstream", None).unwrap(),

@@ -1663,7 +1663,8 @@ impl HttpCodec for Http1xCodec {
     }
 
     fn is_waiting_to_drain(&self) -> bool {
-        self.disable_keepalive_pending && self.effective_keepalive()
+        // Peer EOF ends reuse, but the next response head still ends the wait.
+        self.disable_keepalive_pending && self.keepalive
     }
 
     fn close_on_egress_complete(&self) -> bool {

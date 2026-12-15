@@ -1948,6 +1948,7 @@ impl<A: OwnedApplication> Driver<A> {
                 && !self.writes_pending()
                 && (self.eof_processed || !self.codec.is_reusable())
                 && !self.eof_abort_watched()
+                && !self.eof_awaits_parse()
             {
                 if let Some(closed) = self.close_idle() {
                     return Poll::Ready(closed);
@@ -2097,6 +2098,17 @@ impl<A: OwnedApplication> Driver<A> {
                     && (self.eof_judged || !self.config.abort_exchanges_on_eof)))
     }
 
+    /// Whether peer EOF still has to be parsed inside a message on a
+    /// connection reusable apart from it. Retirement and the idle close
+    /// wait for that parse, which a pause or the EOF judgment can defer.
+    fn eof_awaits_parse(&self) -> bool {
+        self.eof
+            && !self.eof_processed
+            && !self.ingress_stopped
+            && self.codec.is_busy()
+            && self.codec.is_reusable_apart_from_peer_eof()
+    }
+
     /// Whether `retire_exchange` acts: it notes the request source's completion, or retires
     /// the exchange.
     fn retire_due(&self) -> bool {
@@ -2105,6 +2117,7 @@ impl<A: OwnedApplication> Driver<A> {
                 exchange.response_complete
                     && (exchange.retires_at_serialization
                         || exchange.write_boundary <= self.summary.bytes_written)
+                    && !self.eof_awaits_parse()
             } else {
                 exchange.source_complete()
             }
@@ -2217,11 +2230,12 @@ impl<A: OwnedApplication> Driver<A> {
 
     /// A stop that the request's reader reported since the last poll takes effect before any
     /// input read with it is parsed. Once the response has ended, only a connection that
-    /// cannot be reused stops ingress: a reusable one discards the upload through its end.
+    /// cannot be reused apart from peer EOF stops ingress: a reusable one discards the
+    /// upload through its end, and EOF inside it still fails.
     fn observe_stop(&mut self) {
         if let Some(exchange) = &self.exchange
             && !exchange.ingress_complete
-            && (!exchange.response_complete || !self.codec.is_reusable())
+            && (!exchange.response_complete || !self.codec.is_reusable_apart_from_peer_eof())
             && exchange.stopped()
         {
             stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
@@ -2242,7 +2256,8 @@ impl<A: OwnedApplication> Driver<A> {
     #[cold]
     fn start_drain(&mut self) {
         self.draining = true;
-        let wait = self.config.wait_for_http1_response_on_drain && self.codec.is_reusable();
+        let wait = self.config.wait_for_http1_response_on_drain
+            && self.codec.is_reusable_apart_from_peer_eof();
         if let Err(error) = drain_codec(self.codec.get_mut(), &mut self.egress, wait) {
             self.abort(error);
             return;
@@ -2554,8 +2569,8 @@ impl<A: OwnedApplication> Driver<A> {
     /// source error fails the connection, once the serialized bytes are written if the
     /// response has ended. A reader that stopped without error does not fail an ordinary
     /// request, whose response still finishes, or a request whose response has ended; the
-    /// latter stops ingress only on a connection that cannot be reused. An error after both
-    /// messages ended does not change the outcome.
+    /// latter stops ingress only on a connection that cannot be reused apart from peer EOF.
+    /// An error after both messages ended does not change the outcome.
     fn take_source_completion(&mut self) -> Result<bool, HttpError> {
         enum Action {
             Continue,
@@ -2600,7 +2615,7 @@ impl<A: OwnedApplication> Driver<A> {
                 }
             } else if exchange.response_complete {
                 if error.code() == HttpErrorCode::NO_ERROR {
-                    if !exchange.ingress_complete && !self.codec.is_reusable() {
+                    if !exchange.ingress_complete && !self.codec.is_reusable_apart_from_peer_eof() {
                         stop_request_ingress(self.codec.get_mut(), &mut self.ingress_stopped);
                     }
                     Action::Continue
@@ -2793,7 +2808,8 @@ impl<A: OwnedApplication> Driver<A> {
             // A drain requested from an exchange callback applies to this response.
             if self.control.drain.get() && !self.draining {
                 self.draining = true;
-                let wait = self.config.wait_for_http1_response_on_drain && self.codec.is_reusable();
+                let wait = self.config.wait_for_http1_response_on_drain
+                    && self.codec.is_reusable_apart_from_peer_eof();
                 drain_codec(self.codec.get_mut(), &mut self.egress, wait)?;
             }
             stop_drain_if_closing(&self.codec, exchange, self.draining);
@@ -3045,6 +3061,7 @@ impl<A: OwnedApplication> Driver<A> {
             && exchange.response_complete
             && (exchange.retires_at_serialization
                 || exchange.write_boundary <= self.summary.bytes_written))
+            || self.eof_awaits_parse()
         {
             return false;
         }

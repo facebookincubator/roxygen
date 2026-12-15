@@ -2263,6 +2263,12 @@ fn downstream_goaway() {
         },
     );
     assert!(codec.is_waiting_to_drain());
+    codec.note_peer_eof();
+    assert!(
+        codec.is_waiting_to_drain(),
+        "peer EOF does not end the waiting drain"
+    );
+    assert!(!codec.is_reusable());
 }
 
 #[test]

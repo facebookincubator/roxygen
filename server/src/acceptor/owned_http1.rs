@@ -85,8 +85,8 @@ impl OwnedHttp1Session<HandlerApplication> {
 }
 
 impl<A: OwnedApplication> OwnedHttp1Session<A> {
-    /// A session whose application `make` builds from its handle, with no finalization for
-    /// its cleanup to run.
+    /// A session whose application `make` builds from its handle. Its cleanup does not run a
+    /// finalization.
     pub(crate) fn new_with(
         context: &WorkerContext,
         options: OwnedH1Options,

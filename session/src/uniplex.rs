@@ -44,6 +44,7 @@ static NEXT_SESSION_PING_TOKEN: AtomicU64 = AtomicU64::new(1);
 use futures::future::MaybeDone;
 use roxygen_codec::CodecCallbackAction;
 use roxygen_codec::CodecCallbackActions;
+use roxygen_codec::CodecCallbackGenerateInterceptor;
 use roxygen_codec::CodecCallbackResult;
 use roxygen_codec::CodecCapabilities;
 use roxygen_codec::CodecEvent;
@@ -87,7 +88,6 @@ use roxygen_http1::Http1xCodec;
 use roxygen_http2::Http2Codec;
 use roxygen_http2::flow_control::ConnectionFlowControlCallback;
 use roxygen_http2::flow_control::FlowControlledCodec;
-use roxygen_http2::frame::FrameType;
 use roxygen_http2::settings::SettingsId;
 use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
@@ -1425,9 +1425,12 @@ impl DriverState {
     }
 
     fn record_final_goaway(&mut self, start: u64) {
-        let end = self.egress_end();
-        if self.final_goaway_range.is_none() && end > start {
-            self.final_goaway_range = Some(start..end);
+        self.record_final_goaway_range(start..self.egress_end());
+    }
+
+    fn record_final_goaway_range(&mut self, range: Range<u64>) {
+        if self.final_goaway_range.is_none() && !range.is_empty() {
+            self.final_goaway_range = Some(range);
         }
     }
 
@@ -5239,7 +5242,7 @@ fn parse_one_prefix(state: &Rc<RefCell<DriverState>>) -> Result<ParseOutcome, Co
         upgrade_completed,
         rejected_body,
         drain_trigger,
-        peer_goaway_generated,
+        peer_goaway_egress,
         codec_reusable,
     ) = {
         let DriverState {
@@ -5292,7 +5295,7 @@ fn parse_one_prefix(state: &Rc<RefCell<DriverState>>) -> Result<ParseOutcome, Co
             upgrade_completed: false,
             rejected_body: false,
             drain_trigger: None,
-            peer_goaway_generation: CallbackGoawayGeneration::NotRequested,
+            peer_goaway_egress: None,
         };
         let result = codec.on_ingress(&input, &mut callback, egress);
         (
@@ -5303,32 +5306,40 @@ fn parse_one_prefix(state: &Rc<RefCell<DriverState>>) -> Result<ParseOutcome, Co
             callback.upgrade_completed,
             callback.rejected_body,
             callback.drain_trigger,
-            matches!(
-                callback.peer_goaway_generation,
-                CallbackGoawayGeneration::Generated
-            ),
+            callback
+                .peer_goaway_egress
+                .as_ref()
+                .and_then(|egress| egress.range.get()),
             codec.is_reusable(),
         )
     };
     if upgrade_completed && state.core().direction().is_upstream() {
         state.upstream_ingress_upgraded = true;
     }
-    if peer_goaway_generated {
-        let waiting_to_drain = state.codec.is_waiting_to_drain();
-        if let Some(http2) = state.http2.as_mut() {
-            let phase = if waiting_to_drain {
-                GoawayPhase::Initial
-            } else {
-                GoawayPhase::Final
-            };
-            if phase.commit(
+    if let Some((start, end)) = peer_goaway_egress {
+        let phase = if state.codec.is_waiting_to_drain() {
+            GoawayPhase::Initial
+        } else {
+            GoawayPhase::Final
+        };
+        let committed = state.http2.as_mut().map(|http2| {
+            phase.commit(
                 SentGoaway {
                     sent_initial: &mut http2.sent_initial_goaway,
                     sent_final: &mut http2.sent_final_goaway,
                     deadline: &mut http2.goaway_deadline,
                 },
                 || http2.host.deadline_after(http2.config.goaway_timeout),
-            ) {
+            )
+        });
+        if let Some(grace_ends) = committed {
+            if phase == GoawayPhase::Final {
+                let scheduled = state.bytes_scheduled;
+                state.record_final_goaway_range(
+                    scheduled.saturating_add(start as u64)..scheduled.saturating_add(end as u64),
+                );
+            }
+            if grace_ends {
                 state.core_mut().set_draining_ingress_grace(false);
             }
         }
@@ -5401,10 +5412,32 @@ fn parse_one_prefix(state: &Rc<RefCell<DriverState>>) -> Result<ParseOutcome, Co
     Ok(outcome)
 }
 
-enum CallbackGoawayGeneration {
-    NotRequested,
-    Pending,
-    Generated,
+/// The callback-egress queue range of one frame that a callback requested, set
+/// when that frame generates bytes.
+#[derive(Default)]
+struct CallbackFrameEgress {
+    start: Cell<Option<usize>>,
+    range: Cell<Option<(usize, usize)>>,
+}
+
+impl CodecCallbackGenerateInterceptor for CallbackFrameEgress {
+    fn before_generate(
+        &self,
+        _frame: &OwnedEgressFrame,
+        egress_length: usize,
+    ) -> Result<(), HttpError> {
+        self.start.set(Some(egress_length));
+        Ok(())
+    }
+
+    fn after_generate(&self, result: &Result<GeneratedFrame, HttpError>) {
+        if let (Some(start), Ok(frame)) = (self.start.get(), result)
+            && frame.bytes_written != 0
+        {
+            self.range
+                .set(Some((start, start.saturating_add(frame.bytes_written))));
+        }
+    }
 }
 
 struct SessionCodecCallback<'a> {
@@ -5432,7 +5465,7 @@ struct SessionCodecCallback<'a> {
     upgrade_completed: bool,
     rejected_body: bool,
     drain_trigger: Option<DrainTrigger>,
-    peer_goaway_generation: CallbackGoawayGeneration,
+    peer_goaway_egress: Option<Rc<CallbackFrameEgress>>,
 }
 
 impl SessionCodecCallback<'_> {
@@ -5722,16 +5755,7 @@ impl SessionCodecCallback<'_> {
 }
 
 impl HttpCodecCallback for SessionCodecCallback<'_> {
-    fn on_event(&mut self, event: CodecEvent<'_>) {
-        if matches!(
-            self.peer_goaway_generation,
-            CallbackGoawayGeneration::Pending
-        ) && let CodecEvent::GeneratedFrameHeader { frame_type, .. } = event
-            && frame_type == FrameType::GOAWAY.as_u8()
-        {
-            self.peer_goaway_generation = CallbackGoawayGeneration::Generated;
-        }
-    }
+    fn on_event(&mut self, _event: CodecEvent<'_>) {}
 
     fn on_ingress_event(&mut self, event: CodecEvent<'_>) -> CodecCallbackActions {
         let mut actions = Vec::new();
@@ -6255,12 +6279,16 @@ impl HttpCodecCallback for SessionCodecCallback<'_> {
                 }
                 // A peer's error gets NO_ERROR too, since the error is the peer's. The codec
                 // closes on this reply, so the connection failure writes no second GOAWAY.
-                self.peer_goaway_generation = CallbackGoawayGeneration::Pending;
-                actions.push(CodecCallbackAction::Generate(OwnedEgressFrame::Goaway {
-                    last_stream: StreamId::MAX,
-                    code: H2ErrorCode::NO_ERROR,
-                    debug_data: None,
-                }));
+                let egress = Rc::new(CallbackFrameEgress::default());
+                self.peer_goaway_egress = Some(Rc::clone(&egress));
+                actions.push(CodecCallbackAction::InterceptedGenerate {
+                    frame: OwnedEgressFrame::Goaway {
+                        last_stream: StreamId::MAX,
+                        code: H2ErrorCode::NO_ERROR,
+                        debug_data: None,
+                    },
+                    interceptors: vec![egress as Rc<dyn CodecCallbackGenerateInterceptor>],
+                });
             }
             CodecEvent::PushMessageBegin {
                 stream,
@@ -7206,10 +7234,9 @@ async fn write_loop(
                     error,
                     transport_range,
                 } = failure;
-                // A peer that closed on the first GOAWAY of a double-GOAWAY drain
-                // cannot take the final one. A transport write error on a batch
-                // holding that GOAWAY alone is the drain finishing, so its pending
-                // byte events are cancelled and the session ends without a failure.
+                // A transport write error on a batch holding the final GOAWAY
+                // alone is the drain finishing, so its pending byte events are
+                // cancelled and the session ends without a failure.
                 if error.code() == HttpErrorCode::TRANSPORT_WRITE_ERROR
                     && transport_range
                         .as_ref()
@@ -9828,7 +9855,7 @@ fn handle_eof(
             upgrade_completed: false,
             rejected_body: false,
             drain_trigger: None,
-            peer_goaway_generation: CallbackGoawayGeneration::NotRequested,
+            peer_goaway_egress: None,
         };
         let result = codec.on_ingress_eof(&mut callback, egress);
         for result in result.egress_results {

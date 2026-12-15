@@ -7281,6 +7281,140 @@ fn a_late_drop_on_a_closing_connection_still_closes_in_stages() {
     }
 }
 
+/// Peer EOF inside an upload on a connection that was reusable apart from
+/// that EOF fails with `TRANSPORT_EOF` after the response. That holds when
+/// the reader stops in the step that offers the EOF, when a waiting drain
+/// follows retirement, when `abort_exchanges_on_eof` is set and the EOF
+/// follows retirement, with a waiting drain or not, and when a flow-control
+/// pause deferred the EOF until the reader dropped the body, with a waiting
+/// drain started behind the pause or not. A connection that a message or a
+/// drain already closed keeps its staged close, as the closing cases show.
+#[test]
+fn a_mid_upload_eof_on_a_reusable_connection_still_fails_after_the_response() {
+    for label in [
+        "stop with eof",
+        "waiting drain",
+        "abort after retirement",
+        "abort after retirement and waiting drain",
+        "flow pause",
+        "flow pause and waiting drain",
+    ] {
+        let flow = label.starts_with("flow pause");
+        let waiting = label.contains("waiting drain");
+        let abort = label.starts_with("abort");
+        let after_retirement = abort || label == "waiting drain";
+        let (wire, observed, before, middle) = run_on_host(move |context| {
+            Box::pin(async move {
+                let request = if flow {
+                    b"POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 20\r\n\r\n12345678".to_vec()
+                } else {
+                    b"POST /u HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc".to_vec()
+                };
+                let send_eof = Arc::new(tokio::sync::Notify::new());
+                let (transport, state) = ScriptedTransport::new([
+                    ReadAction::Data(request),
+                    ReadAction::WaitEof(Arc::clone(&send_eof)),
+                ]);
+                let gate = Rc::new(tokio::sync::Notify::new());
+                let (mut application, probes) = H1App::new(vec![Response::fixed(200, b"reply")]);
+                application.stop_request = Some((HttpErrorCode::NO_ERROR, StopAt::Script));
+                application.body_gate = Some(Rc::clone(&gate));
+                let script_held = Rc::clone(&application.script_held);
+                let mut options = owned_options(context.clone(), transport);
+                options.io.drain_request_body_on_drop = false;
+                options.io.wait_for_http1_response_on_drain = waiting;
+                options.io.abort_exchanges_on_eof = abort;
+                if flow {
+                    options.io.ingress_buffer_limit = 4;
+                }
+                let (session, handle) = OwnedH1Session::new(application, options).unwrap();
+                let done = Cell::new(false);
+                let run = async {
+                    let result = session.run().await;
+                    done.set(true);
+                    result
+                };
+                let script = async {
+                    for _ in 0..STOP_SETTLE {
+                        if script_held.borrow().is_some() {
+                            break;
+                        }
+                        context.host().yield_to_io().await;
+                    }
+                    gate.notify_one();
+                    settle_unless_done(&context, &done).await;
+                    let before = state.borrow().writes.concat();
+                    let held = script_held
+                        .borrow_mut()
+                        .take()
+                        .expect("the exchange holds its request body");
+                    let middle = if label == "stop with eof" {
+                        drop(held);
+                        send_eof.notify_one();
+                        (probes.borrow()[0].completed.get(), done.get())
+                    } else if after_retirement {
+                        drop(held);
+                        settle_unless_done(&context, &done).await;
+                        let middle = (probes.borrow()[0].completed.get(), done.get());
+                        if waiting {
+                            assert!(handle.initiate_drain().unwrap());
+                            settle_unless_done(&context, &done).await;
+                        }
+                        send_eof.notify_one();
+                        middle
+                    } else {
+                        send_eof.notify_one();
+                        settle_unless_done(&context, &done).await;
+                        let middle = (probes.borrow()[0].completed.get(), done.get());
+                        if waiting {
+                            assert!(handle.initiate_drain().unwrap());
+                            settle_unless_done(&context, &done).await;
+                        }
+                        drop(held);
+                        middle
+                    };
+                    (before, middle)
+                };
+                let (result, (before, middle)) = futures::join!(run, script);
+                let observed = probes
+                    .borrow()
+                    .iter()
+                    .map(|probe| probe.observed())
+                    .collect::<Vec<_>>();
+                (wire_of(&state, result), observed, before, middle)
+            })
+        });
+        let before = String::from_utf8_lossy(&before).into_owned();
+        assert!(
+            before.contains("\r\nConnection: keep-alive\r\n") && before.ends_with("reply"),
+            "{label}: the whole reusable response went out first: {before:?}"
+        );
+        if after_retirement {
+            assert_eq!(middle, (1, false), "{label}: retirement preceded the EOF");
+        } else if flow {
+            assert_eq!(middle, (0, false), "{label}: the pause deferred the EOF");
+        }
+        assert_eq!(
+            wire.error,
+            Some(HttpErrorCode::TRANSPORT_EOF),
+            "{label}: {before:?}"
+        );
+        assert_eq!(wire.close, CloseKind::Reset, "{label}");
+        assert_eq!(observed.len(), 1, "{label}");
+        assert_eq!(observed[0].response_complete, 1, "{label}");
+        if after_retirement {
+            assert_completed_once(&observed[0], label);
+        } else {
+            assert_eq!(observed[0].completed, 0, "{label}");
+            assert_eq!(
+                observed[0].cancelled,
+                [(HttpErrorCode::TRANSPORT_EOF, true)],
+                "{label}"
+            );
+        }
+    }
+}
+
 /// With `drain_request_body_on_drop`, a dropped unfinished upload is not
 /// drained on a connection that will not carry another request: the request
 /// or the response selects `Connection: close`, HTTP/1.0 does not keep the

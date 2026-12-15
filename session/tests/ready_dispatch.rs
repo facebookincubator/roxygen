@@ -1680,7 +1680,7 @@ fn rejected_push_after_clean_sweep_reconciles_without_callback_updates() {
                     upgrade_completed: false,
                     rejected_body: false,
                     drain_trigger: None,
-                    peer_goaway_generation: CallbackGoawayGeneration::NotRequested,
+                    peer_goaway_egress: None,
                 };
                 callback.begin_push(child, parent, None);
                 assert!(callback.failures.is_empty());

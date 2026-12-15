@@ -79,6 +79,7 @@ struct SpikeCodec {
     pipelined: bool,
     action_log: Option<Rc<RefCell<Vec<String>>>>,
     emit_generated_callback: bool,
+    generated_bytes: usize,
 }
 
 impl SpikeCodec {
@@ -280,10 +281,15 @@ impl HttpCodec for SpikeCodec {
 
     fn generate(
         &mut self,
-        _output: &mut BufQueue,
+        output: &mut BufQueue,
         frame: EgressFrame<'_>,
         callback: &mut dyn HttpCodecCallback,
     ) -> Result<GeneratedFrame, HttpError> {
+        if self.generated_bytes != 0 {
+            output
+                .push_copy(&vec![b'x'; self.generated_bytes])
+                .expect("spike egress fits");
+        }
         if self.emit_generated_callback {
             callback.on_event(CodecEvent::GeneratedFrameHeader {
                 stream: StreamId::new(1),
@@ -310,7 +316,7 @@ impl HttpCodec for SpikeCodec {
             _ => None,
         };
         Ok(GeneratedFrame {
-            bytes_written: 0,
+            bytes_written: self.generated_bytes,
             header_size: None,
             payload_offset,
         })
@@ -1345,6 +1351,58 @@ fn an_emptied_action_list_yields_a_result_without_a_buffer() {
     assert!(callback.names.is_empty());
 }
 
+#[test]
+fn an_interceptor_sees_the_egress_length_each_frame_starts_at() {
+    struct Starts(Rc<RefCell<Vec<usize>>>);
+
+    impl CodecCallbackGenerateInterceptor for Starts {
+        fn before_generate(
+            &self,
+            _frame: &OwnedEgressFrame,
+            egress_length: usize,
+        ) -> Result<(), HttpError> {
+            self.0.borrow_mut().push(egress_length);
+            Ok(())
+        }
+
+        fn after_generate(&self, _result: &Result<GeneratedFrame, HttpError>) {}
+    }
+
+    let starts = Rc::new(RefCell::new(Vec::new()));
+    let mut codec = SpikeCodec {
+        generated_bytes: 3,
+        ..SpikeCodec::default()
+    };
+    let mut callback = EventNames::default();
+    let mut callback_egress = BufQueue::new(64);
+    callback_egress
+        .push_copy(b"12345")
+        .expect("held egress fits");
+    let mut actions = CodecCallbackActions::from(vec![
+        CodecCallbackAction::Generate(OwnedEgressFrame::EndOfMessage {
+            stream: StreamId::new(1),
+        }),
+        CodecCallbackAction::Generate(OwnedEgressFrame::EndOfMessage {
+            stream: StreamId::new(2),
+        }),
+    ]);
+    actions.intercept_generate(Rc::new(Starts(Rc::clone(&starts))));
+
+    let result =
+        HttpCodec::apply_callback_actions(&mut codec, actions, &mut callback, &mut callback_egress);
+
+    assert_eq!(
+        result
+            .egress_results
+            .iter()
+            .map(|generated| generated.as_ref().expect("written").bytes_written)
+            .collect::<Vec<_>>(),
+        [3, 3]
+    );
+    assert_eq!(*starts.borrow(), [5, 8]);
+    assert_eq!(callback_egress.chain_length(), 11);
+}
+
 fn written(bytes_written: usize) -> Result<GeneratedFrame, HttpError> {
     Ok(GeneratedFrame {
         bytes_written,
@@ -1540,7 +1598,11 @@ fn action_names(actions: CodecCallbackActions) -> Vec<String> {
 struct NoopInterceptor;
 
 impl CodecCallbackGenerateInterceptor for NoopInterceptor {
-    fn before_generate(&self, _frame: &OwnedEgressFrame) -> Result<(), HttpError> {
+    fn before_generate(
+        &self,
+        _frame: &OwnedEgressFrame,
+        _egress_length: usize,
+    ) -> Result<(), HttpError> {
         Ok(())
     }
 

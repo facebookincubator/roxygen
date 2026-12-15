@@ -54,6 +54,7 @@ use roxygen_core::source::HttpSource;
 use roxygen_core::source_holder::HttpSourceHolder;
 use roxygen_core::stream_source::HttpStreamSourceOwner;
 use roxygen_h3::H3ApplicationBuilder;
+use roxygen_runtime::worker::WorkerHandle;
 use roxygen_session::owned::DatagramPushError;
 use roxygen_session::owned::OwnedApplication;
 use roxygen_session::owned::OwnedDatagramSink;
@@ -1735,6 +1736,79 @@ fn a_refused_http3_connection_reports_rejected_to_the_lifecycle_observer() {
         ["0:1 accepted", "0:1 rejected"]
     );
     server.force_stop().expect("the server stops");
+    client.shutdown();
+}
+
+/// The observer begins the worker's shutdown in `on_accepted`, so the handler
+/// session cannot reserve its cleanup task. The connection is refused and
+/// reported rejected, and the handler does not see a request.
+#[test]
+fn a_worker_that_closes_during_http3_acceptance_refuses_the_connection() {
+    struct CloseOnAccepted {
+        worker: Arc<Mutex<Option<WorkerHandle>>>,
+        registered: Arc<AtomicUsize>,
+    }
+    impl AcceptedConnectionObserver for CloseOnAccepted {
+        fn on_accepted(&self, _connection: &ConnectionInfo) {
+            self.worker
+                .lock()
+                .expect("the worker lock is sound")
+                .clone()
+                .expect("the worker factory captured the worker")
+                .begin_shutdown();
+        }
+
+        fn on_registered(&self) {
+            self.registered.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    struct Counting(Arc<AtomicUsize>);
+    impl HttpHandler for Counting {
+        fn handle_request(
+            &self,
+            _context: HandlerSessionContext,
+            _request: HttpSourceHolder,
+        ) -> LocalHandlerFuture {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { respond(200, Vec::new()) })
+        }
+    }
+
+    let addr = free_udp_address();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let worker = Arc::new(Mutex::new(None::<WorkerHandle>));
+    let registered = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let config = ServerConfig {
+        num_io_threads: 1,
+        shutdown_on_signals: Vec::new(),
+        connection_observer: Some(Arc::new(CloseOnAccepted {
+            worker: Arc::clone(&worker),
+            registered: Arc::clone(&registered),
+        })),
+        lifecycle_observer: Some(Arc::new(LifecycleLog(Arc::clone(&log)))),
+        quic: Some(quic_listener(vec![addr])),
+        ..ServerConfig::default()
+    };
+    let handler_requests = Arc::clone(&requests);
+    let server = HttpServer::start_with_worker_factory(
+        config,
+        Arc::new(move |context, _| {
+            *worker.lock().expect("the worker lock is sound") = Some(context.handle().clone());
+            Rc::new(Counting(Arc::clone(&handler_requests))) as HttpHandlerRef
+        }),
+        None,
+    )
+    .expect("the server starts");
+    let client = H3Client::new();
+    client.connect(addr).await_seen(refused);
+    server.force_stop().expect("the server stops");
+    assert_eq!(
+        *log.lock().expect("the log lock is sound"),
+        ["0:1 accepted", "0:1 rejected"]
+    );
+    assert_eq!(registered.load(Ordering::SeqCst), 0);
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
     client.shutdown();
 }
 

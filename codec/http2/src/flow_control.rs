@@ -313,7 +313,11 @@ struct FlowControlGenerateInterceptor {
 }
 
 impl CodecCallbackGenerateInterceptor for FlowControlGenerateInterceptor {
-    fn before_generate(&self, frame: &OwnedEgressFrame) -> Result<(), HttpError> {
+    fn before_generate(
+        &self,
+        frame: &OwnedEgressFrame,
+        _egress_length: usize,
+    ) -> Result<(), HttpError> {
         let is_body = match frame {
             OwnedEgressFrame::Body { body, padding, .. } => {
                 let amount =

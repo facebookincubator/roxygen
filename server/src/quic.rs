@@ -32,6 +32,7 @@ use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -654,7 +655,9 @@ impl<A: OwnedApplication> HostedH3 for H3Session<A> {
 }
 
 /// Creates a session that serves the worker's handler. Its handler contexts are finalized by a
-/// worker cleanup task, which dropping the session activates.
+/// worker cleanup task, which dropping the session activates. The task is reserved before the
+/// contexts exist, so a worker that is no longer open rejects the connection before there is a
+/// context to finalize.
 fn handler_session(
     worker: &Worker,
     handler: &HttpHandlerRef,
@@ -664,15 +667,25 @@ fn handler_session(
     let failure = |error: &dyn std::fmt::Display| {
         HttpError::with_message(HttpErrorCode::INTERNAL_ERROR, error.to_string())
     };
-    let mut owner = KeepAliveOwner::new_for_worker((), worker.env.context.handle())
-        .map_err(|error| failure(&error))?;
-    let base = HandlerSessionContext::acquire_with_peer_identity(&owner, None)
-        .map_err(|error| failure(&error))?;
+    let finalization: Rc<Cell<Option<Pin<Box<dyn Future<Output = ()>>>>>> =
+        Rc::new(Cell::new(None));
     let cleanup = worker
         .env
         .context
-        .register_cleanup_task(async move { owner.finalize().await })
+        .register_cleanup_task({
+            let finalization = Rc::clone(&finalization);
+            async move {
+                if let Some(finalize) = finalization.take() {
+                    finalize.await;
+                }
+            }
+        })
         .map_err(|error| failure(&error))?;
+    let mut owner = KeepAliveOwner::new_for_worker((), worker.env.context.handle())
+        .map_err(|error| failure(&error))?;
+    let base = HandlerSessionContext::acquire_with_peer_identity(&owner, None);
+    finalization.set(Some(Box::pin(async move { owner.finalize().await })));
+    let base = base.map_err(|error| failure(&error))?;
     let handler = bind_connection(Rc::clone(handler), Arc::clone(&connection.context));
     let session = worker
         .settings

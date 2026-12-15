@@ -340,11 +340,17 @@ pub enum OwnedEgressFrame {
 
 /// Hooks run immediately around one callback-requested generation operation.
 ///
-/// Codec filters use this to keep a state change ordered with the generated
-/// frame. It is worker-local and exposes only this crate's framing types.
+/// A codec filter, or the callback that requested the frame, uses this to
+/// keep a state change ordered with it. It is worker-local and exposes only
+/// this crate's framing types.
 pub trait CodecCallbackGenerateInterceptor {
-    /// Runs immediately before the owned frame is generated.
-    fn before_generate(&self, frame: &OwnedEgressFrame) -> Result<(), HttpError>;
+    /// Runs immediately before the owned frame is generated. `egress_length`
+    /// is the callback-egress queue's length then, so the frame starts there.
+    fn before_generate(
+        &self,
+        frame: &OwnedEgressFrame,
+        egress_length: usize,
+    ) -> Result<(), HttpError>;
 
     /// Runs immediately after generation, including when preparation or
     /// generation failed.
@@ -357,7 +363,7 @@ pub enum CodecCallbackAction {
     SetParserPaused(bool),
     /// Append one framed operation to the callback-egress queue.
     Generate(OwnedEgressFrame),
-    /// Generate through worker-local interceptors installed by codec filters.
+    /// Generate through worker-local interceptors.
     #[doc(hidden)]
     InterceptedGenerate {
         frame: OwnedEgressFrame,
@@ -869,9 +875,12 @@ pub trait HttpCodec {
                     frame,
                     interceptors,
                 } => {
+                    let egress_length = callback_egress.chain_length();
                     let result = interceptors
                         .iter()
-                        .try_for_each(|interceptor| interceptor.before_generate(&frame))
+                        .try_for_each(|interceptor| {
+                            interceptor.before_generate(&frame, egress_length)
+                        })
                         .and_then(|()| {
                             generate_owned_frame(self, callback_egress, frame, callback)
                         });

@@ -5104,6 +5104,11 @@ fn trailers_only_request() -> (StreamId, Vec<u8>, Vec<u8>) {
 /// As `trailers_only_request`, with `body` in DATA frames before the trailers and a
 /// `content-length` that matches it.
 fn post_with_trailers(body: &[u8]) -> (StreamId, Vec<u8>, Vec<u8>) {
+    post_with_declared_length(body, body.len())
+}
+
+/// As `post_with_trailers`, with a `content-length` of `declared`.
+fn post_with_declared_length(body: &[u8], declared: usize) -> (StreamId, Vec<u8>, Vec<u8>) {
     let mut peer = Http2Codec::new(TransportDirection::Upstream);
     let mut preface = BufQueue::new(4096);
     peer.generate(
@@ -5126,7 +5131,7 @@ fn post_with_trailers(body: &[u8]) -> (StreamId, Vec<u8>, Vec<u8>) {
     if !body.is_empty() {
         request.headers_mut().set(
             HttpHeaderCode::ContentLength,
-            body.len().to_string().as_bytes(),
+            declared.to_string().as_bytes(),
         );
     }
     head.extend(eligibility_frame(
@@ -5669,6 +5674,270 @@ fn a_pending_read_does_not_hide_a_drop_in_the_final_body_poll() {
             assert!(decoded.errors.is_empty(), "{:?}", decoded.errors);
         })
     });
+}
+
+/// Without `drain_request_body_on_drop`, a holder dropped after END_STREAM
+/// resets the upload without error even while a body read apart from that
+/// holder is still pending. The pending read defers only retirement, which
+/// completes the exchange once when the read runs.
+#[test]
+fn a_pending_read_does_not_hide_a_drop_after_end_stream() {
+    run_on_worker(move |context| {
+        Box::pin(async move {
+            let (stream, head, _trailers) = trailers_only_request();
+            let send_eof = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::Data(head),
+                FixtureRead::WaitDataEof(Arc::clone(&send_eof), Vec::new()),
+            ]);
+            let pending: PendingRequestRead = Rc::default();
+            let (mut application, probes) = Application::new(vec![Reply::Body(0)]);
+            application.retain_request = true;
+            application.pending_read = Some(Rc::clone(&pending));
+            let mut config = options(context, transport);
+            config.io.drain_request_body_on_drop = false;
+            let (session, handle) = OwnedH2Session::new(application, config).unwrap();
+            let scenario = async {
+                let ended = drive_until(DRIVE_LIMIT, || {
+                    stream_frame_kinds(&state.borrow().writes.concat(), 1)
+                        == [(FrameType::HEADERS.as_u8(), END_HEADERS | END_STREAM)]
+                })
+                .await;
+                settle_turns(8).await;
+                let held = probes.borrow()[0].held_body.borrow_mut().take();
+                drop(held.expect("the exchange holds its request body"));
+                let reset = drive_until(DRIVE_LIMIT, || {
+                    stream_frame_kinds(&state.borrow().writes.concat(), 1)
+                        .contains(&(FrameType::RST_STREAM.as_u8(), 0))
+                })
+                .await;
+                let before = state.borrow().writes.concat();
+                let completed_before = probes.borrow()[0].completed.get();
+                let mut read = pending
+                    .borrow_mut()
+                    .take()
+                    .expect("the exchange started its pending read");
+                let read_result = read.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                drop(read);
+                let completed = drive_until(DRIVE_LIMIT, || {
+                    probes
+                        .borrow()
+                        .first()
+                        .is_some_and(|probe| probe.completed.get() == 1)
+                })
+                .await;
+                send_eof.notify_one();
+                if !completed {
+                    handle.cancel();
+                }
+                (
+                    ended,
+                    reset,
+                    before,
+                    completed_before,
+                    read_result.is_ready(),
+                    completed,
+                )
+            };
+            let (result, (ended, reset, before, completed_before, read_ready, completed)) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(session.run(), scenario)
+                })
+                .await
+                .expect("the run returns after EOF");
+            assert!(ended, "END_STREAM went out before the drop");
+            assert!(reset, "the reset did not wait for the pending read");
+            assert_eq!(
+                stream_frame_kinds(&before, 1),
+                [
+                    (FrameType::HEADERS.as_u8(), END_HEADERS | END_STREAM),
+                    (FrameType::RST_STREAM.as_u8(), 0),
+                ]
+            );
+            assert_eq!(completed_before, 0, "retirement waits for the read");
+            assert!(read_ready, "the stop woke the pending read");
+            assert!(completed, "the exchange retires once the read runs");
+            result.unwrap();
+            let probes = probes.borrow();
+            assert_eq!(probes[0].completed.get(), 1);
+            assert!(probes[0].cancelled.borrow().is_empty());
+            let decoded = decode_server_frames(&state.borrow().writes.concat());
+            assert_eq!(decoded.resets, [(stream, H2ErrorCode::NO_ERROR)]);
+            assert!(decoded.errors.is_empty(), "{:?}", decoded.errors);
+        })
+    });
+}
+
+/// Ingress that follows the RST_STREAM(NO_ERROR) for a stopped upload does
+/// not reopen the exchange while its pending read still holds retirement,
+/// whether the reader dropped the upload in the final body poll or after
+/// END_STREAM. Peer EOF, and DATA with trailers whose length does not
+/// match the head, leave exactly one reset; discarded DATA returns
+/// connection credit only, and the exchange completes, uncancelled, once
+/// the read runs.
+#[test]
+fn ingress_after_a_no_error_reset_does_not_cancel_the_completed_exchange() {
+    for (label, after_end_stream) in [
+        ("eof", false),
+        ("late data", false),
+        ("eof, drop after END_STREAM", true),
+        ("late data, drop after END_STREAM", true),
+    ] {
+        let late_data = label.starts_with("late data");
+        run_on_worker(move |context| {
+            Box::pin(async move {
+                let (stream, head, rest) = post_with_declared_length(&vec![b'u'; 40_000], 40_008);
+                let release = Arc::new(tokio::sync::Notify::new());
+                let send_eof = Arc::new(tokio::sync::Notify::new());
+                let reads = if !late_data {
+                    vec![
+                        FixtureRead::Data(head),
+                        FixtureRead::WaitDataEof(Arc::clone(&release), Vec::new()),
+                    ]
+                } else {
+                    vec![
+                        FixtureRead::Data(head),
+                        FixtureRead::WaitData(Arc::clone(&release), rest),
+                        FixtureRead::WaitDataEof(Arc::clone(&send_eof), Vec::new()),
+                    ]
+                };
+                let (transport, state) = FixtureTransport::new(reads);
+                let pending: PendingRequestRead = Rc::default();
+                let (mut application, probes) = Application::new(vec![Reply::Body(4)]);
+                application.drop_request_last = !after_end_stream;
+                application.retain_request = after_end_stream;
+                application.pending_read = Some(Rc::clone(&pending));
+                let mut config = options(context, transport);
+                config.io.drain_request_body_on_drop = false;
+                let (session, handle) = OwnedH2Session::new(application, config).unwrap();
+                let scenario = async {
+                    let ended = drive_until(DRIVE_LIMIT, || {
+                        probes
+                            .borrow()
+                            .first()
+                            .is_some_and(|probe| probe.response_complete.get() == 1)
+                    })
+                    .await;
+                    settle_turns(8).await;
+                    let before_drop = state.borrow().writes.concat();
+                    let reset_driven = if after_end_stream {
+                        let held = probes.borrow()[0].held_body.borrow_mut().take();
+                        drop(held.expect("the exchange holds its request body"));
+                        drive_until(DRIVE_LIMIT, || {
+                            stream_frame_kinds(&state.borrow().writes.concat(), 1)
+                                .contains(&(FrameType::RST_STREAM.as_u8(), 0))
+                        })
+                        .await
+                    } else {
+                        true
+                    };
+                    let reset = state.borrow().writes.concat();
+                    release.notify_one();
+                    settle_turns(16).await;
+                    let before = state.borrow().writes.concat();
+                    let held = (
+                        probes.borrow()[0].completed.get(),
+                        probes.borrow()[0].cancelled.borrow().clone(),
+                    );
+                    let mut read = pending
+                        .borrow_mut()
+                        .take()
+                        .expect("the exchange started its pending read");
+                    let read_result = read.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                    drop(read);
+                    let completed = drive_until(DRIVE_LIMIT, || {
+                        probes
+                            .borrow()
+                            .first()
+                            .is_some_and(|probe| probe.completed.get() == 1)
+                    })
+                    .await;
+                    send_eof.notify_one();
+                    if !completed {
+                        handle.cancel();
+                    }
+                    (
+                        ended,
+                        before_drop,
+                        reset_driven,
+                        reset,
+                        before,
+                        held,
+                        read_result.is_ready(),
+                        completed,
+                    )
+                };
+                let (
+                    result,
+                    (ended, before_drop, reset_driven, reset, before, held, read_ready, completed),
+                ) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(session.run(), scenario)
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{label}: the run returns"));
+                assert!(
+                    ended,
+                    "{label}: the response ended while the read was pending"
+                );
+                if after_end_stream {
+                    assert_eq!(
+                        stream_frame_kinds(&before_drop, 1),
+                        [
+                            (FrameType::HEADERS.as_u8(), END_HEADERS),
+                            (FrameType::DATA.as_u8(), END_STREAM),
+                        ],
+                        "{label}: END_STREAM went out before the drop"
+                    );
+                    assert!(reset_driven, "{label}: the reset did not wait for the read");
+                }
+                assert_eq!(
+                    stream_frame_kinds(&reset, 1),
+                    [
+                        (FrameType::HEADERS.as_u8(), END_HEADERS),
+                        (FrameType::DATA.as_u8(), END_STREAM),
+                        (FrameType::RST_STREAM.as_u8(), 0),
+                    ],
+                    "{label}: the reset followed END_STREAM"
+                );
+                assert_eq!(
+                    stream_frame_kinds(&before, 1),
+                    stream_frame_kinds(&reset, 1),
+                    "{label}: later ingress writes no second reset"
+                );
+                assert_eq!(held, (0, Vec::new()), "{label}: retirement still waits");
+                assert!(read_ready, "{label}: the stop woke the pending read");
+                assert!(
+                    completed,
+                    "{label}: the exchange retires once the read runs"
+                );
+                result.unwrap();
+                let probes = probes.borrow();
+                assert_eq!(probes[0].completed.get(), 1, "{label}");
+                assert!(probes[0].cancelled.borrow().is_empty(), "{label}");
+                let decoded = decode_server_frames(&state.borrow().writes.concat());
+                assert_eq!(decoded.resets, [(stream, H2ErrorCode::NO_ERROR)], "{label}");
+                assert!(decoded.goaways.is_empty(), "{label}: {:?}", decoded.goaways);
+                assert!(decoded.errors.is_empty(), "{label}: {:?}", decoded.errors);
+                if late_data {
+                    assert!(
+                        decoded.window_updates.iter().any(|&(update, amount)| {
+                            update == StreamId::UNSPECIFIED && amount > 32_767
+                        }),
+                        "discarded DATA returns connection credit: {:?}",
+                        decoded.window_updates
+                    );
+                    assert!(
+                        decoded
+                            .window_updates
+                            .iter()
+                            .all(|(update, _)| *update != stream),
+                        "discarded DATA does not earn stream credit: {:?}",
+                        decoded.window_updates
+                    );
+                }
+            })
+        });
+    }
 }
 
 #[test]

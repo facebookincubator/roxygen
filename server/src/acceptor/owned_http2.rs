@@ -86,8 +86,8 @@ impl OwnedHttp2Session<HandlerApplication> {
 
 impl<A: OwnedApplication> OwnedHttp2Session<A> {
     /// A session whose application `make` builds from its handle and its finished flag, which
-    /// is set once the run has ended, however it ended, with no finalization for its cleanup
-    /// to run.
+    /// is set once the run has ended, however it ended. Its cleanup does not run a
+    /// finalization.
     pub(crate) fn new_with(
         context: &WorkerContext,
         options: OwnedH2Options,

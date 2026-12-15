@@ -11894,6 +11894,23 @@ pub mod h2 {
         decoded
     }
 
+    fn decode_maximum_stream(wire: &[u8]) -> DecodedServerFrames {
+        let mut codec = Http2Codec::new(TransportDirection::Upstream);
+        codec.set_next_egress_stream_id(0x7fff_ffff);
+        assert_eq!(codec.create_stream(), StreamId::new(0x7fff_ffff));
+        let mut decoded = DecodedServerFrames::default();
+        let mut output = BufQueue::new(1 << 20);
+        let result = codec.on_ingress(&queue(wire), &mut decoded, &mut output);
+        assert_eq!(result.consumed, wire.len());
+        assert!(result.egress_results.iter().all(Result::is_ok));
+        assert!(
+            decoded.errors.is_empty(),
+            "codec errors: {:?}",
+            decoded.errors
+        );
+        decoded
+    }
+
     fn assert_real_local_and_peer_ping_lifecycle() {
         run_on_worker(|context| {
             Box::pin(async move {
@@ -12271,23 +12288,6 @@ pub mod h2 {
     }
 
     pub(super) fn assert_incoming_wire_maximum_goaway_keeps_timed_final_drain() {
-        fn decode_maximum_stream(wire: &[u8]) -> DecodedServerFrames {
-            let mut codec = Http2Codec::new(TransportDirection::Upstream);
-            codec.set_next_egress_stream_id(0x7fff_ffff);
-            assert_eq!(codec.create_stream(), StreamId::new(0x7fff_ffff));
-            let mut decoded = DecodedServerFrames::default();
-            let mut output = BufQueue::new(1 << 20);
-            let result = codec.on_ingress(&queue(wire), &mut decoded, &mut output);
-            assert_eq!(result.consumed, wire.len());
-            assert!(result.egress_results.iter().all(Result::is_ok));
-            assert!(
-                decoded.errors.is_empty(),
-                "codec errors: {:?}",
-                decoded.errors
-            );
-            decoded
-        }
-
         let (run, exercise, wire, events, close, dropped) = run_on_worker(|context| {
             Box::pin(async move {
                 tokio::time::pause();
@@ -14697,9 +14697,271 @@ pub mod h2 {
         });
     }
 
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum PeerGoawayControls {
+        Alone,
+        PingBefore,
+        PingAfter,
+        PingAfterSplitBatch,
+    }
+
+    /// Settings are settled and the writer is held before an idle upstream
+    /// peer's controls arrive with EOF. The reader closes reads after parsing
+    /// them, so releasing the writer writes the reply that the
+    /// callback generated, with a ping reply beside it in the ping cases.
+    /// The split case limits writes to 8 bytes, so its first batch lies
+    /// within the 17-byte GOAWAY and the ping reply follows in later egress.
+    /// Only the reply alone is the drain finishing.
+    fn assert_upstream_peer_goaway_reply_write_error(controls: PeerGoawayControls) {
+        run_on_worker(move |context| {
+            Box::pin(async move {
+                let mut peer = Http2Codec::new(TransportDirection::Downstream);
+                let mut callback = IgnoreCodecEvents;
+                let mut output = BufQueue::new(1 << 20);
+                peer.generate_configured_settings(&mut output, &mut callback)
+                    .expect("peer settings");
+                peer.generate(&mut output, EgressFrame::SettingsAck, &mut callback)
+                    .expect("peer settings acknowledgement");
+                let settings = output
+                    .coalesce(output.chain_length())
+                    .expect("peer settings bytes")
+                    .to_vec();
+                let mut output = BufQueue::new(1 << 20);
+                if controls == PeerGoawayControls::PingBefore {
+                    peer.generate(
+                        &mut output,
+                        EgressFrame::PingRequest { data: Some(11) },
+                        &mut callback,
+                    )
+                    .expect("peer ping");
+                }
+                peer.generate(
+                    &mut output,
+                    EgressFrame::Goaway {
+                        last_stream: StreamId::UNSPECIFIED,
+                        code: H2ErrorCode::NO_ERROR,
+                        debug_data: None,
+                    },
+                    &mut callback,
+                )
+                .expect("peer GOAWAY");
+                if matches!(
+                    controls,
+                    PeerGoawayControls::PingAfter | PeerGoawayControls::PingAfterSplitBatch
+                ) {
+                    peer.generate(
+                        &mut output,
+                        EgressFrame::PingRequest { data: Some(11) },
+                        &mut callback,
+                    )
+                    .expect("peer ping");
+                }
+                let peer_controls = output
+                    .coalesce(output.chain_length())
+                    .expect("peer control bytes")
+                    .to_vec();
+                let release_controls = Arc::new(tokio::sync::Notify::new());
+                let (transport, state) = FixtureTransport::new([
+                    FixtureRead::Data(settings),
+                    FixtureRead::WaitDataEof(Arc::clone(&release_controls), peer_controls),
+                ]);
+                let (session, handle) = UniplexSession::new_http2(
+                    context,
+                    TransportDirection::Upstream,
+                    transport,
+                    None,
+                    SessionConfig {
+                        maximum_write_size: if controls == PeerGoawayControls::PingAfterSplitBatch {
+                            8
+                        } else {
+                            SessionConfig::default().maximum_write_size
+                        },
+                        ..SessionConfig::default()
+                    },
+                    Http2SessionConfig::default(),
+                )
+                .expect("upstream H2 session");
+                let events = Rc::new(RefCell::new(Vec::new()));
+                session
+                    .add_lifecycle_observer(Rc::new(LifecycleProbe {
+                        events: Rc::clone(&events),
+                    }))
+                    .expect("lifecycle observer");
+                let mut run = Box::pin(session.run());
+                drive_session_until(run.as_mut(), "the settings acknowledgement", || {
+                    decode_client_frames(&state.borrow().writes.concat()).settings_acks == 1
+                })
+                .await;
+                let release_writer = Rc::new(tokio::sync::Notify::new());
+                handle.hold_writer_for_test(Rc::clone(&release_writer));
+                release_controls.notify_one();
+                drive_session_until(run.as_mut(), "the peer GOAWAY", || {
+                    events.borrow().contains(&LifecycleEvent::Http2Goaway {
+                        last_good_stream: StreamId::UNSPECIFIED,
+                        code: HttpErrorCode::NO_ERROR,
+                    })
+                })
+                .await;
+                state.borrow_mut().write_error = Some(HttpErrorCode::TRANSPORT_WRITE_ERROR);
+                release_writer.notify_one();
+                let result = tokio::time::timeout(Duration::from_secs(5), run.as_mut())
+                    .await
+                    .expect("the peer GOAWAY reply write error ends the session");
+                let decoded = decode_client_frames(&state.borrow().writes.concat());
+                assert!(
+                    decoded.goaways.is_empty(),
+                    "the reply did not reach the wire"
+                );
+                assert!(
+                    decoded.ping_replies.is_empty(),
+                    "the ping reply did not reach the wire"
+                );
+                if controls == PeerGoawayControls::PingAfterSplitBatch {
+                    assert!(
+                        state.borrow().writes.iter().all(|write| write.len() <= 8),
+                        "each write honors the 8-byte maximum"
+                    );
+                }
+                if controls == PeerGoawayControls::Alone {
+                    let summary = result.expect("a peer that closed finishes the drain");
+                    assert!(!summary.reset);
+                    assert_eq!(state.borrow().close, FixtureClose::ShutdownWrite);
+                } else {
+                    let error =
+                        result.expect_err("egress beside the final GOAWAY is not a finished drain");
+                    assert_eq!(error.code(), HttpErrorCode::TRANSPORT_WRITE_ERROR);
+                    assert_eq!(state.borrow().close, FixtureClose::Reset);
+                }
+            })
+        });
+    }
+
+    /// A peer GOAWAY after the maximum stream gets an initial reply, because
+    /// that reply carries the maximum stream too. The peer then reaches EOF,
+    /// and the final GOAWAY that the drain generates fails to write alone.
+    fn assert_initial_peer_goaway_reply_then_final_write_error() {
+        run_on_worker(|context| {
+            Box::pin(async move {
+                let maximum_stream = StreamId::new(0x7fff_ffff);
+                let mut peer = Http2Codec::new(TransportDirection::Upstream);
+                peer.set_next_egress_stream_id(0x7fff_ffff);
+                assert_eq!(peer.create_stream(), maximum_stream);
+                let mut initial = eligibility_frame(&mut peer, EgressFrame::ConnectionPreface);
+                let mut settings = BufQueue::new(256);
+                peer.generate_configured_settings(&mut settings, &mut IgnoreCodecEvents)
+                    .expect("maximum-stream peer settings");
+                initial.extend_from_slice(
+                    &settings
+                        .coalesce(settings.chain_length())
+                        .expect("peer settings bytes"),
+                );
+                let mut request = roxygen_core::message::HttpMessage::new();
+                request.set_method(HttpMethod::Get).expect("GET method");
+                request.set_url(b"/maximum", false).expect("request URL");
+                request.set_http_version(1, 1);
+                request
+                    .headers_mut()
+                    .add(HttpHeaderCode::Host, b"example.com");
+                initial.extend(eligibility_frame(
+                    &mut peer,
+                    EgressFrame::Headers {
+                        stream: maximum_stream,
+                        message: &request,
+                        end_stream: true,
+                        extra_headers: None,
+                    },
+                ));
+                let controls = eligibility_frame(
+                    &mut peer,
+                    EgressFrame::Goaway {
+                        last_stream: StreamId::UNSPECIFIED,
+                        code: H2ErrorCode::NO_ERROR,
+                        debug_data: None,
+                    },
+                );
+                let release_goaway = Arc::new(tokio::sync::Notify::new());
+                let release_eof = Arc::new(tokio::sync::Notify::new());
+                let (transport, state) = FixtureTransport::new([
+                    FixtureRead::Data(initial),
+                    FixtureRead::WaitData(Arc::clone(&release_goaway), controls),
+                    FixtureRead::WaitDataEof(Arc::clone(&release_eof), Vec::new()),
+                ]);
+                let handler: Rc<dyn HttpHandler> = Rc::new(FixtureHandler {
+                    status: 200,
+                    response_body: 0,
+                    response_error: None,
+                    invocations: Rc::new(Cell::new(0)),
+                    request_body: Rc::new(Cell::new(0)),
+                });
+                let (session, _) = UniplexSession::new_http2(
+                    context,
+                    TransportDirection::Downstream,
+                    transport,
+                    Some(handler),
+                    SessionConfig::default(),
+                    Http2SessionConfig {
+                        goaway_timeout: Duration::from_secs(60),
+                        ..Http2SessionConfig::default()
+                    },
+                )
+                .expect("maximum-stream session");
+                let mut run = Box::pin(session.run());
+                drive_session_until(run.as_mut(), "the response", || {
+                    decode_maximum_stream(&state.borrow().writes.concat()).header_statuses
+                        == [(maximum_stream, 200)]
+                })
+                .await;
+                release_goaway.notify_one();
+                drive_session_until(run.as_mut(), "the initial GOAWAY reply", || {
+                    decode_maximum_stream(&state.borrow().writes.concat()).goaways
+                        == [(maximum_stream, H2ErrorCode::NO_ERROR)]
+                })
+                .await;
+                state.borrow_mut().write_error = Some(HttpErrorCode::TRANSPORT_WRITE_ERROR);
+                release_eof.notify_one();
+                let summary = tokio::time::timeout(Duration::from_secs(5), run.as_mut())
+                    .await
+                    .expect("the final GOAWAY write error ends the session")
+                    .expect("a peer that closed finishes the drain");
+                assert!(!summary.reset);
+                assert_eq!(state.borrow().close, FixtureClose::ShutdownWrite);
+                assert_eq!(
+                    decode_maximum_stream(&state.borrow().writes.concat()).control_frame_order,
+                    [(u64::from(FrameType::GOAWAY.as_u8()), 0)],
+                    "the final GOAWAY did not reach the wire"
+                );
+            })
+        });
+    }
+
     #[test]
     fn h2_peer_closed_final_goaway_only_finishes_the_drain() {
         assert_final_goaway_only_write_error(HttpErrorCode::TRANSPORT_WRITE_ERROR);
+    }
+
+    #[test]
+    fn h2_upstream_peer_goaway_reply_only_write_error_finishes_the_drain() {
+        assert_upstream_peer_goaway_reply_write_error(PeerGoawayControls::Alone);
+    }
+
+    #[test]
+    fn h2_upstream_ping_reply_before_the_peer_goaway_reply_fails_the_session() {
+        assert_upstream_peer_goaway_reply_write_error(PeerGoawayControls::PingBefore);
+    }
+
+    #[test]
+    fn h2_upstream_ping_reply_after_the_peer_goaway_reply_fails_the_session() {
+        assert_upstream_peer_goaway_reply_write_error(PeerGoawayControls::PingAfter);
+    }
+
+    #[test]
+    fn h2_upstream_ping_reply_after_a_split_peer_goaway_reply_fails_the_session() {
+        assert_upstream_peer_goaway_reply_write_error(PeerGoawayControls::PingAfterSplitBatch);
+    }
+
+    #[test]
+    fn h2_initial_peer_goaway_reply_does_not_take_the_final_range() {
+        assert_initial_peer_goaway_reply_then_final_write_error();
     }
 
     #[test]

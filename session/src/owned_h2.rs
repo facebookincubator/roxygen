@@ -5687,6 +5687,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             }
         }
         self.take_completion(id, stream, None);
+        self.take_deferred_stop(id, stream);
         let acknowledge = stream.signals.acknowledge.replace(0);
         if self.failure.fatal.is_none() {
             let credit = (|| {
@@ -5924,6 +5925,60 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         }
     }
 
+    /// Takes a downstream reader stop that an active read defers, once the
+    /// response has ended. The read still holds completion and retirement.
+    #[inline(always)]
+    fn take_deferred_stop<E: ExchangeStorage<UPSTREAM>>(
+        &mut self,
+        id: StreamId,
+        stream: &mut Stream<E, UPSTREAM>,
+    ) {
+        if UPSTREAM
+            || !stream.response_complete
+            || stream.consumed
+            || stream.reset
+            || stream.signals.source_complete.get()
+            || stream.signals.take_stopped().is_none()
+        {
+            return;
+        }
+        self.reset_stopped_after_response(id, stream);
+    }
+
+    /// Without draining, resets a stopped upload whose response has ended.
+    /// Ingress is rejected from here, so EOF and late frames do not cancel
+    /// the exchange, and earlier credit does not follow the reset. A
+    /// draining session abandons the stream at retirement instead.
+    #[cold]
+    fn reset_stopped_after_response<E: ExchangeStorage<UPSTREAM>>(
+        &mut self,
+        id: StreamId,
+        stream: &mut Stream<E, UPSTREAM>,
+    ) {
+        if stream.wire_ingress_complete
+            || stream.reset_after_response
+            || self.connection.state.config.drain_request_body_on_drop
+        {
+            return;
+        }
+        stream.reset_after_response = true;
+        stream.signals.acknowledge.set(0);
+        if self.failure.fatal.is_none() {
+            stream.ingress_rejected = true;
+            if let Err(error) = self.connection.codec.generate(
+                self.egress,
+                EgressFrame::Reset {
+                    stream: id,
+                    code: H2ErrorCode::NO_ERROR,
+                },
+                &mut NoopCallback,
+            ) {
+                push_connection_failure(&mut self.failure.failures, error);
+            }
+            self.fence_reset(id, stream);
+        }
+    }
+
     /// Whether a request body read timeout that the application's last poll observed has ended
     /// the stream (`Stream::reset`), with a reset or an immediate 408. The session core runs the
     /// source's completion callback, queued inside that read, before the handler's result or
@@ -6010,31 +6065,8 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         } else if error.code() == HttpErrorCode::NO_ERROR {
             if !stream.response_complete {
                 stream.reset_after_response = !stream.wire_ingress_complete;
-            } else if !stream.wire_ingress_complete
-                && !stream.reset_after_response
-                && !self.connection.state.config.drain_request_body_on_drop
-            {
-                // Without draining, a stop that arrived after END_STREAM
-                // resets the upload now, recording the local reset that late
-                // frames meet after retirement. Earlier credit does not
-                // follow it. A draining session does not send such a reset:
-                // retirement abandons the stream and the codec discards its
-                // late frames.
-                stream.reset_after_response = true;
-                stream.signals.acknowledge.set(0);
-                if self.failure.fatal.is_none() {
-                    if let Err(error) = self.connection.codec.generate(
-                        self.egress,
-                        EgressFrame::Reset {
-                            stream: id,
-                            code: H2ErrorCode::NO_ERROR,
-                        },
-                        &mut NoopCallback,
-                    ) {
-                        push_connection_failure(&mut self.failure.failures, error);
-                    }
-                    self.fence_reset(id, stream);
-                }
+            } else {
+                self.reset_stopped_after_response(id, stream);
             }
         } else if error.code() == HttpErrorCode::READ_TIMEOUT && !stream.response_headers {
             // The session core's stream read timeout before the response head: 408, from a
@@ -6947,8 +6979,10 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             }
             self.take_stopped(stream);
             if stream.reset_after_response {
-                // Credit reported before the stop does not follow the reset.
+                // Credit reported before the stop does not follow the reset,
+                // and ingress is rejected from here.
                 stream.signals.acknowledge.set(0);
+                stream.ingress_rejected = true;
                 self.connection.codec.generate(
                     self.egress,
                     EgressFrame::Reset {
