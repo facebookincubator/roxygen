@@ -293,6 +293,7 @@ fn check_admission(
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", feature = "http3"))]
 pub(crate) fn bind_connection(
     handler: HttpHandlerRef,
     connection: Arc<ConnectionContext>,
@@ -303,11 +304,13 @@ pub(crate) fn bind_connection(
     })
 }
 
+#[cfg(all(target_os = "linux", feature = "http3"))]
 struct ConnectionHandler {
     handler: HttpHandlerRef,
     connection: Arc<ConnectionContext>,
 }
 
+#[cfg(all(target_os = "linux", feature = "http3"))]
 impl HttpHandler for ConnectionHandler {
     fn handle_request(
         &self,

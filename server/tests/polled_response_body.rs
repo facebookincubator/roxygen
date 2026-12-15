@@ -468,11 +468,10 @@ fn a_polling_fed_token_stream_polls_its_source_twice_per_body_event() {
 }
 
 /// With `router_session`'s settings, a fed token stream polled in place makes
-/// two fewer heap allocations per body event than the same stream read through
-/// futures (the source's read future and the session's exchange wrapper), with
-/// the same number of source polls.
+/// one fewer heap allocation per body event than the same stream read through
+/// futures (the source's read future), with the same number of source polls.
 #[test]
-fn a_polling_fed_token_stream_saves_two_allocations_per_body_event_with_the_router_settings() {
+fn a_polling_fed_token_stream_saves_one_allocation_per_body_event_with_the_router_settings() {
     let (boxed_polls, boxed_allocations) =
         fed_token_costs_per_event(router_session(), fed_response);
     let (polled_polls, polled_allocations) =
@@ -485,7 +484,7 @@ fn a_polling_fed_token_stream_saves_two_allocations_per_body_event_with_the_rout
     if COUNTS_EVERY_CRATE {
         assert_eq!(
             boxed_allocations - polled_allocations,
-            2,
+            1,
             "{boxed_allocations} allocations per body event with read futures, {polled_allocations} polled"
         );
     }
