@@ -1796,6 +1796,16 @@ fn quiesce_with_an_idle_session(
 ) -> (Option<(Option<u16>, bool, bool)>, bool, usize) {
     let origin = Origin::start(protocol);
     let address = origin.address;
+    if protocol == CodecProtocol::Http3 {
+        // One exchange on a connection of its own first, so that the TLS
+        // stack's one-time RNG seeding stays out of the RTT samples that set
+        // how long the measured session's close takes.
+        run_on_worker(move |context| async move {
+            let session = connect_owned(&context, address, protocol, untimed()).await;
+            exchange(&session, Exchange::Fixed).await;
+            close(&session).await;
+        });
+    }
     let (ready, readiness) = mpsc::channel();
     let mut owner = RuntimeOwner::start(RuntimeConfig {
         workers: 1,
