@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use mvfstr_proto::CloseReason;
 use mvfstr_proto::Initiator;
+use mvfstr_proto::TlsFailure;
 use mvfstr_proto::TransportErrorCode;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
@@ -137,10 +138,12 @@ impl H3Failure {
         reason: CloseReason,
         initiator: Initiator,
         connected: bool,
-        local_tls: Option<&rustls::Error>,
+        local_tls: Option<&TlsFailure>,
     ) -> Self {
         let kind = match (&reason, local_tls) {
-            (_, Some(rustls::Error::InvalidCertificate(_))) => H3FailureKind::TlsVerification,
+            (_, Some(TlsFailure::Rustls(rustls::Error::InvalidCertificate(_)))) => {
+                H3FailureKind::TlsVerification
+            }
             (_, Some(_)) => H3FailureKind::Tls,
             (CloseReason::Transport { code, .. }, _) if code.crypto_alert().is_some() => {
                 H3FailureKind::Tls

@@ -35,6 +35,7 @@ use mvfstr_proto::SendOrder;
 use mvfstr_proto::StreamError;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamMut;
+use mvfstr_proto::TlsFailure;
 
 /// The connection operations of the session.
 pub(crate) trait Transport {
@@ -59,7 +60,7 @@ pub(crate) trait Transport {
     fn openable_bi(&self) -> u64;
 
     /// Returns the TLS error that made this endpoint close the connection, if one did.
-    fn local_tls_error(&self) -> Option<&rustls::Error>;
+    fn local_tls_error(&self) -> Option<&TlsFailure>;
 
     /// Gives mutable access to an open stream.
     fn stream(&mut self, id: StreamId) -> Result<Self::Stream<'_>, StreamError>;
@@ -265,7 +266,7 @@ impl Transport for Conn<'_> {
         Connection::openable_streams(self, Dir::Bi)
     }
 
-    fn local_tls_error(&self) -> Option<&rustls::Error> {
+    fn local_tls_error(&self) -> Option<&TlsFailure> {
         Connection::local_tls_error(self)
     }
 

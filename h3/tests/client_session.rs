@@ -43,6 +43,7 @@ use mvfstr_proto::Initiator;
 use mvfstr_proto::Side;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
+use mvfstr_proto::TlsFailure;
 use mvfstr_proto::TransportConfig;
 use mvfstr_proto::TransportErrorCode;
 use mvfstr_proto::config::TransportConfigBuilder;
@@ -900,7 +901,7 @@ fn a_failed_connect_is_typed_by_its_cause() {
             H3FailureKind::Io,
         ),
         (
-            DriverConnectError::Endpoint(ConnectError::Tls(rustls::Error::General(
+            DriverConnectError::Endpoint(ConnectError::Tls(TlsFailure::General(
                 "no session".to_owned(),
             ))),
             HttpErrorCode::CONNECT_ERROR,
@@ -2961,7 +2962,7 @@ fn close_failure(
     reason: CloseReason,
     initiator: Initiator,
     connected: bool,
-    local_tls: Option<rustls::Error>,
+    local_tls: Option<TlsFailure>,
 ) -> H3Failure {
     let mut h = if connected {
         Harness::connected()
@@ -2991,7 +2992,9 @@ fn transport(code: TransportErrorCode) -> CloseReason {
 
 #[test]
 fn connection_closes_are_typed_by_their_cause() {
-    let unverified = rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer);
+    let unverified = TlsFailure::Rustls(rustls::Error::InvalidCertificate(
+        CertificateError::UnknownIssuer,
+    ));
     let cases = [
         // A server that rejects the client's certificate closes after the client's handshake.
         (
@@ -3012,7 +3015,7 @@ fn connection_closes_are_typed_by_their_cause() {
             transport(TransportErrorCode::crypto(40)),
             Initiator::Local,
             false,
-            Some(rustls::Error::General("handshake".to_owned())),
+            Some(TlsFailure::General("handshake".to_owned())),
             H3FailureKind::Tls,
         ),
         (

@@ -32,6 +32,7 @@ use mvfstr_proto::SendOrder;
 use mvfstr_proto::Side;
 use mvfstr_proto::StreamError;
 use mvfstr_proto::StreamId;
+use mvfstr_proto::TlsFailure;
 use mvfstr_proto::datagram::datagram_frame_len;
 
 use crate::transport::DatagramPullSink;
@@ -140,7 +141,7 @@ pub(crate) struct FakeConn {
     /// The ALPN protocol the handshake negotiated.
     pub(crate) alpn: Option<Vec<u8>>,
     /// The TLS error that made this endpoint close the connection.
-    pub(crate) local_tls_error: Option<rustls::Error>,
+    pub(crate) local_tls_error: Option<TlsFailure>,
     /// The send window of the unidirectional streams the session opens.
     pub(crate) uni_send_window: usize,
     pub(crate) closed: Option<u64>,
@@ -304,7 +305,7 @@ impl Transport for FakeConn {
         self.bi_limit.saturating_sub(self.next_bi)
     }
 
-    fn local_tls_error(&self) -> Option<&rustls::Error> {
+    fn local_tls_error(&self) -> Option<&TlsFailure> {
         self.local_tls_error.as_ref()
     }
 
