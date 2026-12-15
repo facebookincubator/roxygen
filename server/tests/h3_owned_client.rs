@@ -349,6 +349,15 @@ fn echo_server() -> (HttpServer, SocketAddr) {
     (server, addr)
 }
 
+/// Runs one GET against a server of its own, so that the process's one-time TLS RNG seeding stays
+/// out of the RTT samples that set how long a timed connection's close takes.
+fn warm_tls() {
+    let (server, addr) = echo_server();
+    let (_, closed) = fetch_all(addr, &["/warm-up"]);
+    closed.expect("the warm-up connection closes cleanly");
+    server.force_stop().expect("the warm-up server stops");
+}
+
 /// Connects to `addr` from a fresh endpoint on the job's worker with `config` and `settings`.
 async fn connect_with(
     context: &WorkerContext,
@@ -394,6 +403,7 @@ fn a_post_carries_a_large_body_each_way() {
 #[test]
 fn close_when_idle_after_a_post_closes_once_the_peer_acknowledges_the_body() {
     let (server, addr) = echo_server();
+    warm_tls();
     let worker = ManagedWorker::new(64).expect("a client worker");
     let (status, closed, elapsed, body) = run(&worker.handle(), move |context| async move {
         let settings = H3ClientSettings::default();
@@ -870,6 +880,7 @@ fn a_worker_with_open_connections_joins_well_inside_the_drivers_quiesce_grace() 
     };
     let server = HttpServer::start(config, held_handlers(&started, &released), None)
         .expect("the server starts");
+    warm_tls();
     let mut owner = RuntimeOwner::start(RuntimeConfig {
         workers: 1,
         command_capacity: 64,
