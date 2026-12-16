@@ -645,16 +645,19 @@ mod tests {
     use std::net::TcpStream;
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
+    use std::time::Instant;
 
     use bytes::Bytes;
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use roxygen_core::buf_queue::BufQueue;
+    use roxygen_core::connection::TransportEndpoint;
     use roxygen_core::fixed_source::HttpFixedSource;
     use roxygen_core::handler::HandlerSessionContext;
     use roxygen_core::handler::HttpHandler;
@@ -775,6 +778,26 @@ mod tests {
         }
     }
 
+    fn accept_within(listener: &TcpListener) -> TcpStream {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    socket
+                        .set_nonblocking(false)
+                        .expect("the connection should block");
+                    return socket;
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("client should connect: {error}"),
+            }
+        }
+    }
+
     struct FixedHandler;
 
     impl HttpHandler for FixedHandler {
@@ -809,6 +832,59 @@ mod tests {
 
     fn handler_factory() -> HandlerFactory {
         Arc::new(|_| Rc::new(FixedHandler) as HttpHandlerRef)
+    }
+
+    /// Answers `together` only once two requests are in flight at the same time.
+    struct ConcurrentHandler {
+        arrived: Arc<AtomicUsize>,
+        peers: Arc<Mutex<Vec<TransportEndpoint>>>,
+    }
+
+    impl HttpHandler for ConcurrentHandler {
+        fn handle_request(
+            &self,
+            context: HandlerSessionContext,
+            mut request: HttpSourceHolder,
+        ) -> LocalHandlerFuture {
+            if let Some(connection) = context.connection_context() {
+                self.peers
+                    .lock()
+                    .expect("the peer list should not be poisoned")
+                    .push(connection.peer_endpoint().clone());
+            }
+            let arrived = Arc::clone(&self.arrived);
+            Box::pin(async move {
+                let header = request.read_header_event().await?;
+                if !header.eom() {
+                    loop {
+                        let event = request.read_body_event(u32::MAX).await?;
+                        if event.eom() {
+                            break;
+                        }
+                    }
+                }
+                arrived.fetch_add(1, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while arrived.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let body: &[u8] = if arrived.load(Ordering::SeqCst) >= 2 {
+                    b"together"
+                } else {
+                    b"alone"
+                };
+                Ok(HttpSourceHolder::new(Box::new(
+                    HttpFixedSource::make_fixed_response(
+                        200,
+                        Some(
+                            BufQueue::from_bytes(Bytes::copy_from_slice(body), body.len())
+                                .expect("test body is bounded"),
+                        ),
+                    )
+                    .expect("test response is valid"),
+                )))
+            })
+        }
     }
 
     fn run(arguments: &[String]) -> (i32, Vec<u8>, Vec<u8>) {
@@ -1749,5 +1825,212 @@ mod tests {
             "http://definitely-not-a-host.invalid/".to_owned(),
         ]);
         assert_eq!(resolve_code, 6, "DNS failure should use curl code 6");
+    }
+
+    #[test]
+    fn a_timed_out_response_does_not_block_the_next_transfer() {
+        // The first response stalls part-way through its body and its connection
+        // stays open, so the second transfer only completes on a new connection.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback should bind");
+        listener
+            .set_nonblocking(true)
+            .expect("accepts should be bounded");
+        let address = listener.local_addr().expect("listener has an address");
+        let server = thread::spawn(move || {
+            let mut first = accept_within(&listener);
+            let first_request = read_request(&mut first).expect("a request should arrive");
+            first
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\npart")
+                .expect("the partial response should write");
+            let mut second = accept_within(&listener);
+            let second_request = read_request(&mut second).expect("a request should arrive");
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\ntwo")
+                .expect("the second response should write");
+            vec![first_request, second_request]
+        });
+        let (code, stdout, stderr) = run(&[
+            "-q".to_owned(),
+            "-sS".to_owned(),
+            "--max-time".to_owned(),
+            "2".to_owned(),
+            format!("http://{address}/one"),
+            format!("http://{address}/two"),
+        ]);
+        assert_eq!(
+            code,
+            28,
+            "the stalled transfer should time out: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(stdout, b"two", "the next transfer should still complete");
+        let requests = server.join().expect("server should not panic");
+        assert!(String::from_utf8_lossy(&requests[1]).starts_with("GET /two HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn parallel_http2_transfers_share_one_connection_concurrently() {
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let factory: HandlerFactory = Arc::new({
+            let peers = Arc::clone(&peers);
+            move |_| {
+                Rc::new(ConcurrentHandler {
+                    arrived: Arc::clone(&arrived),
+                    peers: Arc::clone(&peers),
+                }) as HttpHandlerRef
+            }
+        });
+        let server = ScopedHttpServer::start(
+            ServerConfig {
+                plaintext_protocol: CodecProtocol::Http2,
+                ..ServerConfig::default()
+            },
+            factory,
+            None,
+        )
+        .expect("Roxygen HTTP/2 server should start");
+        let address = server.address().expect("server should expose an address");
+        let (code, stdout, stderr) = run(&[
+            "-q".to_owned(),
+            "-sS".to_owned(),
+            "-Z".to_owned(),
+            "--http2".to_owned(),
+            format!("http://{address}/one"),
+            format!("http://{address}/two"),
+        ]);
+        assert_eq!(
+            code,
+            0,
+            "the parallel HTTP/2 requests should succeed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(stdout, b"togethertogether");
+        let peers = peers.lock().expect("the peer list should not be poisoned");
+        assert_eq!(peers.len(), 2);
+        assert_eq!(
+            peers[0], peers[1],
+            "both streams should run on the one pooled connection"
+        );
+        assert!(peers[0].socket_address().is_some());
+    }
+
+    #[test]
+    fn an_interim_response_precedes_a_chunked_final_response() {
+        let server = LocalServer::start_persistent(vec![
+            b"HTTP/1.1 103 Early Hints\r\nLink: </style>; rel=preload\r\n\r\n\
+              HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n\
+              5\r\nhello\r\n0\r\nX-Checksum: abc\r\n\r\n"
+                .to_vec(),
+        ]);
+        let (code, stdout, stderr) = run(&[
+            "-q".to_owned(),
+            "-sS".to_owned(),
+            "-i".to_owned(),
+            format!("{}/", server.url),
+        ]);
+        assert_eq!(
+            code,
+            0,
+            "the request should succeed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(
+            stdout.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "only the final headers should be emitted: {}",
+            String::from_utf8_lossy(&stdout)
+        );
+        assert!(stdout.ends_with(b"hello"));
+        server.finish();
+    }
+
+    #[test]
+    fn parallel_http11_transfers_dial_a_connection_each() {
+        // Neither response is sent until both requests have arrived, so one
+        // pooled connection, however it is reused, cannot complete the run.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback should bind");
+        listener
+            .set_nonblocking(true)
+            .expect("accepts should be bounded");
+        let address = listener.local_addr().expect("listener has an address");
+        let server = thread::spawn(move || {
+            let arrived = Arc::new(AtomicUsize::new(0));
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let mut socket = accept_within(&listener);
+                let arrived = Arc::clone(&arrived);
+                handlers.push(thread::spawn(move || {
+                    let request = read_request(&mut socket).expect("a request should arrive");
+                    arrived.fetch_add(1, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(4);
+                    while arrived.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let body: &[u8] = if arrived.load(Ordering::SeqCst) >= 2 {
+                        b"together"
+                    } else {
+                        b"alone"
+                    };
+                    let mut response = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    response.extend_from_slice(body);
+                    socket.write_all(&response).expect("response should write");
+                    request
+                }));
+            }
+            handlers
+                .into_iter()
+                .map(|handler| handler.join().expect("handler should not panic"))
+                .collect::<Vec<_>>()
+        });
+        let (code, stdout, stderr) = run(&[
+            "-q".to_owned(),
+            "-sS".to_owned(),
+            "-Z".to_owned(),
+            format!("http://{address}/one"),
+            format!("http://{address}/two"),
+        ]);
+        assert_eq!(
+            code,
+            0,
+            "the parallel HTTP/1.1 requests should succeed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(stdout, b"togethertogether");
+        assert_eq!(server.join().expect("server should not panic").len(), 2);
+    }
+
+    #[test]
+    fn head_responses_leave_the_connection_reusable() {
+        let server = LocalServer::start_persistent(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nX-One: 1\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\nX-Two: 2\r\n\r\n"
+                .to_vec(),
+        ]);
+        let (code, stdout, stderr) = run(&[
+            "-q".to_owned(),
+            "-sS".to_owned(),
+            "-I".to_owned(),
+            "-m".to_owned(),
+            "5".to_owned(),
+            format!("{}/one", server.url),
+            format!("{}/two", server.url),
+        ]);
+        assert_eq!(
+            code,
+            0,
+            "both HEAD requests should succeed: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let stdout = String::from_utf8_lossy(&stdout);
+        assert!(stdout.contains("X-One: 1\r\n"), "{stdout}");
+        assert!(stdout.contains("X-Two: 2\r\n"), "{stdout}");
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(String::from_utf8_lossy(&requests[0]).starts_with("HEAD /one HTTP/1.1\r\n"));
+        assert!(String::from_utf8_lossy(&requests[1]).starts_with("HEAD /two HTTP/1.1\r\n"));
     }
 }

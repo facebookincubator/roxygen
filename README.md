@@ -147,8 +147,8 @@ you reserve a slot, submit a request head and body or a whole request
 source, and read the response from the `HttpResponseSource` that the
 submission returns. See [`examples/owned_client.rs`][owned-client].
 `ClientSession`, on `UniplexSession`, remains for CONNECT, explicit tunnels
-and the curl and Tower clients. A direct explicit send runs on the owned
-drivers.
+and the Tower client. A direct explicit send and the curl client run on the
+owned drivers.
 
 Current limits of the owned drivers:
 

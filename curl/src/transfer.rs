@@ -44,8 +44,8 @@ use roxygen_client::connector::ClientTransportOptions;
 use roxygen_client::connector::ConnectionParams;
 use roxygen_client::connector::DnsResolver;
 use roxygen_client::connector::LocalClientFuture;
-use roxygen_client::pool::ClientConnectionCache;
-use roxygen_client::pool::GetSessionResult;
+use roxygen_client::owned::OwnedClientConnectionCache;
+use roxygen_client::owned::OwnedGetSessionResult;
 use roxygen_client::pool::PoolError;
 use roxygen_client::pool::PoolParams;
 use roxygen_core::buf_queue::BufQueue;
@@ -212,7 +212,7 @@ struct ConnectionKey {
 }
 
 struct ConnectionManager {
-    cache: ClientConnectionCache,
+    cache: OwnedClientConnectionCache,
     connection_template: ConnectionParams,
     connections: RefCell<BTreeMap<ConnectionKey, ConnectionParams>>,
 }
@@ -220,7 +220,7 @@ struct ConnectionManager {
 impl ConnectionManager {
     fn new(context: WorkerContext, options: &Options, environment: &PreparedEnvironment) -> Self {
         let maximum_pools = options.transfers.len().saturating_add(MAX_REDIRECTS).max(1);
-        let cache = ClientConnectionCache::new(context, maximum_pools);
+        let cache = OwnedClientConnectionCache::new(context, maximum_pools);
         cache
             .set_pool_params(PoolParams {
                 max_connections: if options.parallel && options.http_version == HttpVersion::Http11
@@ -253,7 +253,7 @@ impl ConnectionManager {
         options: &Options,
         target: &Url,
         proxy: Option<&Url>,
-    ) -> Result<GetSessionResult, TransferFailure> {
+    ) -> Result<OwnedGetSessionResult, TransferFailure> {
         let endpoint = proxy.unwrap_or(target);
         let host = endpoint.host_str().ok_or_else(|| TransferFailure {
             kind: FailureKind::Resolve,
@@ -313,7 +313,7 @@ impl ConnectionManager {
         port: u16,
         secure: bool,
         connection: ConnectionParams,
-        acquired: &GetSessionResult,
+        acquired: &OwnedGetSessionResult,
     ) -> Result<(), TransferFailure> {
         if !options.parallel || options.http_version != HttpVersion::Any {
             return Ok(());
@@ -852,7 +852,7 @@ fn response_body_chunks(mut body: BufQueue) -> impl Iterator<Item = Vec<u8>> {
 }
 
 async fn send_request(
-    acquired: GetSessionResult,
+    acquired: OwnedGetSessionResult,
     source: HttpSourceHolder,
     timeout: Duration,
     limit_rate: Option<u64>,
@@ -862,7 +862,7 @@ async fn send_request(
         .session
         .send_reserved_request(source, acquired.reservation, CancellationToken::never())
         .await?;
-    let mut source = response.source;
+    let mut source = response.source.into_source_owner().into_source_holder();
     source.set_read_timeout(timeout);
     let (headers, header_eom) = loop {
         let event = source.read_header_event().await?;
