@@ -30,7 +30,6 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
@@ -38,8 +37,6 @@ use std::task::Wake;
 use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
-
-static NEXT_SESSION_PING_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 use futures::future::MaybeDone;
 use roxygen_codec::CodecCallbackAction;
@@ -2736,7 +2733,7 @@ impl UniplexHandle {
 
     /// Queues an HTTP/2 PING request on this session.
     pub fn send_ping(&self) -> Result<u64, HttpError> {
-        let data = NEXT_SESSION_PING_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let data = crate::experimental::next_ping_token();
         let state = self.live_state()?;
         {
             let mut state = state.borrow_mut();
@@ -4345,7 +4342,7 @@ fn expire_ping_probe(
         drop_connection_for_ping_probe(state, transport, observer, context, shared);
         return;
     }
-    let data = NEXT_SESSION_PING_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let data = crate::experimental::next_ping_token();
     prober.probe.set(Some(data));
     prober
         .deadline

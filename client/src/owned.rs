@@ -45,24 +45,37 @@
 //! These are rejected with `INVALID_STATE_TRANSITION` and an error that names the field,
 //! instead of being ignored, before any dial unless ALPN must select the protocol first:
 //!
-//! - `lifecycle_observer`, `session_stats`, `header_codec_stats`, and `ping_probes` with a
-//!   nonzero interval.
+//! - `lifecycle_observer`, `session_stats` and `header_codec_stats`.
 //! - On HTTP/2, an `ENABLE_PUSH` setting other than 0. A TLS dial checks it against the
 //!   protocol ALPN selects, so an HTTP/1.1 session ignores the setting.
+//! - On HTTP/1.1, `ping_probes` with a nonzero interval, since PING is an HTTP/2 frame. A
+//!   TLS dial checks the interval against the protocol ALPN selects, so a dial that ALPN
+//!   puts on HTTP/1.1 fails.
+//! - `ping_probes` with a nonzero interval and a zero timeout, which the protocols a TLS
+//!   dial can select both refuse, so a dial and a dialing pool refuse it before any
+//!   connection is made.
 //! - `non_abortive_close` on TLS, in a dial or an attachment, as for a `ClientSession`.
 //!
 //! These behave as they do on `ClientSession`:
 //!
-//! - On HTTP/2, `settings`, `max_concurrent_outgoing_streams`, `connection_flow_control` and
-//!   `header_indexing_strategy`.
+//! - On HTTP/2, `settings`, `max_concurrent_outgoing_streams`, `connection_flow_control`,
+//!   `header_indexing_strategy` and `ping_probes`, whose timeout the upstream observer
+//!   reports.
 //! - On HTTP/1.1, `unframed_bodiless_http1_requests`.
 //! - On both, all three session timers, `deliver_ingress_before_abort` and, on a plaintext
 //!   transport, `non_abortive_close`. On HTTP/1.1 the read timeout drains the connection and
 //!   bounds the pause behind an unread response body, and the stream read timeout bounds each
 //!   response read, a pull-through body's included, once the request's end is serialized.
 //!
-//! The one difference is that an HTTP/2 session adds `ENABLE_PUSH=0` to settings that lack
-//! it, where `ClientSession` advertises 1. HTTP/1.1 sessions ignore the HTTP/2-only fields.
+//! `upstream_observer` is the owned drivers' alone, and a classic `ClientSession` rejects
+//! it. It is installed before the session runs and composed with its pool's observer.
+//! Only HTTP/2 calls its stream and connection events; HTTP/1.1 calls its admission
+//! events. `connect_http3` does not take this field.
+//!
+//! The one difference in the parameters above is that an HTTP/2 session adds
+//! `ENABLE_PUSH=0` to settings that lack it, where `ClientSession` advertises 1. HTTP/1.1
+//! sessions ignore the other HTTP/2-only fields and reject a nonzero `ping_probes`
+//! interval.
 //! Like uniplex sessions, HTTP/1.1 sessions read before committing a request, fail an
 //! unstarted request when the peer closes, and batch ready output.
 //!
@@ -113,6 +126,7 @@ use roxygen_core::events::HttpBodyEvent;
 use roxygen_core::events::HttpHeaderEvent;
 use roxygen_core::exchange::ExchangeCompletion;
 use roxygen_core::http::CodecProtocol;
+use roxygen_core::ids::StreamId;
 use roxygen_core::ingress_completion::IngressCompletion;
 use roxygen_core::message::SocketAddress;
 use roxygen_core::source_holder::HttpSourceHolder;
@@ -139,6 +153,8 @@ use roxygen_session::driver::SessionConfig;
 use roxygen_session::driver::SessionTransport;
 use roxygen_session::experimental::OwnedRequestProgressExt;
 use roxygen_session::http2::Http2SessionConfig;
+use roxygen_session::owned::OwnedSubmissionRetirement;
+use roxygen_session::owned::OwnedUpstreamDrain;
 use roxygen_session::owned::OwnedUpstreamObserver;
 use roxygen_session::owned_h1::Http1DriverConfig;
 use roxygen_session::owned_h1::OwnedH1ExclusiveSubmission;
@@ -226,6 +242,7 @@ struct SessionInner {
     worker_id: WorkerId,
     started: Instant,
     pool: PoolBinding,
+    observer: Rc<SessionObserver>,
 }
 
 /// A pooled session's link to its [`OwnedHttpSessionPool`].
@@ -292,6 +309,7 @@ enum PoolEvent {
 }
 
 /// The driver's callbacks, which feed the pool's notifications and counters.
+#[derive(Clone)]
 struct PoolObserver {
     session: Weak<SessionInner>,
     /// Held apart from `session` because the driver still reports stream resets after the
@@ -337,7 +355,11 @@ impl OwnedUpstreamObserver for PoolObserver {
         }
     }
 
-    fn peer_reset(&self, code: HttpErrorCode) {
+    fn peer_reset(&self, _stream: StreamId, code: HttpErrorCode) {
+        // A NO_ERROR reset only stopped an upload whose response arrived whole.
+        if code == HttpErrorCode::NO_ERROR {
+            return;
+        }
         self.count(|stats| {
             if code == HttpErrorCode::REFUSED_STREAM {
                 stats.refused_streams += 1;
@@ -345,6 +367,125 @@ impl OwnedUpstreamObserver for PoolObserver {
                 stats.reset_streams += 1;
             }
         });
+    }
+}
+
+/// The one observer a driver takes, composed of the caller's and its pool's. The caller's
+/// runs first, so a relay's state is current before the pool wakes a waiter, and each runs
+/// under its own unwind boundary: a caller that panics does not keep the pool's callback
+/// from running, and the first panic then reaches the driver, which contains it and drains
+/// the session.
+struct SessionObserver {
+    caller: Option<Rc<dyn OwnedUpstreamObserver>>,
+    pool: RefCell<Option<PoolObserver>>,
+    installed: Cell<bool>,
+    admission_closed: Cell<bool>,
+}
+
+impl SessionObserver {
+    fn new(caller: Option<Rc<dyn OwnedUpstreamObserver>>) -> Self {
+        Self {
+            caller,
+            pool: RefCell::new(None),
+            installed: Cell::new(false),
+            admission_closed: Cell::new(false),
+        }
+    }
+
+    fn both(&self, event: impl Fn(&dyn OwnedUpstreamObserver)) {
+        let mut panic = None;
+        if let Some(caller) = &self.caller
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| event(caller.as_ref())))
+        {
+            panic = Some(payload);
+        }
+        let pool = self.pool.borrow().clone();
+        if let Some(pool) = pool
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| event(&pool)))
+        {
+            match panic {
+                None => panic = Some(payload),
+                Some(_) => discard_panic(payload),
+            }
+        }
+        if let Some(payload) = panic {
+            resume_unwind(payload);
+        }
+    }
+
+    /// An event only the caller consumes, so a pooled session without a caller's observer
+    /// takes only the driver's call.
+    fn caller(&self, event: impl FnOnce(&dyn OwnedUpstreamObserver)) {
+        if let Some(caller) = &self.caller {
+            event(caller.as_ref());
+        }
+    }
+}
+
+impl OwnedUpstreamObserver for SessionObserver {
+    fn capacity_released(&self, stream: StreamId) {
+        self.caller(|observer| observer.capacity_released(stream));
+    }
+
+    fn capacity_released_before_delivery(&self, stream: StreamId) {
+        self.caller(|observer| observer.capacity_released_before_delivery(stream));
+    }
+
+    fn released_submission_retired(&self, stream: StreamId, retirement: OwnedSubmissionRetirement) {
+        self.caller(|observer| observer.released_submission_retired(stream, retirement));
+    }
+
+    fn capacity_available(&self) {
+        self.both(|observer| observer.capacity_available());
+    }
+
+    fn admission_closed(&self) {
+        self.admission_closed.set(true);
+        self.both(|observer| observer.admission_closed());
+    }
+
+    fn peer_reset(&self, stream: StreamId, code: HttpErrorCode) {
+        self.both(|observer| observer.peer_reset(stream, code));
+    }
+
+    fn peer_goaway(&self, last_good_stream: StreamId) {
+        self.caller(|observer| observer.peer_goaway(last_good_stream));
+    }
+
+    fn ingress_message(&self, stream: StreamId) {
+        self.caller(|observer| observer.ingress_message(stream));
+    }
+
+    fn ingress_error(&self, stream: Option<StreamId>) {
+        self.caller(|observer| observer.ingress_error(stream));
+    }
+
+    fn request_end(&self, stream: StreamId) {
+        self.caller(|observer| observer.request_end(stream));
+    }
+
+    fn stream_retired(&self, stream: StreamId) {
+        self.caller(|observer| observer.stream_retired(stream));
+    }
+
+    fn drain_started(&self, drain: OwnedUpstreamDrain) {
+        self.caller(|observer| observer.drain_started(drain));
+    }
+
+    fn connection_failed(&self) {
+        self.caller(|observer| observer.connection_failed());
+    }
+
+    fn transport_eof(&self) {
+        self.caller(|observer| observer.transport_eof());
+    }
+
+    fn ping_timeout(&self) {
+        self.caller(|observer| observer.ping_timeout());
+    }
+
+    fn session_destroyed(&self) {
+        self.caller(|observer| observer.session_destroyed());
     }
 }
 
@@ -475,6 +616,30 @@ impl Upstream {
             Self::Http3(handle) => handle.cancel(),
         }
     }
+
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Http1(handle) => handle.is_finished(),
+            Self::Http2(handle) => handle.is_finished(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Self::Http3(handle) => handle.is_finished(),
+        }
+    }
+
+    /// Installs the session's composed observer, once. A finished session rejects it.
+    fn install_observer(&self, observer: &Rc<SessionObserver>) {
+        if observer.installed.replace(true) {
+            return;
+        }
+        let observer = Rc::clone(observer) as Rc<dyn OwnedUpstreamObserver>;
+        // A finished session rejects the observer, and its observer does not run.
+        let _ = match self {
+            Self::Http1(handle) => handle.set_observer(observer),
+            Self::Http2(handle) => handle.set_observer(observer),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Self::Http3(handle) => handle.set_observer(observer),
+        };
+    }
 }
 
 impl OwnedClientSession {
@@ -482,8 +647,9 @@ impl OwnedClientSession {
     /// `ClientSession`: TCP with `connection`'s TCP options, then TLS when `connection`
     /// selects it, with its identity validation and session caching. The owned driver runs
     /// `connection.plaintext_protocol`, or the protocol ALPN selects. Parameters the drivers
-    /// cannot support are rejected before the dial, except `ENABLE_PUSH` over TLS, which is
-    /// checked against the protocol ALPN selects.
+    /// cannot support are rejected before the dial, except `ENABLE_PUSH` and the
+    /// `ping_probes` interval over TLS, which are checked against the protocol ALPN
+    /// selects.
     pub fn connect(
         context: &WorkerContext,
         address: SocketAddress,
@@ -520,6 +686,7 @@ impl OwnedClientSession {
                     transport_retirement: dialed.transport_retirement,
                 },
                 CancellationToken::never(),
+                session.upstream_observer.clone(),
             )
         })
     }
@@ -561,6 +728,7 @@ impl OwnedClientSession {
             config,
             metadata,
             options.cancellation,
+            options.session.upstream_observer.clone(),
         )
     }
 
@@ -967,17 +1135,23 @@ impl OwnedClientSession {
         self.inner.pool.pool.replace(Some(Weak::clone(&pool)));
         self.inner.pool.unsettled.replace(unsettled);
         self.inner.pool.reported_idle.set(self.is_idle());
-        let observer = Rc::new(PoolObserver {
+        *self.inner.observer.pool.borrow_mut() = Some(PoolObserver {
             session: Rc::downgrade(&self.inner),
             pool,
         });
-        // A finished session rejects the observer. The pool drops the session at its next turn.
-        let _ = match &self.inner.upstream {
-            Upstream::Http1(handle) => handle.set_observer(observer),
-            Upstream::Http2(handle) => handle.set_observer(observer),
-            #[cfg(all(target_os = "linux", feature = "http3"))]
-            Upstream::Http3(handle) => handle.set_observer(observer),
-        };
+        if self.inner.observer.installed.get() {
+            // The caller's observer was installed first. Admission closing was reported to
+            // it alone, so the pool takes that one event now, as installing its observer
+            // would have replayed it. A finished session is dropped at the pool's next turn.
+            if self.inner.observer.admission_closed.get() && !self.inner.upstream.is_finished() {
+                let pool = self.inner.observer.pool.borrow().clone();
+                if let Some(pool) = pool {
+                    pool.admission_closed();
+                }
+            }
+        } else {
+            self.inner.upstream.install_observer(&self.inner.observer);
+        }
         if let Upstream::Http1(handle) = &self.inner.upstream {
             let session = Rc::downgrade(&self.inner);
             handle.set_returning_hook(Rc::new(move || {
@@ -1033,9 +1207,9 @@ enum DriverConfig {
 impl DriverConfig {
     /// What a dial can check before it connects. A plaintext dial has its
     /// protocol, so its configuration is complete. A TLS dial checks the
-    /// parameters that neither driver supports and leaves the rest to the
-    /// protocol ALPN selects, so that an HTTP/1.1 session ignores an
-    /// `ENABLE_PUSH` setting that HTTP/2 refuses.
+    /// parameters that the two drivers both refuse, a zero probe timeout included,
+    /// and leaves the rest to the protocol ALPN selects, so that an HTTP/1.1
+    /// session ignores an `ENABLE_PUSH` setting that HTTP/2 refuses.
     fn before_dial(
         connection: &ConnectionParams,
         session: &SessionParams,
@@ -1101,9 +1275,12 @@ impl DriverConfig {
             ("header_codec_stats", session.header_codec_stats.is_some()),
             (
                 "ping_probes",
-                session
-                    .ping_probes
-                    .is_some_and(|probes| !probes.interval.is_zero()),
+                // PING is an HTTP/2 frame. A TLS dial leaves this to the protocol ALPN
+                // selects, as it leaves ENABLE_PUSH.
+                protocol == Some(CodecProtocol::Http11)
+                    && session
+                        .ping_probes
+                        .is_some_and(|probes| !probes.interval.is_zero()),
             ),
         ];
         if let Some((field, _)) = unsupported.iter().find(|(_, refused)| *refused) {
@@ -1115,6 +1292,17 @@ impl DriverConfig {
             return Err(refusal(format!(
                 "owned {name}client sessions do not support {field}"
             )));
+        }
+        // Before ALPN selects a protocol too: HTTP/1.1 refuses the interval and
+        // HTTP/2 the zero timeout, so a TLS dial or pool does not honor either outcome.
+        if protocol != Some(CodecProtocol::Http11)
+            && session
+                .ping_probes
+                .is_some_and(|probes| !probes.interval.is_zero() && probes.timeout.is_zero())
+        {
+            return Err(refusal(
+                "owned client sessions need a nonzero ping_probes timeout",
+            ));
         }
         Ok(())
     }
@@ -1144,6 +1332,7 @@ fn start(
     config: DriverConfig,
     connection: ConnectionMetadata,
     attachment: CancellationToken,
+    observer: Option<Rc<dyn OwnedUpstreamObserver>>,
 ) -> Result<OwnedClientSession, HttpError> {
     match config {
         DriverConfig::Http1(io) => {
@@ -1159,6 +1348,7 @@ fn start(
                 Upstream::Http1(handle),
                 connection,
                 attachment,
+                observer,
                 run,
             )
         }
@@ -1174,6 +1364,7 @@ fn start(
                 Upstream::Http2(handle),
                 connection,
                 attachment,
+                observer,
                 session.run(),
             )
         }
@@ -1187,6 +1378,7 @@ fn register(
     upstream: Upstream,
     connection: ConnectionMetadata,
     attachment: CancellationToken,
+    observer: Option<Rc<dyn OwnedUpstreamObserver>>,
     run: impl Future<Output = Result<RunSummary, HttpError>> + 'static,
 ) -> Result<OwnedClientSession, HttpError> {
     let completion = SessionCompletion::default();
@@ -1227,7 +1419,11 @@ fn register(
         worker_id: context.worker_id(),
         started: Instant::now(),
         pool: PoolBinding::default(),
+        observer: Rc::new(SessionObserver::new(observer)),
     });
+    if inner.observer.caller.is_some() {
+        inner.upstream.install_observer(&inner.observer);
+    }
     let scope = RunScope {
         session: Rc::downgrade(&inner),
         ..scope

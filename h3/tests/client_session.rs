@@ -79,6 +79,7 @@ use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::host::Host;
 use roxygen_session::experimental::OwnedRequestProgressExt;
+use roxygen_session::owned::OwnedSubmissionRetirement;
 use roxygen_session::owned::OwnedUpstreamObserver;
 use rustls::CertificateError;
 
@@ -2270,7 +2271,11 @@ impl OwnedUpstreamObserver for PanicsOnCapacity {
 struct PanicsOnRetire;
 
 impl OwnedUpstreamObserver for PanicsOnRetire {
-    fn released_submission_retired(&self) {
+    fn released_submission_retired(
+        &self,
+        _stream: HttpStreamId,
+        _retirement: OwnedSubmissionRetirement,
+    ) {
         panic!("the observer panics");
     }
 }
@@ -3468,12 +3473,18 @@ impl OwnedUpstreamObserver for Recorder {
         self.0.record(format!("released {}", stream.get()));
     }
 
-    fn capacity_released_before_delivery(&self) {
-        self.0.record("released before delivery".to_owned());
+    fn capacity_released_before_delivery(&self, stream: HttpStreamId) {
+        self.0
+            .record(format!("released before delivery {}", stream.get()));
     }
 
-    fn released_submission_retired(&self) {
-        self.0.record("retired".to_owned());
+    fn released_submission_retired(
+        &self,
+        stream: HttpStreamId,
+        retirement: OwnedSubmissionRetirement,
+    ) {
+        self.0
+            .record(format!("retired {} {retirement:?}", stream.get()));
     }
 
     fn capacity_available(&self) {
@@ -3495,8 +3506,9 @@ impl OwnedUpstreamObserver for Recorder {
             .record(format!("admission closed, goaway {goaway:?}"));
     }
 
-    fn peer_reset(&self, code: HttpErrorCode) {
-        self.0.record(format!("peer reset {}", code.as_u16()));
+    fn peer_reset(&self, stream: HttpStreamId, code: HttpErrorCode) {
+        self.0
+            .record(format!("peer reset {} {}", stream.get(), code.as_u16()));
     }
 }
 
@@ -3528,7 +3540,7 @@ fn observer_callbacks_report_resets_releases_and_the_goaway_and_may_call_the_han
     assert_eq!(
         observed.take(),
         [
-            "peer reset 7",
+            "peer reset 1 7",
             "released 1",
             "available Some(99)",
             "admission closed, goaway Some(HttpErrorCode(0))",
@@ -3548,13 +3560,13 @@ fn a_slot_released_before_its_response_is_taken_is_reported() {
     assert_eq!(
         observed.take(),
         [
-            "released before delivery",
+            "released before delivery 1",
             "released 1",
             "available Some(99)"
         ]
     );
     let response = ready(poll(submission.as_mut())).expect("the response is delivered");
-    assert_eq!(observed.take(), ["retired"]);
+    assert_eq!(observed.take(), ["retired 1 ResponseTaken"]);
     assert_eq!(Reader::new(response).status(), 200);
     observed.handle.take();
 }

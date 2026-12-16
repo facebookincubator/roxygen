@@ -241,7 +241,8 @@ impl OwnedHttpSessionPool {
     /// `connection` and `session`: plaintext TCP, or TLS, where each dial runs the protocol
     /// ALPN selects, so the pool can hold both. Parameters an owned session cannot support
     /// are rejected here, as `connect` rejects them before a dial; over TLS that leaves
-    /// `ENABLE_PUSH`, which each dial checks against the protocol ALPN selects.
+    /// `ENABLE_PUSH` and the `ping_probes` interval, which each dial checks against the
+    /// protocol ALPN selects.
     pub fn new(
         context: WorkerContext,
         address: SocketAddress,

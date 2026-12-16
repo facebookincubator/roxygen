@@ -109,6 +109,7 @@ impl OwnedClientSession {
                 transport_retirement: None,
             },
             CancellationToken::never(),
+            None,
             async move { closed.await.map(|()| RunSummary::default()) },
         )?;
         dialing.disarm();

@@ -132,6 +132,7 @@ use roxygen_runtime::cancellation::CancellationWakeRegistration;
 use super::*;
 use crate::experimental::OwnedRequestProgressExt;
 use crate::owned::OwnedResponseObserver;
+use crate::owned::OwnedSubmissionRetirement;
 use crate::owned::OwnedUpstreamObserver;
 use crate::owned::UpstreamCompletionState;
 use crate::owned::upstream_completion;
@@ -399,7 +400,9 @@ impl Shared {
             if let Some(undelivered) = undelivered {
                 undelivered.set(true);
                 self.contain_callback(&mut panic, site, stream, || {
-                    observer.capacity_released_before_delivery()
+                    observer.capacity_released_before_delivery(
+                        stream.expect("a released submission has a stream"),
+                    )
                 });
             }
             if let Some(stream) = stream {
@@ -1017,7 +1020,11 @@ impl OwnedH1UpstreamSubmission {
                 .expect("submission acknowledgment is consumed once");
             self.status.delivered.set(true);
             self.complete = true;
-            self.status.retire_delivery_wait();
+            self.status.retire_delivery_wait(if response.is_ok() {
+                OwnedSubmissionRetirement::ResponseTaken
+            } else {
+                OwnedSubmissionRetirement::ErrorTaken
+            });
             return Poll::Ready(response.map(|(stream, source)| OwnedH1ExclusiveResponse {
                 stream,
                 source,
@@ -1072,7 +1079,10 @@ impl OwnedH1UpstreamSubmission {
         capture(&mut panic, || self.status.cancel(error.clone()));
         // A ready but unclaimed raw source must not hold its own cancellation fence.
         capture(&mut panic, || self.status.fail(error));
-        capture(&mut panic, || self.status.retire_delivery_wait());
+        capture(&mut panic, || {
+            self.status
+                .retire_delivery_wait(OwnedSubmissionRetirement::Dropped)
+        });
         finish_panic(panic);
     }
 }
@@ -1857,12 +1867,17 @@ impl RequestStatus {
         }
     }
 
-    fn retire_delivery_wait(&self) {
+    fn retire_delivery_wait(&self, retirement: OwnedSubmissionRetirement) {
         self.awaiting_delivery.set(false);
         if self.released_undelivered.replace(false) {
             let observer = self.shared.observer.borrow().clone();
             if let Some(observer) = observer {
-                observer.released_submission_retired();
+                observer.released_submission_retired(
+                    self.stream
+                        .get()
+                        .expect("a released submission has a stream"),
+                    retirement,
+                );
             }
         }
     }

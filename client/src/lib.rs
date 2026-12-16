@@ -23,8 +23,8 @@
 //!   [`RequestSpec`] or a request source on an [`OwnedClientSession`] you already hold.
 //!   `HttpClient` also sets the process-wide default CA paths, certificate verifier and
 //!   request logger. Session parameters the owned drivers cannot support are refused before
-//!   a dial, except a TLS `ENABLE_PUSH` setting, which is checked after ALPN selects the
-//!   protocol, as [`owned`] lists.
+//!   a dial, except TLS `ENABLE_PUSH` and the `ping_probes` interval, which are checked
+//!   after ALPN selects the protocol, as [`owned`] lists.
 //! - [`owned`] runs client connections on the owned session drivers, one future per
 //!   connection. With an [`OwnedClientSession`], or a session from an
 //!   [`OwnedHttpSessionPool`], the caller reserves a slot, submits a request head and body or

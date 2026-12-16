@@ -123,6 +123,8 @@ use crate::driver::RunSummary;
 use crate::driver::SessionConfig;
 use crate::driver::SessionTransport;
 use crate::driver::SessionWriteQueue;
+use crate::experimental::next_ping_token;
+use crate::experimental::ping_probe_timeout_error;
 use crate::http2::DEFAULT_STREAM_WINDOW;
 use crate::http2::Http2SessionConfig;
 use crate::http2::StreamReceiveWindowMode;
@@ -143,6 +145,7 @@ pub use crate::owned::OwnedApplication as OwnedH2Application;
 use crate::owned::OwnedApplication;
 pub use crate::owned::OwnedExchange as OwnedH2Exchange;
 use crate::owned::OwnedExchange;
+use crate::owned::OwnedUpstreamDrain;
 use crate::owned::PanicSite;
 use crate::owned::ReadSlot;
 use crate::owned::report_contained_panic;
@@ -424,6 +427,12 @@ struct ConnectionTimers {
     flow_marks: FlowMarks,
     /// Scratch for the blocked streams of the next check.
     flow_scan: Vec<StreamId>,
+    /// The upstream PING probes' interval or outstanding probe. A session without probes
+    /// does not schedule it, so it does not take a slot or a sleep.
+    ping: Timeout,
+    /// The deadline the `ping` slot is scheduled for, so a turn reschedules it only when
+    /// the probes armed another and an expiry of a replaced deadline is left alone.
+    ping_deadline: Option<Instant>,
 }
 
 impl ConnectionTimers {
@@ -441,6 +450,8 @@ impl ConnectionTimers {
             flow_connection: false,
             flow_marks: FlowMarks::default(),
             flow_scan: Vec::new(),
+            ping: Timeout::new(host),
+            ping_deadline: None,
         })
     }
 }
@@ -1212,6 +1223,17 @@ where
         }
     }
 
+    /// Whether an upstream response source is gone, without a pending read
+    /// retaining its state. The producer holds that state weakly, so its
+    /// operations then report a rejection before they can validate the wire.
+    /// The parse does not treat that return as an ingress failure while the
+    /// wire ingress is open, and the next owner poll takes the source's
+    /// completion and cleans the stream up. Frames after END_STREAM keep
+    /// their rejection, since the driver recorded the end itself.
+    fn response_source_dropped(&self) -> bool {
+        UPSTREAM && !self.producer.is_live()
+    }
+
     fn release_upstream_capacity(&self) {
         if let Some(exchange) = self.upstream()
             && exchange.status.ingress_succeeded()
@@ -1488,6 +1510,10 @@ struct Failure {
     /// The stream's header block breached the header rate limit: the stream is aborted
     /// without a reset and the connection drains with one final GOAWAY.
     header_rate_limit: bool,
+    /// Upstream ingress only: the stream was reset, or its ingress was rejected,
+    /// before the parse reached this failure. The failure that first rejects a
+    /// stream has this clear, so the driver still processes it after the parse.
+    rejected_before: bool,
 }
 
 impl Failure {
@@ -1501,6 +1527,7 @@ impl Failure {
             new_stream: false,
             ingress: false,
             header_rate_limit: false,
+            rejected_before: false,
         }
     }
 }
@@ -2535,15 +2562,26 @@ where
             || (!UPSTREAM && io.deliver_ingress_before_abort)
             || (UPSTREAM && http2.abort_streams_on_eof)
             || http2.stats.is_some()
-            || http2
-                .ping_probes
-                .is_some_and(|probes| !probes.interval.is_zero())
+            || (!UPSTREAM
+                && http2
+                    .ping_probes
+                    .is_some_and(|probes| !probes.interval.is_zero()))
             || http2.connection_receive_window > i32::MAX as u32
             || transport.byte_event_capability(&context)? != ByteEventCapability::Unsupported
         {
             return Err(failure(
                 HttpErrorCode::INVALID_STATE_TRANSITION,
                 b"owned H2 diagnostic configuration is not supported",
+            ));
+        }
+        if UPSTREAM
+            && http2
+                .ping_probes
+                .is_some_and(|probes| !probes.interval.is_zero() && probes.timeout.is_zero())
+        {
+            return Err(failure(
+                HttpErrorCode::INVALID_STATE_TRANSITION,
+                b"PING probes need a nonzero timeout",
             ));
         }
         if UPSTREAM && io.exact_method_tokens {
@@ -2604,6 +2642,7 @@ where
                 Arc::clone(&ready),
                 context.clone(),
                 http2.max_concurrent_outgoing_streams,
+                http2.ping_probes,
             ))
         });
         let control = Rc::new(Control {
@@ -2942,6 +2981,9 @@ where
                 Some(id),
                 || drop(stream),
             );
+            if let Some(admission) = &self.connection.state.control.upstream {
+                admission.stream_retired(id);
+            }
         }
     }
 
@@ -2965,6 +3007,10 @@ where
             teardown_panicked(&self.context, panic);
         }
         self.drop_streams(&error);
+        self.connection.state.control.complete.set(true);
+        if let Some(admission) = &self.connection.state.control.upstream {
+            admission.session_destroyed();
+        }
         let started = self.started;
         self.release();
         drop(polling);
@@ -3110,6 +3156,9 @@ where
         }
         self.observe_destroy();
         self.connection.state.control.complete.set(true);
+        if let Some(admission) = &self.connection.state.control.upstream {
+            admission.session_destroyed();
+        }
         let completion_panicked = self.failure.panicked && !panicked;
         self.release();
         if completion_panicked && result.is_ok() {
@@ -3202,9 +3251,12 @@ where
             let output_pending =
                 deadline_fired && (!self.egress.is_empty() || self.writes_pending());
             let mut ran = self.goaway_deadline.is_some();
+            // An upstream peer's EOF is not a drain, even if a close lands while a
+            // stream or a write keeps the run open after it.
             if self.connection.state.control.drain.get()
                 && !self.connection.state.draining
                 && self.failure.fatal.is_none()
+                && !(UPSTREAM && self.eof)
             {
                 ran = true;
                 self.start_drain(DrainTrigger::Local);
@@ -3249,6 +3301,19 @@ where
                 }
                 // Received padding and returned credit for rejected DATA change the headroom.
                 self.sync_credit_headroom();
+                ran = true;
+            }
+            // Observer callbacks run during the parse and can cancel the session. That
+            // cancellation resets the transport here, so the probes below do not send
+            // or time out on a cancelled session.
+            self.check_cancel_after(&mut ran);
+            // After the read and parse, so an acknowledgement read in this turn beats the
+            // timeout it answers, and in every turn, so sustained ingress does not delay a
+            // probe or its timeout. A failed connection keeps the probe timer running while
+            // its GOAWAY is unwritten, so a probe timeout can reset a transport waiting on
+            // that write; the peer's EOF stops the probes, since it cannot answer one.
+            if UPSTREAM && self.poll_ping_probes(timer_fired) {
+                progress = true;
                 ran = true;
             }
             // Only a parse opens the connection window, but local resets also leave stale
@@ -3338,6 +3403,7 @@ where
                 return Poll::Ready(Err(self.take_fatal()));
             }
             if self.failure.fatal.is_none()
+                && !(self.eof && !self.eof_processed)
                 && (self.eof
                     || (self.connection.state.draining && !self.connection.state.ingress_grace))
                 && self.streams.is_empty()
@@ -3518,6 +3584,16 @@ where
         if let Some(observation) = self.connection.state.observation.as_deref_mut() {
             observation.drain(trigger);
         }
+        if let Some(admission) = &self.connection.state.control.upstream {
+            // Admission closes first, as it does for a caller's drain and a peer GOAWAY,
+            // so the callback below cannot reserve a request. The upstream paths here do
+            // not run after the peer's EOF, so this does not preempt an unreported EOF.
+            self.close_upstream_admission(admission);
+            admission.drain_started(match trigger {
+                DrainTrigger::IdleTimeout => OwnedUpstreamDrain::IdleTimeout,
+                _ => OwnedUpstreamDrain::Local,
+            });
+        }
         if let Err(error) = self.generate_goaway(H2ErrorCode::NO_ERROR) {
             self.abort(error);
         }
@@ -3546,6 +3622,9 @@ where
     #[cold]
     #[inline(never)]
     fn parse_failed(&mut self, error: HttpError) {
+        if let Some(admission) = &self.connection.state.control.upstream {
+            admission.ingress_error(None);
+        }
         if let Some(observation) = self.connection.state.observation.as_deref() {
             observation.push(LifecycleEvent::Http2IngressError {
                 stream: StreamId::UNSPECIFIED,
@@ -3725,6 +3804,18 @@ where
                     && let Some(deadline) = self.deadline.as_deref_mut()
                 {
                     deadline.note_progress();
+                }
+                if UPSTREAM && read.bytes_read() != 0 {
+                    if let Some(probes) = self
+                        .connection
+                        .state
+                        .control
+                        .upstream
+                        .as_ref()
+                        .and_then(|admission| admission.probes.as_deref())
+                    {
+                        probes.ingress(self.context.host());
+                    }
                 }
                 self.eof |= read.is_eof();
                 let mut data = read.into_data();
@@ -4001,6 +4092,105 @@ where
             timers.flow_scan = blocked;
         }
         true
+    }
+
+    /// Runs the upstream PING probes for one turn and returns whether a probe went out or
+    /// timed out. The timer slot is synced to the probes' deadline, which a reservation,
+    /// ingress or an acknowledgement may have moved since the last turn; an expiry of a
+    /// deadline that was replaced does not act. The peer's EOF cancels the probes as a
+    /// reset does, since an acknowledgement cannot arrive after it; complete frames that
+    /// arrived with the EOF were parsed earlier in the turn.
+    fn poll_ping_probes(&mut self, timer_fired: bool) -> bool {
+        let Some(admission) = &self.connection.state.control.upstream else {
+            return false;
+        };
+        if admission.probes.is_none() {
+            return false;
+        }
+        let admission = Rc::clone(admission);
+        let probes = admission.probes.as_deref().expect("probes run");
+        if self.transport_reset || self.eof {
+            probes.cancel();
+            self.sync_ping_timer(&admission);
+            return false;
+        }
+        let mut progress = false;
+        if probes.immediate.replace(false) {
+            self.send_ping_probe(&admission);
+            progress = true;
+        } else if timer_fired
+            && self.timers.as_mut().is_some_and(|timers| {
+                timers.ping_deadline.is_some()
+                    && timers.ping_deadline == probes.deadline.get()
+                    && timers.ping.take_expired() == Some(Expiry::Elapsed)
+            })
+        {
+            progress = true;
+            if probes.probe.get().is_some() {
+                probes.cancel();
+                admission.ping_timeout();
+                self.abort(ping_probe_timeout_error());
+            } else {
+                self.send_ping_probe(&admission);
+            }
+        }
+        self.sync_ping_timer(&admission);
+        progress
+    }
+
+    /// Sends one probe and arms its timeout. The timeout still runs when the codec does
+    /// not queue the PING, as a full egress queue can leave it unqueued. A failed
+    /// connection arms only the timeout, which can reset a stuck GOAWAY write; it does
+    /// not queue a wire PING behind that GOAWAY, since the cancelled read could not
+    /// process an acknowledgement.
+    #[cold]
+    #[inline(never)]
+    fn send_ping_probe(&mut self, admission: &upstream::Admission) {
+        let probes = admission.probes.as_deref().expect("probes run");
+        let token = next_ping_token();
+        probes.probe.set(Some(token));
+        probes.deadline.set(Some(
+            self.context.host().deadline_after(probes.config.timeout),
+        ));
+        if self.failure.fatal.is_none() {
+            let _ = self.connection.codec.generate(
+                &mut self.egress,
+                EgressFrame::PingRequest { data: Some(token) },
+                &mut NoopCallback,
+            );
+        }
+    }
+
+    fn sync_ping_timer(&mut self, admission: &upstream::Admission) {
+        let deadline = admission
+            .probes
+            .as_deref()
+            .and_then(|probes| probes.deadline.get());
+        match deadline {
+            Some(deadline) => {
+                if self
+                    .timers
+                    .as_ref()
+                    .is_none_or(|timers| timers.ping_deadline != Some(deadline))
+                {
+                    let ConnectionTimers {
+                        ping,
+                        waker,
+                        ping_deadline,
+                        ..
+                    } = self.timers();
+                    ping.schedule_at(deadline, waker);
+                    *ping_deadline = Some(deadline);
+                }
+            }
+            None => {
+                if let Some(timers) = &mut self.timers
+                    && timers.ping_deadline.take().is_some()
+                {
+                    timers.ping.cancel();
+                }
+            }
+        }
     }
 
     #[cold]
@@ -4367,7 +4557,31 @@ where
     #[cold]
     fn fail(&mut self, mut failure: Failure) {
         failure.ingress = true;
-        if failure.status.is_some()
+        if let Some(admission) = &self.state.control.upstream {
+            // The codec dispatches a malformed head for a stream this side never
+            // opened, or one the peer already reset, and the driver does not
+            // report either. `None` is reserved for the connection. The
+            // check runs before the failure below rejects the stream's ingress.
+            if failure.stream.is_unspecified() {
+                admission.ingress_error(None);
+            } else if self
+                .streams
+                .get(&failure.stream)
+                .is_some_and(|owner| !owner.reset && !owner.ingress_rejected)
+            {
+                admission.ingress_error(Some(failure.stream));
+            }
+        }
+        if UPSTREAM {
+            // An upstream stream failure rejects the stream's ingress at once,
+            // since queued failures run only after the parse. Later frames in
+            // the same read then find it rejected, so a reset or an excluding
+            // GOAWAY is not its first reset. Downstream keeps the status gate.
+            if let Some(owner) = self.streams.get_mut(&failure.stream) {
+                failure.rejected_before = owner.reset || owner.ingress_rejected;
+                owner.ingress_rejected = true;
+            }
+        } else if failure.status.is_some()
             && let Some(owner) = self.streams.get_mut(&failure.stream)
         {
             owner.ingress_rejected = true;
@@ -4736,16 +4950,23 @@ where
                 }
                 if UPSTREAM {
                     if let Some(owner) = owner {
-                        if !owner.producer.headers_boxed(message, false) {
-                            self.fail(Failure::new(
-                                stream,
-                                failure(
-                                    HttpErrorCode::HEADER_PARSE_ERROR,
-                                    b"upstream source rejected response headers",
-                                ),
-                            ));
-                        } else if let Some(exchange) = owner.upstream() {
-                            exchange.status.response_head_arrived();
+                        if let Some(admission) = &self.state.control.upstream {
+                            admission.ingress_message(stream);
+                        }
+                        // A head after END_STREAM keeps its rejection even with
+                        // the source gone, as DATA and trailers do.
+                        if !(owner.response_source_dropped() && !owner.wire_ingress_complete) {
+                            if !owner.producer.headers_boxed(message, false) {
+                                self.fail(Failure::new(
+                                    stream,
+                                    failure(
+                                        HttpErrorCode::HEADER_PARSE_ERROR,
+                                        b"upstream source rejected response headers",
+                                    ),
+                                ));
+                            } else if let Some(exchange) = owner.upstream() {
+                                exchange.status.response_head_arrived();
+                            }
                         }
                     }
                     return actions.into();
@@ -4765,6 +4986,7 @@ where
                         new_stream: true,
                         ingress: false,
                         header_rate_limit: false,
+                        rejected_before: false,
                     });
                     return actions.into();
                 }
@@ -4830,6 +5052,7 @@ where
                         new_stream: true,
                         ingress: false,
                         header_rate_limit: false,
+                        rejected_before: false,
                     });
                     return actions.into();
                 }
@@ -4856,12 +5079,18 @@ where
                 };
                 owner.request_body_events = true;
                 owner.request_body_length = owner.request_body_length.saturating_add(length as u64);
+                let source_dropped = owner.response_source_dropped();
                 if owner.producer.body(body, padding, false) == FlowControlState::Error {
                     let complete = owner.wire_ingress_complete;
                     let closed = complete && owner.response_complete;
                     self.return_rejected_credit(length);
                     if closed {
                         return self.closed_stream_frame(stream, false);
+                    }
+                    // The driver records END_STREAM itself, so DATA after it
+                    // keeps its reset even with the source gone.
+                    if source_dropped && !complete {
+                        return actions.into();
                     }
                     let mut rejected = Failure::new(
                         stream,
@@ -4895,6 +5124,7 @@ where
                 let peer_ended = owner.wire_ingress_complete;
                 let closed = peer_ended && owner.response_complete;
                 owner.request_body_events = true;
+                let source_dropped = owner.response_source_dropped();
                 // As `UniplexSession`: the source's `trailers` leaves the body open for a
                 // later EOM, and the trailers end this message, so EOM follows them here.
                 let accepted = owner.producer.trailers(*trailers) && owner.producer.eom();
@@ -4907,7 +5137,8 @@ where
                 if !accepted && closed {
                     return self.closed_stream_frame(stream, true);
                 }
-                if !accepted {
+                // Trailers after END_STREAM keep their reset, as DATA does.
+                if !accepted && !(source_dropped && !peer_ended) {
                     let mut rejected = Failure::new(
                         stream,
                         failure(
@@ -4932,8 +5163,10 @@ where
                         owner.wire_ingress_complete = true;
                         return actions.into();
                     }
+                    let mut rejected = false;
                     if !owner.wire_ingress_complete {
                         owner.wire_ingress_complete = true;
+                        let source_dropped = owner.response_source_dropped();
                         let accepted = if UPSTREAM || owner.request_body_events {
                             owner.producer.eom()
                         } else if owner.producer.is_live() {
@@ -4943,12 +5176,10 @@ where
                         } else {
                             false
                         };
+                        rejected = UPSTREAM && !accepted && !source_dropped;
                         // A rejected EOM (e.g. before any head) leaves the response source
                         // terminal, and the caller reads that error from the source.
-                        if !accepted
-                            && UPSTREAM
-                            && let Some(exchange) = owner.upstream()
-                        {
+                        if rejected && let Some(exchange) = owner.upstream() {
                             exchange.status.publish_response();
                         }
                     }
@@ -4959,6 +5190,15 @@ where
                         .expected_request_length
                         .is_some_and(|expected| expected != owner.request_body_length);
                     self.state.control.enqueue(&owner.wake);
+                    if rejected {
+                        self.fail(Failure::new(
+                            stream,
+                            failure(
+                                HttpErrorCode::INVALID_STATE_TRANSITION,
+                                b"ingress source rejected end of message",
+                            ),
+                        ));
+                    }
                     if mismatch {
                         self.fail(Failure {
                             stream,
@@ -4972,6 +5212,7 @@ where
                             new_stream: false,
                             ingress: false,
                             header_rate_limit: false,
+                            rejected_before: false,
                         });
                     }
                 }
@@ -5011,6 +5252,7 @@ where
                     new_stream,
                     ingress: false,
                     header_rate_limit: false,
+                    rejected_before: false,
                 });
             }
             CodecEvent::Abort { stream, code } => {
@@ -5019,7 +5261,6 @@ where
                     return actions.into();
                 }
                 let code = h2_error_code_to_http_error_code(code);
-                let peer_code = code;
                 if let Some(observation) = self.state.observation.as_deref() {
                     // Observers are downstream-only and receive a peer's NO_ERROR as CANCEL.
                     let observed = if code == HttpErrorCode::NO_ERROR {
@@ -5053,11 +5294,8 @@ where
                         || failure(code, b"peer reset cancelled local byte events"),
                     );
                     self.state.control.enqueue(&owner.wake);
-                    if first_reset
-                        && code != HttpErrorCode::NO_ERROR
-                        && let Some(admission) = &self.state.control.upstream
-                    {
-                        admission.peer_reset(peer_code);
+                    if first_reset && let Some(admission) = &self.state.control.upstream {
+                        admission.peer_reset(stream, code);
                     }
                 }
             }
@@ -5159,6 +5397,9 @@ where
                         code: h2_error_code_to_http_error_code(code),
                     });
                 }
+                if let Some(admission) = &self.state.control.upstream {
+                    admission.peer_goaway(last_good_stream);
+                }
                 for id in self.streams.ids_in_order() {
                     if protocol::peer_goaway_refuses(
                         id,
@@ -5184,7 +5425,7 @@ where
                         });
                         self.state.control.enqueue(&owner.wake);
                         if first_reset && let Some(admission) = &self.state.control.upstream {
-                            admission.peer_reset(HttpErrorCode::REFUSED_STREAM);
+                            admission.peer_reset(id, HttpErrorCode::REFUSED_STREAM);
                         }
                     }
                 }
@@ -5204,6 +5445,9 @@ where
                     self.state.ingress_grace = false;
                     if let Some(observation) = self.state.observation.as_deref_mut() {
                         observation.drain(DrainTrigger::PeerGoaway);
+                    }
+                    if let Some(admission) = &self.state.control.upstream {
+                        admission.drain_started(OwnedUpstreamDrain::PeerGoaway);
                     }
                 } else {
                     return actions.into();
@@ -5236,9 +5480,18 @@ where
                     observation.push(LifecycleEvent::Http2SettingsAck);
                 }
             }
-            CodecEvent::PingReply { .. } => {
+            CodecEvent::PingReply { data } => {
                 if let Some(observation) = self.state.observation.as_deref() {
                     observation.push(LifecycleEvent::Http2PingReplyReceived);
+                }
+                if let Some(probes) = self
+                    .state
+                    .control
+                    .upstream
+                    .as_ref()
+                    .and_then(|admission| admission.probes.as_deref())
+                {
+                    probes.reply(self.context.host(), data);
                 }
             }
             CodecEvent::Priority { .. } => {
@@ -5331,6 +5584,12 @@ where
             if let Some(observation) = callback.state.observation.as_deref() {
                 observation.push(LifecycleEvent::Http2IngressEof);
             }
+            // In wire order, after the bytes the EOF arrived with and before admission
+            // closes or an incomplete stream fails for it. A fatal failure or an ingress
+            // overflow does not reach this parse, and `connection_failed` covers that end.
+            if let Some(admission) = callback.state.control.upstream.clone() {
+                admission.transport_eof();
+            }
             let result = self
                 .connection
                 .codec
@@ -5338,6 +5597,12 @@ where
             egress_results.extend(result.egress_results);
         }
         let peer_goaway_generated = callback.peer_goaway_generated;
+        if finishing_eof {
+            // A callback during this parse, the EOF callback included, can
+            // have cancelled the session. The cancellation then decides
+            // admission and every incomplete stream, not the EOF.
+            self.check_cancel();
+        }
         if finishing_eof && let Some(admission) = &self.connection.state.control.upstream {
             admission.close(failure(HttpErrorCode::TRANSPORT_EOF, b"transport EOF"));
         }
@@ -5423,6 +5688,7 @@ where
                     new_stream: false,
                     ingress: false,
                     header_rate_limit: false,
+                    rejected_before: false,
                 });
                 self.check_cancel();
                 if self.failure.fatal.is_some() {
@@ -5567,6 +5833,9 @@ where
             contain(&self.context, &mut self.failure, site, Some(id), || {
                 drop(stream)
             });
+            if let Some(admission) = &self.connection.state.control.upstream {
+                admission.stream_retired(id);
+            }
             if let Some(observation) = self.connection.state.observation.as_deref() {
                 observation.retired(id, self.streams.is_empty());
             }
@@ -6496,6 +6765,7 @@ where
             observation.drain(DrainTrigger::ConnectionError);
         }
         if let Some(admission) = &self.connection.state.control.upstream {
+            admission.connection_failed();
             contain(
                 &self.context,
                 &mut self.failure,
@@ -6547,13 +6817,17 @@ where
             self.streams.len(),
             "the ids are the live streams"
         );
-        if self.failure.fatal.is_none() {
+        let first = self.failure.fatal.is_none();
+        if first {
             self.failure.fatal = Some(error.clone());
             if let Some(observation) = self.connection.state.observation.as_deref_mut() {
                 observation.drain(DrainTrigger::ConnectionError);
             }
         }
         if let Some(admission) = &self.connection.state.control.upstream {
+            if first {
+                admission.connection_failed();
+            }
             contain(
                 &self.context,
                 &mut self.failure,
@@ -6601,8 +6875,15 @@ where
                         && !owner.response_complete
                         && owner.peer_reset.is_none()
                 }),
+            // An upstream ingress failure is judged by the stream it found, not
+            // by the rejection it caused or a reset later in its parse. One
+            // that found the stream rejected or reset stays ignored.
             discarded: self.connection.state.discarded.contains(&problem.stream)
-                || owner.is_some_and(|owner| owner.reset || owner.ingress_rejected),
+                || if UPSTREAM && problem.ingress {
+                    problem.rejected_before
+                } else {
+                    owner.is_some_and(|owner| owner.reset || owner.ingress_rejected)
+                },
             protocol_stream_present: owner.is_some_and(|owner| owner.protocol_active()),
         }
         .disposition();
@@ -6614,7 +6895,17 @@ where
                 fallback_wire_code,
             } => {
                 if owner.is_some() {
-                    self.reset_stream(problem.stream, problem.error, false, explicit_wire_code);
+                    // A peer reset recorded after this failure in its parse does
+                    // not replace the ingress error, though it still keeps this
+                    // side from writing a reset for the stream.
+                    let peer = UPSTREAM
+                        && problem.ingress
+                        && !problem.rejected_before
+                        && self
+                            .streams
+                            .get_mut(&problem.stream)
+                            .is_some_and(|owner| owner.peer_reset.take().is_some());
+                    self.reset_stream(problem.stream, problem.error, peer, explicit_wire_code);
                 } else if let Err(error) = self.connection.codec.generate(
                     &mut self.egress,
                     EgressFrame::Reset {
@@ -6996,6 +7287,9 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             );
             if let Some(observation) = self.connection.state.observation.as_deref() {
                 observation.push(LifecycleEvent::RequestEnd { stream: id });
+            }
+            if let Some(admission) = &self.connection.state.control.upstream {
+                admission.request_end(id);
             }
             if self.cancelled() {
                 return Err(completion_cancelled(&mut registrations));

@@ -70,6 +70,7 @@ use roxygen_session::experimental::PingProbeConfig;
 use roxygen_session::http2::Http2SessionConfig;
 use roxygen_session::http2::rate_limit::RateLimitSample;
 use roxygen_session::http2::stats::Http2SessionStats;
+use roxygen_session::owned::OwnedUpstreamObserver;
 use roxygen_session::session::LifecycleEvent;
 use roxygen_session::session::LifecycleObserver;
 use roxygen_session::session::OutgoingTransactionActivity;
@@ -1117,9 +1118,17 @@ pub struct SessionParams {
     pub session_stats: Option<Rc<dyn ClientSessionStats>>,
     pub header_codec_stats: Option<Rc<dyn HeaderCodecStats>>,
     pub header_indexing_strategy: Option<Rc<dyn HeaderIndexingStrategy>>,
-    /// Experimental PING probes for HTTP/2 sessions. HTTP/1.1 sessions ignore
-    /// them. `None` (the default) disables them.
+    /// Experimental PING probes for HTTP/2 sessions. PING is an HTTP/2 frame: a classic
+    /// HTTP/1.1 session ignores them, and an owned HTTP/1.1 session rejects a nonzero
+    /// interval, over TLS once ALPN has selected HTTP/1.1. `None` (the default) disables
+    /// them.
     pub ping_probes: Option<PingProbeConfig>,
+    /// The owned drivers' admission, stream and connection events, installed before the
+    /// session runs and composed with its pool's observer when it is pooled. A classic
+    /// `ClientSession` rejects it. Parameters a dialing pool clones share one observer
+    /// across its sessions, whose events do not name the session, so a caller that needs
+    /// them apart gives each session its own, as an attached factory can.
+    pub upstream_observer: Option<Rc<dyn OwnedUpstreamObserver>>,
     /// Delivers the head and body events of a partly received response, in order,
     /// before the error that aborts it (a peer reset, a transport EOF or read
     /// error, a connection error), as hyper and h2 do. Off by default, in which
@@ -2029,6 +2038,17 @@ pub trait SessionConnector: 'static {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HttpConnector;
 
+/// A classic session does not run an owned driver that reports to an upstream observer.
+fn check_classic_session_params(session: &SessionParams) -> Result<(), HttpError> {
+    if session.upstream_observer.is_some() {
+        return Err(client_error(
+            HttpErrorCode::INVALID_STATE_TRANSITION,
+            b"classic client sessions do not support upstream_observer",
+        ));
+    }
+    Ok(())
+}
+
 impl SessionConnector for HttpConnector {
     fn connect(
         &self,
@@ -2041,6 +2061,7 @@ impl SessionConnector for HttpConnector {
     ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
         Box::pin(async move {
             check_attachment_admission(&context, &cancellation)?;
+            check_classic_session_params(&session)?;
             let dialed = dial(
                 &context,
                 address,
@@ -2305,6 +2326,7 @@ fn start_client_session(
     setup: ClientSessionSetup,
 ) -> Result<ClientSession, HttpError> {
     check_attachment_admission(context, &setup.cancellation)?;
+    check_classic_session_params(&setup.session)?;
     let ClientSessionSetup {
         protocol,
         connection,

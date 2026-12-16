@@ -24,6 +24,8 @@
 
 use std::error::Error;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use roxygen_core::error::HttpError;
@@ -166,12 +168,15 @@ pub(crate) fn refusal_cause_sampled() {
 /// When the interval expires with no probe outstanding, the session sends a
 /// PING. If that probe is still unanswered `timeout` later, the session drops
 /// the connection with an error that [`is_ping_probe_timeout`] recognizes.
-/// The session's first stream starts the interval. Detaching its last stream
-/// cancels the interval and any outstanding probe. A matching reply clears
-/// the probe and restarts the interval. Reads (with
-/// `extend_interval_on_ingress`) and replies arm the interval whether or not
-/// streams are open, so an idle session keeps probing while its peer replies,
-/// until it closes.
+/// The session's first transaction restarts the interval unless a probe is
+/// outstanding. Upstream, a transaction is a reservation, from when it is taken,
+/// or the exchange it becomes. A `UniplexSession` also counts a stream that
+/// begins without a reservation, as a downstream request stream does. The last
+/// transaction ending cancels the interval and any outstanding probe. A
+/// matching reply clears the probe and restarts the
+/// interval. Reads (with `extend_interval_on_ingress`) and replies arm the
+/// interval whether or not a transaction is open, so an idle session keeps
+/// probing while its peer replies, until it closes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PingProbeConfig {
     /// Time from arming the interval to sending a probe. Zero disables probing.
@@ -179,8 +184,8 @@ pub struct PingProbeConfig {
     /// How long a probe may go unanswered before the connection is dropped.
     /// Must be nonzero when `interval` is nonzero.
     pub timeout: Duration,
-    /// Arms or restarts the interval on every read, whatever the stream count,
-    /// unless a probe is outstanding.
+    /// Arms or restarts the interval on every read, whatever the transaction
+    /// count, unless a probe is outstanding.
     pub extend_interval_on_ingress: bool,
     /// Sends the first probe when the session starts.
     pub immediate: bool,
@@ -195,6 +200,14 @@ impl Default for PingProbeConfig {
             immediate: false,
         }
     }
+}
+
+static NEXT_SESSION_PING_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// The token of the next PING a session sends, probe or manual, so an acknowledgement
+/// matches only the PING it answers.
+pub(crate) fn next_ping_token() -> u64 {
+    NEXT_SESSION_PING_TOKEN.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Marks the error of a probe drop. Stream failures rewrite the error's

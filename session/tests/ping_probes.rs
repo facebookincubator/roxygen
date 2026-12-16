@@ -1231,7 +1231,7 @@ fn nonzero_interval_with_zero_timeout_is_rejected() {
 }
 
 #[test]
-fn owned_h2_driver_rejects_a_nonzero_probe_interval() {
+fn owned_h2_downstream_rejects_a_nonzero_probe_interval() {
     run_paused(|context| {
         Box::pin(async move {
             let cases = [
@@ -1252,17 +1252,16 @@ fn owned_h2_driver_rejects_a_nonzero_probe_interval() {
                     NoExchanges,
                     owned_options(context.clone(), false, ping_probes),
                 );
-                let upstream =
-                    OwnedH2UpstreamSession::new(owned_options(context.clone(), true, ping_probes));
-                for result in [downstream.map(drop), upstream.map(drop)] {
-                    match result {
-                        Ok(()) => assert!(builds, "{ping_probes:?} built an owned driver"),
-                        Err(error) => {
-                            assert!(!builds, "{ping_probes:?} was rejected: {error:?}");
-                            assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
-                        }
+                match downstream {
+                    Ok(_) => assert!(builds, "{ping_probes:?} built a downstream driver"),
+                    Err(error) => {
+                        assert!(!builds, "{ping_probes:?} was rejected: {error:?}");
+                        assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
                     }
                 }
+                // The upstream driver runs the probes, so every case builds there.
+                OwnedH2UpstreamSession::new(owned_options(context.clone(), true, ping_probes))
+                    .expect("the upstream driver takes the probes");
             }
         })
     });

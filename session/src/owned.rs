@@ -197,22 +197,126 @@ pub trait OwnedApplication: 'static {
     }
 }
 
+/// Why an owned HTTP/2 upstream session started draining. A connection failure and the
+/// peer's EOF are not drains: they have their own [`OwnedUpstreamObserver`] events.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnedUpstreamDrain {
+    /// This side drained the session, as `close_when_idle` does.
+    Local,
+    /// The peer sent a `NO_ERROR` GOAWAY.
+    PeerGoaway,
+    /// A read stayed outstanding past the session's read timeout.
+    IdleTimeout,
+}
+
+/// How a submission whose capacity was released before delivery ended. The
+/// difference is whether a claim by stream id can still follow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnedSubmissionRetirement {
+    /// A poll delivered the response. The callback runs during that poll,
+    /// before the caller can act on the stream the poll returns.
+    ResponseTaken,
+    /// A poll delivered an error, which does not name the stream to the
+    /// caller, so the caller does not receive a stream to claim.
+    ErrorTaken,
+    /// The submitter dropped the submission without taking its result.
+    Dropped,
+}
+
 /// Admission notifications run on the session owner, outside state borrows.
 /// Capacity release precedes the notification that another reservation can start.
+///
+/// The stream and connection events after `admission_closed` are the narrow set a relay
+/// on the session needs, and only the owned HTTP/2 upstream driver calls them, except
+/// `peer_reset`, which HTTP/3 calls too. HTTP/1.1 does not call them. A stream event can
+/// arrive before the submission that committed the stream is delivered, since the driver
+/// commits and reads in its own poll. The HTTP/2 driver contains a callback that panics
+/// in its poll, and drains the session unless it is already failing or ending. HTTP/3
+/// runs `peer_reset` directly in a session callback, so a panic there unwinds to the
+/// QUIC driver instead.
 pub trait OwnedUpstreamObserver: 'static {
     fn capacity_released(&self, _stream: StreamId) {}
-    /// Precedes `capacity_released` when the submitter has not yet taken the response.
-    /// `released_submission_retired` follows exactly once, when the submitter takes the
-    /// response or drops the submission.
-    fn capacity_released_before_delivery(&self) {}
-    fn released_submission_retired(&self) {}
+    /// Precedes `capacity_released` for `stream` when the submitter has not yet taken the
+    /// submission's result. `released_submission_retired` for that stream follows exactly
+    /// once, when the submitter takes the response or an error, or drops the submission.
+    /// A submission the driver refuses before commit never had a stream, so it does not
+    /// report either event.
+    fn capacity_released_before_delivery(&self, _stream: StreamId) {}
+    fn released_submission_retired(
+        &self,
+        _stream: StreamId,
+        _retirement: OwnedSubmissionRetirement,
+    ) {
+    }
     fn capacity_available(&self) {}
     fn admission_closed(&self) {}
-    /// The HTTP/2 peer reset a live stream, with an RST_STREAM carrying `code` or with a GOAWAY
-    /// whose last-stream-id excludes the stream, reported as `REFUSED_STREAM`. Called once per
-    /// stream, at its first peer reset. Not called for a `NO_ERROR` reset after the stream's
-    /// whole response, which only stops its upload.
-    fn peer_reset(&self, _code: HttpErrorCode) {}
+    /// The peer reset a live stream. On HTTP/2 an RST_STREAM carries `code`, and a GOAWAY
+    /// whose last-stream-id excludes the stream is reported as `REFUSED_STREAM`, after
+    /// `peer_goaway`. A `NO_ERROR` reset before the stream's whole response reads as
+    /// `CANCEL`; one after it, which only stops the upload, keeps `NO_ERROR`. HTTP/2
+    /// calls it at most once per stream, at its first peer reset, and not after this side
+    /// reset the stream or rejected its ingress. HTTP/3 likewise reports a stream at most
+    /// once, and not after this client reset it. It suppresses only a `NO_ERROR` reset
+    /// once the response is complete or has failed; a reset with another code is reported
+    /// even after the whole response.
+    fn peer_reset(&self, _stream: StreamId, _code: HttpErrorCode) {}
+    /// The HTTP/2 peer sent a GOAWAY whose last-stream-id is `last_good_stream`, whatever
+    /// code it carried and whether or not the session was already draining. The refusals,
+    /// drain or failure it causes follow.
+    fn peer_goaway(&self, _last_good_stream: StreamId) {}
+    /// A response head arrived for a live HTTP/2 stream, informational or final. It is
+    /// reported before the response source takes the head, so a head the source rejects is
+    /// followed by the stream's `ingress_error`. A head for an unknown or rejected stream
+    /// is not reported.
+    fn ingress_message(&self, _stream: StreamId) {}
+    /// An HTTP/2 ingress failure named one stream, or the connection when `stream` is
+    /// `None`. A stream is named only while the driver still holds it, has not reset it,
+    /// and has not rejected its ingress, as a codec or source rejection of a live stream
+    /// does. A malformed head for a stream this side never opened, or one that follows a
+    /// peer reset, is not reported at all. `None` covers a connection protocol error, an
+    /// error GOAWAY, and a local failure while parsing, such as the codec consuming
+    /// beyond the supplied input or failing to generate an egress frame required by
+    /// parsing. The driver reports each failure that meets that rule as the parse reaches it,
+    /// including a stream failure that a connection failure later in the same parse
+    /// clears from the queue. A connection error is followed by `connection_failed`.
+    fn ingress_error(&self, _stream: Option<StreamId>) {}
+    /// The request's END_STREAM was serialized, so flow control no longer holds its upload.
+    /// The bytes may not be written yet. When that serialization releases the stream's
+    /// capacity, the release precedes this in the same call:
+    /// `capacity_released_before_delivery` when the submitter has not yet taken the
+    /// response, then `capacity_released`, then `capacity_available` when capacity is
+    /// available, then this.
+    fn request_end(&self, _stream: StreamId) {}
+    /// The HTTP/2 driver removed the stream from its table, after it released the stream's
+    /// capacity, dropped the stream and signalled its exchange completion. The driver does
+    /// not report another event for the stream, and every stream's retirement precedes
+    /// `session_destroyed`, in a teardown or an abandon as in an ordinary run. A submission
+    /// released before delivery can still retire after this, in its submitter's own call.
+    fn stream_retired(&self, _stream: StreamId) {}
+    /// The session started draining, once. Admission is already closed when this runs,
+    /// whatever started the drain. Later drains, failures and EOF do not report another.
+    fn drain_started(&self, _drain: OwnedUpstreamDrain) {}
+    /// The connection failed, once, at its first failure: a transport, protocol or write
+    /// error, a cancellation, or a PING probe timeout, whatever drain preceded it. This
+    /// is not called for the peer's EOF alone. Admission closing is not a failure either,
+    /// since a drain closes admission too.
+    fn connection_failed(&self) {}
+    /// The transport reached EOF, once, after the bytes it arrived with are parsed and
+    /// in wire order with their events, before admission closes or an incomplete stream
+    /// fails for the EOF. The PING probes stop there, even while a half-closed stream
+    /// keeps the session live, since the peer cannot acknowledge one. If the connection
+    /// had already failed before those bytes were parsed, or its ingress overflowed,
+    /// `connection_failed` reports that end instead. A callback that cancels the session
+    /// during that parse, this one included, still gets this event in wire order, and the
+    /// cancellation then fails admission and every incomplete stream.
+    fn transport_eof(&self) {}
+    /// A PING probe went unanswered past its timeout. The connection is dropped with a
+    /// reset next, so `connection_failed` follows unless the connection had already failed.
+    fn ping_timeout(&self) {}
+    /// The session is destroyed: its run ended or was abandoned. Called once, after every
+    /// event the driver itself reports; a submission its submitter retires later can still
+    /// report `released_submission_retired`.
+    fn session_destroyed(&self) {}
 }
 
 /// An owner-local deadline observed independently of response-body consumption.

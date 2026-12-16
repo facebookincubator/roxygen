@@ -1067,7 +1067,7 @@ impl Core {
             return;
         }
         if let Some(observer) = self.state.shared.observer() {
-            observer.peer_reset(fields::peer_error_code(code));
+            observer.peer_reset(http_stream_id(id), fields::peer_error_code(code));
         }
     }
 

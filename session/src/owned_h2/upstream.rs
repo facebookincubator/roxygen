@@ -58,10 +58,15 @@
 //! each blocked stream with `FLOW_CONTROL_ERROR`, and a wait for connection credit fails the
 //! connection with that code. `stream_read_timeout` starts once the request's end is serialized
 //! and bounds each wait for response data. A response that stalls fails with `READ_TIMEOUT`, and
-//! its stream is reset with `CANCEL`.
+//! its stream is reset with `CANCEL`. `Http2SessionConfig::ping_probes` probes the peer with
+//! PING frames and drops the connection with a reset when a probe goes unanswered; the
+//! observer's `ping_timeout` reports that drop. The observer also carries
+//! the stream and connection events a relay needs: peer resets and GOAWAYs, response heads,
+//! ingress errors, request ends, the drain, the connection failure, EOF and destruction.
 //!
-//! `OwnedH2UpstreamHandle::close_when_idle` closes admission and sends one GOAWAY, and the
-//! connection closes once its streams finish. `cancel` fails the connection with
+//! `OwnedH2UpstreamHandle::close_when_idle` closes admission and sends one GOAWAY, unless
+//! the peer's EOF came first, in which case the driver does not send one. The connection closes
+//! once its streams finish either way. `cancel` fails the connection with
 //! `CORO_CANCELLED` and resets the transport. To stop a session early, cancel it and poll its run
 //! to completion. Dropping a run after its first poll and before it completes panics, outside a
 //! forced worker teardown, because its native I/O has not joined. Dropping the session or its run
@@ -86,7 +91,8 @@
 //! The driver contains panics from the code it runs and counts each in its worker's
 //! `WorkerPollStats`. A panic in a request's upload or response observer fails only that request,
 //! resets its stream if the stream is still open, and leaves the connection serving. A panic in
-//! the connection's observer while the driver polls drains the connection. An observer callback
+//! the connection's observer while the driver polls drains the connection, unless the peer's
+//! EOF came first, after which the driver does not write a GOAWAY. An observer callback
 //! that runs inside a caller's own call, such as dropping a reservation, raises its panic to that
 //! caller. A panic while the driver commits a request, or any other panic in the driver's poll,
 //! tears the connection down: its native read and writes are cancelled and joined, an operation
@@ -104,14 +110,77 @@ use roxygen_runtime::cancellation::CancellationWakeRegistration;
 
 use super::*;
 use crate::experimental::OwnedRequestProgressExt;
+use crate::experimental::PingProbeConfig;
 pub use crate::owned::OwnedResponseObserver as OwnedH2ResponseObserver;
 use crate::owned::OwnedResponseObserver;
+use crate::owned::OwnedSubmissionRetirement;
+use crate::owned::OwnedUpstreamDrain;
 pub use crate::owned::OwnedUpstreamObserver as OwnedH2UpstreamObserver;
 use crate::owned::OwnedUpstreamObserver;
 use crate::owned::UpstreamCompletionState;
 use crate::owned::upstream_completion;
 
 const UPLOAD_BYTES: usize = 65_535;
+
+/// The PING probes of one upstream session. The first transaction restarts the interval
+/// unless a probe is outstanding, the last one ending cancels the interval and any
+/// outstanding probe, ingress restarts the interval when `extend_interval_on_ingress` is
+/// set, and only the acknowledgement carrying the outstanding probe's token clears that
+/// probe. The driver owns the timer slot and syncs it to `deadline` each turn, since a
+/// reservation can arm the interval outside its poll. A disabled configuration does not
+/// build this state.
+pub(super) struct PingProbes {
+    pub(super) config: PingProbeConfig,
+    pub(super) deadline: Cell<Option<Instant>>,
+    pub(super) probe: Cell<Option<u64>>,
+    pub(super) immediate: Cell<bool>,
+}
+
+impl PingProbes {
+    fn new(config: Option<PingProbeConfig>) -> Option<Box<Self>> {
+        let config = config.filter(|config| !config.interval.is_zero())?;
+        Some(Box::new(Self {
+            immediate: Cell::new(config.immediate),
+            config,
+            deadline: Cell::new(None),
+            probe: Cell::new(None),
+        }))
+    }
+
+    fn arm(&self, host: &Host, after: Duration) {
+        self.deadline.set(Some(host.deadline_after(after)));
+    }
+
+    /// The deadline that restarts the interval at the first transaction, with whether
+    /// the interval was unarmed, or `None` while a probe is outstanding. Only an unarmed
+    /// interval needs a wake to schedule it: an earlier deadline's timer already wakes
+    /// the driver, and that expiry is discarded for this deadline.
+    fn first_transaction_deadline(&self, host: &Host) -> Option<(Instant, bool)> {
+        if self.probe.get().is_some() {
+            return None;
+        }
+        let unarmed = self.deadline.get().is_none();
+        Some((host.deadline_after(self.config.interval), unarmed))
+    }
+
+    pub(super) fn cancel(&self) {
+        self.deadline.set(None);
+        self.probe.set(None);
+    }
+
+    pub(super) fn ingress(&self, host: &Host) {
+        if self.config.extend_interval_on_ingress && self.probe.get().is_none() {
+            self.arm(host, self.config.interval);
+        }
+    }
+
+    pub(super) fn reply(&self, host: &Host, token: u64) {
+        if self.probe.get() == Some(token) {
+            self.probe.set(None);
+            self.arm(host, self.config.interval);
+        }
+    }
+}
 
 pub(super) struct Admission {
     context: WorkerContext,
@@ -137,10 +206,20 @@ pub(super) struct Admission {
     release_pending: Cell<bool>,
     /// The observer panicked while the driver polled, which drains the session.
     escalate_drain: Cell<bool>,
+    pub(super) probes: Option<Box<PingProbes>>,
+    /// Reservations and committed exchanges, counted only while probes run: a reservation
+    /// becomes its exchange at commit, so the count does not change there.
+    transactions: Cell<u32>,
+    destroyed: Cell<bool>,
 }
 
 impl Admission {
-    pub(super) fn new(ready: Arc<ReadyQueue>, context: WorkerContext, maximum: u32) -> Self {
+    pub(super) fn new(
+        ready: Arc<ReadyQueue>,
+        context: WorkerContext,
+        maximum: u32,
+        probes: Option<PingProbeConfig>,
+    ) -> Self {
         let submission_waker = Waker::from(Arc::new(SubmissionWake(Arc::clone(&ready))));
         Self {
             context,
@@ -158,6 +237,54 @@ impl Admission {
             polling: Cell::new(false),
             release_pending: Cell::new(false),
             escalate_drain: Cell::new(false),
+            probes: PingProbes::new(probes),
+            transactions: Cell::new(0),
+            destroyed: Cell::new(false),
+        }
+    }
+
+    /// Counts a reservation's transaction and arms the probes for it. Returns whether
+    /// the driver needs a wake to sync its timer slot to the new deadline in its next
+    /// turn. The clock is read before the transaction is counted, and the caller counts
+    /// the slot only after this returns, so a clock that panics does not change either count.
+    /// The caller wakes the driver once the reservation owns both, so a waker that
+    /// panics drops that reservation.
+    fn transaction_started(&self) -> bool {
+        let Some(probes) = &self.probes else {
+            return false;
+        };
+        let armed = if self.transactions.get() == 0 {
+            probes.first_transaction_deadline(self.context.host())
+        } else {
+            None
+        };
+        let transactions = self
+            .transactions
+            .get()
+            .checked_add(1)
+            .expect("bounded transaction count");
+        self.transactions.set(transactions);
+        match armed {
+            Some((deadline, unarmed)) => {
+                probes.deadline.set(Some(deadline));
+                unarmed && !self.polling.get()
+            }
+            None => false,
+        }
+    }
+
+    fn transaction_ended(&self) {
+        let Some(probes) = &self.probes else {
+            return;
+        };
+        let transactions = self
+            .transactions
+            .get()
+            .checked_sub(1)
+            .expect("one transaction is outstanding");
+        self.transactions.set(transactions);
+        if transactions == 0 {
+            probes.cancel();
         }
     }
 
@@ -220,7 +347,9 @@ impl Admission {
             if let Some(undelivered) = undelivered {
                 undelivered.set(true);
                 self.contain_callback(&mut panic, site, stream, || {
-                    observer.capacity_released_before_delivery()
+                    observer.capacity_released_before_delivery(
+                        stream.expect("a released submission has a stream"),
+                    )
                 });
             }
             if let Some(stream) = stream {
@@ -267,15 +396,62 @@ impl Admission {
         ));
     }
 
-    pub(super) fn peer_reset(&self, code: HttpErrorCode) {
+    /// Runs one observer event, contained as a capacity callback is.
+    fn notify(&self, stream: Option<StreamId>, event: impl FnOnce(&dyn OwnedUpstreamObserver)) {
         let observer = self.observer.borrow().clone();
         let mut panic = None;
         if let Some(observer) = observer {
-            self.contain_callback(&mut panic, PanicSite::UpstreamObserver, None, || {
-                observer.peer_reset(code)
+            self.contain_callback(&mut panic, PanicSite::UpstreamObserver, stream, || {
+                event(observer.as_ref())
             });
         }
         finish_panic(panic);
+    }
+
+    pub(super) fn peer_reset(&self, stream: StreamId, code: HttpErrorCode) {
+        self.notify(Some(stream), |observer| observer.peer_reset(stream, code));
+    }
+
+    pub(super) fn peer_goaway(&self, last_good_stream: StreamId) {
+        self.notify(None, |observer| observer.peer_goaway(last_good_stream));
+    }
+
+    pub(super) fn ingress_message(&self, stream: StreamId) {
+        self.notify(Some(stream), |observer| observer.ingress_message(stream));
+    }
+
+    pub(super) fn ingress_error(&self, stream: Option<StreamId>) {
+        self.notify(stream, |observer| observer.ingress_error(stream));
+    }
+
+    pub(super) fn request_end(&self, stream: StreamId) {
+        self.notify(Some(stream), |observer| observer.request_end(stream));
+    }
+
+    pub(super) fn stream_retired(&self, stream: StreamId) {
+        self.notify(Some(stream), |observer| observer.stream_retired(stream));
+    }
+
+    pub(super) fn drain_started(&self, drain: OwnedUpstreamDrain) {
+        self.notify(None, |observer| observer.drain_started(drain));
+    }
+
+    pub(super) fn connection_failed(&self) {
+        self.notify(None, |observer| observer.connection_failed());
+    }
+
+    pub(super) fn transport_eof(&self) {
+        self.notify(None, |observer| observer.transport_eof());
+    }
+
+    pub(super) fn ping_timeout(&self) {
+        self.notify(None, |observer| observer.ping_timeout());
+    }
+
+    pub(super) fn session_destroyed(&self) {
+        if !self.destroyed.replace(true) {
+            self.notify(None, |observer| observer.session_destroyed());
+        }
     }
 
     pub(super) fn close(&self, error: HttpError) {
@@ -364,18 +540,23 @@ impl OwnedH2UpstreamHandle {
                 b"owned upstream admission is unavailable",
             ));
         }
-        self.admission.used.set(
-            self.admission
-                .used
-                .get()
-                .checked_add(1)
-                .expect("bounded reservation count"),
-        );
+        let used = self
+            .admission
+            .used
+            .get()
+            .checked_add(1)
+            .expect("bounded reservation count");
+        let wake = self.admission.transaction_started();
+        self.admission.used.set(used);
         self.control.idle.set(false);
-        Ok(OwnedH2UpstreamReservation {
+        let reservation = OwnedH2UpstreamReservation {
             admission: Rc::clone(&self.admission),
             active: true,
-        })
+        };
+        if wake {
+            self.admission.ready.wake();
+        }
+        Ok(reservation)
     }
 
     pub fn set_observer(&self, observer: Rc<dyn OwnedUpstreamObserver>) -> Result<(), HttpError> {
@@ -575,6 +756,7 @@ impl Drop for OwnedH2UpstreamReservation {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
+            self.admission.transaction_ended();
             let mut panic = None;
             capture(&mut panic, || self.admission.release(None, None));
             finish_panic(panic);
@@ -625,7 +807,11 @@ impl OwnedH2UpstreamSubmission {
                     .expect("submission acknowledgment is consumed once");
                 self.status.delivered.set(true);
                 self.complete = true;
-                self.status.retire_delivery_wait();
+                self.status.retire_delivery_wait(if response.is_ok() {
+                    OwnedSubmissionRetirement::ResponseTaken
+                } else {
+                    OwnedSubmissionRetirement::ErrorTaken
+                });
                 return Poll::Ready(response.map(|(stream, source)| OwnedH2ExclusiveResponse {
                     stream,
                     source,
@@ -712,7 +898,10 @@ impl OwnedH2UpstreamSubmission {
         capture(&mut panic, || self.status.cancel(error.clone()));
         // A ready but unclaimed raw source must not hold its own cancellation fence.
         capture(&mut panic, || self.status.fail(error));
-        capture(&mut panic, || self.status.retire_delivery_wait());
+        capture(&mut panic, || {
+            self.status
+                .retire_delivery_wait(OwnedSubmissionRetirement::Dropped)
+        });
         finish_panic(panic);
     }
 }
@@ -1000,12 +1189,17 @@ impl RequestStatus {
         }
     }
 
-    fn retire_delivery_wait(&self) {
+    fn retire_delivery_wait(&self, retirement: OwnedSubmissionRetirement) {
         self.awaiting_delivery.set(false);
         if self.released_undelivered.replace(false) {
             let observer = self.admission.observer.borrow().clone();
             if let Some(observer) = observer {
-                observer.released_submission_retired();
+                observer.released_submission_retired(
+                    self.stream
+                        .get()
+                        .expect("a released submission has a stream"),
+                    retirement,
+                );
             }
         }
     }
@@ -1338,6 +1532,7 @@ impl Drop for Exchange {
                 .checked_sub(1)
                 .expect("one committed exchange is live"),
         );
+        self.status.admission.transaction_ended();
         capture(&mut panic, || self.status.release());
         capture(&mut panic, || self.status.publish_response());
         capture(&mut panic, || self.retire_response_observer());
@@ -1486,6 +1681,12 @@ where
         let admission = self.connection.state.control.upstream.as_ref()?;
         // A release inside this poll replaced its wake with this turn's progress.
         let released = admission.release_pending.replace(false);
+        // A parse that stopped at a partial trailing frame leaves the EOF for the next
+        // turn. Admission stays open until that turn reports it, and queued work does
+        // not commit in between. A failure or a cancellation still closes it below.
+        if self.eof && !self.eof_processed && self.failure.fatal.is_none() && !self.cancelled() {
+            return Some(released);
+        }
         if self.eof
             || self.connection.state.draining
             || self.cancelled()
@@ -1509,13 +1710,13 @@ where
         if let Some(admission) = &self.connection.state.control.upstream {
             admission.escalate_drain.set(false);
         }
-        if !self.connection.state.draining && self.failure.fatal.is_none() {
+        if !self.connection.state.draining && self.failure.fatal.is_none() && !self.eof {
             self.start_drain(DrainTrigger::Local);
         }
     }
 
     #[cold]
-    fn close_upstream_admission(&self, admission: &Admission) {
+    pub(super) fn close_upstream_admission(&self, admission: &Admission) {
         let error = self.failure.fatal.clone().unwrap_or_else(|| {
             if self.cancelled() {
                 failure(

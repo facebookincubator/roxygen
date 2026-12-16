@@ -12,6 +12,7 @@ pub mod h2 {
 
     mod owned_upstream {
         include!("owned_upstream_h2.rs");
+        include!("owned_upstream_events.rs");
     }
     use std::cell::Cell;
     use std::cell::RefCell;

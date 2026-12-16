@@ -857,16 +857,22 @@ impl crate::owned::OwnedUpstreamObserver for AdmissionLog {
             .push(format!("capacity_released({})", stream.get()));
     }
 
-    fn capacity_released_before_delivery(&self) {
-        self.0
-            .borrow_mut()
-            .push("capacity_released_before_delivery".to_owned());
+    fn capacity_released_before_delivery(&self, stream: StreamId) {
+        self.0.borrow_mut().push(format!(
+            "capacity_released_before_delivery({})",
+            stream.get()
+        ));
     }
 
-    fn released_submission_retired(&self) {
-        self.0
-            .borrow_mut()
-            .push("released_submission_retired".to_owned());
+    fn released_submission_retired(
+        &self,
+        stream: StreamId,
+        retirement: crate::owned::OwnedSubmissionRetirement,
+    ) {
+        self.0.borrow_mut().push(format!(
+            "released_submission_retired({},{retirement:?})",
+            stream.get()
+        ));
     }
 
     fn capacity_available(&self) {
@@ -1087,9 +1093,9 @@ fn returned_slot_follows_the_released_submission_order() {
                     ]
                 } else {
                     &[
-                        "capacity_released_before_delivery",
+                        "capacity_released_before_delivery(1)",
                         "capacity_released(1)",
-                        "released_submission_retired",
+                        "released_submission_retired(1,ResponseTaken)",
                         "capacity_available",
                         "admission_closed",
                     ]

@@ -156,9 +156,10 @@ Current limits of the owned drivers:
 - The server does not record session statistics or support general session
   lifecycle observers; `ServerConfig::lifecycle_observer` observes each
   connection's acceptance, handshake and close.
-- Owned client sessions do not support lifecycle observers, session
-  statistics or PING probes, and HTTP/2 sessions refuse server push. Dropping
-  every handle does not close a session, so call `close_when_idle`.
+- Owned client sessions do not support lifecycle observers or session
+  statistics; an upstream observer carries the events a relay needs, and
+  HTTP/2 sessions run PING probes and refuse server push. Dropping every
+  handle does not close a session, so call `close_when_idle`.
 
 ## More examples
 

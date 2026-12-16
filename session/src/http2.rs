@@ -96,6 +96,8 @@ pub struct Http2SessionConfig {
     /// The wait between the first and the final GOAWAY of a double-GOAWAY drain.
     pub goaway_timeout: Duration,
     /// PING probes that detect an unresponsive peer. `None` (the default) disables them.
+    /// The owned downstream driver rejects a nonzero interval; the owned upstream driver
+    /// runs them and reports a timeout to its observer.
     pub ping_probes: Option<PingProbeConfig>,
     /// Fail the whole connection with `TRANSPORT_EOF` when the peer's EOF arrives while a
     /// stream is open. Downstream only; off by default.

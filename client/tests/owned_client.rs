@@ -2439,13 +2439,6 @@ fn refused() -> Vec<Refused> {
                 },
                 "header_codec_stats",
             ),
-            (
-                SessionParams {
-                    ping_probes: Some(probes),
-                    ..untimed()
-                },
-                "ping_probes",
-            ),
         ];
         table.extend(cases.map(|(session, field)| Refused {
             protocol,
@@ -2453,6 +2446,26 @@ fn refused() -> Vec<Refused> {
             field,
         }));
     }
+    // PING is an HTTP/2 frame, and an HTTP/2 probe needs a timeout.
+    table.push(Refused {
+        protocol: CodecProtocol::Http11,
+        session: SessionParams {
+            ping_probes: Some(probes),
+            ..untimed()
+        },
+        field: "ping_probes",
+    });
+    table.push(Refused {
+        protocol: CodecProtocol::Http2,
+        session: SessionParams {
+            ping_probes: Some(PingProbeConfig {
+                timeout: Duration::ZERO,
+                ..probes
+            }),
+            ..untimed()
+        },
+        field: "ping_probes",
+    });
     table.push(Refused {
         protocol: CodecProtocol::Http2,
         session: SessionParams {
@@ -2520,9 +2533,11 @@ fn connect_refuses_what_the_owned_drivers_cannot_honor_before_dialing() {
             .await;
             observed.push(refusal(case.protocol, case.field, result));
         }
-        // Over TLS the dial itself refuses a non-abortive close, so the ping
-        // probes are the case that only the check before the dial can refuse
-        // before a connection is made.
+        // Over TLS the dial itself refuses a non-abortive close, so the lifecycle
+        // observer and the zero probe timeout are the cases that only the check
+        // before the dial can refuse before a connection is made. Which protocol
+        // the probes run on waits for ALPN; a timeout the two protocols both
+        // refuse does not.
         let tls = || ConnectionParams {
             transport: ClientTransportOptions::Tls(TlsClientOptions::new("origin.example")),
             ..plaintext(CodecProtocol::Http11)
@@ -2537,9 +2552,16 @@ fn connect_refuses_what_the_owned_drivers_cannot_honor_before_dialing() {
             ),
             (
                 SessionParams {
+                    lifecycle_observer: Some(Rc::new(QuietObserver)),
+                    ..untimed()
+                },
+                "lifecycle_observer",
+            ),
+            (
+                SessionParams {
                     ping_probes: Some(PingProbeConfig {
                         interval: Duration::from_secs(1),
-                        timeout: Duration::from_secs(1),
+                        timeout: Duration::ZERO,
                         ..PingProbeConfig::default()
                     }),
                     ..untimed()
@@ -2560,7 +2582,7 @@ fn connect_refuses_what_the_owned_drivers_cannot_honor_before_dialing() {
         }
         observed
     });
-    assert_eq!(observed.len(), 11, "every case ran");
+    assert_eq!(observed.len(), 12, "every case ran");
     assert_eq!(
         observed,
         refused_as(HttpErrorCode::INVALID_STATE_TRANSITION, &observed)
@@ -2570,6 +2592,38 @@ fn connect_refuses_what_the_owned_drivers_cannot_honor_before_dialing() {
         Err(ErrorKind::WouldBlock),
         "no refused session dialed"
     );
+}
+
+/// A dialing pool refuses enabled probes with a zero timeout when it is built,
+/// over TLS too, where the protocols ALPN can select both refuse them.
+#[test]
+fn a_dialing_pool_refuses_enabled_probes_with_a_zero_timeout() {
+    run_on_worker(move |context| async move {
+        let error = OwnedHttpSessionPool::new(
+            context.clone(),
+            SocketAddress::new("127.0.0.1", 9),
+            PoolParams::default(),
+            ConnectionParams {
+                transport: ClientTransportOptions::Tls(TlsClientOptions::new("origin.example")),
+                ..plaintext(CodecProtocol::Http11)
+            },
+            SessionParams {
+                ping_probes: Some(PingProbeConfig {
+                    interval: Duration::from_secs(1),
+                    timeout: Duration::ZERO,
+                    ..PingProbeConfig::default()
+                }),
+                ..untimed()
+            },
+        )
+        .err()
+        .expect("the pool refuses the probes");
+        assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
+        assert!(
+            String::from_utf8_lossy(error.message()).contains("ping_probes"),
+            "{error:?}"
+        );
+    });
 }
 
 #[test]

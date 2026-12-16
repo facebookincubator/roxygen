@@ -109,6 +109,7 @@ pub(crate) struct ManualHost {
     completed_yields: Rc<Cell<usize>>,
     spawns: Cell<usize>,
     now_reads: Cell<usize>,
+    panic_on_now: Cell<bool>,
     sleeps: Cell<usize>,
     wheel: RefCell<Option<Rc<WheelTimer>>>,
     wheel_wakeup: Rc<Cell<Option<Instant>>>,
@@ -128,6 +129,7 @@ impl ManualHost {
             completed_yields: Rc::new(Cell::new(0)),
             spawns: Cell::new(0),
             now_reads: Cell::new(0),
+            panic_on_now: Cell::new(false),
             sleeps: Cell::new(0),
             wheel: RefCell::new(None),
             wheel_wakeup: Rc::new(Cell::new(None)),
@@ -181,6 +183,11 @@ impl ManualHost {
     /// How many times host code has read the clock.
     pub(crate) fn now_reads(&self) -> usize {
         self.now_reads.get()
+    }
+
+    /// Panics on the next clock read, as an application host's clock can.
+    pub(crate) fn panic_on_next_now(&self) {
+        self.panic_on_now.set(true);
     }
 
     /// How many host sleeps have been created.
@@ -257,6 +264,9 @@ impl LocalHost for ManualHost {
 
     fn now(&self) -> Instant {
         self.now_reads.set(self.now_reads.get() + 1);
+        if self.panic_on_now.replace(false) {
+            panic!("the host clock panics");
+        }
         self.now.get()
     }
 

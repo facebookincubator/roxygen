@@ -39,6 +39,7 @@ use roxygen_core::stream_source::HttpResponseSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::cancellation::CancellationWakeRegistration;
 use roxygen_session::experimental::OwnedRequestProgressExt;
+use roxygen_session::owned::OwnedSubmissionRetirement;
 use roxygen_session::owned::OwnedUpstreamObserver;
 
 use super::H3Failure;
@@ -244,8 +245,8 @@ impl Shared {
         status.released.set(true);
         if let Some(observer) = self.observer() {
             if !status.taken() {
-                status.released_undelivered.set(true);
-                observer.capacity_released_before_delivery();
+                status.released_undelivered.set(Some(stream));
+                observer.capacity_released_before_delivery(stream);
             }
             observer.capacity_released(stream);
         }
@@ -607,8 +608,8 @@ pub(super) struct RequestStatus {
     /// Wakes the session for a request that is not committed.
     work: Arc<WorkQueue>,
     released: Cell<bool>,
-    /// The slot was released before the submitter took the response.
-    released_undelivered: Cell<bool>,
+    /// The stream whose slot was released before the submitter took the result.
+    released_undelivered: Cell<Option<HttpStreamId>>,
 }
 
 impl RequestStatus {
@@ -624,7 +625,7 @@ impl RequestStatus {
             stream: RefCell::new(None),
             work,
             released: Cell::new(false),
-            released_undelivered: Cell::new(false),
+            released_undelivered: Cell::new(None),
         }
     }
 
@@ -816,11 +817,11 @@ impl OwnedH3ExclusiveSubmission {
     }
 
     /// Notifies the observer that a submission whose slot was released before delivery is done.
-    fn retire(&self) {
-        if self.status.released_undelivered.get()
+    fn retire(&self, retirement: OwnedSubmissionRetirement) {
+        if let Some(stream) = self.status.released_undelivered.get()
             && let Some(observer) = self.shared.observer()
         {
-            observer.released_submission_retired();
+            observer.released_submission_retired(stream, retirement);
         }
     }
 }
@@ -841,7 +842,11 @@ impl Future for OwnedH3ExclusiveSubmission {
             (Ok(_), Some(error)) => Err(error),
             (result, _) => result,
         };
-        this.retire();
+        this.retire(if result.is_ok() {
+            OwnedSubmissionRetirement::ResponseTaken
+        } else {
+            OwnedSubmissionRetirement::ErrorTaken
+        });
         Poll::Ready(result.map(|(stream, source)| OwnedH3ExclusiveResponse {
             stream,
             source,
@@ -880,7 +885,9 @@ impl Drop for OwnedH3ExclusiveSubmission {
         // A committed request's unread source drops, now or when the session hands it over, which
         // cancels its stream.
         contain(&mut first, || self.status.abandon());
-        contain(&mut first, || self.retire());
+        contain(&mut first, || {
+            self.retire(OwnedSubmissionRetirement::Dropped)
+        });
         resume(first);
     }
 }
