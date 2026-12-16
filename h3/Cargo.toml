@@ -26,6 +26,7 @@ name = "roxygen_h3"
 [dependencies]
 bytes = "1.12.2"
 ferroxygen_core = { version = "0.2.0", path = "../core" }
+ferroxygen_h3_codec = { version = "0.2.0", path = "../codec/h3" }
 ferroxygen_qpack = { version = "0.2.0", path = "../qpack" }
 ferroxygen_runtime = { version = "0.2.0", path = "../runtime" }
 ferroxygen_session = { version = "0.2.0", path = "../session", default-features = false }

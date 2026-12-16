@@ -5,13 +5,13 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use crate::codec::DecodeError;
-use crate::codec::EncodeError;
-use crate::codec::FrameType;
-use crate::codec::H3ErrorCode;
-use crate::codec::SettingId;
-use crate::codec::Settings;
-use crate::codec::VARINT_MAX;
+use crate::DecodeError;
+use crate::EncodeError;
+use crate::FrameType;
+use crate::H3ErrorCode;
+use crate::SettingId;
+use crate::Settings;
+use crate::VARINT_MAX;
 
 #[test]
 fn settings_ending_inside_a_parameter_are_malformed() {

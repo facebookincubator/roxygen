@@ -697,6 +697,7 @@ version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_core",
+ "ferroxygen_h3_codec",
  "ferroxygen_qpack",
  "ferroxygen_runtime",
  "ferroxygen_session",
@@ -705,6 +706,13 @@ dependencies = [
  "mvfstr_proto",
  "rustls",
  "thiserror",
+]
+
+[[package]]
+name = "ferroxygen_h3_codec"
+version = "0.2.0"
+dependencies = [
+ "bytes",
 ]
 
 [[package]]

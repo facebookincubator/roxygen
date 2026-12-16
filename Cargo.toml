@@ -13,6 +13,7 @@ members = [
   "bufqueue",
   "client",
   "codec",
+  "codec/h3",
   "codec/http1",
   "codec/http2",
   "codec/huffman",

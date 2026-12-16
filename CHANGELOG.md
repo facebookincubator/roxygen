@@ -6,6 +6,12 @@ Notable changes to Roxygen are recorded here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `ferroxygen_h3_codec`: the HTTP/3 framing of `roxygen_h3::codec` as its own
+  crate, which depends only on `bytes`. `roxygen_h3::codec` re-exports it, and
+  its `varint` module is now public.
+
 ## 0.2.0
 
 Every HTTP/1.1 and HTTP/2 surface runs the owned drivers. This release

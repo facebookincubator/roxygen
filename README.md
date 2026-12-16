@@ -196,10 +196,11 @@ library: depend on `ferroxygen_server` and write `use roxygen_server::...`.
 | `ferroxygen_runtime` | Worker threads and their handles, timers, cancellation and task groups |
 | `ferroxygen_codec`, `ferroxygen_http1`, `ferroxygen_http2` | The codec interface and the HTTP/1.x and HTTP/2 codecs |
 | `ferroxygen_huffman` | The Huffman code of HPACK and QPACK, shared by the HTTP/2 and HTTP/3 codecs |
-| `ferroxygen_qpack` | QPACK field compression for HTTP/3, with the static table and literals only |
+| `ferroxygen_qpack` | QPACK field compression for HTTP/3, with the static table, Huffman coding and a decoder dynamic table |
+| `ferroxygen_h3_codec` | HTTP/3 framing for any QUIC transport: frames, SETTINGS, unidirectional stream headers, error codes and variable-length integers, with no runtime dependency |
 | `ferroxygen_transport` | TCP and TLS byte streams, byte events, and adoption of connections you established |
 | `ferroxygen_session` | The owned HTTP/1.1 and HTTP/2 drivers, for servers and clients |
-| `ferroxygen_h3` | HTTP/3 framing, and on Linux an experimental owned HTTP/3 client and an HTTP/3 server session over mvfstr that hosts Roxygen's owned applications |
+| `ferroxygen_h3` | HTTP/3 sessions and client: on Linux, an HTTP/3 server session over mvfstr that hosts Roxygen's owned applications, and an experimental owned HTTP/3 client. `roxygen_h3::codec` re-exports `ferroxygen_h3_codec` |
 | `ferroxygen_client` | The owned client, its connection pool and a simple request API, which dials HTTP/3 on Linux with the `http3` feature |
 | `ferroxygen_server` | A multi-worker server with TLS, graceful drain and `100-continue`, and HTTP/3 on Linux with the `http3` feature |
 | `ferroxygen_connect` | HTTP CONNECT tunnels over a client session |

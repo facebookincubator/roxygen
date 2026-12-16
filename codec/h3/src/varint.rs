@@ -10,12 +10,14 @@
 use bytes::Buf;
 use bytes::BufMut;
 
+use crate::error::EncodeError;
+
 /// The largest value a variable-length integer holds.
 pub const VARINT_MAX: u64 = (1 << 62) - 1;
 
 /// Returns the length of the shortest encoding of `value`, or the longest length for a value
 /// above [`VARINT_MAX`], which cannot be encoded.
-pub(crate) const fn varint_len(value: u64) -> usize {
+pub const fn varint_len(value: u64) -> usize {
     if value < 1 << 6 {
         1
     } else if value < 1 << 14 {
@@ -32,6 +34,17 @@ pub(crate) const fn varint_len_from_first(first: u8) -> usize {
     1 << (first >> 6)
 }
 
+/// Appends the shortest encoding of `value` to `buf`. Fails with [`EncodeError::ValueTooLarge`]
+/// for a value above [`VARINT_MAX`], and then `buf` is unchanged. Panics if `buf` is too small and
+/// cannot grow.
+pub fn encode_varint<B: BufMut>(buf: &mut B, value: u64) -> Result<(), EncodeError> {
+    if value > VARINT_MAX {
+        return Err(EncodeError::ValueTooLarge);
+    }
+    put_varint(buf, value);
+    Ok(())
+}
+
 /// Writes the shortest encoding of `value`, which is at most [`VARINT_MAX`].
 pub(crate) fn put_varint<B: BufMut>(buf: &mut B, value: u64) {
     debug_assert!(value <= VARINT_MAX);
@@ -45,7 +58,7 @@ pub(crate) fn put_varint<B: BufMut>(buf: &mut B, value: u64) {
 
 /// Decodes the integer at the start of `buf` and returns it with its length, or `None` if `buf`
 /// ends inside it.
-pub(crate) fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
+pub fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
     let len = varint_len_from_first(*buf.first()?);
     let bytes = buf.get(..len)?;
     let value = bytes[1..]

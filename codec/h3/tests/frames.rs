@@ -8,20 +8,20 @@
 use bytes::Bytes;
 use bytes::BytesMut;
 
-use crate::codec::DecodeError;
-use crate::codec::EncodeError;
-use crate::codec::Frame;
-use crate::codec::FrameDecoder;
-use crate::codec::FrameLimits;
-use crate::codec::FrameType;
-use crate::codec::H3ErrorCode;
-use crate::codec::Role;
-use crate::codec::SettingId;
-use crate::codec::Settings;
-use crate::codec::StreamKind;
-use crate::codec::VARINT_MAX;
-use crate::codec::encode_frame_header;
-use crate::codec::frame_header_len;
+use crate::DecodeError;
+use crate::EncodeError;
+use crate::Frame;
+use crate::FrameDecoder;
+use crate::FrameLimits;
+use crate::FrameType;
+use crate::H3ErrorCode;
+use crate::Role;
+use crate::SettingId;
+use crate::Settings;
+use crate::StreamKind;
+use crate::VARINT_MAX;
+use crate::encode_frame_header;
+use crate::frame_header_len;
 
 fn encode(frames: &[Frame]) -> Bytes {
     let mut buf = BytesMut::new();
@@ -407,7 +407,7 @@ fn control_streams_must_start_with_settings() {
     for frame_type in first_frames {
         let mut decoder = decoder(StreamKind::Control, Role::Server);
         let mut wire = Vec::new();
-        crate::codec::varint::put_varint(&mut wire, frame_type.as_u64());
+        crate::varint::put_varint(&mut wire, frame_type.as_u64());
         let error = decoder.decode(&mut &wire[..]).unwrap_err();
         assert_eq!(error, DecodeError::MissingSettings, "{frame_type:?}");
         assert_eq!(error.code(), H3ErrorCode::MISSING_SETTINGS);
@@ -474,8 +474,8 @@ fn single_integer_frames_longer_than_a_control_stream_buffers_are_excessive_load
     ] {
         let header = |len: u64| {
             let mut wire = Vec::new();
-            crate::codec::varint::put_varint(&mut wire, frame_type.as_u64());
-            crate::codec::varint::put_varint(&mut wire, len);
+            crate::varint::put_varint(&mut wire, frame_type.as_u64());
+            crate::varint::put_varint(&mut wire, len);
             wire
         };
         // h3spec's GOAWAY declares 2^30 bytes.
@@ -579,8 +579,8 @@ fn buffered_frames_above_the_limits_are_rejected_before_their_payload() {
     for (kind, role, frame_type, limit) in cases {
         let header = |len: u64| {
             let mut wire = Vec::new();
-            crate::codec::varint::put_varint(&mut wire, frame_type.as_u64());
-            crate::codec::varint::put_varint(&mut wire, len);
+            crate::varint::put_varint(&mut wire, frame_type.as_u64());
+            crate::varint::put_varint(&mut wire, len);
             wire
         };
         let mut decoder = FrameDecoder::new(kind, role, limits);

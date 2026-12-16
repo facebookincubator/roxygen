@@ -8,12 +8,12 @@
 use bytes::BufMut;
 use bytes::Bytes;
 
-use crate::codec::EncodeError;
-use crate::codec::Settings;
-use crate::codec::varint;
-use crate::codec::varint::VARINT_MAX;
-use crate::codec::varint::put_varint;
-use crate::codec::varint::varint_len;
+use crate::EncodeError;
+use crate::Settings;
+use crate::varint;
+use crate::varint::VARINT_MAX;
+use crate::varint::put_varint;
+use crate::varint::varint_len;
 
 /// An HTTP/3 frame type. Unknown peer-provided values stay representable.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -68,7 +68,7 @@ impl FrameType {
 
 /// An HTTP/3 frame.
 ///
-/// [`FrameDecoder`](crate::codec::FrameDecoder) yields a DATA frame's payload as it arrives, as
+/// [`FrameDecoder`](crate::FrameDecoder) yields a DATA frame's payload as it arrives, as
 /// one or more [`Frame::Data`] values whose payloads concatenate to the frame's payload (one
 /// empty value for an empty frame).
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -7,14 +7,14 @@
 
 use bytes::BufMut;
 
-use crate::codec::DecodeError;
-use crate::codec::EncodeError;
-use crate::codec::FrameType;
-use crate::codec::varint;
-use crate::codec::varint::VARINT_MAX;
-use crate::codec::varint::decode_varint;
-use crate::codec::varint::put_varint;
-use crate::codec::varint::varint_len;
+use crate::DecodeError;
+use crate::EncodeError;
+use crate::FrameType;
+use crate::varint;
+use crate::varint::VARINT_MAX;
+use crate::varint::decode_varint;
+use crate::varint::put_varint;
+use crate::varint::varint_len;
 
 /// An HTTP/3 setting identifier. Unknown peer-provided values stay representable.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

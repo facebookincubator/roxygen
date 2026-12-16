@@ -7,11 +7,11 @@
 
 use std::fmt;
 
-use crate::codec::FrameType;
-use crate::codec::SettingId;
-use crate::codec::StreamType;
-use crate::codec::varint;
-use crate::codec::varint::VARINT_MAX;
+use crate::FrameType;
+use crate::SettingId;
+use crate::StreamType;
+use crate::varint;
+use crate::varint::VARINT_MAX;
 
 /// An HTTP/3 error code, as carried by QUIC's RESET_STREAM, STOP_SENDING and
 /// CONNECTION_CLOSE frames.
@@ -83,7 +83,7 @@ pub enum DecodeError {
     ClosedCriticalStream,
     /// A frame whose payload is larger than the decoder's [`FrameLimits`] allow.
     ///
-    /// [`FrameLimits`]: crate::codec::FrameLimits
+    /// [`FrameLimits`]: crate::FrameLimits
     FrameTooLarge(FrameType),
     /// A unidirectional stream of a type that the peer may not open, as received by this role.
     UnexpectedStream(StreamType),
@@ -161,10 +161,10 @@ pub enum EncodeError {
     ReservedFrameType(FrameType),
     /// A setting identifier that HTTP/3 reserves and that is never sent.
     ReservedSetting(SettingId),
-    /// A [`Frame::Grease`](crate::codec::Frame::Grease) whose type is not of the form
+    /// A [`Frame::Grease`](crate::Frame::Grease) whose type is not of the form
     /// `0x1f * N + 0x21`.
     NotGrease(FrameType),
-    /// A [`UniStreamHeader::Unknown`](crate::codec::UniStreamHeader::Unknown) that holds one of the
+    /// A [`UniStreamHeader::Unknown`](crate::UniStreamHeader::Unknown) that holds one of the
     /// types this crate defines.
     KnownStreamType(StreamType),
 }

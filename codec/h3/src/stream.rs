@@ -8,13 +8,13 @@
 use bytes::Buf;
 use bytes::BufMut;
 
-use crate::codec::DecodeError;
-use crate::codec::EncodeError;
-use crate::codec::Role;
-use crate::codec::varint;
-use crate::codec::varint::VARINT_MAX;
-use crate::codec::varint::VarIntReader;
-use crate::codec::varint::put_varint;
+use crate::DecodeError;
+use crate::EncodeError;
+use crate::Role;
+use crate::varint;
+use crate::varint::VARINT_MAX;
+use crate::varint::VarIntReader;
+use crate::varint::put_varint;
 
 /// A unidirectional stream type. Unknown peer-provided values stay representable.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

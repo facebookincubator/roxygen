@@ -5,9 +5,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use crate::codec::varint::decode_varint;
-use crate::codec::varint::put_varint;
-use crate::codec::varint::varint_len;
+use crate::EncodeError;
+use crate::varint::decode_varint;
+use crate::varint::encode_varint;
+use crate::varint::put_varint;
+use crate::varint::varint_len;
 
 #[test]
 fn varints_match_the_rfc_9000_examples() {
@@ -47,5 +49,17 @@ fn varints_match_the_rfc_9000_examples() {
         assert_eq!(varint_len(value), len, "{value}");
     }
     assert_eq!(varint_len(1 << 30), 8);
-    assert_eq!(varint_len(crate::codec::VARINT_MAX), 8);
+    assert_eq!(varint_len(crate::VARINT_MAX), 8);
+}
+
+#[test]
+fn encode_varint_rejects_a_value_above_varint_max_without_writing() {
+    let mut out = Vec::new();
+    assert_eq!(encode_varint(&mut out, crate::VARINT_MAX), Ok(()));
+    assert_eq!(out, [0xff; 8], "VARINT_MAX takes all eight bytes");
+    assert_eq!(
+        encode_varint(&mut out, crate::VARINT_MAX + 1),
+        Err(EncodeError::ValueTooLarge)
+    );
+    assert_eq!(out, [0xff; 8], "a rejected value appends nothing");
 }

@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use crate::codec::H3ErrorCode;
+use crate::H3ErrorCode;
 
 #[test]
 fn error_codes_match_the_rfc_9114_registry() {
@@ -42,7 +42,7 @@ fn the_datagram_error_code_matches_rfc_9297() {
 #[test]
 fn reserved_error_codes_follow_0x1f_n_plus_0x21() {
     // N runs from 0 to (2^62 - 1 - 0x21) / 0x1f, so there are that many plus one values.
-    let count = (crate::codec::VARINT_MAX - 0x21) / 0x1f + 1;
+    let count = (crate::VARINT_MAX - 0x21) / 0x1f + 1;
     assert_eq!(H3ErrorCode::grease(0).as_u64(), 0x21);
     assert_eq!(H3ErrorCode::grease(1).as_u64(), 0x40);
     assert_eq!(

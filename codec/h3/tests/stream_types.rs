@@ -7,14 +7,14 @@
 
 use bytes::BytesMut;
 
-use crate::codec::DecodeError;
-use crate::codec::EncodeError;
-use crate::codec::H3ErrorCode;
-use crate::codec::Role;
-use crate::codec::StreamType;
-use crate::codec::UniStreamHeader;
-use crate::codec::UniStreamHeaderDecoder;
-use crate::codec::VARINT_MAX;
+use crate::DecodeError;
+use crate::EncodeError;
+use crate::H3ErrorCode;
+use crate::Role;
+use crate::StreamType;
+use crate::UniStreamHeader;
+use crate::UniStreamHeaderDecoder;
+use crate::VARINT_MAX;
 
 #[test]
 fn unidirectional_stream_headers_round_trip() {

@@ -7,9 +7,9 @@
 
 //! HTTP/3 for Roxygen.
 //!
-//! [`codec`] holds the wire layer: frames, SETTINGS, unidirectional stream headers and error
-//! codes, for an HTTP/3 endpoint on any QUIC transport. It does not perform I/O, and each of its
-//! decoders keeps only the state of one stream.
+//! [`codec`] is the `roxygen_h3_codec` crate, the wire layer: frames, SETTINGS, unidirectional
+//! stream headers and error codes, for an HTTP/3 endpoint on any QUIC transport. It does not
+//! perform I/O, and each of its decoders keeps only the state of one stream.
 #![cfg_attr(
     target_os = "linux",
     doc = "",
@@ -25,7 +25,6 @@
 
 #[cfg(target_os = "linux")]
 pub mod client;
-pub mod codec;
 #[cfg(target_os = "linux")]
 mod credit;
 #[cfg(target_os = "linux")]
@@ -35,6 +34,7 @@ mod session;
 #[cfg(target_os = "linux")]
 mod transport;
 
+pub use roxygen_h3_codec as codec;
 #[cfg(target_os = "linux")]
 pub use session::H3Application;
 #[cfg(target_os = "linux")]
@@ -45,26 +45,6 @@ pub use session::H3ConfigError;
 pub use session::H3Session;
 #[cfg(target_os = "linux")]
 pub use session::H3Settings;
-
-#[cfg(test)]
-#[path = "../tests/errors.rs"]
-mod errors_contract;
-
-#[cfg(test)]
-#[path = "../tests/varint.rs"]
-mod varint_contract;
-
-#[cfg(test)]
-#[path = "../tests/frames.rs"]
-mod frames_contract;
-
-#[cfg(test)]
-#[path = "../tests/settings.rs"]
-mod settings_contract;
-
-#[cfg(test)]
-#[path = "../tests/stream_types.rs"]
-mod stream_types_contract;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/allocations.rs"]

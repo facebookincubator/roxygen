@@ -30,7 +30,7 @@ use roxygen_session::owned::MAX_DATAGRAM_PARTS;
 use roxygen_session::owned::OwnedDatagramSink;
 use roxygen_session::owned::OwnedExchange;
 
-use crate::codec::varint::put_varint;
+use crate::codec::varint::encode_varint;
 use crate::transport::DatagramPullSink;
 
 const _: () = assert!(
@@ -179,7 +179,8 @@ impl ExchangeDatagrams {
             queue: Arc::clone(queue),
         });
         let mut qsid = BytesMut::new();
-        put_varint(&mut qsid, id.index());
+        encode_varint(&mut qsid, id.index())
+            .expect("a quarter stream ID fits a variable-length integer");
         let datagrams = Self {
             waker: Waker::from(Arc::clone(&wake)),
             wake,

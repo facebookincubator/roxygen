@@ -9,12 +9,12 @@ use bytes::Buf;
 use bytes::Bytes;
 use bytes::BytesMut;
 
-use crate::codec::DecodeError;
-use crate::codec::Frame;
-use crate::codec::FrameType;
-use crate::codec::Settings;
-use crate::codec::varint::VarIntReader;
-use crate::codec::varint::decode_varint;
+use crate::DecodeError;
+use crate::Frame;
+use crate::FrameType;
+use crate::Settings;
+use crate::varint::VarIntReader;
+use crate::varint::decode_varint;
 
 /// The kinds of HTTP/3 stream that carry frames. Each permits a different set of frame types.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
