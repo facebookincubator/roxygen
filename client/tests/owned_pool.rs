@@ -78,6 +78,7 @@ use roxygen_runtime::worker::WorkerContext;
 use roxygen_server::scoped_server::ScopedHttpServer;
 use roxygen_server::server::ServerConfig;
 use roxygen_session::experimental::OwnedRequestProgressExt;
+use roxygen_session::experimental::PingProbeConfig;
 use roxygen_session::http2::rate_limit::Http2RateLimitConfig;
 use roxygen_session::http2::rate_limit::RateLimitConfig;
 use roxygen_transport::tls::TlsClientOptions;
@@ -1224,13 +1225,17 @@ fn the_pool_refuses_what_owned_sessions_cannot_honor_before_dialing() {
             transport: ClientTransportOptions::Tls(TlsClientOptions::new("origin.example")),
             ..plaintext(CodecProtocol::Http11)
         };
+        let probes = SessionParams {
+            ping_probes: Some(PingProbeConfig {
+                interval: Duration::from_secs(1),
+                timeout: Duration::from_secs(1),
+                ..PingProbeConfig::default()
+            }),
+            ..untimed()
+        };
         let cases = [
             ("TLS", tls, untimed()),
-            (
-                "stream_read_timeout",
-                plaintext(CodecProtocol::Http11),
-                SessionParams::default(),
-            ),
+            ("ping_probes", plaintext(CodecProtocol::Http11), probes),
         ];
         cases
             .into_iter()
@@ -1258,8 +1263,8 @@ fn the_pool_refuses_what_owned_sessions_cannot_honor_before_dialing() {
         [
             ("TLS", Some((HttpErrorCode::INVALID_STATE_TRANSITION, true))),
             (
-                "stream_read_timeout",
-                Some((HttpErrorCode::INVALID_STATE_TRANSITION, true))
+                "ping_probes",
+                Some((HttpErrorCode::INVALID_STATE_TRANSITION, true)),
             ),
         ]
     );

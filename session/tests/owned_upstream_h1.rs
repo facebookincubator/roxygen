@@ -14,9 +14,14 @@ use std::task::Context;
 use std::task::Wake;
 use std::task::Waker;
 
+use roxygen_core::exchange::ExchangeCompletion;
+use roxygen_core::exchange::ExchangeCompletionError;
+use roxygen_core::exchange::LocalExchangeCompletionFuture;
+use roxygen_core::handler::HandlerSessionContext;
 use roxygen_core::ids::StreamId;
 use roxygen_core::source::LocalSourceFuture;
 use roxygen_core::stream_source::FlowControlState;
+use roxygen_runtime::keep_alive::KeepAliveOwner;
 use roxygen_runtime::tokio_host::ManagedWorkerError;
 use roxygen_runtime::worker::WorkerPollStats;
 use thiserror::Error;
@@ -1987,22 +1992,7 @@ fn submit_exclusive_and_source_parts_match_h2_contracts() {
 #[test]
 fn owned_h1_upstream_rejects_unsupported_config() {
     type Change = fn(&mut OwnedH1Options);
-    let cases: [(&str, Change, ByteEventCapability); 12] = [
-        (
-            "read_timeout",
-            |options| options.io.read_timeout = Duration::from_secs(1),
-            ByteEventCapability::Unsupported,
-        ),
-        (
-            "stream_read_timeout",
-            |options| options.io.stream_read_timeout = Duration::from_secs(1),
-            ByteEventCapability::Unsupported,
-        ),
-        (
-            "write_timeout",
-            |options| options.io.write_timeout = Duration::from_secs(1),
-            ByteEventCapability::Unsupported,
-        ),
+    let cases: [(&str, Change, ByteEventCapability); 9] = [
         (
             "drain_request_body_on_drop",
             |options| options.io.drain_request_body_on_drop = true,
@@ -7041,6 +7031,1028 @@ fn a_stale_reused_connection_refuses_a_reservation_after_its_fin() {
     });
 }
 
+/// The session timeout of the upstream timer tests.
+const UPSTREAM_TIMER: Duration = Duration::from_secs(6);
+
+fn timed_upstream_options(
+    context: WorkerContext,
+    transport: Rc<dyn SessionTransport>,
+    change: impl FnOnce(&mut SessionConfig),
+) -> OwnedH1Options {
+    let mut options = upstream_options(context, transport);
+    change(&mut options.io);
+    options
+}
+
+/// `completion`'s result when it has one, polled once with a noop waker.
+fn completion_now(completion: &ExchangeCompletion) -> Option<Result<(), ExchangeCompletionError>> {
+    match poll_once(completion.wait().as_mut()) {
+        Poll::Ready(result) => Some(result),
+        Poll::Pending => None,
+    }
+}
+
+/// `read_timeout` bounds each transport read and drains on expiry, as downstream: an idle
+/// connection closes gracefully, bytes read move the expiry, and a response that arrives
+/// after the expiry is still delivered before the drained connection closes.
+#[test]
+fn owned_h1_upstream_read_timeout_drains_idle_and_active_connections() {
+    super::owned_h1::on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let (transport, state) = ScriptedTransport::new([]);
+            let (session, handle) = OwnedH1UpstreamSession::new(timed_upstream_options(
+                context.clone(),
+                transport,
+                |io| io.read_timeout = UPSTREAM_TIMER,
+            ))
+            .unwrap();
+            let (run, ()) = futures::join!(session.run(), async {
+                settle().await;
+                host.advance(UPSTREAM_TIMER - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the timer fired early"
+                );
+                host.advance(Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::ShutdownWrite,
+                    "the idle connection drains at the expiry"
+                );
+            });
+            run.expect("an idle read timeout closes cleanly");
+            assert!(handle.reserve_request().is_err(), "admission is closed");
+
+            // A response head read just before the expiry moves it; the expiry after that
+            // drains around the live exchange, whose body still arrives.
+            let head = Arc::new(tokio::sync::Notify::new());
+            let body = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([
+                ReadAction::WaitData(
+                    Arc::clone(&head),
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n".to_vec(),
+                ),
+                ReadAction::WaitData(Arc::clone(&body), b"ok".to_vec()),
+            ]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(timed_upstream_options(context, transport, |io| {
+                    io.read_timeout = UPSTREAM_TIMER
+                }))
+                .unwrap();
+            let log = Rc::new(AdmissionLog::default());
+            handle.set_observer(log.clone()).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let (run, read) = futures::join!(session.run(), async {
+                let (_stream, mut source, _control) = submission.await.unwrap().into_source_parts();
+                settle().await;
+                host.advance(UPSTREAM_TIMER - Duration::from_millis(1));
+                head.notify_one();
+                settle().await;
+                host.advance(UPSTREAM_TIMER - Duration::from_millis(1));
+                settle().await;
+                assert!(
+                    !log.0
+                        .borrow()
+                        .iter()
+                        .any(|event| event == "admission_closed"),
+                    "the bytes read moved the expiry: {:?}",
+                    log.0.borrow()
+                );
+                host.advance(Duration::from_millis(1));
+                settle().await;
+                assert!(
+                    log.0
+                        .borrow()
+                        .iter()
+                        .any(|event| event == "admission_closed"),
+                    "the silence after the head drains: {:?}",
+                    log.0.borrow()
+                );
+                assert_eq!(state.borrow().close, CloseKind::Open);
+                assert_eq!(completion_now(&completion), None);
+                body.notify_one();
+                read_response(&mut source).await
+            });
+            run.expect("the drained exchange closes cleanly");
+            assert_eq!((read.body.as_slice(), read.eom), (b"ok".as_slice(), true));
+            assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+            assert_eq!(completion_now(&completion), Some(Ok(())));
+        })
+    });
+}
+
+/// A read expiry that fired before the driver's next turn closes admission before that
+/// turn commits a queued submission, as a readable EOF or failed read does. The submission
+/// is refused unprocessed, so a pool may retry it, and the idle connection then closes
+/// cleanly.
+#[test]
+fn owned_h1_upstream_read_timeout_refuses_a_queued_submission_unprocessed() {
+    super::owned_h1::on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let (transport, state) = ScriptedTransport::new([]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(timed_upstream_options(context, transport, |io| {
+                    io.read_timeout = UPSTREAM_TIMER
+                }))
+                .unwrap();
+            let (run, (error, unprocessed, completion)) = futures::join!(session.run(), async {
+                settle().await;
+                // The expiry fires and the submission is queued before the driver runs
+                // again, so both reach its next turn.
+                host.advance(UPSTREAM_TIMER);
+                let mut submission = handle.reserve_request().unwrap().submit(
+                    get_head(),
+                    HttpSourceHolder::empty(),
+                    CancellationToken::never(),
+                );
+                let completion = submission.completion();
+                let error = (&mut submission).await.err().map(|error| error.code());
+                (error, submission.request_unprocessed(), completion)
+            });
+            run.expect("an idle read timeout closes cleanly");
+            assert_eq!(error, Some(HttpErrorCode::REFUSED_STREAM));
+            assert!(unprocessed, "the expired connection did not process it");
+            assert_eq!(completion_now(&completion), Some(Ok(())));
+            assert!(
+                state.borrow().writes.concat().is_empty(),
+                "the expired connection does not write the request"
+            );
+            assert_eq!(state.borrow().close, CloseKind::ShutdownWrite);
+        })
+    });
+}
+
+/// `stream_read_timeout` bounds each response read once the request's end of message is
+/// serialized: a head waited on through a gated upload does not time out, then does; a body
+/// that stalls after its first bytes fails with `READ_TIMEOUT` and resets the connection.
+#[test]
+fn owned_h1_upstream_stream_read_timeout_arms_at_the_request_end() {
+    super::owned_h1::on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let upload = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([]);
+            let (session, handle) = OwnedH1UpstreamSession::new(timed_upstream_options(
+                context.clone(),
+                transport,
+                |io| io.stream_read_timeout = UPSTREAM_TIMER,
+            ))
+            .unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                post_head(Some(5), false),
+                GatedUpload::held(&upload, None),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let reader = async {
+                let (_stream, mut source, _control) = submission.await.unwrap().into_source_parts();
+                read_response(&mut source).await
+            };
+            let clock = async {
+                settle().await;
+                host.advance(UPSTREAM_TIMER * 2);
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the head wait is untimed before the request ends"
+                );
+                upload.notify_one();
+                settle().await;
+                host.advance(UPSTREAM_TIMER - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the timer fired early"
+                );
+                host.advance(Duration::from_millis(1));
+            };
+            let (run, read, ()) = futures::join!(session.run(), reader, clock);
+            assert_eq!(read.error, Some(HttpErrorCode::READ_TIMEOUT));
+            assert_eq!(
+                run.expect_err("the stream timeout fails the connection")
+                    .code(),
+                HttpErrorCode::READ_TIMEOUT
+            );
+            assert_eq!(state.borrow().close, CloseKind::Reset);
+            assert_eq!(completion_now(&completion), Some(Ok(())));
+
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([ReadAction::WaitData(
+                Arc::clone(&gate),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe".to_vec(),
+            )]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(timed_upstream_options(context, transport, |io| {
+                    io.stream_read_timeout = UPSTREAM_TIMER
+                }))
+                .unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let reader = async {
+                let (_stream, mut source, _control) = submission.await.unwrap().into_source_parts();
+                read_response(&mut source).await
+            };
+            let clock = async {
+                settle().await;
+                gate.notify_one();
+                settle().await;
+                host.advance(UPSTREAM_TIMER);
+            };
+            let (run, read, ()) = futures::join!(session.run(), reader, clock);
+            assert_eq!(read.body, b"he");
+            assert_eq!(read.error, Some(HttpErrorCode::READ_TIMEOUT));
+            assert_eq!(
+                run.expect_err("the body timeout fails the connection")
+                    .code(),
+                HttpErrorCode::READ_TIMEOUT
+            );
+            assert_eq!(state.borrow().close, CloseKind::Reset);
+        })
+    });
+}
+
+/// `read_timeout` also bounds the pause behind an unread response body at its limit. Body
+/// progress rearms it; its expiry fails the connection with `READ_TIMEOUT` once the request
+/// bytes already serialized are written.
+#[test]
+fn owned_h1_upstream_read_timeout_bounds_the_ingress_pause() {
+    super::owned_h1::on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 300\r\n\r\n".to_vec();
+            response.extend_from_slice(&[b'x'; 300]);
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) =
+                ScriptedTransport::new([ReadAction::WaitData(Arc::clone(&gate), response)]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(timed_upstream_options(context, transport, |io| {
+                    io.read_timeout = UPSTREAM_TIMER;
+                    io.ingress_buffer_limit = 100;
+                }))
+                .unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let (run, ()) = futures::join!(session.run(), async {
+                let (_stream, mut source, _control) = submission.await.unwrap().into_source_parts();
+                gate.notify_one();
+                source.read_header_event().await.unwrap();
+                settle().await;
+                host.advance(UPSTREAM_TIMER - Duration::from_millis(1));
+                // Consuming body lets parsing progress, which rearms the pause.
+                let event = source.read_body_event(50).await.unwrap();
+                assert_eq!(event.as_body().map(BufQueue::chain_length), Some(50));
+                settle().await;
+                host.advance(UPSTREAM_TIMER - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the progress moved the pause expiry"
+                );
+                host.advance(Duration::from_millis(1));
+                settle().await;
+                assert_eq!(state.borrow().close, CloseKind::Reset);
+                drop(source);
+            });
+            assert_eq!(
+                run.expect_err("the pause timeout fails the connection")
+                    .code(),
+                HttpErrorCode::READ_TIMEOUT
+            );
+            assert_eq!(completion_now(&completion), Some(Ok(())));
+        })
+    });
+}
+
+/// The replacement read and the ingress pause are stamped in the poll that reads the
+/// response, so they elapse together. As downstream, the pause applies first: admission
+/// closes with its `READ_TIMEOUT`, and the read expiry does not drain the connection first
+/// and close admission with `REFUSED_STREAM`. The held request write keeps the connection
+/// open after the expiry, so whether it drained is still observable.
+#[test]
+fn owned_h1_upstream_pause_expiry_beats_a_simultaneous_read_expiry() {
+    super::owned_h1::on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 300\r\n\r\n".to_vec();
+            response.extend_from_slice(&[b'x'; 300]);
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) =
+                ScriptedTransport::new([ReadAction::WaitData(Arc::clone(&gate), response)]);
+            let write_gate = Rc::new(tokio::sync::Notify::new());
+            state.borrow_mut().write_gate = Some((b"GET".to_vec(), Rc::clone(&write_gate)));
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(timed_upstream_options(context, transport, |io| {
+                    io.read_timeout = UPSTREAM_TIMER;
+                    io.ingress_buffer_limit = 100;
+                }))
+                .unwrap();
+            let log = Rc::new(AdmissionLog::default());
+            handle.set_observer(log.clone()).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let (run, ()) = futures::join!(session.run(), async {
+                let (_stream, mut source, _control) = submission.await.unwrap().into_source_parts();
+                gate.notify_one();
+                source.read_header_event().await.unwrap();
+                settle().await;
+                host.advance(UPSTREAM_TIMER);
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the pause expiry waits for the held write"
+                );
+                assert!(
+                    log.0
+                        .borrow()
+                        .iter()
+                        .any(|event| event == "admission_closed"),
+                    "the pause expiry closed admission: {:?}",
+                    log.0.borrow()
+                );
+                assert!(
+                    handle.close_when_idle().unwrap(),
+                    "the read expiry did not drain the connection before the pause"
+                );
+                write_gate.notify_one();
+                drop(source);
+            });
+            assert_eq!(
+                run.expect_err("the pause timeout fails the connection")
+                    .code(),
+                HttpErrorCode::READ_TIMEOUT
+            );
+            assert_eq!(state.borrow().close, CloseKind::Reset);
+        })
+    });
+}
+
+/// A pause expiry with a serialized request still being written and unparsed response
+/// bytes behind the pause waits for that write: the bytes left without an exchange do not
+/// abort the connection early, more time passing does not replace the first cause, and the
+/// reset follows the write's completion.
+#[test]
+fn owned_h1_upstream_pause_timeout_waits_for_a_held_write() {
+    super::owned_h1::on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 300\r\n\r\n".to_vec();
+            response.extend_from_slice(&[b'x'; 300]);
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let upload = Arc::new(tokio::sync::Notify::new());
+            let (transport, state, fence) = super::owned_h1::FencedTransport::new(
+                [ReadAction::WaitData(Arc::clone(&gate), response)],
+                false,
+            );
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(timed_upstream_options(context, transport, |io| {
+                    io.read_timeout = UPSTREAM_TIMER;
+                    io.ingress_buffer_limit = 100;
+                    // The body ceiling is 200, so 100 response bytes stay unparsed.
+                    io.read_allocation_size = 101;
+                }))
+                .unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                post_head(Some(5), false),
+                GatedUpload::held(&upload, None),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let (run, ()) = futures::join!(session.run(), async {
+                let (_stream, mut source, _control) = submission.await.unwrap().into_source_parts();
+                // The head's direct write is held, so the released body stays serialized in
+                // the egress behind it.
+                upload.notify_one();
+                settle().await;
+                gate.notify_one();
+                source.read_header_event().await.unwrap();
+                settle().await;
+                assert!(
+                    state.borrow().writes.concat().starts_with(b"POST /upload "),
+                    "the request head is in the held write"
+                );
+                assert!(
+                    !state.borrow().writes.concat().ends_with(b"hello"),
+                    "the serialized body has not been written yet"
+                );
+                host.advance(UPSTREAM_TIMER);
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the pause expiry does not reset before the held write completes"
+                );
+                host.advance(UPSTREAM_TIMER);
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "more time passing does not end the wait for the write"
+                );
+                fence.open();
+                drop(source);
+            });
+            assert_eq!(
+                run.expect_err("the pause timeout fails the connection")
+                    .code(),
+                HttpErrorCode::READ_TIMEOUT,
+                "the first cause stays the pause timeout"
+            );
+            assert_eq!(state.borrow().close, CloseKind::Reset);
+            assert!(
+                state.borrow().writes.concat().ends_with(b"hello"),
+                "the serialized request bytes were written before the reset"
+            );
+            assert_eq!(completion_now(&completion), Some(Ok(())));
+        })
+    });
+}
+
+/// The stream read timeout's update policy matches `UniplexSession`'s HTTP/1.1 policy. A
+/// request with a body replaces a consumer update made before its end is serialized when
+/// the driver arms the session timeout there, so swapping the two arms fails here. A
+/// bodiless request is already armed at its commit, so the consumer's later update wins.
+/// A zero session timeout is restored at the end too, so a consumer timeout set during
+/// the upload does not survive it.
+#[test]
+fn owned_h1_upstream_stream_read_timeout_update_policy() {
+    super::owned_h1::on_both_hosts(|host, context| {
+        Box::pin(async move {
+            let upload = Arc::new(tokio::sync::Notify::new());
+            let updated = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([]);
+            let (session, handle) = OwnedH1UpstreamSession::new(timed_upstream_options(
+                context.clone(),
+                transport,
+                |io| io.stream_read_timeout = UPSTREAM_TIMER,
+            ))
+            .unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                post_head(Some(5), false),
+                GatedUpload::held(&upload, None),
+                CancellationToken::never(),
+            );
+            let reader = async {
+                let response = submission.await.unwrap();
+                response
+                    .source
+                    .source()
+                    .expect("the response source is owned")
+                    .set_read_timeout_value(Duration::ZERO);
+                updated.notify_one();
+                let (_stream, mut source, _control) = response.into_source_parts();
+                read_response(&mut source).await
+            };
+            let clock = async {
+                updated.notified().await;
+                settle().await;
+                upload.notify_one();
+                settle().await;
+                host.advance(UPSTREAM_TIMER - Duration::from_millis(1));
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the restored session timeout fired early"
+                );
+                host.advance(Duration::from_millis(1));
+            };
+            let (run, read, ()) = futures::join!(session.run(), reader, clock);
+            assert_eq!(
+                read.error,
+                Some(HttpErrorCode::READ_TIMEOUT),
+                "arming at the request's end replaced the consumer's update"
+            );
+            assert_eq!(
+                run.expect_err("the stream timeout fails the connection")
+                    .code(),
+                HttpErrorCode::READ_TIMEOUT
+            );
+
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let updated = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([ReadAction::WaitData(
+                Arc::clone(&gate),
+                OK_RESPONSE.to_vec(),
+            )]);
+            let (session, handle) = OwnedH1UpstreamSession::new(timed_upstream_options(
+                context.clone(),
+                transport,
+                |io| io.stream_read_timeout = UPSTREAM_TIMER,
+            ))
+            .unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let reader = async {
+                let response = submission.await.unwrap();
+                response
+                    .source
+                    .source()
+                    .expect("the response source is owned")
+                    .set_read_timeout_value(Duration::ZERO);
+                updated.notify_one();
+                let (_stream, mut source, _control) = response.into_source_parts();
+                let read = read_response(&mut source).await;
+                drop(source);
+                read
+            };
+            let clock = async {
+                updated.notified().await;
+                settle().await;
+                host.advance(UPSTREAM_TIMER * 2);
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "the bodiless consumer's update was not replaced"
+                );
+                gate.notify_one();
+                close_once_idle(&handle).await;
+            };
+            let (run, read, ()) = futures::join!(session.run(), reader, clock);
+            run.unwrap();
+            assert_eq!((read.body.as_slice(), read.eom), (b"ok".as_slice(), true));
+
+            // At a zero session timeout, a consumer timeout set during the upload is
+            // restored to zero at the request's end.
+            let upload = Arc::new(tokio::sync::Notify::new());
+            let updated = Arc::new(tokio::sync::Notify::new());
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = ScriptedTransport::new([ReadAction::WaitData(
+                Arc::clone(&gate),
+                OK_RESPONSE.to_vec(),
+            )]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                post_head(Some(5), false),
+                GatedUpload::held(&upload, None),
+                CancellationToken::never(),
+            );
+            let reader = async {
+                let response = submission.await.unwrap();
+                response
+                    .source
+                    .source()
+                    .expect("the response source is owned")
+                    .set_read_timeout_value(UPSTREAM_TIMER);
+                updated.notify_one();
+                let (_stream, mut source, _control) = response.into_source_parts();
+                let read = read_response(&mut source).await;
+                drop(source);
+                read
+            };
+            let clock = async {
+                updated.notified().await;
+                settle().await;
+                upload.notify_one();
+                settle().await;
+                host.advance(UPSTREAM_TIMER * 2);
+                settle().await;
+                assert_eq!(
+                    state.borrow().close,
+                    CloseKind::Open,
+                    "arming at the request's end restored the zero session timeout"
+                );
+                gate.notify_one();
+                close_once_idle(&handle).await;
+            };
+            let (run, read, ()) = futures::join!(session.run(), reader, clock);
+            run.unwrap();
+            assert_eq!((read.body.as_slice(), read.eom), (b"ok".as_slice(), true));
+        })
+    });
+}
+
+/// `write_timeout` goes to the transport's write queue or its direct write, and a timed-out
+/// write resets the connection. Reads stay untimed at the transport, because the driver times
+/// them itself.
+#[test]
+fn owned_h1_upstream_write_timeout_times_the_transport_write() {
+    for queued in [false, true] {
+        let (error, close, timeouts) = run_on_host(move |context| {
+            Box::pin(async move {
+                let (transport, state, fence) = super::owned_h1::FencedTransport::new([], queued);
+                fence
+                    .outcomes
+                    .borrow_mut()
+                    .push_back(super::owned_h1::WriteOutcome::Fail);
+                fence.open();
+                let (session, handle) =
+                    OwnedH1UpstreamSession::new(timed_upstream_options(context, transport, |io| {
+                        io.read_timeout = UPSTREAM_TIMER;
+                        io.write_timeout = UPSTREAM_TIMER + Duration::from_secs(1);
+                    }))
+                    .unwrap();
+                let submission = handle.reserve_request().unwrap().submit(
+                    get_head(),
+                    HttpSourceHolder::empty(),
+                    CancellationToken::never(),
+                );
+                let (run, _response) = futures::join!(session.run(), submission);
+                (
+                    run.err().map(|error| error.code()),
+                    state.borrow().close,
+                    fence.timeouts.borrow().clone(),
+                )
+            })
+        });
+        assert_eq!(error, Some(HttpErrorCode::WRITE_TIMEOUT), "queued {queued}");
+        assert_eq!(close, CloseKind::Reset, "queued {queued}");
+        let write = if queued { "queue" } else { "write" };
+        assert!(
+            timeouts.contains(&(write, UPSTREAM_TIMER + Duration::from_secs(1))),
+            "queued {queued}: {timeouts:?}"
+        );
+        assert!(
+            timeouts
+                .iter()
+                .filter(|(kind, _)| *kind == "read")
+                .all(|(_, timeout)| timeout.is_zero()),
+            "queued {queued}: {timeouts:?}"
+        );
+    }
+}
+
+/// Zero session timeouts do not create host timers, including while parsing waits behind an
+/// unread response body, while an ordinary response read waits after a body request's end
+/// armed the zero timeout, and while a pull-through read waits.
+#[test]
+fn owned_h1_upstream_zero_timeouts_do_not_create_timers() {
+    let timers = run_on_host_with(|host, context| {
+        Box::pin(async move {
+            let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 300\r\n\r\n".to_vec();
+            response.extend_from_slice(&[b'x'; 300]);
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (transport, _state) =
+                ScriptedTransport::new([ReadAction::WaitData(Arc::clone(&gate), response)]);
+            let (session, handle) = OwnedH1UpstreamSession::new(timed_upstream_options(
+                context.clone(),
+                transport,
+                |io| io.ingress_buffer_limit = 100,
+            ))
+            .unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let (_run, ()) = futures::join!(session.run(), async {
+                let (_stream, mut source, _control) = submission.await.unwrap().into_source_parts();
+                gate.notify_one();
+                source.read_header_event().await.unwrap();
+                settle().await;
+                assert_eq!(host.timers_created(), 0, "the pause created a timer");
+                handle.cancel();
+                drop(source);
+            });
+
+            // An ordinary response read still waiting after the upload's end.
+            let upload = Arc::new(tokio::sync::Notify::new());
+            upload.notify_one();
+            let (transport, _state) = ScriptedTransport::new([]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(upstream_options(context.clone(), transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                post_head(Some(5), false),
+                GatedUpload::held(&upload, None),
+                CancellationToken::never(),
+            );
+            let (_run, ()) = futures::join!(session.run(), async {
+                let (_stream, mut source, _control) = submission.await.unwrap().into_source_parts();
+                settle().await;
+                let mut read = source.read_header_event();
+                assert!(
+                    poll_once(read.as_mut()).is_pending(),
+                    "the ordinary response read waits"
+                );
+                assert_eq!(
+                    host.timers_created(),
+                    0,
+                    "the pending ordinary read created a timer"
+                );
+                drop(read);
+                handle.cancel();
+                drop(source);
+            });
+
+            // A pull-through response read still waiting.
+            let (transport, _state) = ScriptedTransport::new([]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit_pull_through(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let (_run, ()) = futures::join!(session.run_pull_through(), async {
+                let mut response = submission.await.unwrap();
+                settle().await;
+                assert!(
+                    response
+                        .body
+                        .poll_header(&mut Context::from_waker(Waker::noop()))
+                        .is_pending(),
+                    "the pull-through response read waits"
+                );
+                assert_eq!(
+                    host.timers_created(),
+                    0,
+                    "the pending pull-through read created a timer"
+                );
+                handle.cancel();
+                drop(response);
+            });
+            host.timers_created()
+        })
+    });
+    assert_eq!(timers, 0);
+}
+
+/// A submission's completion is signalled when the driver removes its exchange, not when its
+/// response ends: a held write keeps it pending, a connection cancel that removes the
+/// exchange before the write completes confirms it, and a submission refused before commit
+/// is confirmed at its refusal. The request control reports the same completion.
+#[test]
+fn owned_h1_upstream_completion_follows_exchange_removal() {
+    run_on_host(|context| {
+        Box::pin(async move {
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (transport, _state, fence) = super::owned_h1::FencedTransport::new(
+                [ReadAction::WaitData(
+                    Arc::clone(&gate),
+                    OK_RESPONSE.to_vec(),
+                )],
+                true,
+            );
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(upstream_options(context.clone(), transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let (run, ()) = futures::join!(session.run(), async {
+                let (_stream, mut source, control) = submission.await.unwrap().into_source_parts();
+                gate.notify_one();
+                assert_eq!(read_response(&mut source).await.body, b"ok");
+                drop(source);
+                settle().await;
+                assert_eq!(
+                    completion_now(&completion),
+                    None,
+                    "the exchange stays until its write completes"
+                );
+                fence.open();
+                assert_eq!(completion.wait().await, Ok(()));
+                assert_eq!(completion_now(&control.completion()), Some(Ok(())));
+                close_once_idle(&handle).await;
+            });
+            run.unwrap();
+
+            // A cancel removes the exchange with its write still held.
+            let (transport, _state, fence) = super::owned_h1::FencedTransport::new([], true);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(upstream_options(context.clone(), transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let (run, ()) = futures::join!(session.run(), async {
+                let _response = submission.await.unwrap();
+                settle().await;
+                handle.cancel();
+                settle().await;
+                assert_eq!(
+                    completion_now(&completion),
+                    Some(Ok(())),
+                    "removal before the flush still confirms cleanup"
+                );
+                fence.open();
+            });
+            assert_eq!(
+                run.expect_err("the cancel fails the connection").code(),
+                HttpErrorCode::CORO_CANCELLED
+            );
+
+            // A queued submission refused by a drain never becomes a stream.
+            let (transport, _state) = ScriptedTransport::new([]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            assert!(handle.close_when_idle().unwrap());
+            assert_eq!(completion_now(&completion), Some(Ok(())));
+            let (run, refused) = futures::join!(session.run(), submission);
+            run.unwrap();
+            assert_eq!(
+                refused.err().map(|error| error.code()),
+                Some(HttpErrorCode::REFUSED_STREAM)
+            );
+        })
+    });
+}
+
+/// A panic in an exchange's cleanup, or in its upload, leaves its completion unconfirmed, as
+/// the downstream bridge leaves a retirement cleanup panic.
+#[cfg(panic = "unwind")]
+#[test]
+fn owned_h1_upstream_completion_panics_are_unconfirmed() {
+    run_on_host(|context| {
+        Box::pin(async move {
+            take_contained_panics();
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (transport, _state) = ScriptedTransport::new([ReadAction::WaitData(
+                Arc::clone(&gate),
+                OK_RESPONSE.to_vec(),
+            )]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(upstream_options(context.clone(), transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::new(Box::new(PanicOnRetirement)),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let (run, ()) = futures::join!(session.run(), async {
+                let (_stream, mut source, _control) = submission.await.unwrap().into_source_parts();
+                gate.notify_one();
+                assert_eq!(read_response(&mut source).await.body, b"ok");
+                drop(source);
+                assert_eq!(
+                    completion.wait().await,
+                    Err(ExchangeCompletionError::CleanupUnconfirmed),
+                    "the retirement cleanup panicked"
+                );
+                close_once_idle(&handle).await;
+            });
+            run.unwrap();
+
+            let upload = Arc::new(tokio::sync::Notify::new());
+            upload.notify_one();
+            let (transport, _state) = ScriptedTransport::new([ReadAction::WaitDataOrCancellation(
+                Arc::new(tokio::sync::Notify::new()),
+                OK_RESPONSE.to_vec(),
+            )]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                post_head(Some(5), false),
+                GatedUpload::held(&upload, Some(Box::new(|| panic!("request body panicked")))),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let (run, _response) = futures::join!(session.run(), submission);
+            assert!(run.is_err());
+            assert_eq!(
+                completion_now(&completion),
+                Some(Err(ExchangeCompletionError::CleanupUnconfirmed)),
+                "the upload panicked"
+            );
+        })
+    });
+}
+
+/// Completions obtained independently from one request's submission and its control are
+/// the same exchange to a handler context, and another request's completion is not.
+#[test]
+fn owned_h1_upstream_completion_keeps_its_exchange_identity() {
+    run_on_host(|context| {
+        Box::pin(async move {
+            let mut keep_alive = KeepAliveOwner::new(());
+            let (other_transport, _other_state) = ScriptedTransport::new([]);
+            let (other_session, other_handle) =
+                OwnedH1UpstreamSession::new(upstream_options(context.clone(), other_transport))
+                    .unwrap();
+            let other = other_handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let other_completion = other.completion();
+
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (transport, _state) = ScriptedTransport::new([ReadAction::WaitData(
+                Arc::clone(&gate),
+                OK_RESPONSE.to_vec(),
+            )]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let (run, ()) = futures::join!(session.run(), async {
+                let (_stream, mut source, control) = submission.await.unwrap().into_source_parts();
+                let handler = HandlerSessionContext::acquire(&keep_alive)
+                    .unwrap()
+                    .with_exchange_completion(completion.clone())
+                    .unwrap();
+                assert!(
+                    handler
+                        .clone()
+                        .with_exchange_completion(control.completion())
+                        .is_ok(),
+                    "the control's completion re-attaches to the submission's exchange"
+                );
+                assert!(
+                    handler.with_exchange_completion(other_completion).is_err(),
+                    "another request's completion is a different exchange"
+                );
+                gate.notify_one();
+                assert_eq!(read_response(&mut source).await.body, b"ok");
+                drop(source);
+                close_once_idle(&handle).await;
+            });
+            run.unwrap();
+            drop(other);
+            drop(other_session);
+            keep_alive.finalize().await;
+        })
+    });
+}
+
+/// A completion wait registers one waker, replaces it when the wait is polled with
+/// another, and removes it when the wait drops, so repeated cancelled waits on a
+/// long-lived request do not accumulate wakers or wake them at the signal.
+#[test]
+fn owned_h1_upstream_completion_waits_replace_and_remove_their_wakers() {
+    run_on_host(|context| {
+        Box::pin(async move {
+            fn poll_wait(wait: &mut LocalExchangeCompletionFuture, waker: &Waker) {
+                assert!(
+                    wait.as_mut()
+                        .poll(&mut Context::from_waker(waker))
+                        .is_pending()
+                );
+            }
+
+            let (transport, _state) = ScriptedTransport::new([]);
+            let (session, handle) =
+                OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                get_head(),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let cancelled: Vec<Arc<WakerCounts>> = (0..32)
+                .map(|_| {
+                    let counts = Arc::new(WakerCounts::default());
+                    let mut wait = completion.wait();
+                    poll_wait(&mut wait, &counted_waker(&counts));
+                    drop(wait);
+                    counts
+                })
+                .collect();
+            let replaced = Arc::new(WakerCounts::default());
+            let current = Arc::new(WakerCounts::default());
+            let mut wait = completion.wait();
+            poll_wait(&mut wait, &counted_waker(&replaced));
+            poll_wait(&mut wait, &counted_waker(&current));
+            assert!(handle.close_when_idle().unwrap());
+            assert!(
+                cancelled.iter().all(|counts| counts.wakes() == 0),
+                "a dropped wait's waker is not woken"
+            );
+            assert_eq!(replaced.wakes(), 0, "the replaced waker is not woken");
+            assert_eq!(current.wakes(), 1, "the current waker is woken once");
+            assert_eq!(wait.await, Ok(()));
+            let (run, _refused) = futures::join!(session.run(), submission);
+            run.unwrap();
+        })
+    });
+}
+
 #[cfg(target_os = "linux")]
 mod idle_peer_close {
     use super::*;
@@ -8454,6 +9466,7 @@ fn owned_h1_upstream_response_observer_deadline_panic_fails_its_request_once() {
                 HttpSourceHolder::empty(),
                 CancellationToken::never(),
             );
+            let completion = submission.completion();
             let log = Rc::new(RefCell::new(Vec::new()));
             let observed = Rc::clone(&log);
             let (run, read) = futures::join!(session.run(), async move {
@@ -8476,6 +9489,11 @@ fn owned_h1_upstream_response_observer_deadline_panic_fails_its_request_once() {
                 ]
             );
             assert_eq!(state.borrow().close, CloseKind::Reset);
+            assert_eq!(
+                completion_now(&completion),
+                Some(Err(ExchangeCompletionError::CleanupUnconfirmed)),
+                "the driver-run response observer panicked"
+            );
             assert_eq!(
                 take_contained_panics(),
                 [(
@@ -11113,8 +12131,12 @@ mod pull_through {
 
         /// As `new`, over a transport whose reader reports it drained once a read took the last
         /// pushed bytes (an [`OriginReader`]).
-        pub(super) fn draining(context: WorkerContext, mode: Mode) -> Self {
-            Self::build(context, mode, |_| {}, true)
+        pub(super) fn draining(
+            context: WorkerContext,
+            mode: Mode,
+            configure: impl FnOnce(&mut SessionConfig),
+        ) -> Self {
+            Self::build(context, mode, configure, true)
         }
 
         fn build(
@@ -13465,7 +14487,7 @@ mod pull_through {
         let counts = [Mode::Run, Mode::PullThrough].map(|mode| {
             let counts = run_on_host(move |context| {
                 Box::pin(async move {
-                    let mut fixture = Fixture::draining(context, mode);
+                    let mut fixture = Fixture::draining(context, mode, |_| {});
                     let mut response = parked_response(&mut fixture);
                     let counts = [b"one".as_slice(), b"two", b"three"]
                         .map(|piece| {
@@ -13506,7 +14528,7 @@ mod pull_through {
     ) -> (Option<HttpErrorCode>, Option<HttpErrorCode>, CloseKind) {
         run_on_host(move |context| {
             Box::pin(async move {
-                let mut fixture = Fixture::draining(context, mode);
+                let mut fixture = Fixture::draining(context, mode, |_| {});
                 let mut response = parked_response(&mut fixture);
                 fixture.origin.send(&chunk(b"one"));
                 let event = fixture.next_event(&mut response, u32::MAX).unwrap();
@@ -13593,5 +14615,559 @@ mod pull_through {
                 );
             }
         }
+    }
+    /// A pull-through body's read is bounded by `stream_read_timeout` once the request's end
+    /// of message is serialized, although its inline reads do not carry a source timeout: a head
+    /// waited on through a gated upload does not time out, and a stalled body fails with
+    /// `READ_TIMEOUT`, hands the drive back and resets the connection.
+    #[test]
+    fn pull_through_stream_read_timeout_bounds_the_body() {
+        super::super::owned_h1::on_both_hosts(|host, context| {
+            Box::pin(async move {
+                let mut fixture = Fixture::new(context.clone(), Mode::PullThrough, |io| {
+                    io.stream_read_timeout = UPSTREAM_TIMER;
+                });
+                let mut response = fixture.held();
+                let completion = response.control().completion();
+                assert!(fixture.body(&mut response, u32::MAX).is_pending());
+                host.advance(UPSTREAM_TIMER - Duration::from_millis(1));
+                assert!(
+                    fixture.body(&mut response, u32::MAX).is_pending(),
+                    "the timer fired early"
+                );
+                let holder = fixture.holder_wake.get();
+                host.advance(Duration::from_millis(1));
+                assert!(
+                    fixture.holder_wake.get() > holder,
+                    "the body expiry wakes its holder before the next read"
+                );
+                let Poll::Ready(Err(error)) = fixture.body(&mut response, u32::MAX) else {
+                    panic!("the stalled body times out");
+                };
+                assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+                assert!(!response.body().holds_the_drive());
+                let run = fixture.settle_run().expect("the timeout ends the run");
+                assert_eq!(
+                    run.expect_err("the stream timeout fails the connection")
+                        .code(),
+                    HttpErrorCode::READ_TIMEOUT
+                );
+                assert_eq!(fixture.state.borrow().close, CloseKind::Reset);
+                assert_eq!(completion_now(&completion), Some(Ok(())));
+
+                let upload = Arc::new(tokio::sync::Notify::new());
+                let mut fixture = Fixture::new(context, Mode::PullThrough, |io| {
+                    io.stream_read_timeout = UPSTREAM_TIMER;
+                });
+                let mut response = fixture.submit(
+                    post_head(Some(5), false),
+                    GatedUpload::held(&upload, None),
+                    CancellationToken::never(),
+                );
+                assert!(fixture.header(&mut response).is_pending());
+                host.advance(UPSTREAM_TIMER * 2);
+                assert!(
+                    fixture.header(&mut response).is_pending(),
+                    "the head wait is untimed before the request ends"
+                );
+                let holder = fixture.holder_wake.get();
+                upload.notify_one();
+                assert!(fixture.settle_run().is_none());
+                assert!(
+                    fixture.holder_wake.get() > holder,
+                    "serializing the request's end wakes the waiting body"
+                );
+                assert!(fixture.header(&mut response).is_pending());
+                let holder = fixture.holder_wake.get();
+                host.advance(UPSTREAM_TIMER);
+                assert!(
+                    fixture.holder_wake.get() > holder,
+                    "the head expiry wakes its holder before the next read"
+                );
+                let Poll::Ready(Err(error)) = fixture.header(&mut response) else {
+                    panic!("the head times out once the request has ended");
+                };
+                assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+                let run = fixture.settle_run().expect("the timeout ends the run");
+                assert!(run.is_err());
+            })
+        });
+    }
+
+    /// A pull-through read that was waiting before the request's end is bounded from that
+    /// end, not from its next poll: a delay before that poll does not extend the bound, a
+    /// delay past the whole timeout expires on that poll, and a head ready by then still
+    /// beats the expiry, because the read is polled first.
+    #[test]
+    fn pull_through_stream_read_timeout_starts_at_the_request_end() {
+        super::super::owned_h1::on_both_hosts(|host, context| {
+            Box::pin(async move {
+                // A gated upload whose head read waits untimed, then whose end is serialized.
+                let gated = |context: WorkerContext| {
+                    let upload = Arc::new(tokio::sync::Notify::new());
+                    let mut fixture = Fixture::new(context, Mode::PullThrough, |io| {
+                        io.stream_read_timeout = UPSTREAM_TIMER;
+                    });
+                    let mut response = fixture.submit(
+                        post_head(Some(5), false),
+                        GatedUpload::held(&upload, None),
+                        CancellationToken::never(),
+                    );
+                    assert!(fixture.header(&mut response).is_pending());
+                    upload.notify_one();
+                    assert!(fixture.settle_run().is_none());
+                    (fixture, response)
+                };
+
+                let (mut fixture, mut response) = gated(context.clone());
+                host.advance(UPSTREAM_TIMER - Duration::from_millis(1));
+                assert!(
+                    fixture.header(&mut response).is_pending(),
+                    "the timer fired early"
+                );
+                let holder = fixture.holder_wake.get();
+                host.advance(Duration::from_millis(1));
+                assert!(
+                    fixture.holder_wake.get() > holder,
+                    "the expiry at the request's end plus the timeout wakes its holder"
+                );
+                let Poll::Ready(Err(error)) = fixture.header(&mut response) else {
+                    panic!("the head times out from the request's end");
+                };
+                assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+                assert!(
+                    fixture
+                        .settle_run()
+                        .expect("the timeout ends the run")
+                        .is_err()
+                );
+
+                let (mut fixture, mut response) = gated(context.clone());
+                host.advance(UPSTREAM_TIMER + Duration::from_secs(1));
+                let Poll::Ready(Err(error)) = fixture.header(&mut response) else {
+                    panic!("a read first polled past its timeout expires on that poll");
+                };
+                assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+                assert!(
+                    fixture
+                        .settle_run()
+                        .expect("the timeout ends the run")
+                        .is_err()
+                );
+
+                let (mut fixture, mut response) = gated(context);
+                host.advance(UPSTREAM_TIMER + Duration::from_secs(1));
+                fixture.origin.send(OK_RESPONSE);
+                let Poll::Ready(head) = fixture.header(&mut response) else {
+                    panic!("the ready head beats the expiry");
+                };
+                assert_eq!(head.unwrap().headers_mut().status_code().unwrap(), 200);
+                let event = fixture.next_event(&mut response, u32::MAX).unwrap();
+                assert_eq!(body_bytes(&event), b"ok");
+                assert!(event.eom());
+                assert!(fixture.settle_run().is_none());
+                assert!(fixture.handle.close_when_idle().unwrap());
+                fixture
+                    .settle_run()
+                    .expect("the idle connection closes")
+                    .unwrap();
+            })
+        });
+    }
+
+    /// The waker of a pull-through read waiting before the request's end is not retained
+    /// once the body stops or the driver removes the exchange.
+    #[test]
+    fn pull_through_a_waiting_reads_waker_is_not_retained() {
+        run_on_host(|context| {
+            Box::pin(async move {
+                let gated = |context: WorkerContext| {
+                    let upload = Arc::new(tokio::sync::Notify::new());
+                    let mut fixture = Fixture::new(context, Mode::PullThrough, |io| {
+                        io.stream_read_timeout = UPSTREAM_TIMER;
+                    });
+                    let response = fixture.submit(
+                        post_head(Some(5), false),
+                        GatedUpload::held(&upload, None),
+                        CancellationToken::never(),
+                    );
+                    (fixture, response, upload)
+                };
+
+                let (mut fixture, mut response, _upload) = gated(context.clone());
+                let counts = Arc::new(WakerCounts::default());
+                let waker = counted_waker(&counts);
+                assert!(
+                    response
+                        .poll_header(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                drop(waker);
+                drop(response);
+                assert_eq!(
+                    Arc::strong_count(&counts),
+                    1,
+                    "stopping the body releases the waiting read's waker"
+                );
+                fixture.handle.cancel();
+                assert!(
+                    fixture
+                        .settle_run()
+                        .expect("the cancel ends the run")
+                        .is_err()
+                );
+
+                let (mut fixture, mut response, _upload) = gated(context);
+                let counts = Arc::new(WakerCounts::default());
+                let waker = counted_waker(&counts);
+                assert!(
+                    response
+                        .poll_header(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                drop(waker);
+                fixture.handle.cancel();
+                assert!(
+                    fixture
+                        .settle_run()
+                        .expect("the cancel ends the run")
+                        .is_err()
+                );
+                assert_eq!(
+                    Arc::strong_count(&counts),
+                    1,
+                    "removing the exchange releases the waiting read's waker"
+                );
+                drop(response);
+            })
+        });
+    }
+
+    /// A connection timer takes a held drive back: the read timeout wakes the run while the
+    /// body is not read, drains around the live exchange, and the response still ends. The
+    /// pause behind an unread body likewise wakes the run and resets the connection.
+    #[test]
+    fn pull_through_read_timeout_takes_the_held_drive_back() {
+        super::super::owned_h1::on_both_hosts(|host, context| {
+            Box::pin(async move {
+                let mut fixture = Fixture::new(context.clone(), Mode::PullThrough, |io| {
+                    io.read_timeout = UPSTREAM_TIMER;
+                });
+                let mut response = fixture.held();
+                assert!(fixture.body(&mut response, u32::MAX).is_pending());
+                host.advance(UPSTREAM_TIMER);
+                assert!(
+                    fixture.run_woken(),
+                    "the timer wakes the run, not only the holder"
+                );
+                assert!(fixture.settle_run().is_none());
+                assert!(
+                    !response.body().holds_the_drive(),
+                    "the drive was taken back"
+                );
+                assert!(
+                    !fixture.handle.close_when_idle().unwrap(),
+                    "the expiry already drained the connection"
+                );
+                fixture.origin.send(b"0\r\n\r\n");
+                assert!(fixture.next_event(&mut response, u32::MAX).unwrap().eom());
+                let run = fixture.settle_run().expect("the drained connection closes");
+                run.expect("the drained exchange closes cleanly");
+                assert_eq!(fixture.state.borrow().close, CloseKind::ShutdownWrite);
+
+                let mut fixture = Fixture::new(context, Mode::PullThrough, |io| {
+                    io.read_timeout = UPSTREAM_TIMER;
+                    io.ingress_buffer_limit = 100;
+                });
+                let mut response = fixture.submit(
+                    get_head(),
+                    HttpSourceHolder::empty(),
+                    CancellationToken::never(),
+                );
+                let mut wire = b"HTTP/1.1 200 OK\r\nContent-Length: 300\r\n\r\n".to_vec();
+                wire.extend_from_slice(&[b'x'; 300]);
+                fixture.origin.send(&wire);
+                let Poll::Ready(head) = fixture.header(&mut response) else {
+                    panic!("the head is taken in the read that takes the drive");
+                };
+                assert_eq!(head.unwrap().headers_mut().status_code().unwrap(), 200);
+                assert!(response.body().holds_the_drive());
+                host.advance(UPSTREAM_TIMER);
+                assert!(fixture.run_woken(), "the pause timer wakes the run");
+                let run = fixture
+                    .settle_run()
+                    .expect("the pause timeout ends the run");
+                assert_eq!(
+                    run.expect_err("the pause timeout fails the connection")
+                        .code(),
+                    HttpErrorCode::READ_TIMEOUT
+                );
+                assert_eq!(fixture.state.borrow().close, CloseKind::Reset);
+            })
+        });
+    }
+
+    /// A holder that consumes below the ingress limit and does not read again leaves the
+    /// parse paused, with EOF already read and only the pause timer armed. Its expiry takes
+    /// the drive back even though the pause it was armed for has progressed, so the run
+    /// parses the remaining bytes and produces the response without another holder read,
+    /// and without a timeout.
+    #[test]
+    fn pull_through_pause_expiry_after_consumption_resumes_the_parse() {
+        super::super::owned_h1::on_both_hosts(|host, context| {
+            Box::pin(async move {
+                let mut fixture = Fixture::new(context, Mode::PullThrough, |io| {
+                    io.read_timeout = UPSTREAM_TIMER;
+                    io.ingress_buffer_limit = 100;
+                    // The body ceiling is 100, so 20 response bytes stay unparsed.
+                    io.read_allocation_size = 1;
+                });
+                let mut response = fixture.submit(
+                    get_head(),
+                    HttpSourceHolder::empty(),
+                    CancellationToken::never(),
+                );
+                let mut wire =
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 120\r\n\r\n".to_vec();
+                wire.extend_from_slice(&[b'x'; 120]);
+                fixture.origin.send(&wire);
+                fixture.origin.push(Pushed::Eof);
+                let Poll::Ready(head) = fixture.header(&mut response) else {
+                    panic!("the head is taken in the read that takes the drive");
+                };
+                assert_eq!(head.unwrap().headers_mut().status_code().unwrap(), 200);
+                assert!(response.body().holds_the_drive());
+                assert!(!response.control().capacity_released());
+                host.advance(UPSTREAM_TIMER / 2);
+                let Poll::Ready(event) = fixture.body(&mut response, 90) else {
+                    panic!("the buffered body is taken in the holder's read");
+                };
+                assert_eq!(body_bytes(&event.unwrap()), [b'x'; 90]);
+                assert!(response.body().holds_the_drive());
+                assert!(
+                    !response.control().capacity_released(),
+                    "consuming below the limit does not itself resume the parse"
+                );
+                host.advance(UPSTREAM_TIMER / 2);
+                assert!(fixture.run_woken(), "the pause timer wakes the run");
+                assert!(fixture.settle_run().is_none());
+                assert!(
+                    !response.body().holds_the_drive(),
+                    "the expiry takes the drive back"
+                );
+                assert!(
+                    response.control().capacity_released(),
+                    "the run parsed the remaining bytes and produced the response"
+                );
+                assert_eq!(
+                    fixture.state.borrow().close,
+                    CloseKind::Open,
+                    "the progressed pause does not time out"
+                );
+                let mut body = Vec::new();
+                loop {
+                    let event = fixture.next_event(&mut response, u32::MAX).unwrap();
+                    body.extend(body_bytes(&event));
+                    if event.eom() {
+                        break;
+                    }
+                }
+                assert_eq!(body, [b'x'; 30]);
+                let run = fixture.settle_run().expect("the closed connection ends");
+                run.expect("the response closes cleanly");
+                assert_eq!(fixture.state.borrow().close, CloseKind::ShutdownWrite);
+            })
+        });
+    }
+
+    /// A waiting pull-through body read keeps its deadline when the caller's allowance
+    /// changes, including on the poll that its expiry woke: the allowance identifies the
+    /// reader's waiting read, not the wait that the stream timeout bounds. A changed waker
+    /// mid-wait also keeps that deadline, and the expiry wakes the new waker only.
+    #[test]
+    fn pull_through_stream_read_timeout_ignores_the_allowance() {
+        super::super::owned_h1::on_both_hosts(|host, context| {
+            Box::pin(async move {
+                let mut fixture = Fixture::new(context, Mode::PullThrough, |io| {
+                    io.stream_read_timeout = UPSTREAM_TIMER;
+                });
+                let mut response = fixture.held();
+                assert!(fixture.body(&mut response, 10).is_pending());
+                host.advance(Duration::from_secs(3));
+                let other = Arc::new(Count::default());
+                let other_waker = Waker::from(Arc::clone(&other));
+                assert!(
+                    response
+                        .poll_body(&mut Context::from_waker(&other_waker), 20)
+                        .is_pending(),
+                    "another allowance and waker are the same waiting read"
+                );
+                host.advance(UPSTREAM_TIMER - Duration::from_secs(3) - Duration::from_millis(1));
+                assert!(
+                    response
+                        .poll_body(&mut Context::from_waker(&other_waker), 30)
+                        .is_pending(),
+                    "the timer fired early"
+                );
+                let (holder, woken) = (fixture.holder_wake.get(), other.get());
+                host.advance(Duration::from_millis(1));
+                assert!(
+                    other.get() > woken,
+                    "the original deadline wakes the new waker before the next read"
+                );
+                assert_eq!(
+                    fixture.holder_wake.get(),
+                    holder,
+                    "the expiry does not wake the waker the read left"
+                );
+                let Poll::Ready(Err(error)) =
+                    response.poll_body(&mut Context::from_waker(&other_waker), 40)
+                else {
+                    panic!("the elapsed deadline is not discarded by another allowance");
+                };
+                assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+                let run = fixture.settle_run().expect("the timeout ends the run");
+                assert!(run.is_err());
+            })
+        });
+    }
+
+    /// Activity restamps a held connection's read deadline, and a wake at the earlier
+    /// deadline does not take the drive back. On the host-sleep fallback the earlier sleep
+    /// is kept and wakes then; the run rearms it for the remainder, and the real expiry
+    /// still revokes and drains.
+    #[test]
+    fn pull_through_a_restamped_read_keeps_the_held_drive() {
+        super::super::owned_h1::on_both_hosts(|host, context| {
+            Box::pin(async move {
+                let mut fixture = Fixture::new(context, Mode::PullThrough, |io| {
+                    io.read_timeout = UPSTREAM_TIMER;
+                });
+                let mut response = fixture.held();
+                assert!(fixture.body(&mut response, u32::MAX).is_pending());
+                host.advance(Duration::from_secs(4));
+                fixture.origin.send(&chunk(b"one"));
+                let Poll::Ready(event) = fixture.body(&mut response, u32::MAX) else {
+                    panic!("the chunk is taken in the holder's read");
+                };
+                assert_eq!(body_bytes(&event.unwrap()), b"one");
+                assert!(fixture.body(&mut response, u32::MAX).is_pending());
+                host.advance(Duration::from_secs(2));
+                assert!(fixture.settle_run().is_none());
+                assert!(
+                    response.body().holds_the_drive(),
+                    "the earlier deadline does not revoke the restamped read"
+                );
+                host.advance(Duration::from_secs(4));
+                assert!(fixture.run_woken(), "the real expiry wakes the run");
+                assert!(fixture.settle_run().is_none());
+                assert!(
+                    !response.body().holds_the_drive(),
+                    "the real expiry takes the drive back"
+                );
+                assert!(
+                    !fixture.handle.close_when_idle().unwrap(),
+                    "the expiry already drained the connection"
+                );
+                fixture.origin.send(b"0\r\n\r\n");
+                assert!(fixture.next_event(&mut response, u32::MAX).unwrap().eom());
+                let run = fixture.settle_run().expect("the drained connection closes");
+                run.expect("the drained exchange closes cleanly");
+                assert_eq!(fixture.state.borrow().close, CloseKind::ShutdownWrite);
+            })
+        });
+    }
+
+    /// A drained reader's next read is timed from when it began waiting. Bytes just before
+    /// the expiry give the drained reader's next read a fresh deadline, whose expiry
+    /// takes a held drive back and drains around the live exchange. An empty drained read,
+    /// which does not leave a further turn to start a read in, is timed as the poll ends.
+    #[test]
+    fn upstream_read_timeout_bounds_a_drained_reader() {
+        super::super::owned_h1::on_both_hosts(|host, context| {
+            Box::pin(async move {
+                let mut fixture = Fixture::draining(context.clone(), Mode::PullThrough, |io| {
+                    io.read_timeout = UPSTREAM_TIMER;
+                });
+                let log = Rc::new(AdmissionLog::default());
+                fixture.handle.set_observer(log.clone()).unwrap();
+                let mut response = fixture.held();
+                let starts = fixture.origin.starts.get();
+                assert!(fixture.body(&mut response, u32::MAX).is_pending());
+                host.advance(UPSTREAM_TIMER - Duration::from_millis(1));
+                assert!(fixture.settle_run().is_none());
+                assert_eq!(
+                    fixture.origin.starts.get(),
+                    starts,
+                    "a read is not started behind the drained reader"
+                );
+                assert!(response.body().holds_the_drive());
+                fixture.origin.send(&chunk(b"one"));
+                let Poll::Ready(event) = fixture.body(&mut response, u32::MAX) else {
+                    panic!("the chunk is taken in the holder's read");
+                };
+                assert_eq!(body_bytes(&event.unwrap()), b"one");
+                assert!(fixture.body(&mut response, u32::MAX).is_pending());
+                host.advance(UPSTREAM_TIMER - Duration::from_millis(1));
+                assert!(fixture.settle_run().is_none());
+                assert!(
+                    response.body().holds_the_drive(),
+                    "the bytes read gave the drained reader a fresh deadline"
+                );
+                assert!(
+                    !log.0
+                        .borrow()
+                        .iter()
+                        .any(|event| event == "admission_closed"),
+                    "the timer fired early: {:?}",
+                    log.0.borrow()
+                );
+                host.advance(Duration::from_millis(1));
+                assert!(
+                    fixture.run_woken(),
+                    "the waiting read's expiry wakes the run"
+                );
+                assert!(fixture.settle_run().is_none());
+                assert!(
+                    !response.body().holds_the_drive(),
+                    "the expiry takes the drive back"
+                );
+                assert!(
+                    log.0
+                        .borrow()
+                        .iter()
+                        .any(|event| event == "admission_closed"),
+                    "the expiry drains around the live exchange: {:?}",
+                    log.0.borrow()
+                );
+                fixture.origin.send(b"0\r\n\r\n");
+                assert!(fixture.next_event(&mut response, u32::MAX).unwrap().eom());
+                let run = fixture.settle_run().expect("the drained connection closes");
+                run.expect("the drained exchange closes cleanly");
+                assert_eq!(fixture.state.borrow().close, CloseKind::ShutdownWrite);
+
+                let mut fixture = Fixture::draining(context, Mode::Run, |io| {
+                    io.read_timeout = UPSTREAM_TIMER;
+                });
+                assert!(fixture.poll_run().is_pending());
+                host.advance(Duration::from_secs(2));
+                fixture.origin.send(b"");
+                assert!(fixture.settle_run().is_none());
+                host.advance(UPSTREAM_TIMER - Duration::from_millis(1));
+                assert!(fixture.settle_run().is_none());
+                assert_eq!(
+                    fixture.state.borrow().close,
+                    CloseKind::Open,
+                    "the empty read's waiting deadline has not been reached"
+                );
+                host.advance(Duration::from_millis(1));
+                assert!(fixture.run_woken(), "the timer wakes the run between polls");
+                let run = fixture
+                    .settle_run()
+                    .expect("the empty drained read was timed");
+                run.expect("the idle read timeout closes cleanly");
+                assert_eq!(fixture.state.borrow().close, CloseKind::ShutdownWrite);
+            })
+        });
     }
 }

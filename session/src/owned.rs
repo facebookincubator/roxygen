@@ -8,10 +8,14 @@
 //! Protocol-neutral contracts for the owned (poll-driven) session drivers.
 
 use std::any::Any;
-#[cfg(test)]
 use std::cell::Cell;
-#[cfg(test)]
 use std::cell::RefCell;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::rc::Weak;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -26,6 +30,10 @@ use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpBodyEvent;
 use roxygen_core::events::HttpHeaderEvent;
+use roxygen_core::exchange::ExchangeCompletion;
+use roxygen_core::exchange::ExchangeCompletionError;
+use roxygen_core::exchange::ExchangeCompletionObserver;
+use roxygen_core::exchange::LocalExchangeCompletionFuture;
 use roxygen_core::ids::StreamId;
 use roxygen_core::ingress_completion::IngressCompletion;
 use roxygen_core::message::HttpMessage;
@@ -35,6 +43,7 @@ use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::host::Host;
 use roxygen_runtime::host::timer::Expiry;
 use roxygen_runtime::host::timer::Timeout;
+use roxygen_runtime::panic::discard_panic;
 use roxygen_runtime::worker::ContainedPanicScope;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_transport::byte_stream::LocalTransportFuture;
@@ -215,6 +224,189 @@ pub trait OwnedResponseObserver: 'static {
 
     /// Consumes the observer before applying producer completion or deadline policy.
     fn response_complete(self: Box<Self>, completed: Result<Instant, HttpError>);
+}
+
+/// One upstream request's [`ExchangeCompletion`] state, held inline in its status so a
+/// request that is not observed does not allocate for it. The driver signals it once, when it
+/// removes the request's stream or refuses the submission before commit, after that
+/// cleanup. A panic that the driver observes in the request's upload or retirement cleanup,
+/// or in a response observer that the driver runs, or a removal during an unwind leaves it
+/// unconfirmed, as the downstream bridge leaves a source or retirement cleanup panic;
+/// removal before the transport flushed still confirms it. An observer that is delivered an
+/// already-published result in a caller's call panics to that caller instead, and does not
+/// unconfirm a completion that may already have been signalled.
+#[derive(Default)]
+pub(crate) struct UpstreamCompletionState {
+    result: Cell<Option<Result<(), ExchangeCompletionError>>>,
+    unconfirmed: Cell<bool>,
+    /// The observer every completion of this request shares, while one is held. It is weak
+    /// because the observer holds the request's status, which holds this state.
+    observer: RefCell<Option<Weak<dyn ExchangeCompletionObserver>>>,
+    /// One waker for each live wait, under that wait's registration.
+    waiters: RefCell<Vec<(u64, Waker)>>,
+    next_waiter: Cell<u64>,
+}
+
+impl UpstreamCompletionState {
+    pub(crate) fn mark_unconfirmed(&self) {
+        self.unconfirmed.set(true);
+    }
+
+    /// Runs `operation`, marking the completion unconfirmed if it unwinds. The panic
+    /// propagates, so the caller's containment scope is unchanged.
+    pub(crate) fn mark_unconfirmed_on_panic<T>(&self, operation: impl FnOnce() -> T) -> T {
+        struct Guard<'a> {
+            state: &'a UpstreamCompletionState,
+            armed: bool,
+        }
+
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if self.armed && std::thread::panicking() {
+                    self.state.mark_unconfirmed();
+                }
+            }
+        }
+
+        let mut guard = Guard {
+            state: self,
+            armed: true,
+        };
+        let result = operation();
+        guard.armed = false;
+        result
+    }
+
+    /// Signals the completion, unconfirmed when so marked, when `panic` carries the
+    /// cleanup's panic, or during an unwind. A waiter's waker that panics folds into
+    /// `panic` as the cleanup's own panics do.
+    pub(crate) fn signal(&self, panic: &mut Option<Box<dyn Any + Send>>) {
+        if self.result.get().is_some() {
+            return;
+        }
+        let unconfirmed = self.unconfirmed.get() || panic.is_some() || std::thread::panicking();
+        self.result.set(Some(if unconfirmed {
+            Err(ExchangeCompletionError::CleanupUnconfirmed)
+        } else {
+            Ok(())
+        }));
+        let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
+        for (_registration, waiter) in waiters {
+            if let Err(caught) = catch_unwind(AssertUnwindSafe(|| waiter.wake())) {
+                if panic.is_none() {
+                    *panic = Some(caught);
+                } else {
+                    discard_panic(caught);
+                }
+            }
+        }
+    }
+
+    fn poll(
+        &self,
+        registration: &mut Option<u64>,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<(), ExchangeCompletionError>> {
+        if let Some(result) = self.result.get() {
+            return Poll::Ready(result);
+        }
+        let previous = {
+            let mut waiters = self.waiters.borrow_mut();
+            let registration = *registration.get_or_insert_with(|| {
+                let registration = self.next_waiter.get();
+                self.next_waiter.set(registration.wrapping_add(1));
+                registration
+            });
+            if let Some((_registration, waiter)) = waiters
+                .iter_mut()
+                .find(|(waiter, _waker)| *waiter == registration)
+            {
+                if waiter.will_wake(context.waker()) {
+                    None
+                } else {
+                    Some(std::mem::replace(waiter, context.waker().clone()))
+                }
+            } else {
+                waiters.push((registration, context.waker().clone()));
+                None
+            }
+        };
+        drop(previous);
+        Poll::Pending
+    }
+
+    fn remove_waiter(&self, registration: u64) {
+        let waiter = {
+            let mut waiters = self.waiters.borrow_mut();
+            waiters
+                .iter()
+                .position(|(waiter, _waker)| *waiter == registration)
+                .map(|position| waiters.swap_remove(position).1)
+        };
+        drop(waiter);
+    }
+}
+
+struct UpstreamCompletionObserver<T> {
+    owner: Rc<T>,
+    state: fn(&T) -> &UpstreamCompletionState,
+}
+
+impl<T: 'static> ExchangeCompletionObserver for UpstreamCompletionObserver<T> {
+    fn wait(&self) -> LocalExchangeCompletionFuture {
+        Box::pin(UpstreamCompletionWait {
+            owner: Rc::clone(&self.owner),
+            state: self.state,
+            registration: None,
+        })
+    }
+}
+
+/// One wait for an upstream completion. It registers one waker, replaces that waker when
+/// it is polled with another, and removes it when the wait drops.
+struct UpstreamCompletionWait<T> {
+    owner: Rc<T>,
+    state: fn(&T) -> &UpstreamCompletionState,
+    registration: Option<u64>,
+}
+
+impl<T> Future for UpstreamCompletionWait<T> {
+    type Output = Result<(), ExchangeCompletionError>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let wait = self.get_mut();
+        (wait.state)(&wait.owner).poll(&mut wait.registration, context)
+    }
+}
+
+impl<T> Drop for UpstreamCompletionWait<T> {
+    fn drop(&mut self) {
+        if let Some(registration) = self.registration {
+            (self.state)(&self.owner).remove_waiter(registration);
+        }
+    }
+}
+
+/// The [`ExchangeCompletion`] of the request whose status is `owner`. Every completion of
+/// the request shares one observer while one is held, so they are the same exchange.
+pub(crate) fn upstream_completion<T: 'static>(
+    owner: Rc<T>,
+    state: fn(&T) -> &UpstreamCompletionState,
+) -> ExchangeCompletion {
+    let cached = state(&owner)
+        .observer
+        .borrow()
+        .as_ref()
+        .and_then(Weak::upgrade);
+    if let Some(observer) = cached {
+        return ExchangeCompletion::new(observer);
+    }
+    let observer: Rc<dyn ExchangeCompletionObserver> = Rc::new(UpstreamCompletionObserver {
+        owner: Rc::clone(&owner),
+        state,
+    });
+    *state(&owner).observer.borrow_mut() = Some(Rc::downgrade(&observer));
+    ExchangeCompletion::new(observer)
 }
 
 /// The connection deadlines an owned downstream driver applies: an absolute handshake deadline

@@ -124,7 +124,7 @@ async fn connect(
     h2c: bool,
 ) -> Result<OwnedClientSession, HttpError> {
     let address = SocketAddress::new(url.host(), url.port());
-    // Owned HTTP/1.1 sessions reject a session timer other than `Some(Duration::ZERO)`.
+    // The session timers stay off: the read timeout is set on the response source above.
     let session = SessionParams {
         stream_read_timeout: Some(Duration::ZERO),
         connection_read_timeout: Some(Duration::ZERO),

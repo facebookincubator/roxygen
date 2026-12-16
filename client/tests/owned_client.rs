@@ -726,6 +726,46 @@ fn owned_http2_times_out_a_response_head_and_keeps_the_connection_usable() {
 }
 
 #[test]
+fn owned_http1_accepts_session_timers_and_times_out_a_response_head() {
+    let origin = Origin::start(CodecProtocol::Http11);
+    let address = origin.address;
+    run_on_worker(move |context| async move {
+        for params in [
+            SessionParams::default(),
+            SessionParams {
+                stream_read_timeout: Some(TIMEOUT),
+                connection_read_timeout: Some(TIMEOUT),
+                write_timeout: Some(TIMEOUT),
+                ..SessionParams::default()
+            },
+        ] {
+            let session = connect_owned(&context, address, CodecProtocol::Http11, params).await;
+            let response = exchange(&session, Exchange::Fixed).await;
+            assert_eq!(response.status, Some(200));
+            assert_eq!(response.body, b"fixed body");
+            assert_eq!(response.error, None);
+            close(&session).await;
+        }
+        // A stalled response fails with READ_TIMEOUT and ends the session, since an
+        // HTTP/1.1 exchange cannot be reset alone.
+        let params = SessionParams {
+            stream_read_timeout: Some(Duration::from_secs(1)),
+            connection_read_timeout: Some(TIMEOUT),
+            write_timeout: Some(TIMEOUT),
+            ..SessionParams::default()
+        };
+        let session = connect_owned(&context, address, CodecProtocol::Http11, params).await;
+        let stalled = exchange(&session, Exchange::Hang).await;
+        assert_eq!(stalled.status, None);
+        assert_eq!(stalled.error, Some(HttpErrorCode::READ_TIMEOUT));
+        assert_eq!(
+            session.wait_closed().await.err().map(|error| error.code()),
+            Some(HttpErrorCode::READ_TIMEOUT)
+        );
+    });
+}
+
+#[test]
 fn http1_capacity_is_one() {
     let origin = Origin::start(CodecProtocol::Http11);
     let address = origin.address;
@@ -1266,44 +1306,12 @@ struct Refused {
 }
 
 fn refused() -> Vec<Refused> {
-    let second = Some(Duration::from_secs(1));
     let probes = PingProbeConfig {
         interval: Duration::from_secs(1),
         timeout: Duration::from_secs(1),
         ..PingProbeConfig::default()
     };
     let mut table = Vec::new();
-    for timeout in [None, second] {
-        for (session, field) in [
-            (
-                SessionParams {
-                    stream_read_timeout: timeout,
-                    ..untimed()
-                },
-                "stream_read_timeout",
-            ),
-            (
-                SessionParams {
-                    connection_read_timeout: timeout,
-                    ..untimed()
-                },
-                "connection_read_timeout",
-            ),
-            (
-                SessionParams {
-                    write_timeout: timeout,
-                    ..untimed()
-                },
-                "write_timeout",
-            ),
-        ] {
-            table.push(Refused {
-                protocol: CodecProtocol::Http11,
-                session,
-                field,
-            });
-        }
-    }
     for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
         let cases = [
             (
@@ -1424,7 +1432,7 @@ fn connect_refuses_what_the_owned_drivers_cannot_honor_before_dialing() {
         observed.push(refusal(CodecProtocol::Http11, "TLS", result));
         observed
     });
-    assert_eq!(observed.len(), 16, "every case ran");
+    assert_eq!(observed.len(), 10, "every case ran");
     assert_eq!(
         observed,
         refused_as(HttpErrorCode::INVALID_STATE_TRANSITION, &observed)
@@ -1477,7 +1485,7 @@ fn attach_refuses_what_the_owned_drivers_cannot_honor() {
             .map(|error| error.code());
         (observed, unsupported)
     });
-    assert_eq!(observed.len(), 16, "every case ran");
+    assert_eq!(observed.len(), 10, "every case ran");
     assert_eq!(
         observed,
         refused_as(HttpErrorCode::INVALID_STATE_TRANSITION, &observed)

@@ -43,9 +43,6 @@
 //! These are rejected before any dial with `INVALID_STATE_TRANSITION` and an error that names
 //! the field, instead of being ignored:
 //!
-//! - On HTTP/1.1, the session timers: `stream_read_timeout`, `connection_read_timeout` and
-//!   `write_timeout` must each be `Some(Duration::ZERO)`, since `None` selects
-//!   `SessionConfig`'s nonzero default.
 //! - `lifecycle_observer`, `session_stats`, `header_codec_stats`, and `ping_probes` with a
 //!   nonzero interval.
 //! - On HTTP/2, an `ENABLE_PUSH` setting other than 0.
@@ -54,11 +51,13 @@
 //!
 //! These behave as they do on `ClientSession`:
 //!
-//! - On HTTP/2, `settings`, `max_concurrent_outgoing_streams`, `connection_flow_control`,
-//!   `header_indexing_strategy` and all three session timers.
+//! - On HTTP/2, `settings`, `max_concurrent_outgoing_streams`, `connection_flow_control` and
+//!   `header_indexing_strategy`.
 //! - On HTTP/1.1, `unframed_bodiless_http1_requests`.
-//! - On both, `deliver_ingress_before_abort` and, on a plaintext transport,
-//!   `non_abortive_close`.
+//! - On both, all three session timers, `deliver_ingress_before_abort` and, on a plaintext
+//!   transport, `non_abortive_close`. On HTTP/1.1 the read timeout drains the connection and
+//!   bounds the pause behind an unread response body, and the stream read timeout bounds each
+//!   response read, a pull-through body's included, once the request's end is serialized.
 //!
 //! The one difference is that an HTTP/2 session adds `ENABLE_PUSH=0` to settings that lack
 //! it, where `ClientSession` advertises 1. HTTP/1.1 sessions ignore the HTTP/2-only fields.
@@ -879,20 +878,6 @@ impl DriverConfig {
                 ));
             }
         };
-        let timers = [
-            ("stream_read_timeout", session.stream_read_timeout),
-            ("connection_read_timeout", session.connection_read_timeout),
-            ("write_timeout", session.write_timeout),
-        ];
-        if !http2
-            && let Some((field, _)) = timers
-                .iter()
-                .find(|(_, timeout)| *timeout != Some(Duration::ZERO))
-        {
-            return Err(refusal(format!(
-                "owned HTTP/1.1 client sessions are untimed: {field} must be Some(Duration::ZERO)"
-            )));
-        }
         let unsupported = [
             ("lifecycle_observer", session.lifecycle_observer.is_some()),
             ("session_stats", session.session_stats.is_some()),

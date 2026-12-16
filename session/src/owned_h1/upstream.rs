@@ -43,7 +43,27 @@
 //! [`Http1UpgradePolicy::AsOrdinaryRequest`], CONNECT and `Upgrade` requests are sent as
 //! ordinary requests, a head that does not frame its body the way the codec writes it is
 //! rejected, a `101` fails the connection, and the egress websocket flag is still rejected. Byte
-//! events are cancelled, never fired, and the driver has no timers.
+//! events are cancelled, never fired.
+//!
+//! # Timers and completion
+//!
+//! `read_timeout` bounds each transport read and drains on expiry, and bounds the pause behind
+//! an unread response body at its limit, whose expiry fails the connection with `READ_TIMEOUT`
+//! once the request bytes already serialized are written. `stream_read_timeout` bounds each
+//! response read once the request's end of message is serialized, as in `UniplexSession`: an
+//! ordinary response source times its own waits, and a pull-through body, whose inline reads
+//! do not carry a source timeout, times its waiting read itself. `write_timeout` is the
+//! transport's. Zero timeouts do not create timers. A connection timer expiry while a
+//! pull-through body holds the drive wakes the run future, which takes the drive back and
+//! applies it; a wake at an earlier deadline that activity restamped does not.
+//!
+//! A submission's `ExchangeCompletion` is signalled when the driver removes its exchange, or
+//! refuses the submission before commit, after that cleanup. A panic that the driver observes
+//! in the request's upload or retirement cleanup, or in a response observer that the driver
+//! runs, leaves it unconfirmed; removal before the transport flushed still confirms it. When
+//! `OwnedH1UpstreamRequest::observe_response` delivers an already-published result, the
+//! observer runs in the caller's call: its panic reaches the caller and does not unconfirm a
+//! completion that may already have been signalled.
 //!
 //! A cancel from any callback the driver runs, including a request body's resume future and a
 //! waker run while a response event is published, takes effect at the end of that phase, before
@@ -56,9 +76,7 @@
 //! with these differences:
 //!
 //! - `drain_request_body_on_drop` must be false.
-//! - `read_timeout`, `stream_read_timeout` and `write_timeout` must be zero, and
-//!   `wait_for_http1_response_on_drain` false: this driver does not run timers, and its drains
-//!   do not wait for a response.
+//! - `wait_for_http1_response_on_drain` must be false: its drains do not wait for a response.
 //! - `unframed_bodiless_http1_requests` is supported: a request whose head ends it and that has
 //!   no framing header is sent without body framing, as through `UniplexSession`.
 //! - `deliver_ingress_before_abort` is supported: a response that fails keeps its received head
@@ -90,17 +108,20 @@
 use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::rc::Weak;
+use std::time::Instant;
 
 use roxygen_core::body_event_queue::HttpBodySource;
 use roxygen_core::body_event_queue::HttpBodyTransfer;
 use roxygen_core::events::HttpBodyEvent;
 use roxygen_core::events::ResumeFuture;
 use roxygen_core::events::ResumeStatus;
+use roxygen_core::exchange::ExchangeCompletion;
 use roxygen_core::headers::HttpHeaderCode;
 use roxygen_core::http::HttpHeaderSize;
 use roxygen_core::http::HttpMethod;
 use roxygen_core::ingress_completion::IngressCompletion;
 use roxygen_core::source_holder::HttpSourceHolder;
+use roxygen_core::stream_source::DeferredReadTimeout;
 use roxygen_core::stream_source::HttpResponseReader;
 use roxygen_core::stream_source::HttpResponseSource;
 use roxygen_core::stream_source::HttpResponseSourceOwner;
@@ -112,6 +133,8 @@ use super::*;
 use crate::experimental::OwnedRequestProgressExt;
 use crate::owned::OwnedResponseObserver;
 use crate::owned::OwnedUpstreamObserver;
+use crate::owned::UpstreamCompletionState;
+use crate::owned::upstream_completion;
 
 /// Connection state shared by the handle, reservations, submissions and the driver.
 struct Shared {
@@ -145,6 +168,36 @@ struct Shared {
     escalate_drain: Cell<bool>,
     /// Who polls the driver of a session run with `run_pull_through`.
     drive: Drive,
+    /// The connection timers' wake, which also reaches a pull-through run future. Present
+    /// only with a nonzero read timeout.
+    timer: Option<Arc<TimerWake>>,
+    /// `SessionConfig::stream_read_timeout`, for a pull-through body's waiting read.
+    stream_read_timeout: Duration,
+}
+
+/// A connection timer's wake: the driver's timer signal and task waker, as downstream, and
+/// the pull-through run future's waker, so an expiry while a body holds the drive reaches the
+/// run, which takes the drive back. The host-sleep fallback may wake it from another
+/// thread, so it does not hold driver state.
+struct TimerWake {
+    signal: Arc<Signal>,
+    run: Mutex<Option<Waker>>,
+    fired: AtomicBool,
+}
+
+impl Wake for TimerWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.fired.store(true, Ordering::Release);
+        self.signal.wake_by_ref();
+        let run = self.run.lock().clone();
+        if let Some(run) = run {
+            run.wake();
+        }
+    }
 }
 
 /// Who polls a pull-through connection's driver.
@@ -173,10 +226,10 @@ enum DriveState {
 /// - reach the run's future, which takes the drive back, as the held request's cancellation
 ///   token and worker cancellation do.
 ///
-/// Timers added to this driver must wake its task waker, and must take a held drive back before
-/// pull-through can accept them. Taking the drive back (hand-back and revocation) touches only
-/// this state, the task waker and wakers, never the driver, so it is safe from a callback inside
-/// an inline drive.
+/// The connection timers wake its task waker and the run future (`TimerWake`), which takes a
+/// held drive back when an expiry needs the driver (`held_timer_elapsed`). Taking the
+/// drive back (hand-back and revocation) touches only this state, the task waker and
+/// wakers, so it is safe from a callback inside an inline drive.
 #[derive(Default)]
 struct Drive {
     state: Cell<DriveState>,
@@ -875,6 +928,9 @@ impl OwnedH1UpstreamReservation {
             sequence: Cell::new(None),
             link: Cell::new(None),
             pull_through,
+            completion: UpstreamCompletionState::default(),
+            request_complete: Cell::new(false),
+            stream_wait: RefCell::new(None),
         });
         let cancellation_wake = status.cancellation.can_be_cancelled().then(|| {
             let mut registration = status.cancellation.wake_registration();
@@ -974,6 +1030,16 @@ impl OwnedH1UpstreamSubmission {
         self.status.cancel(error);
     }
 
+    /// When the driver removes this request's exchange, or refuses this submission before
+    /// commit, after that cleanup. A panic that the driver observes in the request's upload
+    /// or retirement cleanup, or in a response observer that the driver runs, leaves it
+    /// unconfirmed; removal before the transport flushed still confirms it. An observer that
+    /// is delivered an already-published result in a caller's call panics to that caller
+    /// instead.
+    pub fn completion(&self) -> ExchangeCompletion {
+        RequestStatus::completion(&self.status)
+    }
+
     #[cold]
     #[inline(never)]
     fn cancel_unresolved(&mut self) {
@@ -1029,6 +1095,11 @@ impl OwnedH1ExclusiveSubmission {
     pub fn cancel(&self, error: HttpError) {
         self.0.cancel(error);
     }
+
+    /// The ordinary submission's completion.
+    pub fn completion(&self) -> ExchangeCompletion {
+        self.0.completion()
+    }
 }
 
 impl Future for OwnedH1ExclusiveSubmission {
@@ -1071,6 +1142,11 @@ impl OwnedH1UpstreamRequest {
     /// Selects `error` for the request; before both messages end, the connection closes.
     pub fn cancel(&self, error: HttpError) {
         self.0.cancel(error);
+    }
+
+    /// The submission's completion: when the driver removes this request's exchange.
+    pub fn completion(&self) -> ExchangeCompletion {
+        RequestStatus::completion(&self.0)
     }
 
     /// Attaches one response observer, or immediately delivers an already-published result.
@@ -1157,6 +1233,11 @@ impl OwnedH1PullThroughSubmission {
     pub fn cancel(&self, error: HttpError) {
         self.0.cancel(error);
     }
+
+    /// The ordinary submission's completion.
+    pub fn completion(&self) -> ExchangeCompletion {
+        self.0.completion()
+    }
 }
 
 impl Future for OwnedH1PullThroughSubmission {
@@ -1228,6 +1309,30 @@ enum WaitingRead {
     Body(u32),
 }
 
+/// The wait a pull-through body's stream timeout bounds. A body read's allowance is not part
+/// of it, so an allowance that changes across polls keeps the waiting read's deadline.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimedRead {
+    Header,
+    Body,
+}
+
+/// A pull-through read waiting for the request's end, and then for its next poll: the
+/// driver wakes the untimed read's waker as it serializes that end and stamps the deadline
+/// that the next poll arms its timer for, or expires at.
+enum StreamWait {
+    Untimed(TimedRead, Waker),
+    Stamped(TimedRead, Instant),
+}
+
+impl StreamWait {
+    fn read(&self) -> TimedRead {
+        match self {
+            Self::Untimed(read, _) | Self::Stamped(read, _) => *read,
+        }
+    }
+}
+
 /// A pull-through exchange's response body. It owns the response's exclusive reader and its
 /// source owner, declared and retired in that order.
 ///
@@ -1253,6 +1358,10 @@ pub struct OwnedH1PullThroughBody {
     /// The waker of the holder's last drive.
     holder: Option<Waker>,
     waiting: Option<WaitingRead>,
+    /// The waiting read's stream timeout slot, allocated at its first timed wait.
+    stream_timer: Option<Box<Timeout>>,
+    /// The read that slot was armed for, its deadline and the waker it wakes.
+    stream_deadline: Option<(TimedRead, Instant, Waker)>,
 }
 
 impl OwnedH1PullThroughBody {
@@ -1273,11 +1382,22 @@ impl OwnedH1PullThroughBody {
             stream,
             holder: None,
             waiting: None,
+            stream_timer: None,
+            stream_deadline: None,
         }
     }
 
     /// Reads the next response head, 1xx heads included, as the response's reader does.
     pub fn poll_header(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<HttpHeaderEvent, HttpError>> {
+        self.timed(context, TimedRead::Header, |body, context| {
+            body.poll_header_untimed(context)
+        })
+    }
+
+    fn poll_header_untimed(
         &mut self,
         context: &mut Context<'_>,
     ) -> Poll<Result<HttpHeaderEvent, HttpError>> {
@@ -1301,6 +1421,16 @@ impl OwnedH1PullThroughBody {
         context: &mut Context<'_>,
         maximum: u32,
     ) -> Poll<Result<HttpBodyEvent, HttpError>> {
+        self.timed(context, TimedRead::Body, |body, context| {
+            body.poll_body_untimed(context, maximum)
+        })
+    }
+
+    fn poll_body_untimed(
+        &mut self,
+        context: &mut Context<'_>,
+        maximum: u32,
+    ) -> Poll<Result<HttpBodyEvent, HttpError>> {
         if self.holds() || self.acquire() {
             self.drive_if_woken(context);
             if let Some(result) = self.reader.try_read_body(&self.owner, maximum) {
@@ -1314,10 +1444,115 @@ impl OwnedH1PullThroughBody {
         self.wait_body(context, maximum)
     }
 
+    /// Bounds one waiting read by `stream_read_timeout` once the request's end of message is
+    /// serialized, as an ordinary response source bounds its waits. A read already waiting
+    /// then keeps the deadline the driver stamped at that end. The read is polled first,
+    /// so an event already ready beats an expiry. A different read, a ready event and a
+    /// finished response disarm it; a changed waker keeps the deadline. Its expiry stops the
+    /// response with `READ_TIMEOUT`, which hands a held drive back for the driver to reset the
+    /// connection, and fails the read as the source's timeout does.
+    fn timed<T>(
+        &mut self,
+        context: &mut Context<'_>,
+        read: TimedRead,
+        poll: impl FnOnce(&mut Self, &mut Context<'_>) -> Poll<Result<T, HttpError>>,
+    ) -> Poll<Result<T, HttpError>> {
+        let timeout = self.run.shared.stream_read_timeout;
+        if timeout.is_zero() {
+            return poll(self, context);
+        }
+        if self
+            .stream_deadline
+            .as_ref()
+            .is_some_and(|(armed, _, _)| *armed != read)
+            || self
+                .status
+                .stream_wait
+                .borrow()
+                .as_ref()
+                .is_some_and(|wait| wait.read() != read)
+        {
+            self.disarm_stream_timer();
+        }
+        let polled = poll(self, context);
+        if polled.is_ready()
+            || self.signals.source_complete.get()
+            || self
+                .status
+                .ingress
+                .borrow()
+                .as_ref()
+                .is_some_and(|ingress| ingress.snapshot().is_some())
+        {
+            self.disarm_stream_timer();
+            return polled;
+        }
+        if !self.status.request_complete.get() {
+            let previous = self
+                .status
+                .stream_wait
+                .borrow_mut()
+                .replace(StreamWait::Untimed(read, context.waker().clone()));
+            drop(previous);
+            return Poll::Pending;
+        }
+        let host = self.run.shared.context.host().clone();
+        let wait = self.status.stream_wait.borrow_mut().take();
+        let stamped = match wait {
+            Some(StreamWait::Stamped(_, deadline)) if self.stream_deadline.is_none() => {
+                Some(deadline)
+            }
+            _ => None,
+        };
+        if stamped.is_some_and(|deadline| deadline <= host.now()) {
+            return self.stream_read_timed_out(timeout);
+        }
+        let timer = self
+            .stream_timer
+            .get_or_insert_with(|| Box::new(Timeout::new(&host)));
+        match &self.stream_deadline {
+            Some((_, deadline, waker)) => {
+                if timer.take_expired() == Some(Expiry::Elapsed) {
+                    return self.stream_read_timed_out(timeout);
+                }
+                if !waker.will_wake(context.waker()) {
+                    let deadline = *deadline;
+                    timer.schedule_at(deadline, context.waker());
+                    self.stream_deadline = Some((read, deadline, context.waker().clone()));
+                }
+            }
+            None => {
+                let deadline = stamped.unwrap_or_else(|| host.deadline_after(timeout));
+                timer.schedule_at(deadline, context.waker());
+                self.stream_deadline = Some((read, deadline, context.waker().clone()));
+            }
+        }
+        Poll::Pending
+    }
+
+    fn stream_read_timed_out<T>(&mut self, timeout: Duration) -> Poll<Result<T, HttpError>> {
+        self.disarm_stream_timer();
+        self.stop(Some(HttpErrorCode::READ_TIMEOUT));
+        Poll::Ready(Err(HttpError::with_message(
+            HttpErrorCode::READ_TIMEOUT,
+            format!("Read timeout after {}", timeout.as_millis()).as_bytes(),
+        )))
+    }
+
+    fn disarm_stream_timer(&mut self) {
+        self.stream_deadline = None;
+        if let Some(timer) = &mut self.stream_timer {
+            timer.cancel();
+        }
+        let wait = self.status.stream_wait.borrow_mut().take();
+        drop(wait);
+    }
+
     /// Stops the response: the reader's read retires before the source is cleared with `error`,
     /// as the reader and owner of a plain exclusive response are retired, then the drive
     /// returns to the run, if the source's completion did not already return it.
     pub fn stop(&mut self, error: Option<HttpErrorCode>) {
+        self.disarm_stream_timer();
         self.reader.retire_active_read();
         self.waiting = None;
         self.owner.clear(error);
@@ -1504,9 +1739,18 @@ struct RequestStatus {
     link: Cell<Option<PullThroughLink>>,
     /// Submitted with `submit_pull_through`.
     pull_through: bool,
+    completion: UpstreamCompletionState,
+    /// The request's end of message is serialized, so a pull-through body's read is timed.
+    request_complete: Cell<bool>,
+    /// A pull-through read waiting for that end, then its deadline stamped there.
+    stream_wait: RefCell<Option<StreamWait>>,
 }
 
 impl RequestStatus {
+    fn completion(status: &Rc<Self>) -> ExchangeCompletion {
+        upstream_completion(Rc::clone(status), |status| &status.completion)
+    }
+
     fn ingress_succeeded(&self) -> bool {
         self.ingress
             .borrow()
@@ -1655,6 +1899,7 @@ impl Submission {
         capture(&mut panic, || drop(self.source.take()));
         capture(&mut panic, || drop(self.cancellation_wake.take()));
         capture(&mut panic, || drop(self.reservation.take()));
+        self.status.completion.signal(&mut panic);
         finish_panic(panic);
     }
 }
@@ -1695,10 +1940,50 @@ struct Exchange {
     response_complete: bool,
     /// The caller's response source completed.
     consumed: bool,
+    /// Response body bytes parsed so far, which a pause timer was armed behind.
+    response_body_parsed: u64,
     write_boundary: u64,
 }
 
 impl Exchange {
+    /// Notes the request's end of message: an ordinary response source's deferred stream
+    /// read timeout arms, and a pull-through read waiting untimed gets its deadline stamped
+    /// here and wakes.
+    fn note_request_complete(&self) {
+        self.status.request_complete.set(true);
+        if !self.status.pull_through {
+            self.producer.arm_read_timeout();
+            return;
+        }
+        if !matches!(
+            self.status.stream_wait.borrow().as_ref(),
+            Some(StreamWait::Untimed(..))
+        ) {
+            return;
+        }
+        let shared = &self.status.shared;
+        let deadline = shared
+            .context
+            .host()
+            .deadline_after(shared.stream_read_timeout);
+        let waiter = {
+            let mut wait = self.status.stream_wait.borrow_mut();
+            match wait.take() {
+                Some(StreamWait::Untimed(read, waker)) => {
+                    *wait = Some(StreamWait::Stamped(read, deadline));
+                    Some(waker)
+                }
+                other => {
+                    *wait = other;
+                    None
+                }
+            }
+        };
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
+    }
+
     /// Whether `cancel_error` selects a cause, without building it. Its terms are pure, so
     /// their order sets only the cost: the worker's flag, one pointer further away, comes last.
     #[inline]
@@ -1925,6 +2210,9 @@ impl Exchange {
         capture(&mut panic, || drop(self.transfer.take()));
         self.request_complete = true;
         capture(&mut panic, || self.retire_response_observer());
+        if panic.is_some() {
+            self.status.completion.mark_unconfirmed();
+        }
         finish_panic(panic);
     }
 }
@@ -1948,6 +2236,11 @@ impl Drop for Exchange {
         capture(&mut panic, || self.status.release());
         capture(&mut panic, || self.status.publish_response());
         capture(&mut panic, || self.retire_response_observer());
+        capture(&mut panic, || {
+            let wait = self.status.stream_wait.borrow_mut().take();
+            drop(wait);
+        });
+        self.status.completion.signal(&mut panic);
         finish_panic(panic);
     }
 }
@@ -2089,6 +2382,37 @@ impl PullThrough {
             run.wake();
         }
     }
+
+    /// Whether a connection timer expiry needs the driver a body holds, so the
+    /// run future takes the drive back for it. A driver that a holder's read is polling
+    /// cannot be checked now, so the wake stays for the run's next poll, and one that is
+    /// already gone does not have an expiry for the run to apply. A panic in the check, such
+    /// as a host sleep's, starts the teardown as a panic in the driver's poll does, and the
+    /// run takes the drive back to poll it.
+    fn held_timer_elapsed(&self) -> bool {
+        let Ok(mut cell) = self.driver.try_borrow_mut() else {
+            // A holder's read is polling the driver: the wake stays for the run's next poll.
+            if let Some(timer) = &self.shared.timer {
+                timer.fired.store(true, Ordering::Release);
+            }
+            return false;
+        };
+        let Some(driver) = cell.as_mut() else {
+            return false;
+        };
+        if driver.teardown.is_some() {
+            return true;
+        }
+        let _polling = SharedPolling::enter(&driver.shared);
+        match catch_unwind(AssertUnwindSafe(|| driver.held_timer_elapsed())) {
+            Ok(elapsed) => elapsed,
+            Err(panic) => {
+                report_turn_panic(&driver.context, &panic);
+                driver.poll_panicked(panic);
+                true
+            }
+        }
+    }
 }
 
 /// The future `run_pull_through` returns: it polls the driver unless a body holds the drive,
@@ -2116,6 +2440,20 @@ impl Future for PullThroughRun {
             }
         };
         drop(previous);
+        if let Some(timer) = &run.shared.timer {
+            let previous = {
+                let mut waker = timer.run.lock();
+                if waker
+                    .as_ref()
+                    .is_some_and(|waker| waker.will_wake(context.waker()))
+                {
+                    None
+                } else {
+                    waker.replace(context.waker().clone())
+                }
+            };
+            drop(previous);
+        }
         let outcome = run.outcome.borrow_mut().take();
         if let Some(result) = outcome {
             let driver = run
@@ -2127,14 +2465,23 @@ impl Future for PullThroughRun {
             return Poll::Ready(driver.finish_run(result));
         }
         // While a body holds the drive, the run future revokes for the inputs that reach it
-        // instead of the holder: the held exchange's token and worker cancellation.
+        // instead of the holder: the held exchange's token, worker cancellation and a
+        // connection timer's expiry, which the holder may not read again to apply.
         if let DriveState::Held(_) = drive.state.get() {
             let token_cancelled = drive
                 .token
                 .borrow_mut()
                 .as_mut()
                 .is_some_and(|token| token.update_waker(context.waker()));
-            if !token_cancelled && !run.shared.context.is_cancelled() {
+            if !token_cancelled
+                && !run.shared.context.is_cancelled()
+                && !(run
+                    .shared
+                    .timer
+                    .as_ref()
+                    .is_some_and(|timer| timer.fired.swap(false, Ordering::AcqRel))
+                    && run.held_timer_elapsed())
+            {
                 return Poll::Pending;
             }
             run.shared.revoke(None);
@@ -2290,6 +2637,65 @@ struct UpstreamDriver {
     pull_through: Weak<PullThrough>,
     /// Set once a Driver-scope panic started the teardown.
     teardown: Option<Box<TeardownState>>,
+    /// The connection timers, installed when the first one is armed.
+    timers: Option<Box<UpstreamTimers>>,
+    /// A drained reader's next read is waiting, with its deadline stamped.
+    read_parked: bool,
+}
+
+/// The connection's session timeouts, installed when the first one is armed, so a session with
+/// a zero read timeout never creates them. The stream read timeout is the response source's,
+/// or a pull-through body's, and the write timeout is the transport's.
+struct UpstreamTimers {
+    waker: Waker,
+    /// The connection read timeout, which bounds each transport read. Stamped when a read is
+    /// issued or begins waiting behind a drained reader, and checked only while that read is
+    /// outstanding.
+    read_idle: Timeout,
+    /// The same timeout on an ingress pause, armed while the pause holds.
+    ingress_pause: Timeout,
+    /// The pause `ingress_pause` was armed for, when one is.
+    pause_wait: Option<UpstreamPauseWait>,
+    /// Expiries a held drive's run future observed, kept for `poll_timers` to apply.
+    /// Arming or cancelling a slot discards its kept expiry, as the slot itself does.
+    read_expired: Option<Expiry>,
+    pause_expired: Option<Expiry>,
+}
+
+impl UpstreamTimers {
+    /// Takes each slot's expiry, if one fired, and keeps it. On the host-sleep fallback
+    /// taking an expiry polls the sleep, so a sleep that resolved at an earlier deadline
+    /// rearms for the remainder of the deadline that activity restamped.
+    fn observe_expired(&mut self) {
+        if self.pause_expired.is_none() {
+            self.pause_expired = self.ingress_pause.take_expired();
+        }
+        if self.read_expired.is_none() {
+            self.read_expired = self.read_idle.take_expired();
+        }
+    }
+
+    fn take_pause_expired(&mut self) -> Option<Expiry> {
+        self.pause_expired
+            .take()
+            .or_else(|| self.ingress_pause.take_expired())
+    }
+
+    fn take_read_expired(&mut self) -> Option<Expiry> {
+        self.read_expired
+            .take()
+            .or_else(|| self.read_idle.take_expired())
+    }
+}
+
+/// One ingress pause as its timer was armed for it: the exchange and the body progress then.
+/// A later pause that differs in any of these is a different wait, and a body that was
+/// consumed or parsed further has progressed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UpstreamPauseWait {
+    exchange: StreamId,
+    body_parsed: u64,
+    buffered: Option<u32>,
 }
 
 /// What a commitment leaves to run outside its unwind boundary, because it runs caller code:
@@ -2356,6 +2762,9 @@ impl ResponseInput<'_> {
                 self.stream_wake.mark();
             }
             CodecEvent::Body { body, padding, .. } => {
+                exchange.response_body_parsed = exchange
+                    .response_body_parsed
+                    .saturating_add(body.chain_length() as u64);
                 match exchange.producer.body(body, padding, false) {
                     FlowControlState::Error => self.fail(failure(
                         HttpErrorCode::FLOW_CONTROL_ERROR,
@@ -2461,15 +2870,12 @@ impl UpstreamDriver {
             http1,
         } = options;
         let io = io.validate()?;
-        // As `OwnedH1Session::new`, except that this driver does not run timers and an upstream
-        // request body is never drained on drop (the rule of `OwnedH2Session::new` upstream).
+        // As `OwnedH1Session::new`, except that an upstream request body is never drained on
+        // drop (the rule of `OwnedH2Session::new` upstream).
         if !context.is_owner_thread()
             || context.is_cancelled()
             || io.maximum_write_size > io.buffer_limit
             || io.maximum_write_size <= CHUNK_OVERHEAD
-            || !io.read_timeout.is_zero()
-            || !io.stream_read_timeout.is_zero()
-            || !io.write_timeout.is_zero()
             || io.drain_request_body_on_drop
             || io.wait_for_http1_response_on_drain
             || io.abort_exchanges_on_eof
@@ -2485,6 +2891,13 @@ impl UpstreamDriver {
         let read_wake = Signal::new(&task);
         let write_wake = Signal::new(&task);
         let stream_wake = Signal::new(&task);
+        let timer = (!io.read_timeout.is_zero()).then(|| {
+            Arc::new(TimerWake {
+                signal: Signal::new(&task),
+                run: Mutex::new(None),
+                fired: AtomicBool::new(false),
+            })
+        });
         let shared = Rc::new(Shared {
             context: context.clone(),
             wake: Arc::clone(&stream_wake),
@@ -2503,6 +2916,8 @@ impl UpstreamDriver {
             owner: Rc::new(OwnerWake::new(Arc::clone(&task))),
             escalate_drain: Cell::new(false),
             drive: Drive::default(),
+            timer,
+            stream_read_timeout: io.stream_read_timeout,
         });
         let cancellation = CancellationSource::new();
         let write_cancellation = CancellationSource::new();
@@ -2512,10 +2927,11 @@ impl UpstreamDriver {
             io.write_timeout,
             write_cancellation.token(),
         )?;
+        // The driver times its reads itself, as downstream.
         let read = ReadSlot::new(
             transport.as_ref(),
             &context,
-            io.read_timeout,
+            Duration::ZERO,
             cancellation.token(),
         )?;
         let mut codec =
@@ -2561,6 +2977,8 @@ impl UpstreamDriver {
                 ordinary_upgrades,
                 pull_through: Weak::new(),
                 teardown: None,
+                timers: None,
+                read_parked: false,
             },
             OwnedH1UpstreamHandle(shared),
         ))
@@ -2790,6 +3208,8 @@ impl UpstreamDriver {
             ordinary_upgrades: _,
             pull_through,
             teardown: _,
+            timers,
+            read_parked: _,
         } = self;
         release_field(&context, transport);
         release_field(&context, shared);
@@ -2813,11 +3233,20 @@ impl UpstreamDriver {
         release_field(&context, failed_read);
         release_field(&context, fatal);
         release_field(&context, budget_yield);
+        release_field(&context, timers);
         drop(pull_through);
         drop(context);
     }
 
     fn poll(&mut self, context: &mut Context<'_>) -> Poll<Result<RunSummary, HttpError>> {
+        let polled = self.poll_turns(context);
+        if polled.is_pending() {
+            self.sync_timers();
+        }
+        polled
+    }
+
+    fn poll_turns(&mut self, context: &mut Context<'_>) -> Poll<Result<RunSummary, HttpError>> {
         #[cfg(test)]
         count(&UPSTREAM_POLLS);
         self.task.register(context.waker());
@@ -2841,11 +3270,29 @@ impl UpstreamDriver {
                 progress |= read;
                 self.observe_cancel();
             }
+            // Data, EOF or a failed read just observed beats the read expiry, which closes
+            // admission before a queued submission can commit. While a pause holds, both
+            // expiries wait for `poll_timers` after the parse, which applies the pause
+            // first; the live exchange keeps admission from committing meanwhile.
+            let mut timer_fired = false;
+            if self.take_timer_signal() {
+                timer_fired = true;
+                if self.pause_wait().is_none() && self.poll_read_idle_timer() {
+                    progress = true;
+                    self.observe_cancel();
+                }
+            }
             if self.fatal.is_none() && self.poll_admission() {
                 progress = true;
                 self.observe_cancel();
             }
-            if self.fatal.is_none() && !self.ingress.is_empty() && self.exchange.is_none() {
+            // A failed read waiting for its writes left its unparsed bytes without an
+            // exchange; they are not a response without a request.
+            if self.fatal.is_none()
+                && self.failed_read.is_none()
+                && !self.ingress.is_empty()
+                && self.exchange.is_none()
+            {
                 self.abort(failure(
                     HttpErrorCode::PROTOCOL_ERROR,
                     b"owned H1 upstream response without a request",
@@ -2859,10 +3306,15 @@ impl UpstreamDriver {
             }
             // While flow control pauses an unfinished response, the bytes read before the
             // failure are not all parsed yet: it waits for them.
-            if !(self.flow_pause && self.codec.is_busy())
+            if self.failed_read.is_none()
+                && !(self.flow_pause && self.codec.is_busy())
                 && let Some(error) = self.read_error.take()
             {
                 self.fail_read(error);
+                progress = true;
+            }
+            // Data the read and parse phases just observed beats an expiry in the same turn.
+            if (self.take_timer_signal() || timer_fired) && self.poll_timers() {
                 progress = true;
             }
             if self.fatal.is_none() && self.stream_wake.take_ready() {
@@ -3000,7 +3452,8 @@ impl UpstreamDriver {
 
     /// Whether a phase before the write would act in a next turn. The phases are the write
     /// completion, the read, the exchange, the cancel check, a read start, admission, the check
-    /// for a response without a request, the parse, a held read failure and `settle_exchange`.
+    /// for a response without a request, the parse, a held read failure, `settle_exchange`
+    /// and a fired connection timer.
     /// Each term is the condition under which that phase acts, or a wider one. The terms do not
     /// run transport or application code or change state, so their order affects only cost. The
     /// signals, which most often make a turn due, come first.
@@ -3018,10 +3471,21 @@ impl UpstreamDriver {
                 })
             || (!self.read.is_reading() && !self.read.is_drained() && self.read_capacity() != 0)
             || (self.fatal.is_none()
-                && (self.admission_due() || (!self.ingress.is_empty() && self.exchange.is_none())))
+                && (self.admission_due()
+                    || (self.failed_read.is_none()
+                        && !self.ingress.is_empty()
+                        && self.exchange.is_none())))
             || self.parse_due()
-            || (self.read_error.is_some() && !(self.flow_pause && self.codec.is_busy()))
+            || (self.failed_read.is_none()
+                && self.read_error.is_some()
+                && !(self.flow_pause && self.codec.is_busy()))
             || (self.fatal.is_none() && self.settle_due())
+            || (self.timers.is_some()
+                && self
+                    .shared
+                    .timer
+                    .as_ref()
+                    .is_some_and(|timer| timer.signal.is_ready()))
     }
 
     /// Whether `poll_admission` acts: an observer panic's drain or a peer EOF closes admission,
@@ -3132,6 +3596,216 @@ impl UpstreamDriver {
             HttpErrorCode::REFUSED_STREAM,
             b"owned upstream connection is draining",
         ));
+    }
+
+    fn timers(&mut self) -> &mut UpstreamTimers {
+        self.timers.get_or_insert_with(|| {
+            let host = self.context.host();
+            Box::new(UpstreamTimers {
+                waker: Waker::from(Arc::clone(
+                    self.shared.timer.as_ref().expect("a timed connection"),
+                )),
+                read_idle: Timeout::new(host),
+                ingress_pause: Timeout::new(host),
+                pause_wait: None,
+                read_expired: None,
+                pause_expired: None,
+            })
+        })
+    }
+
+    /// Arms the read idle timeout for the read just issued, or for a drained reader's next read.
+    fn stamp_read_idle(&mut self) {
+        let deadline = self.context.host().deadline_after(self.config.read_timeout);
+        let UpstreamTimers {
+            read_idle,
+            waker,
+            read_expired,
+            ..
+        } = self.timers();
+        *read_expired = None;
+        read_idle.schedule_at(deadline, waker);
+    }
+
+    /// The ingress pause the read timeout bounds, when one holds: parsing waits behind an
+    /// unread response body at its limit. A finished response awaiting its consumer is not
+    /// such a pause.
+    fn pause_wait(&self) -> Option<UpstreamPauseWait> {
+        if self.fatal.is_some() || self.failed_read.is_some() || !self.flow_pause {
+            return None;
+        }
+        let exchange = self.exchange.as_ref()?;
+        if exchange.response_complete {
+            return None;
+        }
+        let buffered = exchange.producer.body_bytes_buffered();
+        if !buffered.is_some_and(|buffered| buffered >= self.config.ingress_buffer_limit) {
+            return None;
+        }
+        Some(UpstreamPauseWait {
+            exchange: exchange.id,
+            body_parsed: exchange.response_body_parsed,
+            buffered,
+        })
+    }
+
+    /// Reconciles the read and pause slots as the poll ends, as downstream: a drained
+    /// reader's next read is timed here when a turn did not start it, and the pause slot is
+    /// armed for the wait that holds now, so a wait entered in this poll, and a pause whose
+    /// body progressed in it, get a fresh deadline.
+    fn sync_timers(&mut self) {
+        if self.config.read_timeout.is_zero() {
+            return;
+        }
+        if self.read.is_reading() {
+            self.read_parked = false;
+        } else if self.read.is_drained() && self.read_capacity() != 0 {
+            if !self.read_parked {
+                self.read_parked = true;
+                self.stamp_read_idle();
+            }
+        } else {
+            self.read_parked = false;
+        }
+        let pause = self.pause_wait();
+        if self.timers.is_none() && pause.is_none() {
+            return;
+        }
+        let pause_deadline = pause
+            .is_some()
+            .then(|| self.context.host().deadline_after(self.config.read_timeout));
+        let reading = self.read.is_reading() || self.read_parked;
+        let timers = self.timers();
+        if !reading {
+            timers.read_expired = None;
+            timers.read_idle.cancel();
+        }
+        if timers.pause_wait != pause {
+            timers.pause_wait = pause;
+            timers.pause_expired = None;
+            match pause_deadline {
+                Some(deadline) => {
+                    let waker = timers.waker.clone();
+                    timers.ingress_pause.schedule_at(deadline, &waker)
+                }
+                None => timers.ingress_pause.cancel(),
+            }
+        }
+    }
+
+    /// Whether a connection timer elapsed for a wait that still holds, as `poll_timers`
+    /// would apply it, or for a pause whose body progressed below its limit: the parse
+    /// stays paused until the driver clears it, so the run takes the drive back to do
+    /// that, and `poll_timers` does not time the progressed wait out. The expiries are
+    /// kept for that poll, so a wake at a deadline that activity restamped and a stopped
+    /// wheel do not take a held drive back. A pause that progressed and is still at its
+    /// limit is rearmed here, as the end of a driver poll rearms it, because the holder
+    /// may not read again to make that poll.
+    fn held_timer_elapsed(&mut self) -> bool {
+        if self.fatal.is_some() || self.failed_read.is_some() {
+            return false;
+        }
+        let pause = self.pause_wait();
+        let flow_pause = self.flow_pause;
+        let reading = self.read.is_reading() || self.read_parked;
+        let elapsed = {
+            let Some(timers) = self.timers.as_deref_mut() else {
+                return false;
+            };
+            timers.observe_expired();
+            let pause_expired =
+                timers.pause_expired == Some(Expiry::Elapsed) && timers.pause_wait.is_some();
+            (pause_expired && (timers.pause_wait == pause || (flow_pause && pause.is_none())))
+                || (timers.read_expired == Some(Expiry::Elapsed) && reading)
+        };
+        if !elapsed {
+            self.sync_timers();
+        }
+        elapsed
+    }
+
+    fn take_timer_signal(&self) -> bool {
+        self.timers.is_some()
+            && self
+                .shared
+                .timer
+                .as_ref()
+                .is_some_and(|timer| timer.signal.take_ready())
+    }
+
+    /// Applies the read slot's expiry before admission, when no pause holds, and returns
+    /// whether it had passed for a read that is still outstanding. A pause and a read
+    /// expiry deferred for it are left for `poll_timers`.
+    #[cold]
+    #[inline(never)]
+    fn poll_read_idle_timer(&mut self) -> bool {
+        if self.fatal.is_some() || self.failed_read.is_some() {
+            return false;
+        }
+        let idle = {
+            let Some(timers) = self.timers.as_deref_mut() else {
+                return false;
+            };
+            timers.take_read_expired() == Some(Expiry::Elapsed)
+        };
+        if idle && (self.read.is_reading() || self.read_parked) {
+            self.read_idle_timeout();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handles the pause slot after the parse, before a read expiry deferred for the pause
+    /// or fired during admission or the parse, returning whether one had passed for the
+    /// wait that still holds. A pause whose body progressed since it was armed is left
+    /// for `sync_timers` as the poll ends.
+    #[cold]
+    #[inline(never)]
+    fn poll_timers(&mut self) -> bool {
+        if let Some(timer) = &self.shared.timer {
+            timer.fired.store(false, Ordering::Release);
+        }
+        if self.fatal.is_some() || self.failed_read.is_some() {
+            return false;
+        }
+        let (pause, idle, pause_wait) = {
+            let Some(timers) = self.timers.as_deref_mut() else {
+                return false;
+            };
+            (
+                timers.take_pause_expired() == Some(Expiry::Elapsed),
+                timers.take_read_expired() == Some(Expiry::Elapsed),
+                timers.pause_wait,
+            )
+        };
+        if pause && pause_wait.is_some() && self.pause_wait() == pause_wait {
+            // As a failed read: the exchange is cancelled at once, and the transport resets
+            // once the request bytes already serialized are written.
+            self.fail_read(failure(
+                HttpErrorCode::READ_TIMEOUT,
+                b"ingress backpressure timeout",
+            ));
+        } else if idle && (self.read.is_reading() || self.read_parked) {
+            self.read_idle_timeout();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Handles a timed-out outstanding read: the connection drains, as `close_when_idle`
+    /// drains it, so a live exchange still ends and an idle connection closes, and it keeps
+    /// reading with a fresh deadline.
+    #[cold]
+    #[inline(never)]
+    fn read_idle_timeout(&mut self) {
+        self.shared.drain.set(true);
+        self.shared.close(failure(
+            HttpErrorCode::REFUSED_STREAM,
+            b"owned upstream connection is draining",
+        ));
+        self.stamp_read_idle();
     }
 
     /// Rejects a submission the driver did not commit, under its own unwind boundary.
@@ -3283,6 +3957,16 @@ impl UpstreamDriver {
         let producer = source.producer();
         // Parsing resumes once the unread body is below the limit it paused at.
         producer.set_resume_threshold(Some(self.config.ingress_buffer_limit));
+        if pull_through.is_none() {
+            // Untimed until the request's end of message is serialized, with
+            // `UniplexSession`'s HTTP/1.1 update policy. A pull-through body times its own
+            // waiting read, because its inline reads do not carry a source timeout.
+            producer.defer_read_timeout(if headers.eom() {
+                DeferredReadTimeout::CancelOnUpdate(self.config.stream_read_timeout)
+            } else {
+                DeferredReadTimeout::ReplaceUpdates(self.config.stream_read_timeout)
+            });
+        }
         if pull_through.is_some() && !producer.enable_inline_reads() {
             return Err(failure(
                 HttpErrorCode::INVALID_STATE_TRANSITION,
@@ -3351,11 +4035,18 @@ impl UpstreamDriver {
             request_complete: eom,
             response_complete: false,
             consumed: false,
+            response_body_parsed: 0,
             write_boundary: self
                 .summary
                 .bytes_scheduled
                 .saturating_add(self.egress.chain_length() as u64),
         }));
+        if eom {
+            self.exchange
+                .as_ref()
+                .expect("just committed")
+                .note_request_complete();
+        }
         self.flow_pause = false;
         self.response_pause = false;
         self.codec.get_mut().set_parser_paused(false);
@@ -3509,12 +4200,15 @@ impl UpstreamDriver {
         }
         let polled = match guarded(|| exchange.poll_upload(&mut context, room as u32)) {
             Ok(polled) => polled,
-            Err(panic) => Err(exchange_panicked(
-                &self.context,
-                PanicSite::UploadBody,
-                exchange.id,
-                panic,
-            )),
+            Err(panic) => {
+                exchange.status.completion.mark_unconfirmed();
+                Err(exchange_panicked(
+                    &self.context,
+                    PanicSite::UploadBody,
+                    exchange.id,
+                    panic,
+                ))
+            }
         };
         let mut event = match polled {
             Ok(Some(event)) => event,
@@ -3615,6 +4309,7 @@ impl UpstreamDriver {
         self.stream_wake.mark();
         if eom {
             exchange.request_complete = true;
+            exchange.note_request_complete();
             exchange.transfer = None;
             exchange.write_boundary = self
                 .summary
@@ -3735,6 +4430,14 @@ impl UpstreamDriver {
         // outstanding read. This also applies inside a pull-through body's drive, where that
         // waker wakes the holder.
         if self.read.is_drained() && !self.read_wake.is_ready() {
+            if !self.read.is_reading()
+                && !self.read_parked
+                && !self.config.read_timeout.is_zero()
+                && self.read_capacity() != 0
+            {
+                self.read_parked = true;
+                self.stamp_read_idle();
+            }
             return None;
         }
         let polled = if self.read.is_reading() {
@@ -3745,10 +4448,15 @@ impl UpstreamDriver {
         } else {
             #[cfg(test)]
             count(&READ_START_CHECKS);
+            let parked = std::mem::take(&mut self.read_parked);
             let maximum = self.read_capacity();
             // A drained reader's next read waits for its waker (`ReadSlot::is_drained`).
             if maximum == 0 || (!self.read_wake.take_ready() && self.read.is_drained()) {
                 return None;
+            }
+            // A held read was issued when it began waiting, so its start at the waker is not new.
+            if !parked && !self.config.read_timeout.is_zero() {
+                self.stamp_read_idle();
             }
             self.read.poll_start(
                 self.transport.as_ref(),
@@ -3781,7 +4489,10 @@ impl UpstreamDriver {
                 }
             }
             Err(error) => {
-                if self.fatal.is_none() && !self.cancellation.is_cancellation_requested() {
+                if self.fatal.is_none()
+                    && self.failed_read.is_none()
+                    && !self.cancellation.is_cancellation_requested()
+                {
                     self.read_error = Some(error);
                 }
             }
@@ -3940,6 +4651,10 @@ impl UpstreamDriver {
     /// request bytes already serialized are written, even if a callback panics along the way.
     #[cold]
     fn fail_read(&mut self, error: HttpError) {
+        if self.failed_read.is_some() {
+            // The failure waiting for its writes stays the first cause.
+            return;
+        }
         if self.fatal.is_some() || (self.egress.is_empty() && !self.writes_pending()) {
             self.abort(error);
             return;
@@ -4003,6 +4718,7 @@ fn response_observer_panicked(
     exchange: &Exchange,
     panic: PanicPayload,
 ) -> Option<HttpError> {
+    exchange.status.completion.mark_unconfirmed();
     let error = exchange_panicked(context, PanicSite::ResponseObserver, exchange.id, panic);
     (!(exchange.request_complete && exchange.response_complete)).then_some(error)
 }

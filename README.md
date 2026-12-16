@@ -149,8 +149,7 @@ submit a request head and body, and read the response from the
 
 Current limits of the owned drivers:
 
-- The HTTP/1.1 client driver does not apply timeouts. The HTTP/1.1 drivers
-  also cancel byte events instead of firing them.
+- The HTTP/1.1 drivers cancel byte events instead of firing them.
 - The server does not record session statistics or support general session
   lifecycle observers; `ServerConfig::lifecycle_observer` observes each
   connection's acceptance, handshake and close.

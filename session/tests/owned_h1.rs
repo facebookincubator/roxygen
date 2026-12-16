@@ -3698,7 +3698,7 @@ fn drain_from_an_exchange_callback_closes_after_that_response() {
 
 /// How one fenced write completes.
 #[derive(Clone, Copy, Debug)]
-enum WriteOutcome {
+pub(super) enum WriteOutcome {
     Full,
     /// Success that reports one byte fewer than requested.
     Short,
@@ -3726,9 +3726,9 @@ impl WriteOutcome {
 /// Holds every write's completion until `open`. Each write takes the next scripted outcome
 /// (then `Full`).
 #[derive(Default)]
-struct WriteFence {
-    open: Cell<bool>,
-    outcomes: RefCell<VecDeque<WriteOutcome>>,
+pub(super) struct WriteFence {
+    pub(super) open: Cell<bool>,
+    pub(super) outcomes: RefCell<VecDeque<WriteOutcome>>,
     wakers: RefCell<Vec<Waker>>,
     /// Queued writes not yet completed: requested bytes and outcome, in write order.
     receipts: RefCell<VecDeque<(usize, WriteOutcome)>>,
@@ -3741,7 +3741,7 @@ struct WriteFence {
     /// The write queue's `can_write` calls.
     capacity_checks: Cell<usize>,
     /// The timeouts the driver gave its reads, its write queue and its direct writes.
-    timeouts: RefCell<Vec<(&'static str, Duration)>>,
+    pub(super) timeouts: RefCell<Vec<(&'static str, Duration)>>,
     /// Run once, from inside the transport, by the named callback: `read` (a read completes),
     /// `write_complete` (a write completes) or `can_write` (the write queue's capacity check).
     reentry: RefCell<Option<(&'static str, Box<dyn Fn()>)>>,
@@ -3759,7 +3759,7 @@ impl WriteFence {
         }
     }
 
-    fn open(&self) {
+    pub(super) fn open(&self) {
         self.open.set(true);
         let wakers = std::mem::take(&mut *self.wakers.borrow_mut());
         for waker in wakers {
@@ -3847,7 +3847,7 @@ impl SessionWriteQueue for FenceQueue {
 
 /// Reads through a [`ScriptedTransport`]; writes complete through the fence, directly or, when
 /// `queued`, through a [`FenceQueue`].
-struct FencedTransport {
+pub(super) struct FencedTransport {
     inner: Rc<ScriptedTransport>,
     state: Rc<RefCell<TransportState>>,
     fence: Rc<WriteFence>,
@@ -3855,7 +3855,7 @@ struct FencedTransport {
 }
 
 impl FencedTransport {
-    fn new(
+    pub(super) fn new(
         reads: impl IntoIterator<Item = ReadAction>,
         queued: bool,
     ) -> (Rc<Self>, Rc<RefCell<TransportState>>, Rc<WriteFence>) {
@@ -10093,11 +10093,12 @@ fn a_write_failure_after_an_early_retirement_over_tcp_fails_only_the_connection(
     assert_eq!(outcome.exchange, (1, 1, Vec::new()));
 }
 
-type DeadlineCase = fn(Rc<ManualHost>, WorkerContext) -> Pin<Box<dyn Future<Output = ()>>>;
+pub(super) type DeadlineCase =
+    fn(Rc<ManualHost>, WorkerContext) -> Pin<Box<dyn Future<Output = ()>>>;
 
 /// Runs `case` on a host that drives a wheel timer and on one where the driver's deadline falls
 /// back to host sleeps.
-fn on_both_hosts(case: DeadlineCase) {
+pub(super) fn on_both_hosts(case: DeadlineCase) {
     run_on_wheel_host_with(case);
     run_on_host_with(case);
 }

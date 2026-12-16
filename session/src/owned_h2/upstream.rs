@@ -73,6 +73,14 @@
 //! unprocessed (`OwnedRequestProgressExt::request_unprocessed`), as does a request that the peer
 //! refuses before any response head.
 //!
+//! A submission's `ExchangeCompletion` is signalled when the driver removes its stream, or
+//! refuses the submission before commit, after that cleanup. A panic that the driver observes
+//! in the request's upload or retirement cleanup, or in a response observer that the driver
+//! runs, leaves it unconfirmed; removal before the transport flushed still confirms it. When
+//! `OwnedH2UpstreamRequest::observe_response` delivers an already-published result, the
+//! observer runs in the caller's call: its panic reaches the caller and does not unconfirm a
+//! completion that may already have been signalled.
+//!
 //! # Panic containment
 //!
 //! The driver contains panics from the code it runs and counts each in its worker's
@@ -87,6 +95,7 @@
 
 use roxygen_core::body_event_queue::HttpBodySource;
 use roxygen_core::body_event_queue::HttpBodyTransfer;
+use roxygen_core::exchange::ExchangeCompletion;
 use roxygen_core::source_holder::HttpSourceHolder;
 use roxygen_core::stream_source::DeferredReadTimeout;
 use roxygen_core::stream_source::HttpStreamSourceOwner;
@@ -99,6 +108,8 @@ pub use crate::owned::OwnedResponseObserver as OwnedH2ResponseObserver;
 use crate::owned::OwnedResponseObserver;
 pub use crate::owned::OwnedUpstreamObserver as OwnedH2UpstreamObserver;
 use crate::owned::OwnedUpstreamObserver;
+use crate::owned::UpstreamCompletionState;
+use crate::owned::upstream_completion;
 
 const UPLOAD_BYTES: usize = 65_535;
 
@@ -507,6 +518,7 @@ impl OwnedH2UpstreamReservation {
             response_head: Cell::new(false),
             unprocessed: Cell::new(false),
             sequence: Cell::new(None),
+            completion: UpstreamCompletionState::default(),
         });
         let cancellation_wake = if status.cancellation.can_be_cancelled() {
             let mut registration = status.cancellation.wake_registration();
@@ -560,6 +572,16 @@ impl OwnedH2UpstreamSubmission {
     /// is kept.
     pub fn cancel(&self, error: HttpError) {
         self.status.cancel(error);
+    }
+
+    /// When the driver removes this request's stream, or refuses this submission before
+    /// commit, after that cleanup. A panic that the driver observes in the request's upload
+    /// or retirement cleanup, or in a response observer that the driver runs, leaves it
+    /// unconfirmed; removal before the transport flushed still confirms it. An observer that
+    /// is delivered an already-published result in a caller's call panics to that caller
+    /// instead.
+    pub fn completion(&self) -> ExchangeCompletion {
+        RequestStatus::completion(&self.status)
     }
 
     fn poll_response(
@@ -630,6 +652,11 @@ impl OwnedH2ExclusiveSubmission {
     /// Same as [`OwnedH2UpstreamSubmission::cancel`].
     pub fn cancel(&self, error: HttpError) {
         self.0.cancel(error);
+    }
+
+    /// The ordinary submission's completion.
+    pub fn completion(&self) -> ExchangeCompletion {
+        self.0.completion()
     }
 }
 
@@ -706,6 +733,11 @@ impl OwnedH2UpstreamRequest {
             return;
         }
         self.0.cancel(error);
+    }
+
+    /// The submission's completion: when the driver removes this request's stream.
+    pub fn completion(&self) -> ExchangeCompletion {
+        RequestStatus::completion(&self.0)
     }
 
     /// Attaches one response observer, or immediately delivers an already-published result.
@@ -807,9 +839,14 @@ pub(super) struct RequestStatus {
     /// The number of earlier commits on the connection, fixed at commit or at a refusal
     /// before commit.
     sequence: Cell<Option<u64>>,
+    pub(super) completion: UpstreamCompletionState,
 }
 
 impl RequestStatus {
+    fn completion(status: &Rc<Self>) -> ExchangeCompletion {
+        upstream_completion(Rc::clone(status), |status| &status.completion)
+    }
+
     pub(super) fn ingress_succeeded(&self) -> bool {
         self.ingress
             .borrow()
@@ -1011,6 +1048,7 @@ impl Submission {
         capture(&mut panic, || drop(self.source.take()));
         capture(&mut panic, || drop(self.cancellation_wake.take()));
         capture(&mut panic, || drop(self.reservation.take()));
+        self.status.completion.signal(&mut panic);
         finish_panic(panic);
     }
 }
@@ -1186,6 +1224,9 @@ impl Exchange {
         capture(&mut panic, || drop(self.transfer.take()));
         self.production_complete = true;
         capture(&mut panic, || self.retire_response_observer());
+        if panic.is_some() {
+            self.status.completion.mark_unconfirmed();
+        }
         finish_panic(panic);
     }
 
@@ -1271,6 +1312,9 @@ impl Drop for Exchange {
         capture(&mut panic, || self.status.release());
         capture(&mut panic, || self.status.publish_response());
         capture(&mut panic, || self.retire_response_observer());
+        if panic.is_some() {
+            self.status.completion.mark_unconfirmed();
+        }
         finish_panic(panic);
     }
 }
@@ -1665,6 +1709,7 @@ where
                 reset: false,
                 stream_offset: 0,
                 body_offset: 0,
+                request: Some(Rc::clone(&status)),
             },
         );
         submission
@@ -1715,7 +1760,12 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             .expect("upstream stream owns its exchange");
         // Without a source to drop, `egress_error` has just checked the selected error.
         if let Some(source) = exchange.unused_source.take() {
-            drop(source);
+            // The unread source drops outside the upload boundary, so a panic tears the
+            // connection down; the completion is unconfirmed before it propagates.
+            exchange
+                .status
+                .completion
+                .mark_unconfirmed_on_panic(|| drop(source));
             if let Some(error) = exchange.status.selected_error() {
                 self.reset_selected(id, stream, error);
                 return Ok(());
@@ -1747,6 +1797,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             }
             let control = &self.connection.state.control;
             guarded(|| exchange.poll_upload(&mut context, control)).unwrap_or_else(|panic| {
+                exchange.status.completion.mark_unconfirmed();
                 Err(exchange_panicked(
                     self.context,
                     PanicSite::UploadBody,
@@ -1805,6 +1856,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         stream: &mut Stream<E, UPSTREAM>,
         panic: PanicPayload,
     ) -> Result<(), HttpError> {
+        stream.mark_completion_unconfirmed();
         let error = exchange_panicked(self.context, PanicSite::ResponseObserver, id, panic);
         if stream.reset || !stream.response_complete || !stream.wire_ingress_complete {
             return Err(error);

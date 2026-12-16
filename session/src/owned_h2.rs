@@ -1167,6 +1167,10 @@ where
     reset: bool,
     stream_offset: u64,
     body_offset: u64,
+    /// An upstream request's status, held apart from its exchange so its completion is
+    /// signalled when the stream is removed, even if a cancel panic already dropped the
+    /// exchange. A downstream stream does not have a request status.
+    request: Option<Rc<upstream::RequestStatus>>,
 }
 
 impl<E, const UPSTREAM: bool> Stream<E, UPSTREAM>
@@ -1177,6 +1181,12 @@ where
         self.application
             .as_ref()
             .and_then(<E as ExchangeStorage<UPSTREAM>>::upstream)
+    }
+
+    fn mark_completion_unconfirmed(&self) {
+        if let Some(request) = &self.request {
+            request.completion.mark_unconfirmed();
+        }
     }
 
     fn upstream_mut(&mut self) -> Option<&mut upstream::Exchange> {
@@ -1341,6 +1351,7 @@ fn contained(
     report_contained_panic(context, site, stream, &*panic);
     discard_panic(panic);
     failure.panicked = true;
+    failure.panics += 1;
 }
 
 /// Reports a panic in a teardown step or a released field, and disposes of it.
@@ -1418,6 +1429,9 @@ where
         capture(&mut panic, || drop(self.pending.take()));
         capture(&mut panic, || drop(self.resume.take()));
         capture(&mut panic, || drop(self.head.take()));
+        if let Some(request) = &self.request {
+            request.completion.signal(&mut panic);
+        }
         if let Some(panic) = panic {
             if std::thread::panicking() {
                 discard_panic(panic);
@@ -2167,6 +2181,8 @@ struct DriverFailure {
     /// A boundary contained a panic, which aborts the connection where it would otherwise
     /// continue.
     panicked: bool,
+    /// Contained panics so far, so one stream's cleanup can tell its own from an earlier one.
+    panics: u64,
 }
 
 impl ConnectionState {
@@ -2729,6 +2745,7 @@ where
                     failures: VecDeque::new(),
                     fatal: None,
                     panicked: false,
+                    panics: 0,
                 },
                 started: false,
                 eof: false,
@@ -2915,6 +2932,7 @@ where
                         .cancel_owner(id, &mut stream, error, false)
                 })
             {
+                stream.mark_completion_unconfirmed();
                 teardown_panicked(&self.context, panic);
             }
             contain(
@@ -4598,6 +4616,7 @@ where
                 reset: false,
                 stream_offset: 0,
                 body_offset: 0,
+                request: None,
             },
         ));
         self.state
@@ -6129,6 +6148,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         if stream.reset {
             return;
         }
+        let panics = self.failure.panics;
         stream.signals.wake_on_completion.set(true);
         self.connection.state.settle_ingress(stream);
         stream.reset = true;
@@ -6202,6 +6222,9 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         contain(context, self.failure, site, Some(id), || {
             control.schedule(&stream.wake)
         });
+        if self.failure.panics != panics {
+            stream.mark_completion_unconfirmed();
+        }
     }
 
     /// Cancels the owner with `error` and responds with a bodiless `status` that ends the

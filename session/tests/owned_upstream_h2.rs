@@ -5,10 +5,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+use std::task::Context;
+use std::task::Waker;
 use std::thread;
 use std::thread::ThreadId;
 
 use roxygen_codec::CodecSetting;
+use roxygen_core::exchange::ExchangeCompletion;
+use roxygen_core::exchange::ExchangeCompletionError;
 use roxygen_core::source_filter::HttpSourceFilter;
 use roxygen_core::source_filter::HttpSourceFilterHooks;
 use roxygen_core::stream_source::HttpIngressBody;
@@ -5335,6 +5339,7 @@ fn a_response_observer_deadline_panic_fails_its_request_once() {
                         )
                     };
                     let (first, second) = (submit(), submit());
+                    let completion = first.completion();
                     let mut first = first.await.unwrap().into_source_parts();
                     let mut second = second.await.unwrap().into_source_parts();
                     first
@@ -5361,6 +5366,11 @@ fn a_response_observer_deadline_panic_fails_its_request_once() {
                     assert!(head.eom());
                     drop((first, second));
                     complete_credit_wait(|| handle.is_idle()).await;
+                    assert_eq!(
+                        completion_now(&completion),
+                        Some(Err(ExchangeCompletionError::CleanupUnconfirmed)),
+                        "the driver-run response observer panicked"
+                    );
                     let decoded = decode_client_frames(&wire.borrow().writes.concat());
                     assert_eq!(decoded.header_streams, [StreamId::new(1), StreamId::new(3)]);
                     assert_eq!(
@@ -10741,4 +10751,191 @@ fn an_owned_h2_peer_reset_holds_the_connection_credit_of_kept_data_until_it_is_r
         ((0, 0), (40_000, 1), 0, 0, None),
         "kept DATA dropped unread: credit at the drop"
     );
+}
+
+/// `completion`'s result when it has one, polled once with a noop waker.
+fn completion_now(completion: &ExchangeCompletion) -> Option<Result<(), ExchangeCompletionError>> {
+    match completion
+        .wait()
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(result) => Some(result),
+        Poll::Pending => None,
+    }
+}
+
+/// A submission's completion is signalled when the driver removes its stream, not when its
+/// response arrives: an unread response keeps it pending, a connection cancel that removes a
+/// live stream confirms it, and a submission refused before commit is confirmed at its
+/// refusal. The request control reports the same completion.
+#[test]
+fn owned_h2_upstream_completion_follows_stream_removal() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let release_eof = Arc::new(tokio::sync::Notify::new());
+            let (transport, _wire) = FixtureTransport::new([
+                FixtureRead::Data(server_empty_responses_bytes([StreamId::new(1)])),
+                FixtureRead::WaitDataEof(Arc::clone(&release_eof), Vec::new()),
+            ]);
+            let (session, handle) =
+                OwnedH2UpstreamSession::new(options(context.clone(), transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                request_head(HttpMethod::Get, true, None),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let (run, ()) = tokio::join!(session.run(), async {
+                let (_stream, mut source, control) = submission.await.unwrap().into_source_parts();
+                complete_credit_wait(|| !handle.is_idle()).await;
+                assert_eq!(
+                    completion_now(&completion),
+                    None,
+                    "the stream stays while its response is unread"
+                );
+                let mut head = source.read_header_event().await.unwrap();
+                assert_eq!(head.headers_mut().status_code().unwrap(), 200);
+                drop(source);
+                assert_eq!(completion.wait().await, Ok(()));
+                assert_eq!(completion_now(&control.completion()), Some(Ok(())));
+                release_eof.notify_one();
+            });
+            run.expect("origin EOF after the exchange closes cleanly");
+
+            // A cancel removes a live stream whose response never arrives.
+            let (transport, _wire) =
+                FixtureTransport::new([FixtureRead::Data(server_settings_bytes(10))]);
+            let (session, handle) =
+                OwnedH2UpstreamSession::new(options(context.clone(), transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                request_head(HttpMethod::Get, true, None),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let (run, ()) = tokio::join!(session.run(), async {
+                let response = submission.await.unwrap();
+                assert_eq!(completion_now(&completion), None);
+                handle.cancel();
+                drop(response);
+                assert_eq!(completion.wait().await, Ok(()));
+            });
+            assert!(run.is_err());
+
+            // A queued submission refused by a drain never becomes a stream.
+            let (transport, _wire) = FixtureTransport::new([]);
+            let (session, handle) =
+                OwnedH2UpstreamSession::new(options(context, transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                request_head(HttpMethod::Get, true, None),
+                HttpSourceHolder::empty(),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            assert!(handle.close_when_idle().unwrap());
+            assert_eq!(completion_now(&completion), Some(Ok(())));
+            let (_run, refused) = tokio::join!(session.run(), submission);
+            assert_eq!(
+                refused.err().map(|error| error.code()),
+                Some(HttpErrorCode::REFUSED_STREAM)
+            );
+        })
+    });
+}
+
+/// A panic in an upload leaves its stream's completion unconfirmed, as the downstream bridge
+/// leaves a source panic, while the session keeps serving.
+#[cfg(panic = "unwind")]
+#[test]
+fn owned_h2_upstream_completion_upload_panic_is_unconfirmed() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            take_contained_panics();
+            let (transport, _wire) =
+                FixtureTransport::new([FixtureRead::Data(server_settings_bytes(10))]);
+            let (session, handle) =
+                OwnedH2UpstreamSession::new(options(context, transport)).unwrap();
+            let mut upload = Upload::new(0, 1);
+            upload.body_read = Some(Box::pin(async move { panic_any("upload read") }));
+            let (upload, _probe) = upload.held();
+            let submission = handle.reserve_request().unwrap().submit(
+                request_head(HttpMethod::Post, false, None),
+                upload,
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let gates: [Arc<tokio::sync::Notify>; 0] = [];
+            cancelled(
+                drive(session, &handle, &gates, async {
+                    let (_stream, mut source, _control) =
+                        submission.await.unwrap().into_source_parts();
+                    assert!(source.read_header_event().await.is_err());
+                    drop(source);
+                    assert_eq!(
+                        completion.wait().await,
+                        Err(ExchangeCompletionError::CleanupUnconfirmed),
+                        "the upload panicked"
+                    );
+                })
+                .await,
+            );
+        })
+    });
+}
+
+/// The unread source of a bodiless request is dropped outside the upload boundary, so its
+/// panic still tears the connection down. The stream's completion is unconfirmed, as an
+/// upload panic leaves it.
+#[cfg(panic = "unwind")]
+#[test]
+fn owned_h2_upstream_completion_unused_source_panic_is_unconfirmed() {
+    struct PanicOnRetirement;
+
+    impl HttpSource for PanicOnRetirement {
+        fn read_header_event(&mut self) -> LocalSourceFuture<Result<HttpHeaderEvent, HttpError>> {
+            unreachable!("an owned submission takes the head separately")
+        }
+
+        fn read_body_event(
+            &mut self,
+            _maximum: u32,
+        ) -> LocalSourceFuture<Result<HttpBodyEvent, HttpError>> {
+            unreachable!("a bodiless request does not read a body")
+        }
+
+        fn stop_reading(&mut self, _error: Option<HttpErrorCode>) {}
+    }
+
+    impl Drop for PanicOnRetirement {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                panic!("request source panicked at retirement");
+            }
+        }
+    }
+
+    run_on_worker(|context| {
+        Box::pin(async move {
+            take_contained_panics();
+            let (transport, _wire) =
+                FixtureTransport::new([FixtureRead::Data(server_settings_bytes(10))]);
+            let (session, handle) =
+                OwnedH2UpstreamSession::new(options(context, transport)).unwrap();
+            let submission = handle.reserve_request().unwrap().submit(
+                request_head(HttpMethod::Get, true, None),
+                HttpSourceHolder::new(Box::new(PanicOnRetirement)),
+                CancellationToken::never(),
+            );
+            let completion = submission.completion();
+            let (run, completed) = tokio::join!(session.run(), completion.wait());
+            assert!(run.is_err(), "the panic tears the connection down");
+            assert_eq!(
+                completed,
+                Err(ExchangeCompletionError::CleanupUnconfirmed),
+                "the unread source panicked as the driver dropped it"
+            );
+            drop(submission);
+        })
+    });
 }
