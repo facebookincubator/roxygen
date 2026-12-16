@@ -24,7 +24,8 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 name = "roxygen_codec"
 
 [dependencies]
-ferroxygen_core = { version = "0.2.0", path = "../core" }
+ferroxygen_bufqueue = { version = "0.2.0", path = "../bufqueue" }
+ferroxygen_core_types = { version = "0.2.0", path = "../core/types" }
 
 [lints]
 workspace = true

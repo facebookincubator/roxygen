@@ -6,9 +6,9 @@
  */
 
 mod error_adapter {
-    use roxygen_core::error::HttpError;
-    use roxygen_core::error::HttpErrorCode;
-    use roxygen_core::message::HttpMessage;
+    use roxygen_core_types::error::HttpError;
+    use roxygen_core_types::error::HttpErrorCode;
+    use roxygen_core_types::message::HttpMessage;
 
     use crate::error_adapter::H2ErrorCode;
     use crate::error_adapter::HttpException;

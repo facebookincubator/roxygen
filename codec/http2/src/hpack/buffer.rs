@@ -9,8 +9,8 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::vec::IntoIter;
 
-use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::buf_queue::BufQueueSegments;
+use roxygen_bufqueue::BufQueue;
+use roxygen_bufqueue::BufQueueSegments;
 
 use super::HpackError;
 use super::Instruction;

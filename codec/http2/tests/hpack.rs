@@ -10,10 +10,10 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use bytes::Bytes;
-use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::headers::HttpHeaderCode;
-use roxygen_core::headers::HttpHeaderName;
-use roxygen_core::http::HttpHeaderSize;
+use roxygen_bufqueue::BufQueue;
+use roxygen_core_types::headers::HttpHeaderCode;
+use roxygen_core_types::headers::HttpHeaderName;
+use roxygen_core_types::http::HttpHeaderSize;
 
 use crate::hpack::*;
 
@@ -4904,7 +4904,7 @@ mod hpack_codec {
         fn encode(
             codec: &mut HpackCodec,
             step: &MemoStep,
-        ) -> Result<Vec<u8>, roxygen_core::buf_queue::BufQueueError> {
+        ) -> Result<Vec<u8>, roxygen_bufqueue::BufQueueError> {
             match step {
                 MemoStep::Inputs(fields, maximum) => {
                     let inputs = InputBlock(
@@ -5008,7 +5008,7 @@ mod hpack_codec {
 
     #[test]
     fn http1_sourced_mixed_case_names_encode_lowercase() {
-        let mut headers = roxygen_core::headers::HttpHeaders::new();
+        let mut headers = roxygen_core_types::headers::HttpHeaders::new();
         headers.add("X-Request-Id", "0123456789abcdef");
         headers.add("X-Tenant", "tenant-3");
         headers.add("Content-Type", "application/json");
@@ -5141,7 +5141,7 @@ mod hpack_codec {
     /// Decodes `literal_new_name_block` through the HTTP/2 header path into a response message.
     /// The name counters are reset after the decoder and the process-wide static table are built,
     /// so they cover only the decode.
-    fn decode_literal_new_names() -> roxygen_core::message::HttpMessage {
+    fn decode_literal_new_names() -> roxygen_core_types::message::HttpMessage {
         let block = literal_new_name_block();
         let mut decoder = HpackDecoder::new();
         let mut info = crate::header_decode::HeaderDecodeInfo::new(false, false, true, true, false);

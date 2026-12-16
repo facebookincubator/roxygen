@@ -16,6 +16,12 @@ Notable changes to Roxygen are recorded here. The format follows
   which depends only on `thiserror`. `roxygen_core` re-exports each module
   under its old name.
 
+### Changed
+
+- `ferroxygen_codec` and `ferroxygen_http2` depend on `ferroxygen_core_types`
+  and `ferroxygen_bufqueue` instead of `ferroxygen_core`, so they do not
+  depend on tokio or the Roxygen runtime. Their APIs are unchanged.
+
 ## 0.2.0
 
 Every HTTP/1.1 and HTTP/2 surface runs the owned drivers. This release

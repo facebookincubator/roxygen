@@ -9,11 +9,11 @@
 
 use bytes::Bytes;
 use bytes::BytesMut;
+use roxygen_bufqueue::BufQueue;
+use roxygen_bufqueue::BufQueueError;
+use roxygen_bufqueue::BufQueueSegments;
+use roxygen_bufqueue::COMPACT_WRITE_LIMIT;
 use roxygen_codec::H2ErrorCode;
-use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::buf_queue::BufQueueError;
-use roxygen_core::buf_queue::BufQueueSegments;
-use roxygen_core::buf_queue::COMPACT_WRITE_LIMIT;
 use thiserror::Error;
 
 use crate::constants::FRAME_ALT_SVC_SIZE_BASE;

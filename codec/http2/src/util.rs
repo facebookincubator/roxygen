@@ -7,10 +7,10 @@
 
 //! Validation and header-conversion helpers shared by the HTTP/2 codec.
 
-use roxygen_core::headers::HttpHeaderCode;
-use roxygen_core::headers::HttpHeaders;
-use roxygen_core::message::HttpMessage;
-use roxygen_core::url::ParseUrl;
+use roxygen_core_types::headers::HttpHeaderCode;
+use roxygen_core_types::headers::HttpHeaders;
+use roxygen_core_types::message::HttpMessage;
+use roxygen_core_types::url::ParseUrl;
 
 use crate::hpack::HpackHeader;
 

@@ -195,7 +195,8 @@ library: depend on `ferroxygen_server` and write `use roxygen_server::...`.
 | `ferroxygen_core_types` | Messages, headers, methods, URLs, priorities and errors, with no runtime dependency, which `ferroxygen_core` re-exports |
 | `ferroxygen_bufqueue` | `BufQueue`, the queue of shared byte segments that holds bodies, which `ferroxygen_core` re-exports |
 | `ferroxygen_runtime` | Worker threads and their handles, timers, cancellation and task groups |
-| `ferroxygen_codec`, `ferroxygen_http1`, `ferroxygen_http2` | The codec interface and the HTTP/1.x and HTTP/2 codecs |
+| `ferroxygen_codec`, `ferroxygen_http2` | The codec interface and the HTTP/2 codec, including HPACK, with no runtime dependency |
+| `ferroxygen_http1` | The HTTP/1.x codec, which depends on `ferroxygen_core` and the runtime |
 | `ferroxygen_huffman` | The Huffman code of HPACK and QPACK, shared by the HTTP/2 and HTTP/3 codecs |
 | `ferroxygen_qpack` | QPACK field compression for HTTP/3, with the static table, Huffman coding and a decoder dynamic table |
 | `ferroxygen_h3_codec` | HTTP/3 framing for any QUIC transport: frames, SETTINGS, unidirectional stream headers, error codes and variable-length integers, with no runtime dependency |

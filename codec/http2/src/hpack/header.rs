@@ -14,9 +14,9 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
 
-use roxygen_core::headers::HttpCommonHeaders;
-use roxygen_core::headers::HttpHeaderCode;
-use roxygen_core::headers::HttpHeaderName;
+use roxygen_core_types::headers::HttpCommonHeaders;
+use roxygen_core_types::headers::HttpHeaderCode;
+use roxygen_core_types::headers::HttpHeaderName;
 
 #[cfg(test)]
 thread_local! {
@@ -158,7 +158,7 @@ impl HeaderName {
         Self {
             bytes: NameBytes::Static(HttpCommonHeaders::name(
                 code,
-                roxygen_core::headers::HttpCommonHeaderTable::Lowercase,
+                roxygen_core_types::headers::HttpCommonHeaderTable::Lowercase,
             )),
             code,
         }
@@ -355,7 +355,7 @@ impl<'a> Header<'a> {
                 code,
                 name: HttpCommonHeaders::name(
                     code,
-                    roxygen_core::headers::HttpCommonHeaderTable::Lowercase,
+                    roxygen_core_types::headers::HttpCommonHeaderTable::Lowercase,
                 ),
                 value,
             },

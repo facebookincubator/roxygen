@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use roxygen_bufqueue::BufQueue;
 use roxygen_codec::CodecCallbackActions;
 use roxygen_codec::CodecCallbackGenerateInterceptor;
 use roxygen_codec::CodecCallbackResult;
@@ -23,13 +24,12 @@ use roxygen_codec::HttpException;
 use roxygen_codec::HttpExceptionDirection;
 use roxygen_codec::IngressStreamState;
 use roxygen_codec::OwnedEgressFrame;
-use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::error::HttpError;
-use roxygen_core::error::HttpErrorCode;
-use roxygen_core::flow_control::Window;
-use roxygen_core::http::CodecProtocol;
-use roxygen_core::http::TransportDirection;
-use roxygen_core::ids::StreamId;
+use roxygen_core_types::error::HttpError;
+use roxygen_core_types::error::HttpErrorCode;
+use roxygen_core_types::flow_control::Window;
+use roxygen_core_types::http::CodecProtocol;
+use roxygen_core_types::http::TransportDirection;
+use roxygen_core_types::ids::StreamId;
 
 /// Notifications emitted when the connection send window changes usability.
 pub trait ConnectionFlowControlCallback {

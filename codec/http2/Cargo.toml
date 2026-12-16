@@ -25,8 +25,9 @@ name = "roxygen_http2"
 
 [dependencies]
 bytes = "1.12.2"
+ferroxygen_bufqueue = { version = "0.2.0", path = "../../bufqueue" }
 ferroxygen_codec = { version = "0.2.0", path = ".." }
-ferroxygen_core = { version = "0.2.0", path = "../../core" }
+ferroxygen_core_types = { version = "0.2.0", path = "../../core/types" }
 ferroxygen_huffman = { version = "0.2.0", path = "../huffman" }
 foldhash = "0.2.0"
 thiserror = "2.0.21"

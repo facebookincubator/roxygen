@@ -13,6 +13,7 @@ mod flow_control_filter {
     use std::rc::Rc;
 
     use bytes::Bytes;
+    use roxygen_bufqueue::BufQueue;
     use roxygen_codec::CodecCallbackAction;
     use roxygen_codec::CodecCallbackActions;
     use roxygen_codec::CodecCallbackResult;
@@ -28,12 +29,11 @@ mod flow_control_filter {
     use roxygen_codec::HttpCodecFilterChain;
     use roxygen_codec::HttpExceptionDirection;
     use roxygen_codec::OwnedEgressFrame;
-    use roxygen_core::buf_queue::BufQueue;
-    use roxygen_core::error::HttpError;
-    use roxygen_core::error::HttpErrorCode;
-    use roxygen_core::http::CodecProtocol;
-    use roxygen_core::http::TransportDirection;
-    use roxygen_core::ids::StreamId;
+    use roxygen_core_types::error::HttpError;
+    use roxygen_core_types::error::HttpErrorCode;
+    use roxygen_core_types::http::CodecProtocol;
+    use roxygen_core_types::http::TransportDirection;
+    use roxygen_core_types::ids::StreamId;
 
     use crate::flow_control::ConnectionFlowControlCallback;
     use crate::flow_control::FlowControlledCodec;

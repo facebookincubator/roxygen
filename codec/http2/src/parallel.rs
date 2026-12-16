@@ -7,8 +7,8 @@
 
 //! Common stream-id and graceful-drain state for multiplexed codecs.
 
-use roxygen_core::http::TransportDirection;
-use roxygen_core::ids::StreamId;
+use roxygen_core_types::http::TransportDirection;
+use roxygen_core_types::ids::StreamId;
 
 use crate::constants::MAX_STREAM_ID;
 

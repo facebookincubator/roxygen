@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use roxygen_core::headers::HttpHeaderCode;
+use roxygen_core_types::headers::HttpHeaderCode;
 
 use super::HeaderName;
 

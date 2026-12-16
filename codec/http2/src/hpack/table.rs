@@ -816,9 +816,9 @@ impl StaticHeaderTable {
     }
 
     pub fn is_header_code_in_table_with_non_empty_value(
-        code: roxygen_core::headers::HttpHeaderCode,
+        code: roxygen_core_types::headers::HttpHeaderCode,
     ) -> bool {
-        use roxygen_core::headers::HttpHeaderCode;
+        use roxygen_core_types::headers::HttpHeaderCode;
 
         matches!(
             code,
@@ -926,7 +926,7 @@ mod tests {
 
     use foldhash::SharedSeed;
     use foldhash::fast::SeedableRandomState;
-    use roxygen_core::headers::HttpHeaderCode;
+    use roxygen_core_types::headers::HttpHeaderCode;
 
     use super::HeaderHashes;
     use super::HeaderName;

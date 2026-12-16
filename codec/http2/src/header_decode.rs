@@ -10,11 +10,11 @@
 use std::time::Instant;
 
 use roxygen_codec::ProxygenError;
-use roxygen_core::headers::HttpHeaderCode;
-use roxygen_core::http::HttpHeaderSize;
-use roxygen_core::http::HttpMethod;
-use roxygen_core::http::Method;
-use roxygen_core::message::HttpMessage;
+use roxygen_core_types::headers::HttpHeaderCode;
+use roxygen_core_types::http::HttpHeaderSize;
+use roxygen_core_types::http::HttpMethod;
+use roxygen_core_types::http::Method;
+use roxygen_core_types::message::HttpMessage;
 
 use crate::hpack::DecodedHeaderBlock;
 use crate::hpack::HeaderName;

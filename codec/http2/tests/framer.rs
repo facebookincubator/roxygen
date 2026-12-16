@@ -8,9 +8,9 @@
 use std::panic::catch_unwind;
 
 use bytes::Bytes;
+use roxygen_bufqueue::BufQueue;
+use roxygen_bufqueue::COMPACT_WRITE_LIMIT;
 use roxygen_codec::H2ErrorCode;
-use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::buf_queue::COMPACT_WRITE_LIMIT;
 
 use crate::constants::FRAME_CERTIFICATE_REQUEST_SIZE_BASE;
 use crate::constants::FRAME_CERTIFICATE_SIZE_BASE;

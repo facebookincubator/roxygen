@@ -28,21 +28,21 @@
 //! - [`HttpException`] is the parse or protocol error that [`CodecEvent::Error`] carries, and
 //!   [`H2ErrorCode`] is an HTTP/2 wire error code. The [`error_adapter`] module converts between
 //!   these types, [`HttpError`] and
-//!   [`HttpErrorCode`](roxygen_core::error::HttpErrorCode).
+//!   [`HttpErrorCode`](roxygen_core_types::error::HttpErrorCode).
 //!
 //! Codecs and filters are worker-local, and `dyn HttpCodec` is not `Send`.
 
 use std::rc::Rc;
 
-use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::error::HttpError;
-use roxygen_core::headers::HttpHeaders;
-use roxygen_core::http::CodecProtocol;
-use roxygen_core::http::HttpHeaderSize;
-use roxygen_core::http::TransportDirection;
-use roxygen_core::ids::StreamId;
-use roxygen_core::message::HttpMessage;
-use roxygen_core::priority::HttpPriority;
+use roxygen_bufqueue::BufQueue;
+use roxygen_core_types::error::HttpError;
+use roxygen_core_types::headers::HttpHeaders;
+use roxygen_core_types::http::CodecProtocol;
+use roxygen_core_types::http::HttpHeaderSize;
+use roxygen_core_types::http::TransportDirection;
+use roxygen_core_types::ids::StreamId;
+use roxygen_core_types::message::HttpMessage;
+use roxygen_core_types::priority::HttpPriority;
 
 pub mod error_adapter;
 

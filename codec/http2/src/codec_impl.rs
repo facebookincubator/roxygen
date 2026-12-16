@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use roxygen_bufqueue::BufQueue;
 use roxygen_codec::CodecCallbackAction;
 use roxygen_codec::CodecCallbackActions;
 use roxygen_codec::CodecCapabilities;
@@ -29,23 +30,22 @@ use roxygen_codec::HttpExceptionDirection;
 use roxygen_codec::IngressStreamState;
 use roxygen_codec::OwnedEgressFrame;
 use roxygen_codec::ProxygenError;
-use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::error::HttpError;
-use roxygen_core::error::HttpErrorCode;
-use roxygen_core::headers::HttpCommonHeaderTable;
-use roxygen_core::headers::HttpCommonHeaders;
-use roxygen_core::headers::HttpHeaderCode;
-use roxygen_core::headers::HttpHeaders;
-use roxygen_core::http::CodecProtocol;
-use roxygen_core::http::HttpHeaderSize;
-use roxygen_core::http::HttpMethod;
-use roxygen_core::http::TransportDirection;
-use roxygen_core::ids::StreamId;
-use roxygen_core::message::HttpDate;
-use roxygen_core::message::HttpMessage;
-use roxygen_core::priority::HttpPriority;
-use roxygen_core::priority::http_priority_from_string;
-use roxygen_core::priority::http_priority_to_string;
+use roxygen_core_types::error::HttpError;
+use roxygen_core_types::error::HttpErrorCode;
+use roxygen_core_types::headers::HttpCommonHeaderTable;
+use roxygen_core_types::headers::HttpCommonHeaders;
+use roxygen_core_types::headers::HttpHeaderCode;
+use roxygen_core_types::headers::HttpHeaders;
+use roxygen_core_types::http::CodecProtocol;
+use roxygen_core_types::http::HttpHeaderSize;
+use roxygen_core_types::http::HttpMethod;
+use roxygen_core_types::http::TransportDirection;
+use roxygen_core_types::ids::StreamId;
+use roxygen_core_types::message::HttpDate;
+use roxygen_core_types::message::HttpMessage;
+use roxygen_core_types::priority::HttpPriority;
+use roxygen_core_types::priority::http_priority_from_string;
+use roxygen_core_types::priority::http_priority_to_string;
 
 use crate::closed_streams::ClosedBy;
 use crate::closed_streams::ClosedStreams;
@@ -3052,7 +3052,7 @@ fn local_frame_error(error: FrameError) -> HttpError {
 
 #[cold]
 #[inline(never)]
-fn buffer_error(error: roxygen_core::buf_queue::BufQueueError) -> HttpError {
+fn buffer_error(error: roxygen_bufqueue::BufQueueError) -> HttpError {
     HttpError::with_message(HttpErrorCode::INTERNAL_ERROR, error.to_string())
 }
 
@@ -3223,15 +3223,15 @@ fn fresh_ping_token() -> u64 {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use roxygen_bufqueue::BufQueue;
     use roxygen_codec::CodecEvent;
     use roxygen_codec::HttpCodec;
     use roxygen_codec::HttpCodecCallback;
-    use roxygen_core::buf_queue::BufQueue;
-    use roxygen_core::headers::HttpCommonHeaderTable;
-    use roxygen_core::headers::HttpCommonHeaders;
-    use roxygen_core::headers::HttpHeaderCode;
-    use roxygen_core::headers::HttpHeaders;
-    use roxygen_core::http::TransportDirection;
+    use roxygen_core_types::headers::HttpCommonHeaderTable;
+    use roxygen_core_types::headers::HttpCommonHeaders;
+    use roxygen_core_types::headers::HttpHeaderCode;
+    use roxygen_core_types::headers::HttpHeaders;
+    use roxygen_core_types::http::TransportDirection;
 
     use super::Http2Codec;
     use super::LAST_HEADER_PRESIZE;

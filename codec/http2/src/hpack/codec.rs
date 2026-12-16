@@ -9,10 +9,10 @@ use std::borrow::Cow;
 use std::mem::size_of;
 use std::rc::Rc;
 
-use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::buf_queue::BufQueueError;
-use roxygen_core::headers::HttpHeaderCode;
-use roxygen_core::http::HttpHeaderSize;
+use roxygen_bufqueue::BufQueue;
+use roxygen_bufqueue::BufQueueError;
+use roxygen_core_types::headers::HttpHeaderCode;
+use roxygen_core_types::http::HttpHeaderSize;
 
 use super::DEFAULT_MAX_UNCOMPRESSED;
 use super::DEFAULT_TABLE_SIZE;

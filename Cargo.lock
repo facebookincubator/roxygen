@@ -576,7 +576,8 @@ dependencies = [
 name = "ferroxygen_codec"
 version = "0.2.0"
 dependencies = [
- "ferroxygen_core",
+ "ferroxygen_bufqueue",
+ "ferroxygen_core_types",
 ]
 
 [[package]]
@@ -741,8 +742,9 @@ name = "ferroxygen_http2"
 version = "0.2.0"
 dependencies = [
  "bytes",
+ "ferroxygen_bufqueue",
  "ferroxygen_codec",
- "ferroxygen_core",
+ "ferroxygen_core_types",
  "ferroxygen_huffman",
  "foldhash",
  "thiserror",
