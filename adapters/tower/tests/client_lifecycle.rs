@@ -2591,7 +2591,7 @@ fn forced_native_driver_drop_keeps_actual_body_join_in_application_parent() {
                 tokio::task::yield_now().await;
             }
             assert_eq!(drops.load(Ordering::SeqCst), 0);
-            fixture.force_drop_live_session().await;
+            fixture.force_drop_live_h2_session().await;
             cleanup_gate.entered.wait().await;
             assert!(!probe.reaped.load(Ordering::Acquire));
             assert!(futures::poll!(Box::pin(fixture.runs.join_next())).is_pending());
@@ -2649,7 +2649,7 @@ fn forced_native_driver_drop_with_all_public_handles_gone_still_reaps_run() {
             drop(bound);
             drop(client);
             fixture.owners.clear();
-            fixture.force_drop_live_session().await;
+            fixture.force_drop_live_h2_session().await;
             cleanup_gate.entered.wait().await;
             assert!(!probe.reaped.load(Ordering::Acquire));
             assert!(futures::poll!(Box::pin(fixture.runs.join_next())).is_pending());
@@ -2965,7 +2965,7 @@ fn producer_credit_case() {
             fixture.cancel_and_join_pending_peer().await;
             assert_eq!(drops.load(Ordering::SeqCst), 0);
             assert!(!probe.reaped.load(Ordering::Acquire));
-            fixture.force_drop_live_session().await;
+            fixture.force_drop_live_h2_session().await;
             cleanup_gate.entered.wait().await;
             assert!(!probe.reaped.load(Ordering::Acquire));
             assert_eq!(client.shared.admission.available_permits(), 0);

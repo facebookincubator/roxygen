@@ -33,10 +33,10 @@ use http::Response;
 use http_body::Body;
 use http_body::SizeHint;
 use roxygen_client::connector::ClientAttachOptions;
-use roxygen_client::connector::ClientSession;
 use roxygen_client::connector::SessionParams;
+use roxygen_client::owned::OwnedClientSession;
+use roxygen_client::owned::OwnedHttpSessionPool;
 use roxygen_client::pool::AttachedConnectFailure;
-use roxygen_client::pool::HttpSessionPool;
 use roxygen_core::connection::ConnectionContext;
 use roxygen_core::connection::OriginSecurity;
 use roxygen_core::connection::UpstreamOrigin;
@@ -1120,7 +1120,7 @@ where
     let owner = context.clone();
     let scope = register_task(&owner, async move {
         let _seal = SealOnDrop(Arc::clone(&shared));
-        let mut pools: HashMap<RouteSpec, Rc<HttpSessionPool>> = HashMap::new();
+        let mut pools: HashMap<RouteSpec, Rc<OwnedHttpSessionPool>> = HashMap::new();
         let records = Rc::new(RefCell::new(Vec::new()));
         let mut exchanges = FuturesUnordered::new();
         let mut failure = None;
@@ -1139,7 +1139,7 @@ where
                             shared: Arc::clone(&shared), route: request.route.clone(),
                             commands: connector.clone(), records: Rc::clone(&records),
                         });
-                        HttpSessionPool::try_with_attached_factory_with_cause(
+                        OwnedHttpSessionPool::try_with_attached_factory(
                             context.clone(), shared.options.pool, security(&request.route), factory,
                         ).map(Rc::new).map_err(ClientError::Pool)
                     };
@@ -1206,7 +1206,7 @@ struct NativeRequestContext {
     worker: WorkerContext,
     shared: Arc<Shared>,
     records: Rc<RefCell<Vec<Arc<ConnectionRecord>>>>,
-    pool: Rc<HttpSessionPool>,
+    pool: Rc<OwnedHttpSessionPool>,
 }
 
 async fn native_request(
@@ -1269,7 +1269,7 @@ async fn native_request(
         #[cfg(test)]
         let mut acquisition_observed = false;
         let acquired = poll_fn(|context| {
-            let result = acquisition.as_mut().poll(context);
+            let result = Pin::new(&mut acquisition).poll(context);
             #[cfg(test)]
             if !acquisition_observed {
                 acquisition_observed = true;
@@ -1280,10 +1280,15 @@ async fn native_request(
         let connection = records.borrow().iter()
             .find(|record| record.matches(acquired.session.connection_context())).cloned()
             .ok_or(ClientError::CleanupUnconfirmed)?;
-        let native = acquired.session.send_reserved_request(HttpSourceHolder::new(Box::new(source)), acquired.reservation, exchange.cancel.token())
-            .await.map_err(ClientError::Native)?;
-        completion = Some(native.completion.clone());
-        let mut source = native.source;
+        let mut submission = std::pin::pin!(acquired.session.send_reserved_request(
+            HttpSourceHolder::new(Box::new(source)), acquired.reservation, exchange.cancel.token()
+        ));
+        let native = submission.as_mut().await;
+        // A refused submission still has an exchange to retire, so its
+        // completion is taken before the error is propagated.
+        completion = submission.completion();
+        let native = native.map_err(ClientError::Native)?;
+        let mut source = native.source.into_source_owner().into_source_holder();
         let (head, eom) = loop {
             let event = tokio::select! {
                 result = source.read_header_event() => result.map_err(ClientError::Native)?,
@@ -1562,7 +1567,7 @@ pub(super) async fn attach_handoff<Io>(
     handoff: Arc<Handoff<Io>>,
     shared: Arc<Shared>,
     stop: Arc<Signal>,
-) -> Result<ClientSession, HttpError>
+) -> Result<OwnedClientSession, HttpError>
 where
     Io: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -1638,7 +1643,7 @@ where
                 OriginSecurity::Http
             },
         ));
-        let session = match ClientSession::attach_transport(&worker, transport, options) {
+        let session = match OwnedClientSession::attach(&worker, transport, options) {
             Ok(session) => session,
             Err(error) => {
                 control.cancel();
@@ -1666,7 +1671,7 @@ where
         let result = tokio::select! {
             result = &mut completion => result,
             _ = stop.wait() => { session.cancel(); control.cancel(); completion.await }
-            _ = shared.stop.wait() => { drain_failure = session.initiate_drain().err(); completion.await }
+            _ = shared.stop.wait() => { drain_failure = session.close_when_idle().err(); completion.await }
         };
         drop(session);
         drain_failure.map_or_else(

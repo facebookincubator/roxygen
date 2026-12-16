@@ -889,6 +889,254 @@ fn h2_stream_error_is_not_given_unrelated_io_cause() {
     public_cause_case(CodecProtocol::Http2, CausePhase::ResetThenPrefix);
 }
 
+fn wire_connector(address: std::net::SocketAddr, protocol: CodecProtocol) -> TestConnector {
+    TestConnector::new(move |request| {
+        Box::pin(async move {
+            let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+            Ok(ConnectedIo::new(
+                request.route().clone(),
+                EstablishedIo::new(
+                    Box::pin(socket) as Io,
+                    TransportEndpoint::Unknown,
+                    TransportEndpoint::Unknown,
+                    None,
+                ),
+                protocol,
+                TransportSecurity::Plaintext,
+            ))
+        })
+    })
+}
+
+async fn read_wire_headers(socket: &mut tokio::net::TcpStream) {
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        assert!(headers.len() < 4096);
+        headers.push(socket.read_u8().await.unwrap());
+    }
+    assert!(headers.starts_with(b"GET / HTTP/1.1\r\n"), "{headers:?}");
+}
+
+async fn read_wire_until_close(socket: &mut tokio::net::TcpStream) {
+    let mut bytes = [0; 256];
+    while matches!(socket.read(&mut bytes).await, Ok(1..)) {}
+}
+
+fn untimed_options() -> crate::client::ClientOptions {
+    let mut settings = options();
+    settings.session.connection_read_timeout = Some(Duration::ZERO);
+    settings.session.stream_read_timeout = Some(Duration::ZERO);
+    settings.session.write_timeout = Some(Duration::ZERO);
+    settings
+}
+
+#[test]
+fn h1_stream_read_timeout_closes_the_connection_and_the_next_request_redials() {
+    case(|fixture| {
+        Box::pin(async move {
+            // Cancelling the timed-out exchange is what closes its
+            // connection, so the session joins with that cancellation.
+            fixture.expected_run_error = Some(|error| {
+                matches!(error, ClientError::Pool(PoolError::SessionJoin { source })
+                    if source.code() == roxygen_core::error::HttpErrorCode::CORO_CANCELLED
+                        && source.message() == b"request body production cancelled")
+            });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = fixture.stop.clone();
+            fixture.peers.lock().unwrap().spawn(async move {
+                let peer = async {
+                    // The first peer does not answer. The second answers at once.
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    read_wire_headers(&mut socket).await;
+                    read_wire_until_close(&mut socket).await;
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    read_wire_headers(&mut socket).await;
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await
+                        .unwrap();
+                    read_wire_until_close(&mut socket).await;
+                };
+                tokio::select! { _ = peer => {}, _ = stop.wait() => {} }
+            });
+            let connector = wire_connector(address, CodecProtocol::Http11);
+            let calls = Arc::clone(&connector.calls);
+            let mut settings = untimed_options();
+            settings.session.stream_read_timeout = Some(Duration::from_secs(1));
+            let client = fixture.start(connector, settings).await;
+            let bound = client.route(route(CodecProtocol::Http11)).unwrap();
+            let request = || {
+                Request::builder()
+                    .uri("/")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            };
+            let stalled = client.try_request(&bound, request()).unwrap();
+            let exchange = stalled.exchange();
+            let error = stalled.await.err().expect("the response read times out");
+            let ClientError::Native(native) = &error else {
+                panic!("native read timeout: {error:?}")
+            };
+            assert_eq!(
+                native.code(),
+                roxygen_core::error::HttpErrorCode::READ_TIMEOUT
+            );
+            assert!(!exchange.wait().await.unwrap_err().cleanup_unconfirmed());
+            let response = client
+                .try_request(&bound, request())
+                .unwrap()
+                .await
+                .unwrap();
+            let exchange = response.body().exchange();
+            assert_eq!(body_bytes(response.into_body()).await, "ok");
+            exchange.wait().await.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        })
+    });
+}
+
+#[test]
+fn h1_connection_read_timeout_drains_an_idle_connection() {
+    case(|fixture| {
+        Box::pin(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let idle_closed = Gate::new();
+            let closed = idle_closed.clone();
+            let stop = fixture.stop.clone();
+            fixture.peers.lock().unwrap().spawn(async move {
+                let peer = async {
+                    for connection in 0..2 {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        read_wire_headers(&mut socket).await;
+                        socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await
+                            .unwrap();
+                        read_wire_until_close(&mut socket).await;
+                        if connection == 0 {
+                            closed.open();
+                        }
+                    }
+                };
+                tokio::select! { _ = peer => {}, _ = stop.wait() => {} }
+            });
+            let connector = wire_connector(address, CodecProtocol::Http11);
+            let calls = Arc::clone(&connector.calls);
+            let mut settings = untimed_options();
+            settings.session.connection_read_timeout = Some(Duration::from_secs(1));
+            let client = fixture.start(connector, settings).await;
+            let bound = client.route(route(CodecProtocol::Http11)).unwrap();
+            for _request in 0..2 {
+                let response = client
+                    .try_request(
+                        &bound,
+                        Request::builder()
+                            .uri("/")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                    .unwrap()
+                    .await
+                    .unwrap();
+                let exchange = response.body().exchange();
+                assert_eq!(body_bytes(response.into_body()).await, "ok");
+                exchange.wait().await.unwrap();
+                idle_closed.wait().await;
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        })
+    });
+}
+
+#[test]
+fn h2_refuses_server_push_and_a_stream_timeout_keeps_the_connection() {
+    case(|fixture| {
+        Box::pin(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let push = Arc::new(Mutex::new(None));
+            let recorded_push = Arc::clone(&push);
+            let resets = Arc::new(Mutex::new(Vec::new()));
+            let recorded_resets = Arc::clone(&resets);
+            let stop = fixture.stop.clone();
+            fixture.peers.lock().unwrap().spawn(async move {
+                let peer = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut preface = [0; 24];
+                    socket.read_exact(&mut preface).await.unwrap();
+                    assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+                    write_cause_frame(&mut socket, 4, 0, 0, &[]).await;
+                    while let Some((kind, flags, stream, payload)) =
+                        read_cause_frame(&mut socket).await
+                    {
+                        match kind {
+                            // SETTINGS: record ENABLE_PUSH, then acknowledge.
+                            4 if flags & 1 == 0 => {
+                                for setting in payload.as_chunks::<6>().0 {
+                                    if u16::from_be_bytes(setting[..2].try_into().unwrap()) == 2 {
+                                        *recorded_push.lock().unwrap() = Some(u32::from_be_bytes(
+                                            setting[2..].try_into().unwrap(),
+                                        ));
+                                    }
+                                }
+                                write_cause_frame(&mut socket, 4, 1, 0, &[]).await;
+                            }
+                            // The first request stalls. The second is answered.
+                            1 if stream == 3 => {
+                                write_cause_frame(&mut socket, 1, 4, stream, &[0x88]).await;
+                                write_cause_frame(&mut socket, 0, 1, stream, b"ok").await;
+                            }
+                            3 => recorded_resets.lock().unwrap().push((
+                                stream,
+                                u32::from_be_bytes(payload[..4].try_into().unwrap()),
+                            )),
+                            _ => {}
+                        }
+                    }
+                };
+                tokio::select! { _ = peer => {}, _ = stop.wait() => {} }
+            });
+            let connector = wire_connector(address, CodecProtocol::Http2);
+            let calls = Arc::clone(&connector.calls);
+            let mut settings = untimed_options();
+            settings.session.stream_read_timeout = Some(Duration::from_secs(1));
+            let client = fixture.start(connector, settings).await;
+            let bound = client.route(route(CodecProtocol::Http2)).unwrap();
+            let request = || {
+                Request::builder()
+                    .uri("/")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            };
+            let stalled = client.try_request(&bound, request()).unwrap();
+            let exchange = stalled.exchange();
+            let error = stalled.await.err().expect("the response read times out");
+            let ClientError::Native(native) = &error else {
+                panic!("native read timeout: {error:?}")
+            };
+            assert_eq!(
+                native.code(),
+                roxygen_core::error::HttpErrorCode::READ_TIMEOUT
+            );
+            assert!(!exchange.wait().await.unwrap_err().cleanup_unconfirmed());
+            let response = client
+                .try_request(&bound, request())
+                .unwrap()
+                .await
+                .unwrap();
+            let exchange = response.body().exchange();
+            assert_eq!(body_bytes(response.into_body()).await, "ok");
+            exchange.wait().await.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(*push.lock().unwrap(), Some(0));
+            // CANCEL, for the stalled stream alone.
+            assert_eq!(*resets.lock().unwrap(), [(1, 8)]);
+        })
+    });
+}
+
 struct PostConnectIo<Io> {
     inner: Pin<Box<Io>>,
     writes: Arc<AtomicUsize>,

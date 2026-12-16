@@ -2954,9 +2954,11 @@ impl Fixture {
             .expect("bounded graceful shutdown must join both original adopted duplex peers");
     }
 
-    pub async fn force_drop_live_session(&mut self) {
+    pub async fn force_drop_live_h2_session(&mut self) {
         self.control.pause().await;
-        self.expected_worker_panic = Some("session streams must be detached");
+        self.expected_worker_panic = Some(
+            "started owned H2 runner dropped before application and native I/O cleanup joined",
+        );
         // A peer poll already past its `stop` check can still write to or read
         // from the connection the forced drop aborts.
         self.expected_peer_error = Some(peer_saw_forced_close);

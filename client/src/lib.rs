@@ -34,8 +34,8 @@
 //!   owned pool for each destination. `OwnedClientSession::attach` takes a connection that
 //!   the caller established. With the `http3` feature, on Linux,
 //!   `OwnedClientSession::connect_http3` dials HTTP/3 over QUIC.
-//! - [`HttpConnector`] and [`HttpSessionPool`] remain for the classic session that CONNECT,
-//!   explicit tunnels and the Tower client still run on. New code uses the owned session.
+//! - [`HttpConnector`] and [`HttpSessionPool`] remain for the classic session that CONNECT
+//!   and explicit tunnels still run on. New code uses the owned session.
 //!
 //! TLS connections offer `h2` and `http/1.1` through ALPN by default. Plaintext connections use
 //! `ConnectionParams::plaintext_protocol`, which defaults to HTTP/1.1. The default

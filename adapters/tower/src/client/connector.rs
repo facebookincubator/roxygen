@@ -20,9 +20,9 @@ use http::Extensions;
 use http::Uri;
 use hyper_util::client::legacy::connect::Connection;
 use hyper_util::rt::TokioIo;
-use roxygen_client::connector::ClientSession;
+use roxygen_client::owned::OwnedAttachedSessionFactory;
+use roxygen_client::owned::OwnedClientSession;
 use roxygen_client::pool::AttachedConnectFailure;
-use roxygen_client::pool::AttachedSessionFactoryWithCause;
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::connection::TransportSecurity;
 use roxygen_core::error::HttpError;
@@ -367,7 +367,7 @@ pub(super) fn connector_failure(error: BoxError) -> AttachedConnectFailure {
     }
 }
 
-impl<Io> AttachedSessionFactoryWithCause for Factory<Io>
+impl<Io> OwnedAttachedSessionFactory for Factory<Io>
 where
     Io: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -376,7 +376,7 @@ where
         context: WorkerContext,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = Result<ClientSession, AttachedConnectFailure>> + 'static>>
+    ) -> Pin<Box<dyn Future<Output = Result<OwnedClientSession, AttachedConnectFailure>> + 'static>>
     {
         let shared = Arc::clone(&self.shared);
         let commands = self.commands.clone();

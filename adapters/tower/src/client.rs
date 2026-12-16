@@ -6,6 +6,7 @@
  */
 
 //! An application-runtime client backed by native Roxygen session pools.
+//! HTTP/2 connections refuse server push.
 //!
 //! Start driving [`ClientRun`] in a task the caller owns before calling
 //! [`ClientStartup::start`]. Keep that task and its runtime running through
