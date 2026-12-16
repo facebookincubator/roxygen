@@ -10,8 +10,10 @@
 //! A tunnel is one CONNECT request on an HTTP/1.1 or HTTP/2 proxy session.
 //! Its request body carries the bytes sent to the target, and its response
 //! body carries the bytes that come back. `roxygen_client` implements
-//! [`ConnectSession`](session::ConnectSession) for its `ClientSession`, so a
-//! client session can carry tunnels directly. For a pool of HTTP/2 tunnels
+//! [`ConnectSession`](session::ConnectSession) for its `OwnedClientSession`
+//! and its classic `ClientSession`, so a client session can carry tunnels
+//! directly. An owned HTTP/1.1 or HTTP/3 session refuses a CONNECT instead
+//! of carrying it. For a pool of HTTP/2 tunnels
 //! driven from Tokio code, use `roxygen_connect_client`, which builds on this
 //! crate.
 //!
@@ -36,7 +38,7 @@
 //! # Example
 //!
 //! Opening a tunnel on a proxy session that the caller keeps, and adapting it
-//! for Tokio I/O. With `roxygen_client`, `proxy` is a `ClientSession` and the
+//! for Tokio I/O. With `roxygen_client`, `proxy` is an `OwnedClientSession` and the
 //! reservation comes from its `reserve_request` method.
 //!
 //! ```
@@ -50,12 +52,11 @@
 //! use roxygen_core::error::HttpError;
 //! use roxygen_runtime::cancellation::CancellationToken;
 //! use roxygen_runtime::worker::WorkerContext;
-//! use roxygen_session::session::RequestReservation;
 //!
-//! async fn open_tunnel(
+//! async fn open_tunnel<S: ConnectSession>(
 //!     context: &WorkerContext,
-//!     proxy: &impl ConnectSession,
-//!     reservation: RequestReservation,
+//!     proxy: &S,
+//!     reservation: S::Reservation,
 //! ) -> Result<HttpConnectAsyncTransport, HttpError> {
 //!     let stream = HttpConnectStream::connect(
 //!         context,

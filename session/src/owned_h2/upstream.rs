@@ -73,10 +73,12 @@
 //! before that first poll does not panic.
 //!
 //! A peer GOAWAY closes admission, and `peer_goaway` returns its code. Streams above its
-//! last-stream-id fail with `REFUSED_STREAM`, and a GOAWAY that carries an error code fails the
-//! connection. Peer EOF closes admission. A submission still queued when admission closes fails
-//! unprocessed (`OwnedRequestProgressExt::request_unprocessed`), as does a request that the peer
-//! refuses before any response head.
+//! last-stream-id fail with `REFUSED_STREAM`, unless peer bytes already failed them, and a
+//! GOAWAY that carries an error code fails the connection. Peer EOF closes admission. After
+//! peer EOF, a stream whose pending body needs stream or connection credit fails with
+//! `TRANSPORT_EOF`, in stream id order when several do. A submission still queued when
+//! admission closes fails unprocessed (`OwnedRequestProgressExt::request_unprocessed`), as
+//! does a request that the peer refuses before any response head.
 //!
 //! A submission's `ExchangeCompletion` is signalled when the driver removes its stream, or
 //! refuses the submission before commit, after that cleanup. A panic that the driver observes

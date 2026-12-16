@@ -12,23 +12,79 @@ use std::pin::Pin;
 
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::error::HttpError;
+use roxygen_core::exchange::ExchangeCompletion;
+use roxygen_core::ids::StreamId;
 use roxygen_core::message::SocketAddress;
 use roxygen_core::source_holder::HttpSourceHolder;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::worker::WorkerId;
-use roxygen_session::session::RequestReservation;
-use roxygen_session::uniplex::UniplexResponse;
 
 /// An owner-local future returned by a CONNECT operation.
 pub type LocalConnectFuture<T> = Pin<Box<dyn Future<Output = T> + 'static>>;
 
-/// The proxy-session operations that
-/// [`HttpConnectStream`](crate::stream::HttpConnectStream) uses.
+/// The one-use reset of a committed CONNECT stream.
 ///
-/// The trait must stay dyn-compatible, because
-/// `HttpConnectStream::connect_unique` stores the session as
-/// `Box<dyn ConnectSession>`.
+/// Dropping it does not reset the stream.
+pub struct ConnectAbort(Box<dyn FnOnce()>);
+
+impl ConnectAbort {
+    /// Wraps the session's reset of its committed stream.
+    pub fn new(abort: impl FnOnce() + 'static) -> Self {
+        Self(Box::new(abort))
+    }
+
+    /// Resets the stream with `CANCEL`, even after the request EOM was sent.
+    /// A stream that has ended in both directions, one that either side
+    /// already reset, and a session that has finished are left unchanged.
+    pub fn abort(self) {
+        (self.0)();
+    }
+}
+
+/// A committed CONNECT request's response: its stream, its response source,
+/// the exchange completion the driver signals when it removes the stream,
+/// and the stream's abort.
+pub struct ConnectResponse {
+    pub stream: StreamId,
+    pub source: HttpSourceHolder,
+    pub completion: ExchangeCompletion,
+    abort: Option<ConnectAbort>,
+}
+
+impl ConnectResponse {
+    pub fn new(
+        stream: StreamId,
+        source: HttpSourceHolder,
+        completion: ExchangeCompletion,
+        abort: ConnectAbort,
+    ) -> Self {
+        Self {
+            stream,
+            source,
+            completion,
+            abort: Some(abort),
+        }
+    }
+
+    pub(crate) fn take_abort(&mut self) -> Option<ConnectAbort> {
+        self.abort.take()
+    }
+}
+
+/// The proxy-session operations that
+/// [`HttpConnectStream`](crate::stream::HttpConnectStream) uses: reserve an
+/// admission slot, then submit the CONNECT request on it.
+///
+/// A reservation can also come from a pool that acquired the session, so
+/// `connect` takes one rather than reserving its own. Each session type
+/// names its own reservation, so a reservation of another session type does
+/// not compile, and an implementation rejects a reservation of another
+/// session of its type.
 pub trait ConnectSession: 'static {
+    /// One admission slot of this session, returned exactly once if it is
+    /// not submitted.
+    type Reservation: 'static;
+
     /// The worker that owns the session.
     fn worker_id(&self) -> WorkerId;
 
@@ -45,17 +101,26 @@ pub trait ConnectSession: 'static {
     /// Unix-domain name.
     fn peer_endpoint(&self) -> TransportEndpoint;
 
-    /// Commits `request` on `reservation`.
+    /// Takes one admission slot.
+    fn reserve_request(&self) -> Result<Self::Reservation, HttpError>;
+
+    /// Submits `request` on `reservation`. The returned future resolves
+    /// once the driver commits the request, with the response's fresh
+    /// source, or fails with the CONNECT provably unprocessed: it was not
+    /// sent, or the proxy refused its stream, with an RST_STREAM or a GOAWAY
+    /// whose last-stream-id is below it.
     ///
-    /// `cancellation` covers only admission and the request-head read.
+    /// `cancellation` covers only the request-head read and the commit.
     /// Implementations must not attach it to the request body, which carries
-    /// the tunnel's egress.
-    fn send_connect_request(
+    /// the tunnel's egress, or to the committed request. Dropping the future
+    /// before it resolves cancels the submission, resetting the stream if
+    /// the driver has already committed it.
+    fn submit_connect(
         &self,
         request: HttpSourceHolder,
-        reservation: RequestReservation,
+        reservation: Self::Reservation,
         cancellation: CancellationToken,
-    ) -> LocalConnectFuture<Result<UniplexResponse, HttpError>>;
+    ) -> LocalConnectFuture<Result<ConnectResponse, HttpError>>;
 
     /// Starts a graceful drain of the session.
     fn initiate_drain(&self) -> Result<bool, HttpError>;

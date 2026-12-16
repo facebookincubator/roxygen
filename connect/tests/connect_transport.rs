@@ -39,6 +39,7 @@ use roxygen_client::connector::ClientSession;
 use roxygen_client::connector::ConnectionParams;
 use roxygen_client::connector::HttpConnector;
 use roxygen_client::connector::SessionParams;
+use roxygen_connect::session::ConnectResponse;
 use roxygen_connect::session::ConnectSession;
 use roxygen_connect::session::LocalConnectFuture;
 use roxygen_connect::stream::HttpConnectStream;
@@ -89,7 +90,6 @@ use roxygen_session::http2::stats::Http2SessionStats;
 use roxygen_session::session::LifecycleEvent;
 use roxygen_session::session::LifecycleObserver;
 use roxygen_session::session::RequestReservation;
-use roxygen_session::uniplex::UniplexResponse;
 use roxygen_session::uniplex::UniplexSession;
 use roxygen_transport::byte_stream::ByteEventCapability;
 use roxygen_transport::byte_stream::ByteEventRegistrationError;
@@ -1007,6 +1007,8 @@ struct CapturingSession {
 }
 
 impl ConnectSession for CapturingSession {
+    type Reservation = RequestReservation;
+
     fn worker_id(&self) -> WorkerId {
         ConnectSession::worker_id(&self.inner)
     }
@@ -1027,12 +1029,16 @@ impl ConnectSession for CapturingSession {
         ConnectSession::peer_endpoint(&self.inner)
     }
 
-    fn send_connect_request(
+    fn reserve_request(&self) -> Result<RequestReservation, HttpError> {
+        ConnectSession::reserve_request(&self.inner)
+    }
+
+    fn submit_connect(
         &self,
         mut request: HttpSourceHolder,
         reservation: RequestReservation,
         cancellation: CancellationToken,
-    ) -> LocalConnectFuture<Result<UniplexResponse, HttpError>> {
+    ) -> LocalConnectFuture<Result<ConnectResponse, HttpError>> {
         let session = self.inner.clone();
         let egress = Rc::clone(&self.egress);
         let substitutes = Rc::clone(&self.substitutes);
@@ -1046,7 +1052,7 @@ impl ConnectSession for CapturingSession {
             assert!(producer.headers(head, false));
             *egress.borrow_mut() = Some(request);
             substitutes.borrow_mut().push(producer);
-            let mut response = ConnectSession::send_connect_request(
+            let mut response = ConnectSession::submit_connect(
                 &session,
                 HttpSourceHolder::new(Box::new(substitute)),
                 reservation,

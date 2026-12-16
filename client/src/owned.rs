@@ -878,13 +878,17 @@ impl OwnedClientSession {
         cancellation: CancellationToken,
         commit_timeout: Duration,
     ) -> OwnedClientSourceSubmission {
-        if !Weak::ptr_eq(&reservation.session, &Rc::downgrade(&self.inner)) {
+        if !self.owns_reservation(&reservation) {
             return OwnedClientSourceSubmission::failed(client_error(
                 HttpErrorCode::INTERNAL_ERROR,
                 b"reservation does not belong to this session",
             ));
         }
         reservation.submit_source_with_commit_timeout(source, cancellation, commit_timeout)
+    }
+
+    pub(crate) fn owns_reservation(&self, reservation: &OwnedClientReservation) -> bool {
+        Weak::ptr_eq(&reservation.session, &Rc::downgrade(&self.inner))
     }
 
     /// Like `reserve_request` on a session of `pool`, but skips the worker
@@ -1760,6 +1764,7 @@ impl Future for OwnedClientSubmission {
             Submission::Http1(submission) => Pin::new(submission).poll(context).map(|response| {
                 response.map(|response| {
                     OwnedClientResponse::new(
+                        response.stream,
                         response.source,
                         OwnedClientRequest(Request::Http1(response.control)),
                     )
@@ -1768,6 +1773,7 @@ impl Future for OwnedClientSubmission {
             Submission::Http2(submission) => Pin::new(submission).poll(context).map(|response| {
                 response.map(|response| {
                     OwnedClientResponse::new(
+                        response.stream,
                         response.source,
                         OwnedClientRequest(Request::Http2(response.control)),
                     )
@@ -1777,6 +1783,7 @@ impl Future for OwnedClientSubmission {
             Submission::Http3(submission) => Pin::new(submission).poll(context).map(|response| {
                 response.map(|response| {
                     OwnedClientResponse::new(
+                        response.stream,
                         response.source,
                         OwnedClientRequest(Request::Http3(response.control)),
                     )
@@ -1786,20 +1793,22 @@ impl Future for OwnedClientSubmission {
     }
 }
 
-/// A claimed response: its fresh source, its request's control, and how many
-/// requests its connection committed before it.
+/// A claimed response: its stream, its fresh source, its request's control,
+/// and how many requests its connection committed before it.
 pub struct OwnedClientResponse {
+    pub stream: StreamId,
     pub source: HttpResponseSource,
     pub request: OwnedClientRequest,
     pub sequence: u64,
 }
 
 impl OwnedClientResponse {
-    fn new(source: HttpResponseSource, request: OwnedClientRequest) -> Self {
+    fn new(stream: StreamId, source: HttpResponseSource, request: OwnedClientRequest) -> Self {
         let sequence = request
             .sequence_number()
             .expect("should be fixed when the driver commits the request, before its response");
         Self {
+            stream,
             source,
             request,
             sequence,

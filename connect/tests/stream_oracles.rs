@@ -35,6 +35,7 @@ use roxygen_client::connector::ConnectionParams;
 use roxygen_client::connector::HttpConnector;
 use roxygen_client::connector::SessionParams;
 use roxygen_connect::async_transport::HttpConnectAsyncTransport;
+use roxygen_connect::session::ConnectResponse;
 use roxygen_connect::session::ConnectSession;
 use roxygen_connect::session::LocalConnectFuture;
 use roxygen_connect::stream::HttpConnectStream;
@@ -72,7 +73,6 @@ use roxygen_session::session::LifecycleEvent;
 use roxygen_session::session::LifecycleObserver;
 use roxygen_session::session::RequestReservation;
 use roxygen_session::shutdown::DrainTrigger;
-use roxygen_session::uniplex::UniplexResponse;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
@@ -544,7 +544,8 @@ enum Call {
     PeerAddress,
     LocalEndpoint,
     PeerEndpoint,
-    SendConnectRequest,
+    ReserveRequest,
+    SubmitConnect,
     InitiateDrain,
 }
 
@@ -563,7 +564,7 @@ enum SendMode {
     Fail(HttpError),
     /// Never resolves; dropping it releases the reservation.
     Hold,
-    /// Cancels the token inside the synchronous `send_connect_request` call,
+    /// Cancels the token inside the synchronous `submit_connect` call,
     /// then returns the delegated `ClientSession` future.
     CancelInCall(Arc<CancellationSource>),
     /// Cancels the token on its first poll, then polls the delegated
@@ -655,11 +656,11 @@ impl ScriptedSession {
 /// Counts polls of the send future it wraps.
 struct CountedSend {
     script: Rc<Script>,
-    inner: LocalConnectFuture<Result<UniplexResponse, HttpError>>,
+    inner: LocalConnectFuture<Result<ConnectResponse, HttpError>>,
 }
 
 impl Future for CountedSend {
-    type Output = Result<UniplexResponse, HttpError>;
+    type Output = Result<ConnectResponse, HttpError>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         self.script.send_polls.set(self.script.send_polls.get() + 1);
@@ -668,6 +669,8 @@ impl Future for CountedSend {
 }
 
 impl ConnectSession for ScriptedSession {
+    type Reservation = RequestReservation;
+
     fn worker_id(&self) -> WorkerId {
         self.record(Call::WorkerId);
         ConnectSession::worker_id(&self.inner)
@@ -693,13 +696,18 @@ impl ConnectSession for ScriptedSession {
         ConnectSession::peer_endpoint(&self.inner)
     }
 
-    fn send_connect_request(
+    fn reserve_request(&self) -> Result<RequestReservation, HttpError> {
+        self.record(Call::ReserveRequest);
+        ConnectSession::reserve_request(&self.inner)
+    }
+
+    fn submit_connect(
         &self,
         request: HttpSourceHolder,
         reservation: RequestReservation,
         cancellation: CancellationToken,
-    ) -> LocalConnectFuture<Result<UniplexResponse, HttpError>> {
-        self.record(Call::SendConnectRequest);
+    ) -> LocalConnectFuture<Result<ConnectResponse, HttpError>> {
+        self.record(Call::SubmitConnect);
         self.script.tokens.borrow_mut().push(cancellation.clone());
         let script = Rc::clone(&self.script);
         let mode = script
@@ -707,14 +715,10 @@ impl ConnectSession for ScriptedSession {
             .borrow_mut()
             .pop_front()
             .unwrap_or(SendMode::Delegate);
-        let inner: LocalConnectFuture<Result<UniplexResponse, HttpError>> = match mode {
+        let inner: LocalConnectFuture<Result<ConnectResponse, HttpError>> = match mode {
             SendMode::Delegate => {
-                let send = ConnectSession::send_connect_request(
-                    &self.inner,
-                    request,
-                    reservation,
-                    cancellation,
-                );
+                let send =
+                    ConnectSession::submit_connect(&self.inner, request, reservation, cancellation);
                 let script = Rc::clone(&script);
                 Box::pin(async move {
                     let response = send.await?;
@@ -733,20 +737,11 @@ impl ConnectSession for ScriptedSession {
             }),
             SendMode::CancelInCall(cancel) => {
                 cancel.request_cancellation();
-                ConnectSession::send_connect_request(
-                    &self.inner,
-                    request,
-                    reservation,
-                    cancellation,
-                )
+                ConnectSession::submit_connect(&self.inner, request, reservation, cancellation)
             }
             SendMode::CancelOnFirstPoll(cancel) => {
-                let mut send = ConnectSession::send_connect_request(
-                    &self.inner,
-                    request,
-                    reservation,
-                    cancellation,
-                );
+                let mut send =
+                    ConnectSession::submit_connect(&self.inner, request, reservation, cancellation);
                 let mut first = true;
                 Box::pin(poll_fn(move |context| {
                     if std::mem::take(&mut first) {
@@ -768,7 +763,7 @@ impl ConnectSession for ScriptedSession {
                     assert!(producer.headers(head, false));
                     *script.egress.borrow_mut() = Some(request);
                     script.substitutes.borrow_mut().push(producer);
-                    let mut response = ConnectSession::send_connect_request(
+                    let mut response = ConnectSession::submit_connect(
                         &session,
                         HttpSourceHolder::new(Box::new(substitute)),
                         reservation,
@@ -951,7 +946,7 @@ fn connect_reservation(session: &ClientSession) -> RequestReservation {
 fn shared_connect<S: ConnectSession>(
     context: &WorkerContext,
     session: &S,
-    reservation: RequestReservation,
+    reservation: S::Reservation,
     connect_headers: RequestHeaderMap,
     timeout: Duration,
     cancellation: CancellationToken,
@@ -971,7 +966,7 @@ fn shared_connect<S: ConnectSession>(
 fn unique_connect<S: ConnectSession>(
     context: &WorkerContext,
     session: S,
-    reservation: RequestReservation,
+    reservation: S::Reservation,
     connect_headers: RequestHeaderMap,
     timeout: Duration,
     cancellation: CancellationToken,
@@ -998,7 +993,7 @@ fn connect_with<S: ConnectSession + Clone>(
     ownership: Ownership,
     context: &WorkerContext,
     session: &S,
-    reservation: RequestReservation,
+    reservation: S::Reservation,
     connect_headers: RequestHeaderMap,
     timeout: Duration,
     cancellation: CancellationToken,
@@ -1087,7 +1082,7 @@ fn scripted_session_sees_construction_reads_one_token_scoped_send_and_unique_dra
                 caller.token(),
             );
             let mut expected = CONSTRUCTION_READS.to_vec();
-            expected.push(Call::SendConnectRequest);
+            expected.push(Call::SubmitConnect);
             assert_eq!(scripted.script.calls(), expected);
             assert_eq!(scripted.script.send_polls.get(), 0);
             poll_until_parked(&mut connect).await;
@@ -1105,7 +1100,7 @@ fn scripted_session_sees_construction_reads_one_token_scoped_send_and_unique_dra
             caller.request_cancellation();
             assert!(
                 tokens[0].is_cancellation_requested(),
-                "send_connect_request receives the caller's token"
+                "submit_connect receives the caller's token"
             );
 
             // connect_unique makes them on its first poll.
@@ -1199,7 +1194,7 @@ fn scripted_session_sees_construction_reads_one_token_scoped_send_and_unique_dra
                 assert_eq!((error.code(), error.message()), expected, "{failure:?}");
                 let sends = usize::from(!matches!(failure, UniqueFailure::PreCancelled));
                 assert_eq!(
-                    scripted.script.count(Call::SendConnectRequest),
+                    scripted.script.count(Call::SubmitConnect),
                     sends,
                     "{failure:?}: a pre-cancelled token calls no send"
                 );
@@ -1852,7 +1847,7 @@ fn token_cancelled_after_connect_check_fails_in_session_send_without_commit() {
                 assert_eq!(proxy.pending_tunnels(), 0);
             }
 
-            // A cancellation inside the synchronous send_connect_request call
+            // A cancellation inside the synchronous submit_connect call
             // reaches shared connect's first-poll check, while connect_unique
             // polls the send future in the same poll as the call.
             for ownership in [Ownership::Shared, Ownership::Unique] {
@@ -1908,7 +1903,7 @@ fn shared_connect_token_cancelled_before_first_poll_fails_cancelled_without_poll
                 CONNECT_TIMEOUT,
                 cancel.token(),
             );
-            assert_eq!(scripted.script.count(Call::SendConnectRequest), 1);
+            assert_eq!(scripted.script.count(Call::SubmitConnect), 1);
             cancel.request_cancellation();
             let error = connect
                 .await
@@ -2030,7 +2025,7 @@ fn dropping_connect_future_before_commit_releases_reservation_and_drains_only_a_
                 "the last ClientSession drains on drop"
             );
 
-            // Dropping either future while send_connect_request is pending.
+            // Dropping either future while submit_connect is pending.
             for ownership in [Ownership::Shared, Ownership::Unique] {
                 let observed = Observed::new();
                 let session = proxy

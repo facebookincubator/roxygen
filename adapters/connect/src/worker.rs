@@ -19,7 +19,6 @@ use std::io;
 use std::io::IoSlice;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::rc::Weak;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -31,12 +30,13 @@ use std::time::Instant;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use roxygen_client::connector::ClientAttachOptions;
-use roxygen_client::connector::ClientSession;
 use roxygen_client::connector::LocalClientFuture;
+use roxygen_client::owned::OwnedAttachedSessionFactory;
+use roxygen_client::owned::OwnedClientReservation;
+use roxygen_client::owned::OwnedClientSession;
+use roxygen_client::owned::OwnedGetSessionResult;
+use roxygen_client::owned::OwnedHttpSessionPool;
 use roxygen_client::pool::AttachedConnectFailure;
-use roxygen_client::pool::AttachedSessionFactoryWithCause;
-use roxygen_client::pool::GetSessionResult;
-use roxygen_client::pool::HttpSessionPool;
 use roxygen_client::pool::PoolError;
 use roxygen_client::pool::PoolObserver;
 use roxygen_connect::async_transport::HttpConnectAsyncTransport;
@@ -44,6 +44,7 @@ use roxygen_connect::experimental::ConnectAbortExt;
 use roxygen_connect::experimental::ConnectResponseHeadExt;
 use roxygen_connect::experimental::connect_rejection;
 use roxygen_connect::experimental::connect_with_reset_on_cancel;
+use roxygen_connect::session::ConnectResponse;
 use roxygen_connect::session::ConnectSession;
 use roxygen_connect::session::LocalConnectFuture;
 use roxygen_core::connection::ConnectionContext;
@@ -64,18 +65,16 @@ use roxygen_runtime::task_group::TaskGroup;
 use roxygen_runtime::task_group::TaskGroupError;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerId;
-use roxygen_session::http2::stats::Http2SessionStats;
-use roxygen_session::session::LifecycleEvent;
-use roxygen_session::session::LifecycleObserver;
-use roxygen_session::session::RequestReservation;
-use roxygen_session::shutdown::DrainTrigger;
-use roxygen_session::uniplex::UniplexResponse;
+use roxygen_session::owned::OwnedSubmissionRetirement;
+use roxygen_session::owned::OwnedUpstreamDrain;
+use roxygen_session::owned::OwnedUpstreamObserver;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::io::ReadBuf;
+use tokio::sync::Notify;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -447,7 +446,7 @@ impl PoolObserver for PendingDials {
     }
 }
 
-/// What its session's lifecycle events showed about one committed CONNECT stream.
+/// What its session's observer events showed about one committed CONNECT stream.
 #[derive(Default)]
 pub(crate) struct StreamWatch {
     /// A response head, informational or malformed, arrived for the stream.
@@ -455,13 +454,13 @@ pub(crate) struct StreamWatch {
     /// The peer reset the stream with a code other than `REFUSED_STREAM` before the session's
     /// transport failed.
     peer_reset: Cell<bool>,
-    /// The peer refused the stream: an RST_STREAM(`REFUSED_STREAM`) on it, or a GOAWAY whose
-    /// last-stream-id is below it.
+    /// The stream's first peer reset refused it: an RST_STREAM(`REFUSED_STREAM`) on it, or a
+    /// GOAWAY whose last-stream-id is below it, which the driver reports as that reset.
     refused: Cell<bool>,
     /// The stream is closed on the wire, so an abort sends no frame. It returned its outgoing
     /// capacity, the peer reset it, or its session ended.
     closed: Cell<bool>,
-    /// The session wrote the upload's END_STREAM (`RequestEnd`), so flow control does not hold
+    /// The driver serialized the upload's END_STREAM, so flow control does not hold
     /// any of the upload.
     upload_ended: Cell<bool>,
     closed_waker: Cell<Option<Waker>>,
@@ -500,12 +499,34 @@ impl StreamWatch {
     }
 }
 
+/// One committed stream's watch and where its attempt and the driver left it.
+#[derive(Default)]
+struct WatchedStream {
+    watch: Rc<StreamWatch>,
+    /// The attempt took the response and holds the watch.
+    claimed: bool,
+    /// Capacity was released before the submitter took the response.
+    released_undelivered: bool,
+    /// The submitter will not claim the stream: it dropped the submission or
+    /// took an error, or capacity was released with the stream unclaimed and
+    /// not before delivery, since a taken response claims its watch in the
+    /// poll that delivered it.
+    submitter_gone: bool,
+    /// The driver removed the stream from its table.
+    retired: bool,
+}
+
 /// The adapter's view of one attached session.
 struct SessionMonitor {
     connection: OnceCell<Arc<ConnectionContext>>,
     streams: Cell<u64>,
-    /// Committed CONNECT streams, each held weakly for its attempt and then its tunnel.
-    watched: RefCell<HashMap<StreamId, Weak<StreamWatch>>>,
+    /// Committed CONNECT streams by id. The driver commits and reads in its own poll, so a
+    /// stream's events can arrive before its attempt takes the response; the entry an event
+    /// creates is the one the attempt then takes. An entry leaves the map when the driver
+    /// retires its stream and the attempt has claimed it or gone, in whichever of those
+    /// calls comes last, so the map holds the live streams and the evidence attempts have
+    /// not taken yet.
+    watched: RefCell<HashMap<StreamId, WatchedStream>>,
     transport_failed: Cell<bool>,
     /// A connection-level ingress error arrived: the peer broke HTTP/2 or sent a GOAWAY with an
     /// error code.
@@ -524,23 +545,22 @@ impl SessionMonitor {
         earlier != 0
     }
 
-    fn watch(&self, stream: StreamId, watch: &Rc<StreamWatch>) {
-        let mut watched = self.watched.borrow_mut();
-        watched.retain(|_, watch| watch.strong_count() != 0);
-        watched.insert(stream, Rc::downgrade(watch));
+    /// The watch of a committed stream, with whatever its events already showed.
+    fn watch(&self, stream: StreamId) -> Rc<StreamWatch> {
+        let (watch, retired) = {
+            let mut watched = self.watched.borrow_mut();
+            let entry = watched.entry(stream).or_default();
+            entry.claimed = true;
+            (Rc::clone(&entry.watch), entry.retired)
+        };
+        if retired {
+            self.watched.borrow_mut().remove(&stream);
+        }
+        watch
     }
 
-    fn watched(&self, stream: StreamId) -> Option<Rc<StreamWatch>> {
-        self.watched.borrow().get(&stream).and_then(Weak::upgrade)
-    }
-
-    fn refuse_above(&self, last_good_stream: StreamId) {
-        self.watched
-            .borrow()
-            .iter()
-            .filter(|(stream, _)| **stream > last_good_stream)
-            .filter_map(|(_, watch)| watch.upgrade())
-            .for_each(|watch| watch.refused.set(true));
+    fn stream(&self, stream: StreamId) -> Rc<StreamWatch> {
+        Rc::clone(&self.watched.borrow_mut().entry(stream).or_default().watch)
     }
 
     fn close_watched(&self) {
@@ -548,7 +568,7 @@ impl SessionMonitor {
             .watched
             .borrow()
             .values()
-            .filter_map(Weak::upgrade)
+            .map(|entry| Rc::clone(&entry.watch))
             .collect();
         watched.iter().for_each(|watch| watch.close());
     }
@@ -568,72 +588,130 @@ impl Drop for SessionMonitor {
 
 struct SessionObserver(Rc<SessionMonitor>);
 
-impl LifecycleObserver for SessionObserver {
-    fn on_event(&self, event: LifecycleEvent) {
-        let monitor = &self.0;
-        match event {
-            // Transport EOF and connection-level failures. GOAWAY alone does not close the
-            // transport.
-            LifecycleEvent::DrainStarted(DrainTrigger::ConnectionError)
-            | LifecycleEvent::OutgoingAdmissionClosed
-            | LifecycleEvent::Http2IngressEof => monitor.transport_failed.set(true),
-            LifecycleEvent::PeerReset { stream, code } => {
-                if let Some(watch) = monitor.watched(stream) {
-                    if code == HttpErrorCode::REFUSED_STREAM {
-                        watch.refused.set(true);
-                    } else if !monitor.transport_failed.get() {
-                        watch.peer_reset.set(true);
-                    }
-                    watch.close();
-                }
+impl OwnedUpstreamObserver for SessionObserver {
+    fn capacity_released(&self, stream: StreamId) {
+        let watch = {
+            let mut watched = self.0.watched.borrow_mut();
+            let entry = watched.entry(stream).or_default();
+            if !entry.claimed && !entry.released_undelivered {
+                entry.submitter_gone = true;
             }
-            LifecycleEvent::Http2Goaway {
-                last_good_stream, ..
-            } => monitor.refuse_above(last_good_stream),
-            LifecycleEvent::DrainStarted(
-                DrainTrigger::PeerGoaway | DrainTrigger::Local | DrainTrigger::CloseWhenIdle,
-            ) if !monitor.shutting_down.get() && !monitor.drain_counted.replace(true) => {
-                monitor.stats.session_drains.add();
-            }
-            LifecycleEvent::Http2IngressMessage { stream } => {
-                if let Some(watch) = monitor.watched(stream) {
-                    watch.responded.set(true);
-                }
-            }
-            // Only peer bytes, a GOAWAY's error code included, raise ingress errors; the session
-            // closes admission before it reports a connection-level one.
-            LifecycleEvent::Http2IngressError { stream, .. } => {
-                if let Some(watch) = monitor.watched(stream) {
-                    watch.responded.set(true);
-                } else if stream.is_unspecified() {
-                    monitor.protocol_failed.set(true);
-                }
-            }
-            LifecycleEvent::RequestEnd { stream } => {
-                if let Some(watch) = monitor.watched(stream) {
-                    watch.upload_ended.set(true);
-                }
-            }
-            LifecycleEvent::OutgoingCapacityReleased { stream } => {
-                if let Some(watch) = monitor.watched(stream) {
-                    watch.close();
-                }
-            }
-            LifecycleEvent::Destroy => {
-                monitor.transport_failed.set(true);
-                monitor.close();
-                monitor.close_watched();
-            }
-            _ => {}
+            Rc::clone(&entry.watch)
+        };
+        watch.close();
+    }
+
+    fn capacity_released_before_delivery(&self, stream: StreamId) {
+        self.0
+            .watched
+            .borrow_mut()
+            .entry(stream)
+            .or_default()
+            .released_undelivered = true;
+    }
+
+    fn released_submission_retired(&self, stream: StreamId, retirement: OwnedSubmissionRetirement) {
+        // A taken response keeps its entry: this callback runs during the
+        // poll, and the attempt claims the stream once the poll returns it.
+        if retirement == OwnedSubmissionRetirement::ResponseTaken {
+            return;
         }
+        let mut watched = self.0.watched.borrow_mut();
+        if let Some(entry) = watched.get_mut(&stream) {
+            entry.submitter_gone = true;
+            if entry.retired {
+                watched.remove(&stream);
+            }
+        }
+    }
+
+    fn stream_retired(&self, stream: StreamId) {
+        let watch = {
+            let mut watched = self.0.watched.borrow_mut();
+            let Some(entry) = watched.get_mut(&stream) else {
+                return;
+            };
+            entry.retired = true;
+            let watch = Rc::clone(&entry.watch);
+            if entry.claimed || entry.submitter_gone {
+                watched.remove(&stream);
+            }
+            watch
+        };
+        watch.close();
+    }
+
+    fn peer_reset(&self, stream: StreamId, code: HttpErrorCode) {
+        let watch = self.0.stream(stream);
+        if code == HttpErrorCode::REFUSED_STREAM {
+            watch.refused.set(true);
+        } else if !self.0.transport_failed.get() {
+            watch.peer_reset.set(true);
+        }
+        watch.close();
+    }
+
+    fn ingress_message(&self, stream: StreamId) {
+        self.0.stream(stream).responded.set(true);
+    }
+
+    fn ingress_error(&self, stream: Option<StreamId>) {
+        // Only peer bytes, a GOAWAY's error code included, raise ingress errors.
+        match stream {
+            Some(stream) => self.0.stream(stream).responded.set(true),
+            None => self.0.protocol_failed.set(true),
+        }
+    }
+
+    fn request_end(&self, stream: StreamId) {
+        self.0.stream(stream).upload_ended.set(true);
+    }
+
+    fn drain_started(&self, drain: OwnedUpstreamDrain) {
+        // The session's timers are zero, so an idle timeout does not drain it.
+        if drain != OwnedUpstreamDrain::IdleTimeout
+            && !self.0.shutting_down.get()
+            && !self.0.drain_counted.replace(true)
+        {
+            self.0.stats.session_drains.add();
+        }
+    }
+
+    fn connection_failed(&self) {
+        self.0.transport_failed.set(true);
+    }
+
+    fn transport_eof(&self) {
+        self.0.transport_failed.set(true);
+    }
+
+    fn ping_timeout(&self) {
+        self.0.stats.ping_timeouts.add();
+    }
+
+    fn session_destroyed(&self) {
+        self.0.transport_failed.set(true);
+        self.0.close();
+        self.0.close_watched();
     }
 }
 
-struct SessionStats(Arc<Recorder>);
+/// What one attempt's submission showed: its stream's watch and when the driver committed
+/// it, once it has, and the wake that commit arranges.
+#[derive(Default)]
+struct Attempt {
+    watch: RefCell<Option<Rc<StreamWatch>>>,
+    committed_at: Cell<Option<Instant>>,
+    committed: Notify,
+}
 
-impl Http2SessionStats for SessionStats {
-    fn record_ping_timeout(&self) {
-        self.0.ping_timeouts.add();
+impl Attempt {
+    fn phase(&self) -> ConnectPhase {
+        if self.watch.borrow().is_some() {
+            ConnectPhase::AwaitingHead
+        } else {
+            ConnectPhase::Unprocessed
+        }
     }
 }
 
@@ -641,12 +719,14 @@ impl Http2SessionStats for SessionStats {
 /// committed response, abort included, unchanged and without suspending, as
 /// `connect_with_reset_on_cancel` requires of a custom session.
 struct WatchedSession {
-    session: ClientSession,
+    session: OwnedClientSession,
     monitor: Option<Rc<SessionMonitor>>,
-    watch: Rc<StreamWatch>,
+    attempt: Rc<Attempt>,
 }
 
 impl ConnectSession for WatchedSession {
+    type Reservation = OwnedClientReservation;
+
     fn worker_id(&self) -> WorkerId {
         ConnectSession::worker_id(&self.session)
     }
@@ -667,21 +747,28 @@ impl ConnectSession for WatchedSession {
         ConnectSession::peer_endpoint(&self.session)
     }
 
-    fn send_connect_request(
+    fn reserve_request(&self) -> Result<OwnedClientReservation, HttpError> {
+        ConnectSession::reserve_request(&self.session)
+    }
+
+    fn submit_connect(
         &self,
         request: HttpSourceHolder,
-        reservation: RequestReservation,
+        reservation: OwnedClientReservation,
         cancellation: CancellationToken,
-    ) -> LocalConnectFuture<Result<UniplexResponse, HttpError>> {
+    ) -> LocalConnectFuture<Result<ConnectResponse, HttpError>> {
         let send =
-            ConnectSession::send_connect_request(&self.session, request, reservation, cancellation);
+            ConnectSession::submit_connect(&self.session, request, reservation, cancellation);
         let monitor = self.monitor.clone();
-        let watch = Rc::clone(&self.watch);
+        let attempt = Rc::clone(&self.attempt);
         Box::pin(async move {
             let response = send.await?;
-            if let Some(monitor) = monitor {
-                monitor.watch(response.stream, &watch);
-            }
+            *attempt.watch.borrow_mut() = Some(match monitor {
+                Some(monitor) => monitor.watch(response.stream),
+                None => Rc::new(StreamWatch::default()),
+            });
+            attempt.committed_at.set(Some(Instant::now()));
+            attempt.committed.notify_one();
             Ok(response)
         })
     }
@@ -702,7 +789,7 @@ impl SessionRegistry {
         monitors.push(monitor);
     }
 
-    fn find(&self, session: &ClientSession) -> Option<Rc<SessionMonitor>> {
+    fn find(&self, session: &OwnedClientSession) -> Option<Rc<SessionMonitor>> {
         self.0
             .borrow()
             .iter()
@@ -729,7 +816,7 @@ struct Factory<K> {
     session_cancellation: CancellationToken,
 }
 
-impl<K> AttachedSessionFactoryWithCause for Factory<K>
+impl<K> OwnedAttachedSessionFactory for Factory<K>
 where
     K: Eq + Hash + Clone + 'static,
 {
@@ -738,7 +825,7 @@ where
         context: WorkerContext,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<ClientSession, AttachedConnectFailure>> {
+    ) -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>> {
         self.stats.dial_attempts.add();
         let dial = self.connector.connect();
         let key = self.key.clone();
@@ -835,12 +922,10 @@ where
                         shutting_down,
                     });
                     let mut attach = ClientAttachOptions::new(CodecProtocol::Http2, security);
-                    attach.session = options.session_params(
-                        Rc::new(SessionObserver(Rc::clone(&monitor))),
-                        Rc::new(SessionStats(Arc::clone(&stats))),
-                    );
+                    attach.session =
+                        options.session_params(Rc::new(SessionObserver(Rc::clone(&monitor))));
                     attach.cancellation = session_cancellation;
-                    let session = ClientSession::attach_transport(&context, transport, attach)?;
+                    let session = OwnedClientSession::attach(&context, transport, attach)?;
                     let _ = monitor
                         .connection
                         .set(Arc::clone(session.connection_context()));
@@ -857,7 +942,7 @@ where
 
 /// One route key's pool and the bookkeeping its retirement depends on.
 struct Route {
-    pool: HttpSessionPool,
+    pool: OwnedHttpSessionPool,
     /// The security of the connector that created the route, which its sessions report.
     security: TransportSecurity,
     activity: Rc<RouteActivity>,
@@ -1060,7 +1145,7 @@ where
             last_used: Cell::new(Instant::now()),
         });
         let sessions = Rc::new(SessionRegistry::default());
-        let pool = HttpSessionPool::try_with_attached_factory_with_cause(
+        let pool = OwnedHttpSessionPool::try_with_attached_factory(
             self.context.clone(),
             self.options.pool_params(),
             security,
@@ -1297,7 +1382,7 @@ async fn establish(setup: &mut Setup) -> Attempted {
             acquired = route.0.pool.get_session_with_reservation(caller.clone()) => acquired,
         };
         let classified = match acquired {
-            Ok(GetSessionResult {
+            Ok(OwnedGetSessionResult {
                 reservation,
                 session,
             }) => {
@@ -1308,13 +1393,12 @@ async fn establish(setup: &mut Setup) -> Attempted {
                 let reused_session = monitor
                     .as_ref()
                     .is_some_and(|monitor| monitor.begin_stream());
-                let watch = Rc::new(StreamWatch::default());
+                let attempt = Rc::new(Attempt::default());
                 let watched = WatchedSession {
                     session: session.clone(),
                     monitor: monitor.clone(),
-                    watch: Rc::clone(&watch),
+                    attempt: Rc::clone(&attempt),
                 };
-                let committed = Instant::now();
                 // The reservation goes to the native connect in the poll that acquired it.
                 let mut connecting = connect_with_reset_on_cancel(
                     context,
@@ -1326,22 +1410,54 @@ async fn establish(setup: &mut Setup) -> Attempted {
                     u32::try_from(options.bridge_capacity).unwrap_or(u32::MAX),
                     caller.clone(),
                 );
-                let connected = match futures::poll!(connecting.as_mut()) {
-                    Poll::Ready(connected) => {
-                        connected.map_err(|error| (error, ConnectPhase::BeforeCommit))
-                    }
-                    Poll::Pending => tokio::select! {
+                // `response_timeout` bounds the commit, then bounds the head from the commit:
+                // the driver can hold a queued submission behind a saturated write queue, and
+                // a commit that times out did not send the proxy the CONNECT. The biased select
+                // polls the connect and its commit notice before the deadline, and the driver
+                // runs on this worker, so a commit it already made is not reported uncommitted.
+                // The timeout poll samples a caller cancellation that arrived from another
+                // thread during those polls.
+                let mut deadline =
+                    tokio::time::Instant::now().checked_add(options.response_timeout);
+                let connected = loop {
+                    tokio::select! {
                         biased;
                         () = cancelled(caller.clone()) => return Attempted::Abandoned,
-                        () = tokio::time::sleep(options.response_timeout) => {
-                            return Attempted::Failed(ConnectError::response_timeout());
-                        }
                         connected = &mut connecting => {
-                            connected.map_err(|error| (error, ConnectPhase::AwaitingHead))
+                            break connected.map_err(|error| (error, attempt.phase()));
                         }
-                    },
+                        () = attempt.committed.notified() => {
+                            deadline =
+                                tokio::time::Instant::now().checked_add(options.response_timeout);
+                        }
+                        () = sleep_until(deadline) => {
+                            match futures::poll!(connecting.as_mut()) {
+                                Poll::Ready(connected) => {
+                                    break connected.map_err(|error| (error, attempt.phase()));
+                                }
+                                Poll::Pending if attempt.phase() == ConnectPhase::AwaitingHead => {
+                                    return Attempted::Failed(ConnectError::response_timeout());
+                                }
+                                Poll::Pending => {
+                                    break Err((
+                                        HttpError::with_message(
+                                            HttpErrorCode::READ_TIMEOUT,
+                                            b"CONNECT commit timed out",
+                                        ),
+                                        ConnectPhase::Unprocessed,
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 };
                 drop(connecting);
+                let watch = attempt
+                    .watch
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| Rc::new(StreamWatch::default()));
+                let committed = attempt.committed_at.get().unwrap_or_else(Instant::now);
                 let (error, phase) = match connected {
                     Ok(mut stream) => {
                         if caller.is_cancellation_requested() {
@@ -1436,13 +1552,14 @@ mod tests {
 
     use futures::future::pending;
     use roxygen_connect::stream::RequestHeaderMap;
+    use roxygen_core::error::HttpError;
     use roxygen_core::error::HttpErrorCode;
     use roxygen_core::ids::StreamId;
     use roxygen_http2::hpack::HpackEncoder;
     use roxygen_http2::hpack::HpackHeader;
     use roxygen_runtime::cancellation::CancellationSource;
-    use roxygen_session::session::LifecycleEvent;
-    use roxygen_session::session::LifecycleObserver;
+    use roxygen_session::owned::OwnedSubmissionRetirement;
+    use roxygen_session::owned::OwnedUpstreamObserver;
     use tokio::sync::Semaphore;
     use tokio::sync::mpsc;
     use tokio::sync::oneshot;
@@ -1459,6 +1576,9 @@ mod tests {
     use super::maintenance_period;
     use crate::error::ConnectError;
     use crate::error::ConnectErrorKind;
+    use crate::error::ConnectPhase;
+    use crate::error::SessionState;
+    use crate::error::from_native;
     use crate::options::ConnectOptions;
     use crate::relay;
     use crate::relay::Publisher;
@@ -1690,38 +1810,57 @@ mod tests {
 
     #[test]
     fn only_a_refusal_of_the_attempts_own_stream_or_above_a_goaway_counts() {
+        // The classification an attempt gets from its watch on a reused
+        // session whose transport then failed, where a refusal is the
+        // difference between a retry and a final failure.
+        let classified = |watch: &StreamWatch, code| {
+            from_native(
+                HttpError::with_message(code, b"test"),
+                ConnectPhase::AwaitingHead,
+                SessionState {
+                    transport_failed: true,
+                    reused: true,
+                    peer_reset: watch.peer_reset.get(),
+                    response_started: watch.responded.get(),
+                    refused: watch.refused.get(),
+                    ..SessionState::default()
+                },
+            )
+        };
+
         let monitor = monitor();
         let observer = SessionObserver(Rc::clone(&monitor));
-        let watch = |stream| {
-            let watch = Rc::new(StreamWatch::default());
-            monitor.watch(StreamId::new(stream), &watch);
-            watch
-        };
-        let (sibling, own) = (watch(1), watch(3));
-        observer.on_event(LifecycleEvent::PeerReset {
-            stream: StreamId::new(1),
-            code: HttpErrorCode::REFUSED_STREAM,
-        });
-        assert!(sibling.refused.get());
-        assert!(!own.refused.get(), "a sibling stream's refusal");
-        observer.on_event(LifecycleEvent::PeerReset {
-            stream: StreamId::new(3),
-            code: HttpErrorCode::REFUSED_STREAM,
-        });
-        assert!(own.refused.get(), "the attempt's own refusal");
+        let bystander = monitor.watch(StreamId::new(5));
+        observer.peer_reset(StreamId::new(1), HttpErrorCode::REFUSED_STREAM);
+        assert!(
+            !bystander.refused.get() && !bystander.peer_reset.get() && !bystander.closed(),
+            "a sibling stream's refusal does not refuse a claimed bystander"
+        );
+        assert!(monitor.watch(StreamId::new(1)).refused.get());
+        // The driver commits and reads in its own poll, so the refusal can arrive before the
+        // attempt takes its stream's watch.
+        observer.peer_reset(StreamId::new(3), HttpErrorCode::REFUSED_STREAM);
+        let own = monitor.watch(StreamId::new(3));
+        assert!(own.refused.get(), "the attempt's own refusal, seen first");
+        assert!(!bystander.refused.get());
 
+        // The driver reports a GOAWAY and then a REFUSED_STREAM reset for
+        // each live stream the GOAWAY excludes. The GOAWAY alone does not
+        // refuse a stream, because it also covers streams the peer reset
+        // earlier with another code.
         let monitor = self::monitor();
         let observer = SessionObserver(Rc::clone(&monitor));
-        let watch = |stream| {
-            let watch = Rc::new(StreamWatch::default());
-            monitor.watch(StreamId::new(stream), &watch);
-            watch
-        };
-        let (below, at, above) = (watch(1), watch(3), watch(5));
-        observer.on_event(LifecycleEvent::Http2Goaway {
-            last_good_stream: StreamId::new(3),
-            code: HttpErrorCode::ENHANCE_YOUR_CALM,
-        });
+        let (below, at, above) = (
+            monitor.watch(StreamId::new(1)),
+            monitor.watch(StreamId::new(3)),
+            monitor.watch(StreamId::new(5)),
+        );
+        observer.peer_goaway(StreamId::new(3));
+        assert!(
+            !below.refused.get() && !at.refused.get() && !above.refused.get(),
+            "the GOAWAY itself does not refuse a stream"
+        );
+        observer.peer_reset(StreamId::new(5), HttpErrorCode::REFUSED_STREAM);
         assert!(
             !below.refused.get() && !at.refused.get(),
             "a GOAWAY covering a stream does not refuse it"
@@ -1730,32 +1869,63 @@ mod tests {
             above.refused.get(),
             "a stream above the GOAWAY's last-stream-id, whatever its error code"
         );
+        let refusal = classified(&above, HttpErrorCode::REFUSED_STREAM);
+        assert_eq!(refusal.error.kind(), ConnectErrorKind::Refused);
+        assert!(refusal.retryable && !refusal.error.committed());
+        // A claimed stream's entry leaves the map when the driver retires
+        // it, so the map does not grow with the session's streams.
+        observer.capacity_released(StreamId::new(1));
+        observer.stream_retired(StreamId::new(1));
+        let _ = monitor.watch(StreamId::new(7));
+        assert_eq!(monitor.watched.borrow().len(), 3);
+
+        // The peer reset both streams with CANCEL and no response, so it may
+        // have acted on either CONNECT. The driver reports a stream's first
+        // reset only, so the lower GOAWAY that follows, in the same read or
+        // later, does not bring a second reset for the live stream or for
+        // the retired stream its attempt has not claimed yet.
+        let monitor = self::monitor();
+        let observer = SessionObserver(Rc::clone(&monitor));
+        let live = monitor.watch(StreamId::new(3));
+        observer.peer_reset(StreamId::new(3), HttpErrorCode::CANCEL);
+        observer.peer_reset(StreamId::new(5), HttpErrorCode::CANCEL);
+        observer.capacity_released_before_delivery(StreamId::new(5));
+        observer.capacity_released(StreamId::new(5));
+        observer.stream_retired(StreamId::new(5));
+        observer.peer_goaway(StreamId::new(1));
+        let retired = monitor.watch(StreamId::new(5));
+        for (case, watch) in [("live", &live), ("retired but unclaimed", &retired)] {
+            assert!(
+                watch.peer_reset.get() && !watch.refused.get() && watch.closed(),
+                "{case}: the CANCEL is the stream's only reset"
+            );
+            let failure = classified(watch, HttpErrorCode::CANCEL);
+            assert_eq!(failure.error.kind(), ConnectErrorKind::Failed, "{case}");
+            assert!(
+                !failure.retryable && failure.error.committed(),
+                "{case}: a peer reset the GOAWAY follows is not retried"
+            );
+        }
     }
 
     #[test]
     fn only_a_peer_reset_of_the_attempts_own_stream_makes_its_failure_final() {
         let monitor = monitor();
         let observer = SessionObserver(Rc::clone(&monitor));
-        let reset = |stream, code| LifecycleEvent::PeerReset {
-            stream: StreamId::new(stream),
-            code,
-        };
-        let own = Rc::new(StreamWatch::default());
-        monitor.watch(StreamId::new(3), &own);
-        observer.on_event(reset(1, HttpErrorCode::CANCEL));
+        let own = monitor.watch(StreamId::new(3));
+        observer.peer_reset(StreamId::new(1), HttpErrorCode::CANCEL);
         assert!(!own.peer_reset.get(), "a sibling stream's reset");
-        observer.on_event(reset(3, HttpErrorCode::REFUSED_STREAM));
+        observer.peer_reset(StreamId::new(3), HttpErrorCode::REFUSED_STREAM);
         assert!(
             !own.peer_reset.get(),
             "a refusal leaves the stream unprocessed"
         );
-        observer.on_event(reset(3, HttpErrorCode::CANCEL));
+        observer.peer_reset(StreamId::new(3), HttpErrorCode::CANCEL);
         assert!(own.peer_reset.get(), "the attempt's own stream reset");
 
-        let late = Rc::new(StreamWatch::default());
-        monitor.watch(StreamId::new(5), &late);
-        observer.on_event(LifecycleEvent::Http2IngressEof);
-        observer.on_event(reset(5, HttpErrorCode::CANCEL));
+        let late = monitor.watch(StreamId::new(5));
+        observer.transport_eof();
+        observer.peer_reset(StreamId::new(5), HttpErrorCode::CANCEL);
         assert!(
             !late.peer_reset.get(),
             "a reset after the transport failed is part of the session's failure"
@@ -1763,27 +1933,97 @@ mod tests {
     }
 
     #[test]
+    fn a_sibling_watch_keeps_an_unclaimed_streams_evidence() {
+        let monitor = monitor();
+        let observer = SessionObserver(Rc::clone(&monitor));
+        // A 103 and RST_STREAM(CANCEL) land before the attempt takes its
+        // response, the driver retires the stream, and a sibling attempt
+        // takes its watch first. The submission then retires in the poll
+        // that delivers the response to its attempt.
+        observer.ingress_message(StreamId::new(3));
+        observer.peer_reset(StreamId::new(3), HttpErrorCode::CANCEL);
+        observer.capacity_released_before_delivery(StreamId::new(3));
+        observer.capacity_released(StreamId::new(3));
+        observer.stream_retired(StreamId::new(3));
+        let _sibling = monitor.watch(StreamId::new(5));
+        observer.released_submission_retired(
+            StreamId::new(3),
+            OwnedSubmissionRetirement::ResponseTaken,
+        );
+        let own = monitor.watch(StreamId::new(3));
+        assert!(own.responded.get(), "the response the proxy started");
+        assert!(own.peer_reset.get(), "the peer reset");
+        assert!(own.closed(), "the closed stream");
+    }
+
+    #[test]
+    fn refused_and_abandoned_unclaimed_streams_do_not_accumulate() {
+        let monitor = monitor();
+        let observer = SessionObserver(Rc::clone(&monitor));
+        // Attempts do not claim a successful response. The cycles are a refusal
+        // released before delivery, an abandonment while the stream is live,
+        // and an abandonment after a release before delivery.
+        for index in 0..24_u64 {
+            let stream = StreamId::new(1 + 2 * index);
+            monitor.begin_stream();
+            match index % 3 {
+                0 => {
+                    observer.peer_reset(stream, HttpErrorCode::REFUSED_STREAM);
+                    observer.capacity_released_before_delivery(stream);
+                    observer.capacity_released(stream);
+                    observer.stream_retired(stream);
+                    observer
+                        .released_submission_retired(stream, OwnedSubmissionRetirement::ErrorTaken);
+                }
+                1 => {
+                    observer.ingress_message(stream);
+                    observer.capacity_released(stream);
+                    observer.stream_retired(stream);
+                    assert_eq!(monitor.watched.borrow().len(), 0, "abandoned live");
+                }
+                _ => {
+                    observer.ingress_message(stream);
+                    observer.capacity_released_before_delivery(stream);
+                    observer.capacity_released(stream);
+                    observer.stream_retired(stream);
+                    observer
+                        .released_submission_retired(stream, OwnedSubmissionRetirement::Dropped);
+                }
+            }
+            assert_eq!(
+                monitor.watched.borrow().len(),
+                0,
+                "cycle {index} left an entry"
+            );
+        }
+
+        // A claimed stream keeps its entry until the driver retires it, so a
+        // reset after its capacity was released still reaches its tunnel.
+        let tunnel = monitor.watch(StreamId::new(101));
+        observer.capacity_released(StreamId::new(101));
+        observer.peer_reset(StreamId::new(101), HttpErrorCode::CANCEL);
+        assert!(tunnel.peer_reset.get() && tunnel.closed());
+        observer.stream_retired(StreamId::new(101));
+        assert_eq!(monitor.watched.borrow().len(), 0);
+    }
+
+    #[test]
     fn ingress_protocol_errors_end_the_retry_of_their_stream_or_session() {
         let monitor = monitor();
         let observer = SessionObserver(Rc::clone(&monitor));
-        let error = |stream| LifecycleEvent::Http2IngressError {
-            stream: StreamId::new(stream),
-            code: HttpErrorCode::PROTOCOL_ERROR,
-        };
-        let own = Rc::new(StreamWatch::default());
-        monitor.watch(StreamId::new(3), &own);
-        observer.on_event(error(1));
+        let own = monitor.watch(StreamId::new(3));
+        observer.ingress_error(Some(StreamId::new(1)));
         assert!(
             !own.responded.get() && !monitor.protocol_failed.get(),
             "a sibling stream's malformed response"
         );
-        observer.on_event(error(3));
+        observer.ingress_error(Some(StreamId::new(3)));
         assert!(own.responded.get(), "the attempt's own malformed response");
         assert!(!monitor.protocol_failed.get());
-        // A connection error closes admission before the session reports its ingress error.
-        observer.on_event(LifecycleEvent::OutgoingAdmissionClosed);
-        observer.on_event(error(0));
+        observer.connection_failed();
+        observer.ingress_error(None);
         assert!(monitor.protocol_failed.get(), "a connection-level error");
+        assert!(monitor.transport_failed.get());
     }
 
     #[test]

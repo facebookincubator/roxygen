@@ -309,8 +309,9 @@ fn refused(message: &'static str) -> ConnectError {
 /// Where a native CONNECT failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConnectPhase {
-    /// The connect future failed before it ever suspended, so its request never committed.
-    BeforeCommit,
+    /// The attempt failed with the CONNECT provably unprocessed: it was not sent, or the
+    /// proxy refused its stream.
+    Unprocessed,
     /// The request committed and the connect was waiting for its final response head.
     AwaitingHead,
 }
@@ -330,8 +331,8 @@ pub(crate) struct SessionState {
     /// The session failed on a connection error from the peer, either a protocol violation it
     /// detected or a GOAWAY that carried an error code. This is not a transport failure.
     pub(crate) protocol_error: bool,
-    /// The peer refused the attempt's stream: an RST_STREAM(`REFUSED_STREAM`) on it, or a GOAWAY
-    /// whose last-stream-id is below it.
+    /// The attempt's stream's first peer reset refused it: an RST_STREAM(`REFUSED_STREAM`) on
+    /// it, or a GOAWAY whose last-stream-id is below it, which the driver reports as that reset.
     pub(crate) refused: bool,
 }
 
@@ -348,10 +349,9 @@ pub(crate) fn from_native(
                 .with_source(conversion),
         });
     }
-    if phase == ConnectPhase::BeforeCommit {
+    if phase == ConnectPhase::Unprocessed {
         return Classified {
-            error: refused("proxy session refused the CONNECT before sending it")
-                .with_source(error),
+            error: refused("proxy session left the CONNECT unprocessed").with_source(error),
             retryable: true,
         };
     }
@@ -361,9 +361,9 @@ pub(crate) fn from_native(
                 .with_source(error),
         );
     }
-    // A stream above a GOAWAY's last-stream-id was not processed whatever the GOAWAY's error code
-    // (RFC 9113 section 6.8). That code reaches the streams the GOAWAY covers, so the code alone
-    // does not prove a refusal.
+    // A refusal proves the proxy did not process the CONNECT, whatever an error GOAWAY's code
+    // was. That code also reaches streams the GOAWAY covers, so it does not prove a refusal by
+    // itself.
     if session.refused {
         return Classified {
             error: refused("proxy session refused the CONNECT").with_source(error),
@@ -618,7 +618,7 @@ mod tests {
             ..protocol_error_then_failed_reused
         };
         let head = ConnectPhase::AwaitingHead;
-        let before = ConnectPhase::BeforeCommit;
+        let before = ConnectPhase::Unprocessed;
         // (name, code, phase, session, kind, committed, retryable)
         let table = [
             (
@@ -999,7 +999,7 @@ mod tests {
                 "draining at send",
                 from_native(
                     http(HttpErrorCode::DROPPED),
-                    ConnectPhase::BeforeCommit,
+                    ConnectPhase::Unprocessed,
                     reused,
                 ),
             ),

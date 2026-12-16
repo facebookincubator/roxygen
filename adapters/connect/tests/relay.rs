@@ -75,7 +75,7 @@ use crate::proxy::written_resets;
 const PAYLOAD: &[u8] = b"relayed through the protocol worker";
 /// The relay's copy buffer per direction.
 const COPY_BUFFER: usize = 16 * 1024;
-/// The native session's per-stream egress queue limit (`DEFAULT_BODY_BUFFER_LIMIT`).
+/// The native session's one pending upload event per stream.
 const NATIVE_EGRESS_QUEUE: usize = 65_535;
 /// The `h2` proxy's default stream window.
 const PROXY_STREAM_WINDOW: usize = 65_535;
@@ -987,8 +987,9 @@ fn slow_application_reader_backpressures_only_its_relay() {
 fn withheld_credit_stops_reading_the_application_io() {
     const BRIDGE: usize = 32 * 1024;
     const FLOOD: usize = 256 * 1024;
-    // The native egress buffer of `BRIDGE` plus one accepted write, the session's egress queue,
-    // which fills from that buffer whatever the stream window, and the relay's buffered read.
+    // The native egress buffer of `BRIDGE` plus one accepted write, the pending upload
+    // event, which fills from that buffer whatever the stream window, and the relay's
+    // buffered read.
     const BOUND: usize = BRIDGE + 2 * COPY_BUFFER + NATIVE_EGRESS_QUEUE - 1;
     let options = ConnectOptions {
         bridge_capacity: BRIDGE,

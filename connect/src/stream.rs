@@ -32,6 +32,7 @@ use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpHeaderEvent;
+use roxygen_core::exchange::ExchangeCompletion;
 use roxygen_core::headers::HttpHeaderCode;
 use roxygen_core::http::HttpMethod;
 use roxygen_core::ids::StreamId;
@@ -51,12 +52,10 @@ use roxygen_runtime::cancellation::CancellationWakeRegistration;
 use roxygen_runtime::panic::discard_panic;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerId;
-use roxygen_session::experimental::UniplexResponseAbortExt;
-use roxygen_session::experimental::UniplexStreamAbort;
-use roxygen_session::session::RequestReservation;
-use roxygen_session::uniplex::UniplexResponse;
 
 use crate::experimental::ConnectRejected;
+use crate::session::ConnectAbort;
+use crate::session::ConnectResponse;
 use crate::session::ConnectSession;
 use crate::session::LocalConnectFuture;
 
@@ -66,20 +65,25 @@ pub type RequestHeaderMap = BTreeMap<Box<[u8]>, Box<[u8]>>;
 /// The default egress buffer size of a tunnel, in bytes.
 pub const DEFAULT_EGRESS_BUFFER_SIZE: u32 = 256 * 1024;
 
-type SendFuture = LocalConnectFuture<Result<UniplexResponse, HttpError>>;
+type SendFuture = LocalConnectFuture<Result<ConnectResponse, HttpError>>;
 
 /// A CONNECT tunnel established on a proxy session.
 ///
 /// The tunnel's egress is a request body source committed to the proxy
 /// session, and its ingress is the CONNECT response source. Dropping the
-/// stream closes both directions and, for `connect_unique`, drains the session.
+/// stream closes both directions and, for `connect_unique`, drains the
+/// session. On an owned session, closing a download that is still open
+/// resets the stream with `CANCEL`, which can discard buffered upload.
 pub struct HttpConnectStream {
     state: Rc<StreamState>,
-    session: Option<Box<dyn ConnectSession>>,
+    /// Drains the session `connect_unique` took, once, at drop.
+    drain_session: Option<Box<dyn FnOnce()>>,
     /// The final 2xx CONNECT response head, until a caller takes it.
     pub(crate) connect_response: Option<Box<HttpMessage>>,
     /// The abort handle of the committed stream.
-    abort: Option<UniplexStreamAbort>,
+    abort: Option<ConnectAbort>,
+    /// The committed exchange's completion, once the driver commits it.
+    completion: Option<ExchangeCompletion>,
     /// Whether teardown aborts a committed stream instead of closing it.
     /// Cleared once the final head arrives.
     reset_on_cancel: bool,
@@ -324,7 +328,7 @@ impl HttpConnectStream {
     /// The stream does not keep the session and never drains it. Because the
     /// returned future cannot borrow `session`, this call reads the session,
     /// creates the egress source, checks `cancellation`, and calls
-    /// `send_connect_request` before returning. The future checks
+    /// `submit_connect` before returning. The future checks
     /// `cancellation` again on its first poll. `cancellation` covers the
     /// request commit and the wait for the final response head, never the
     /// established tunnel.
@@ -335,7 +339,7 @@ impl HttpConnectStream {
     pub fn connect<S: ConnectSession>(
         context: &WorkerContext,
         session: &S,
-        reservation: RequestReservation,
+        reservation: S::Reservation,
         authority: &str,
         timeout: Duration,
         connect_headers: RequestHeaderMap,
@@ -362,7 +366,7 @@ impl HttpConnectStream {
     pub(crate) fn connect_inner<S: ConnectSession>(
         context: &WorkerContext,
         session: &S,
-        reservation: RequestReservation,
+        reservation: S::Reservation,
         authority: &str,
         timeout: Duration,
         connect_headers: RequestHeaderMap,
@@ -419,7 +423,7 @@ impl HttpConnectStream {
     pub fn connect_unique<S: ConnectSession>(
         context: &WorkerContext,
         session: S,
-        reservation: RequestReservation,
+        reservation: S::Reservation,
         authority: &str,
         timeout: Duration,
         connect_headers: RequestHeaderMap,
@@ -446,7 +450,7 @@ impl HttpConnectStream {
     pub(crate) fn connect_unique_inner<S: ConnectSession>(
         context: &WorkerContext,
         session: S,
-        reservation: RequestReservation,
+        reservation: S::Reservation,
         authority: &str,
         timeout: Duration,
         connect_headers: RequestHeaderMap,
@@ -457,10 +461,10 @@ impl HttpConnectStream {
         let context = context.clone();
         let authority: Box<str> = authority.into();
         Box::pin(async move {
-            let session: Box<dyn ConnectSession> = Box::new(session);
+            let session = Rc::new(session);
             let (mut stream, egress) = match Self::construct(
                 &context,
-                session.as_ref(),
+                &*session,
                 connect_headers,
                 egress_buffer_size,
                 reset_on_cancel,
@@ -471,14 +475,13 @@ impl HttpConnectStream {
                     return Err(error);
                 }
             };
-            stream.session = Some(session);
-            let session = stream
-                .session
-                .as_deref()
-                .expect("should own the session it was just given");
+            let owned = Rc::clone(&session);
+            stream.drain_session = Some(Box::new(move || {
+                let _ = owned.initiate_drain();
+            }));
             let (send, upstream_port) = stream.begin_connect(
                 &context,
-                session,
+                &*session,
                 egress,
                 reservation,
                 &authority,
@@ -491,9 +494,9 @@ impl HttpConnectStream {
         })
     }
 
-    fn construct(
+    fn construct<S: ConnectSession>(
         context: &WorkerContext,
-        session: &dyn ConnectSession,
+        session: &S,
         connect_headers: RequestHeaderMap,
         egress_buffer_size: u32,
         reset_on_cancel: bool,
@@ -534,9 +537,10 @@ impl HttpConnectStream {
         Ok((
             Self {
                 state,
-                session: None,
+                drain_session: None,
                 connect_response: None,
                 abort: None,
+                completion: None,
                 reset_on_cancel,
             },
             egress,
@@ -544,12 +548,12 @@ impl HttpConnectStream {
     }
 
     /// Builds the CONNECT request and commits it on the session.
-    fn begin_connect(
+    fn begin_connect<S: ConnectSession>(
         &self,
         context: &WorkerContext,
-        session: &dyn ConnectSession,
+        session: &S,
         egress: HttpStreamSource,
-        reservation: RequestReservation,
+        reservation: S::Reservation,
         authority: &str,
         cancellation: &CancellationToken,
     ) -> Result<(SendFuture, u16), HttpError> {
@@ -579,7 +583,7 @@ impl HttpConnectStream {
         if let Some(producer) = self.state.egress_producer() {
             producer.headers(request, false);
         }
-        let send = session.send_connect_request(
+        let send = session.submit_connect(
             HttpSourceHolder::new(Box::new(egress)),
             reservation,
             cancellation.clone(),
@@ -598,7 +602,8 @@ impl HttpConnectStream {
         cancellation: &CancellationToken,
     ) -> Result<(), HttpError> {
         let mut response = send.await?;
-        self.abort = response.take_stream_abort();
+        self.abort = response.take_abort();
+        self.completion = Some(response.completion);
         let completion = response.source.ingress_completion();
         *self.state.ingress.borrow_mut() = response.source;
         self.state.ingress.borrow_mut().set_read_timeout(timeout);
@@ -636,6 +641,9 @@ impl HttpConnectStream {
     }
 
     /// Ends both directions: stops reading, then ends the egress with EOM.
+    /// On an owned session, stopping a download that is still open resets
+    /// the stream with `CANCEL`, which can discard buffered upload instead
+    /// of sending that EOM.
     pub fn close(&mut self) {
         self.shutdown_read();
         self.shutdown_write();
@@ -651,7 +659,9 @@ impl HttpConnectStream {
         self.state.can_write()
     }
 
-    /// Stops reading the CONNECT response source.
+    /// Stops reading the CONNECT response source. On an owned session,
+    /// stopping a download that is still open resets the stream with
+    /// `CANCEL`, which can discard buffered upload.
     pub fn shutdown_read(&mut self) {
         self.state.shutdown_read();
     }
@@ -689,6 +699,14 @@ impl HttpConnectStream {
     /// The worker that owns the stream and its proxy session.
     pub fn worker_id(&self) -> WorkerId {
         self.state.worker_id
+    }
+
+    /// The tunnel exchange's completion, signalled when the driver removes
+    /// its stream. Success does not mean the tunnel's bytes were flushed.
+    pub fn completion(&self) -> ExchangeCompletion {
+        self.completion
+            .clone()
+            .expect("an established tunnel's driver committed its stream")
     }
 
     /// The proxy session's local endpoint.
@@ -759,8 +777,8 @@ impl Drop for HttpConnectStream {
             self.close();
             None
         };
-        if let Some(session) = &self.session {
-            let _ = session.initiate_drain();
+        if let Some(drain) = self.drain_session.take() {
+            drain();
         }
         if let Some(payload) = panic {
             if std::thread::panicking() {

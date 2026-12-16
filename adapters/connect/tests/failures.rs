@@ -9,6 +9,8 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -19,8 +21,10 @@ use roxygen_connect_client::error::ConnectErrorKind;
 use roxygen_connect_client::options::ConnectOptions;
 use roxygen_connect_client::tunnel::PendingTunnel;
 use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 use crate::proxy::Client;
 use crate::proxy::Proxy;
@@ -31,6 +35,7 @@ use crate::proxy::TestConnector;
 use crate::proxy::delayed_request;
 use crate::proxy::echo;
 use crate::proxy::eventually;
+use crate::proxy::pattern;
 use crate::proxy::request;
 use crate::proxy::run;
 use crate::proxy::run_owned;
@@ -1063,6 +1068,106 @@ fn stalled_connect_response_times_out_and_resets_the_stream() {
         assert!(recovered.info().reused_session);
         assert_eq!(proxy.connections(), 1);
         assert_eq!(client.stats().response_timeouts, 1);
+        drop(recovered);
+        proxy
+    });
+}
+
+/// A submission the driver holds behind a saturated write queue times out
+/// before commit: the proxy did not receive its CONNECT, so the attempt is
+/// refused and uncommitted, it is retried like another unprocessed attempt,
+/// and neither attempt reaches the proxy once the queue drains.
+#[test]
+fn a_commit_held_by_a_saturated_write_queue_times_out_unprocessed() {
+    let options = ConnectOptions {
+        max_connections: 1,
+        response_timeout: Duration::from_millis(500),
+        ping_interval: Duration::ZERO,
+        ..Default::default()
+    };
+    run(options, |client| async move {
+        let proxy = Proxy::with_config(ProxyConfig {
+            initial_window_size: Some((1 << 31) - 1),
+            initial_connection_window_size: Some((1 << 31) - 1),
+            recv_buffer_size: Some(4096),
+            ..Default::default()
+        })
+        .await;
+        let connector = Arc::new(TestConnector::plain(proxy.address).send_buffer(4096));
+        let blocked = Arc::new(AtomicU64::new(0));
+        let tunnel = client
+            .connect("vm", request("sink"), connector.clone())
+            .await
+            .expect("CONNECT")
+            .into_tunnel();
+        let upload = {
+            let blocked = Arc::clone(&blocked);
+            tokio::spawn(async move {
+                let (_reader, mut writer) = tokio::io::split(tunnel);
+                let chunk = pattern(64 * 1024);
+                loop {
+                    // The write itself is kept across the timeout, so the
+                    // drain below finishes the write that blocked.
+                    let mut write = Box::pin(writer.write_all(&chunk));
+                    match timeout(Duration::from_millis(300), write.as_mut()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => return,
+                        Err(_) => {
+                            blocked.fetch_add(1, Ordering::SeqCst);
+                            let _ = write.await;
+                            let _ = writer.shutdown().await;
+                            return;
+                        }
+                    }
+                }
+            })
+        };
+        proxy
+            .observations
+            .wait("upload traffic", |observed| observed.uploaded() > 0)
+            .await;
+        proxy.stop_reading();
+        eventually(Duration::from_secs(20), "the blocked upload", || {
+            blocked.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let started = Instant::now();
+        let error = client
+            .connect("vm", request("echo"), connector.clone())
+            .await
+            .expect_err("the saturated write queue holds the commit");
+        assert_eq!(
+            (error.kind(), error.committed()),
+            (ConnectErrorKind::Refused, false),
+            "a commit that timed out is provably unprocessed"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "each attempt waited out its commit deadline"
+        );
+        let stats = client.stats();
+        assert_eq!((stats.retries, stats.response_timeouts), (1, 0));
+        assert_eq!(proxy.observations.requests(), 1);
+        assert_eq!(proxy.connections(), 1);
+        proxy.resume_reading();
+        upload.await.expect("upload task");
+        proxy
+            .observations
+            .wait("the drained upload", |observed| observed.upload_eofs() == 1)
+            .await;
+        assert_eq!(
+            proxy.observations.requests(),
+            1,
+            "a timed-out attempt did not reach the proxy"
+        );
+        let mut recovered = client
+            .connect("vm", request("echo"), connector)
+            .await
+            .expect("the drained session carries a new CONNECT")
+            .into_tunnel();
+        assert!(recovered.info().reused_session);
+        echo(&mut recovered, b"drained").await;
+        assert_eq!(proxy.observations.requests(), 2);
         drop(recovered);
         proxy
     });

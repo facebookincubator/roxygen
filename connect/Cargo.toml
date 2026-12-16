@@ -30,7 +30,6 @@ path = "tests/lib.rs"
 [dependencies]
 ferroxygen_core = { version = "0.1.0", path = "../core" }
 ferroxygen_runtime = { version = "0.1.0", path = "../runtime" }
-ferroxygen_session = { version = "0.1.0", path = "../session", default-features = false }
 ferroxygen_transport = { version = "0.1.0", path = "../transport", default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt"] }
@@ -39,6 +38,7 @@ tokio = { version = "1.54.1", features = ["rt"] }
 bytes = "1.12.2"
 ferroxygen_client = { path = "../client", default-features = false }
 ferroxygen_server = { path = "../server", default-features = false }
+ferroxygen_session = { path = "../session", default-features = false }
 futures = "0.3.34"
 rcgen = "0.14.12"
 rustls = { version = "0.23.48", features = ["std", "tls12"], default-features = false }
@@ -46,9 +46,9 @@ tokio = { version = "1.54.1", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = false }
 
 [features]
-aws-lc-rs = ["ferroxygen_session/aws-lc-rs", "ferroxygen_transport/aws-lc-rs"]
+aws-lc-rs = ["ferroxygen_transport/aws-lc-rs"]
 default = ["aws-lc-rs"]
-ring = ["ferroxygen_session/ring", "ferroxygen_transport/ring"]
+ring = ["ferroxygen_transport/ring"]
 
 [lints]
 workspace = true

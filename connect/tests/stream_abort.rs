@@ -32,24 +32,32 @@ use roxygen_client::connector::ClientSession;
 use roxygen_client::connector::ConnectionParams;
 use roxygen_client::connector::HttpConnector;
 use roxygen_client::connector::SessionParams;
+use roxygen_client::owned::OwnedClientSession;
 use roxygen_connect::async_transport::HttpConnectAsyncTransport;
 use roxygen_connect::experimental::ConnectAbortExt;
 use roxygen_connect::experimental::connect_rejection;
 use roxygen_connect::experimental::connect_unique_with_reset_on_cancel;
 use roxygen_connect::experimental::connect_with_reset_on_cancel;
+use roxygen_connect::session::ConnectSession;
 use roxygen_connect::session::LocalConnectFuture;
 use roxygen_connect::stream::HttpConnectStream;
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
+use roxygen_core::events::HttpBodyEvent;
 use roxygen_core::events::HttpBodyEventKind;
+use roxygen_core::events::HttpHeaderEvent;
 use roxygen_core::handler::HandlerSessionContext;
 use roxygen_core::handler::HttpHandler;
 use roxygen_core::handler::HttpHandlerRef;
 use roxygen_core::handler::LocalHandlerFuture;
+use roxygen_core::headers::HttpHeaderCode;
 use roxygen_core::http::CodecProtocol;
+use roxygen_core::http::HttpMethod;
 use roxygen_core::ids::StreamId;
+use roxygen_core::message::HttpMessage;
 use roxygen_core::source::HttpSource;
+use roxygen_core::source::LocalSourceFuture;
 use roxygen_core::source_holder::HttpSourceHolder;
 use roxygen_core::stream_source::HttpStreamSource;
 use roxygen_core::stream_source::HttpStreamSourceProducer;
@@ -241,39 +249,41 @@ impl Proxy {
         }
     }
 
+    async fn accept(&self, context: &WorkerContext) {
+        let (io, remote) = self.listener.accept().await.expect("proxy accept");
+        let transport = adopt_local(
+            context,
+            EstablishedIo::new(
+                io,
+                TransportEndpoint::Socket(socket_address(self.address)),
+                TransportEndpoint::Socket(socket_address(remote)),
+                None,
+            ),
+            ByteStreamLimits::new(256 * 1024, 256 * 1024, 8).expect("proxy limits"),
+        )
+        .expect("proxy transport");
+        let mut session = ServerSessionConfig::default();
+        let mut initial_window = session.settings[0];
+        initial_window.identifier = HTTP2_INITIAL_WINDOW_SIZE;
+        initial_window.value = PROXY_WINDOW as u64;
+        session.settings = vec![initial_window];
+        let handler: HttpHandlerRef = Rc::new(TunnelHandler {
+            slots: Rc::clone(&self.slots),
+        });
+        let connection = crate::classic_proxy::serve_classic(
+            context,
+            transport,
+            CodecProtocol::Http2,
+            handler,
+            &session,
+            Rc::new(PeerResetRecorder(Arc::clone(&self.resets))),
+        )
+        .expect("proxy session");
+        self.connections.borrow_mut().push(connection);
+    }
+
     async fn connect(&self, context: &WorkerContext, session: SessionParams) -> ClientSession {
-        let accept = async {
-            let (io, remote) = self.listener.accept().await.expect("proxy accept");
-            let transport = adopt_local(
-                context,
-                EstablishedIo::new(
-                    io,
-                    TransportEndpoint::Socket(socket_address(self.address)),
-                    TransportEndpoint::Socket(socket_address(remote)),
-                    None,
-                ),
-                ByteStreamLimits::new(256 * 1024, 256 * 1024, 8).expect("proxy limits"),
-            )
-            .expect("proxy transport");
-            let mut session = ServerSessionConfig::default();
-            let mut initial_window = session.settings[0];
-            initial_window.identifier = HTTP2_INITIAL_WINDOW_SIZE;
-            initial_window.value = PROXY_WINDOW as u64;
-            session.settings = vec![initial_window];
-            let handler: HttpHandlerRef = Rc::new(TunnelHandler {
-                slots: Rc::clone(&self.slots),
-            });
-            let connection = crate::classic_proxy::serve_classic(
-                context,
-                transport,
-                CodecProtocol::Http2,
-                handler,
-                &session,
-                Rc::new(PeerResetRecorder(Arc::clone(&self.resets))),
-            )
-            .expect("proxy session");
-            self.connections.borrow_mut().push(connection);
-        };
+        let accept = self.accept(context);
         let connect = HttpConnector::connect(
             context,
             socket_address(self.address),
@@ -287,6 +297,27 @@ impl Proxy {
         );
         let ((), session) = tokio::join!(accept, connect);
         session.expect("client connects to the proxy")
+    }
+
+    async fn connect_owned(
+        &self,
+        context: &WorkerContext,
+        session: SessionParams,
+    ) -> OwnedClientSession {
+        let accept = self.accept(context);
+        let connect = OwnedClientSession::connect(
+            context,
+            socket_address(self.address),
+            Duration::ZERO,
+            ConnectionParams {
+                plaintext_protocol: CodecProtocol::Http2,
+                ..ConnectionParams::default()
+            },
+            session,
+            CancellationToken::never(),
+        );
+        let ((), session) = tokio::join!(accept, connect);
+        session.expect("owned client connects to the proxy")
     }
 
     /// Waits for the next CONNECT stream that reached the proxy handler.
@@ -1323,6 +1354,514 @@ fn default_teardown_paths_send_no_reset() {
             assert_eq!(proxy.peer_resets(), [], "no default teardown resets");
             drop(fence);
             drop(session);
+            proxy.shutdown().await;
+        })
+    });
+}
+
+fn owned_connect(
+    context: &WorkerContext,
+    session: &OwnedClientSession,
+    cancellation: CancellationToken,
+) -> ConnectFuture {
+    HttpConnectStream::connect(
+        context,
+        session,
+        session.reserve_request().expect("proxy reservation"),
+        AUTHORITY,
+        CONNECT_TIMEOUT,
+        headers(&[("Foo", "Bar")]),
+        EGRESS_BUFFER_SIZE,
+        cancellation,
+    )
+}
+
+async fn establish_owned(
+    context: &WorkerContext,
+    proxy: &Proxy,
+    session: &OwnedClientSession,
+) -> (HttpConnectStream, ProxyTunnel) {
+    let mut connect = owned_connect(context, session, CancellationToken::never());
+    poll_until_parked(&mut connect).await;
+    let tunnel = proxy.tunnel().await;
+    tunnel.accept();
+    (connect.await.expect("owned CONNECT"), tunnel)
+}
+
+/// An owned HTTP/2 tunnel carries bytes in both directions, half-closes
+/// each way, and confirms its exchange completion once the driver removes
+/// the stream. Cancelling the connect's token after the tunnel is
+/// established does not touch it, because the token covered only the head
+/// read and the commit.
+#[test]
+fn owned_h2_tunnel_half_closes_and_completes() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let proxy = Proxy::start().await;
+            let session = proxy
+                .connect_owned(&context, SessionParams::default())
+                .await;
+            let token = CancellationSource::new();
+            let mut connect = owned_connect(&context, &session, token.token());
+            poll_until_parked(&mut connect).await;
+            let mut tunnel = proxy.tunnel().await;
+            tunnel.accept();
+            let stream = connect.await.expect("owned CONNECT");
+            let completion = stream.completion();
+            token.request_cancellation();
+            let mut transport = HttpConnectAsyncTransport::new(&context, stream);
+            transport.write_all(b"up").await.expect("tunnel write");
+            transport.flush().await.expect("tunnel flush");
+            assert_eq!(tunnel.read_exact(2).await, b"up");
+            tunnel.send(b"down");
+            let mut received = [0; 4];
+            transport
+                .read_exact(&mut received)
+                .await
+                .expect("tunnel bytes after the token cancelled");
+            assert_eq!(&received, b"down");
+            transport.shutdown().await.expect("upload half-close");
+            assert_eq!(tunnel.read_to_end().await.expect("END_STREAM"), b"");
+            tunnel.finish(b"more");
+            let mut rest = Vec::new();
+            transport
+                .read_to_end(&mut rest)
+                .await
+                .expect("the download ends");
+            assert_eq!(rest, b"more");
+            completion
+                .wait()
+                .await
+                .expect("the driver removed the tunnel's stream");
+            assert_eq!(
+                proxy.peer_resets(),
+                [],
+                "a clean tunnel does not send a reset"
+            );
+            drop(transport);
+            drop(session);
+            proxy.shutdown().await;
+        })
+    });
+}
+
+/// The abort resets an owned tunnel with one RST_STREAM(CANCEL) even after
+/// its upload half-closed and while the download is still streaming, and a
+/// sibling tunnel on the same session keeps working.
+#[test]
+fn owned_h2_abort_after_upload_half_close_resets_streaming_response() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let proxy = Proxy::start().await;
+            let session = proxy
+                .connect_owned(&context, SessionParams::default())
+                .await;
+            let (stream, mut tunnel) = establish_owned(&context, &proxy, &session).await;
+            let mut transport = HttpConnectAsyncTransport::new(&context, stream);
+            tunnel.send(b"streaming");
+            let mut received = vec![0; 9];
+            transport
+                .read_exact(&mut received)
+                .await
+                .expect("tunnel bytes");
+            transport.shutdown().await.expect("upload half-close");
+            assert_eq!(tunnel.read_to_end().await.expect("END_STREAM"), b"");
+            tunnel.send(b"still streaming");
+            transport.abort();
+            proxy.resets_reach(1).await;
+            assert_eq!(proxy.peer_resets(), [(STREAM_1, CANCEL)]);
+            assert_cancelled_read(poll_read_with(&mut transport, &noop_waker()));
+            transport.abort();
+
+            let (stream, mut tunnel) = establish_owned(&context, &proxy, &session).await;
+            let mut sibling = HttpConnectAsyncTransport::new(&context, stream);
+            sibling.write_all(b"?").await.expect("sibling write");
+            sibling.flush().await.expect("sibling flush");
+            assert_eq!(tunnel.read_exact(1).await, b"?");
+            assert_eq!(
+                proxy.peer_resets(),
+                [(STREAM_1, CANCEL)],
+                "the repeated abort did not send a second reset"
+            );
+            drop((transport, sibling));
+            drop(session);
+            proxy.shutdown().await;
+        })
+    });
+}
+
+/// A rejected owned CONNECT keeps its head, ends only its stream, and the
+/// session carries the next tunnel. A reset-on-cancel connect cancelled
+/// while it waits for its head resets its committed stream.
+#[test]
+fn owned_h2_rejected_and_cancelled_connects_end_only_their_streams() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let proxy = Proxy::start().await;
+            let session = proxy
+                .connect_owned(&context, SessionParams::default())
+                .await;
+            let mut connect = owned_connect(&context, &session, CancellationToken::never());
+            poll_until_parked(&mut connect).await;
+            let tunnel = proxy.tunnel().await;
+            tunnel.reject();
+            tunnel.send(b"denied");
+            let error = connect.await.err().expect("a 403 fails the connect");
+            assert_eq!(error.code(), HttpErrorCode::CONNECT_ERROR);
+            assert_eq!(
+                connect_rejection(&error)
+                    .expect("the rejection")
+                    .status_code(),
+                403
+            );
+            drop(tunnel);
+
+            let token = CancellationSource::new();
+            let mut connect = connect_with_reset_on_cancel(
+                &context,
+                &session,
+                session.reserve_request().expect("proxy reservation"),
+                AUTHORITY,
+                CONNECT_TIMEOUT,
+                headers(&[("Foo", "Bar")]),
+                EGRESS_BUFFER_SIZE,
+                token.token(),
+            );
+            poll_until_parked(&mut connect).await;
+            let tunnel = proxy.tunnel().await;
+            token.request_cancellation();
+            let error = connect.await.err().expect("the token fails the connect");
+            assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+            eventually("the cancelled stream's RST_STREAM", || {
+                proxy.peer_resets().contains(&(STREAM_3, CANCEL))
+            })
+            .await;
+            drop(tunnel);
+
+            let (stream, mut tunnel) = establish_owned(&context, &proxy, &session).await;
+            let mut sibling = HttpConnectAsyncTransport::new(&context, stream);
+            sibling.write_all(b"?").await.expect("sibling write");
+            sibling.flush().await.expect("sibling flush");
+            assert_eq!(tunnel.read_exact(1).await, b"?");
+            drop(sibling);
+            drop(session);
+            proxy.shutdown().await;
+        })
+    });
+}
+
+/// `connect_unique` drains the owned session it took when the tunnel drops,
+/// and an owned HTTP/1.1 session refuses a CONNECT before the driver sees
+/// it, returning the reservation's slot.
+#[test]
+fn owned_unique_drains_and_http1_refuses_a_connect() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let proxy = Proxy::start().await;
+            let session = proxy
+                .connect_owned(&context, SessionParams::default())
+                .await;
+            let mut connect = HttpConnectStream::connect_unique(
+                &context,
+                session.clone(),
+                session.reserve_request().expect("proxy reservation"),
+                AUTHORITY,
+                CONNECT_TIMEOUT,
+                headers(&[("Foo", "Bar")]),
+                EGRESS_BUFFER_SIZE,
+                CancellationToken::never(),
+            );
+            poll_until_parked(&mut connect).await;
+            let tunnel = proxy.tunnel().await;
+            tunnel.accept();
+            let stream = connect.await.expect("owned CONNECT");
+            drop(stream);
+            assert_eq!(
+                session.available_capacity(),
+                0,
+                "the unique tunnel drained its session"
+            );
+            eventually("the dropped tunnel's RST_STREAM", || {
+                proxy.peer_resets().contains(&(STREAM_1, CANCEL))
+            })
+            .await;
+            drop(tunnel);
+            drop(session);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let session = OwnedClientSession::connect(
+                &context,
+                socket_address(address),
+                Duration::ZERO,
+                ConnectionParams::default(),
+                SessionParams::default(),
+                CancellationToken::never(),
+            )
+            .await
+            .expect("owned HTTP/1.1 session");
+            let error = owned_connect(&context, &session, CancellationToken::never())
+                .await
+                .err()
+                .expect("an owned HTTP/1.1 session refuses a CONNECT");
+            assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
+            assert!(
+                session.reserve_request().is_ok(),
+                "the refused submission returned its slot"
+            );
+            session.cancel();
+            proxy.shutdown().await;
+        })
+    });
+}
+
+/// A CONNECT egress source whose head is ready, for a direct
+/// `submit_connect`.
+fn direct_connect_source() -> HttpStreamSource {
+    let source = HttpStreamSource::new_async(None, None, 64 * 1024).expect("egress");
+    let mut message = HttpMessage::new();
+    message.set_method(HttpMethod::Connect).expect("CONNECT");
+    message.set_url(AUTHORITY, false).expect("authority");
+    message.set_http_version(1, 1);
+    message
+        .headers_mut()
+        .set(HttpHeaderCode::Host, AUTHORITY.as_bytes());
+    assert!(source.producer().headers(message, false));
+    source
+}
+
+/// A CONNECT source that cancels the caller's token inside its head poll
+/// and then returns the ready head.
+struct CancelCallerOnHead {
+    inner: HttpStreamSource,
+    head: Option<LocalSourceFuture<Result<HttpHeaderEvent, HttpError>>>,
+    cancellation: Rc<CancellationSource>,
+}
+
+impl CancelCallerOnHead {
+    fn new(cancellation: Rc<CancellationSource>) -> Self {
+        let mut inner = direct_connect_source();
+        let head = inner.read_header_event();
+        Self {
+            inner,
+            head: Some(head),
+            cancellation,
+        }
+    }
+}
+
+impl HttpSource for CancelCallerOnHead {
+    fn read_header_event(&mut self) -> LocalSourceFuture<Result<HttpHeaderEvent, HttpError>> {
+        self.head
+            .take()
+            .unwrap_or_else(|| self.inner.read_header_event())
+    }
+
+    fn read_body_event(
+        &mut self,
+        maximum: u32,
+    ) -> LocalSourceFuture<Result<HttpBodyEvent, HttpError>> {
+        self.inner.read_body_event(maximum)
+    }
+
+    fn stop_reading(&mut self, error: Option<HttpErrorCode>) {
+        self.inner.stop_reading(error);
+    }
+
+    fn polls_header_events(&self) -> bool {
+        true
+    }
+
+    fn poll_header_event(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<HttpHeaderEvent, HttpError>> {
+        self.cancellation.request_cancellation();
+        self.head
+            .as_mut()
+            .expect("the ready head")
+            .as_mut()
+            .poll(context)
+    }
+}
+
+/// A direct `submit_connect` cancelled before its head is submitted fails
+/// with the caller's cancellation, even when the head is ready and the
+/// session is draining: the ready head does not reach the driver, so the
+/// draining session's refusal does not replace the cancellation.
+#[test]
+fn owned_submit_connect_cancelled_unsubmitted_reports_the_cancellation() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let proxy = Proxy::start().await;
+            let session = proxy
+                .connect_owned(&context, SessionParams::default())
+                .await;
+            let reservation = session.reserve_request().expect("proxy reservation");
+            session.initiate_drain().expect("the session drains");
+            let source = direct_connect_source();
+            let token = CancellationSource::new();
+            let send = session.submit_connect(
+                HttpSourceHolder::new(Box::new(source)),
+                reservation,
+                token.token(),
+            );
+            token.request_cancellation();
+            let error = send
+                .await
+                .err()
+                .expect("the cancellation fails the submission");
+            assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                proxy.slots.tunnels.borrow().is_empty(),
+                "the ready head did not reach the proxy"
+            );
+            drop(session);
+            proxy.shutdown().await;
+        })
+    });
+}
+
+/// The caller's cancellation around a direct submission's commit. Polled
+/// once, the submission is queued with the driver task still to run, so a
+/// cancellation sampled in the next poll keeps the CONNECT from the wire.
+/// Once the driver has committed a submission its submitter has not polled
+/// again, a cancellation before that poll does not take the response back.
+#[test]
+fn owned_submit_connect_caller_cancellation_around_the_commit() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let proxy = Proxy::start().await;
+            let session = proxy
+                .connect_owned(&context, SessionParams::default())
+                .await;
+            let token = CancellationSource::new();
+            let mut send = session.submit_connect(
+                HttpSourceHolder::new(Box::new(direct_connect_source())),
+                session.reserve_request().expect("proxy reservation"),
+                token.token(),
+            );
+            assert!(
+                poll_once(&mut send).await.is_pending(),
+                "the head is submitted and the driver has not run"
+            );
+            token.request_cancellation();
+            assert!(
+                poll_once(&mut send).await.is_pending(),
+                "the driver still has not run"
+            );
+            let error = send
+                .await
+                .err()
+                .expect("the cancellation fails the queued submission");
+            assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+            assert!(
+                proxy.slots.tunnels.borrow().is_empty(),
+                "the proxy did not receive the cancelled CONNECT"
+            );
+
+            let token = CancellationSource::new();
+            let mut send = session.submit_connect(
+                HttpSourceHolder::new(Box::new(direct_connect_source())),
+                session.reserve_request().expect("proxy reservation"),
+                token.token(),
+            );
+            assert!(
+                poll_once(&mut send).await.is_pending(),
+                "the head is submitted and the driver has not run"
+            );
+            let tunnel = proxy.tunnel().await;
+            token.request_cancellation();
+            let Poll::Ready(response) = poll_once(&mut send).await else {
+                panic!("the committed response is ready in the poll that samples the cancellation");
+            };
+            let response = response.expect("the committed response is delivered");
+            assert_eq!(response.stream, STREAM_1);
+            tunnel.accept();
+            let mut source = response.source;
+            let head = source
+                .read_header_event()
+                .await
+                .expect("the tunnel the cancellation did not touch");
+            assert_eq!(head.headers().response_status(), Some(200));
+            drop((source, tunnel));
+            drop(session);
+            proxy.shutdown().await;
+        })
+    });
+}
+
+/// A source whose head poll cancels the caller and returns the ready head:
+/// the submission samples that cancellation before it returns pending, so
+/// the driver task that runs next does not commit the CONNECT.
+#[test]
+fn owned_submit_connect_cancellation_during_the_head_poll_stops_the_commit() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let proxy = Proxy::start().await;
+            let session = proxy
+                .connect_owned(&context, SessionParams::default())
+                .await;
+            let token = Rc::new(CancellationSource::new());
+            let source = CancelCallerOnHead::new(Rc::clone(&token));
+            let mut send = session.submit_connect(
+                HttpSourceHolder::new(Box::new(source)),
+                session.reserve_request().expect("proxy reservation"),
+                token.token(),
+            );
+            assert!(
+                poll_once(&mut send).await.is_pending(),
+                "the head is submitted and the driver has not run"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                proxy.slots.tunnels.borrow().is_empty(),
+                "the proxy did not receive the cancelled CONNECT"
+            );
+            let error = send
+                .await
+                .err()
+                .expect("the cancellation fails the queued submission");
+            assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+            drop(session);
+            proxy.shutdown().await;
+        })
+    });
+}
+
+/// A session rejects a reservation that another session of its type issued.
+/// The reservation carries its issuer, so a submission through the wrong
+/// session would otherwise send the CONNECT on the issuer.
+#[test]
+fn owned_submit_connect_rejects_another_sessions_reservation() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let proxy = Proxy::start().await;
+            let issuer = proxy
+                .connect_owned(&context, SessionParams::default())
+                .await;
+            let other = proxy
+                .connect_owned(&context, SessionParams::default())
+                .await;
+            let error = other
+                .submit_connect(
+                    HttpSourceHolder::new(Box::new(direct_connect_source())),
+                    issuer.reserve_request().expect("proxy reservation"),
+                    CancellationToken::never(),
+                )
+                .await
+                .err()
+                .expect("the foreign reservation fails the submission");
+            assert_eq!(error.code(), HttpErrorCode::INTERNAL_ERROR);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                proxy.slots.tunnels.borrow().is_empty(),
+                "the CONNECT did not reach the proxy on either session"
+            );
+            drop((issuer, other));
             proxy.shutdown().await;
         })
     });

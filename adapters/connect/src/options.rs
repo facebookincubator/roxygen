@@ -10,11 +10,10 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use roxygen_client::connector::ClientSessionStats;
 use roxygen_client::connector::SessionParams;
 use roxygen_client::pool::AttachedPoolParams;
 use roxygen_session::experimental::PingProbeConfig;
-use roxygen_session::session::LifecycleObserver;
+use roxygen_session::owned::OwnedUpstreamObserver;
 
 use crate::error::ConnectError;
 use crate::worker::CredentialIndexingStrategy;
@@ -38,12 +37,13 @@ pub(crate) const NATIVE_CONNECT_TIMEOUT: Duration = Duration::ZERO;
 /// options (TCP keepalive and `TCP_USER_TIMEOUT`). Setup is bounded by `acquire_timeout` and
 /// `response_timeout`.
 ///
-/// Buffered tunnel bytes stay below `max_tunnels × (3 × bridge_capacity + 112 KiB)` for bridges,
-/// native egress buffers, the native session's per-stream egress queue (just under 64 KiB, filled
-/// from the egress buffer whatever the stream's flow-control window), and copy buffers, plus
-/// unread downloads of at most `stream_receive_window` per tunnel and `connection_receive_window`
-/// per session, plus 64 KiB transport read and write buffers per session. A relay buffers less
-/// than a bridge. With the defaults the first two terms are 304 MiB and 2 GiB.
+/// Buffered tunnel bytes stay below `max_tunnels × (3 × bridge_capacity + 112 KiB)` for
+/// bridges, native egress buffers, the native session's one pending upload event per stream
+/// (just under 64 KiB, read from the egress buffer whatever the stream's flow-control window),
+/// and copy buffers, plus unread downloads of at most `stream_receive_window` per tunnel and
+/// `connection_receive_window` per session, plus 64 KiB transport read and write buffers per
+/// session. A relay buffers less than a bridge. With the defaults the first two terms are
+/// 304 MiB and 2 GiB.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConnectOptions {
     /// Live routes, retiring ones included.
@@ -69,7 +69,9 @@ pub struct ConnectOptions {
     pub max_age: Duration,
     /// Bounds one connect's admission queue, pool acquisition, dial, and TLS, from admission.
     pub acquire_timeout: Duration,
-    /// Bounds the CONNECT response head after each attempt commits its request.
+    /// Bounds each attempt's commit, and its CONNECT response head after the request commits. A
+    /// commit that times out did not send the proxy the CONNECT, so it is retried like
+    /// another unprocessed attempt; a head that times out fails committed.
     pub response_timeout: Duration,
     /// `SETTINGS_INITIAL_WINDOW_SIZE` of every session: the unread download one tunnel's native
     /// stream holds at most. The default 2 MiB allows 2 GiB across 1024 tunnels.
@@ -79,9 +81,9 @@ pub struct ConnectOptions {
     /// never shrink. The default 32 MiB covers 16 full default stream windows.
     pub connection_receive_window: u32,
     /// Bytes per direction of each bridge, also every tunnel's native egress buffer, which
-    /// accepts one write past it. With copy buffers and the native egress queue a bridge buffers
-    /// three times this plus 112 KiB, 304 KiB at the default 64 KiB, and a relay once this plus
-    /// 112 KiB.
+    /// accepts one write past it. With copy buffers and the native pending upload event a
+    /// bridge buffers three times this plus 112 KiB, 304 KiB at the default 64 KiB, and a
+    /// relay once this plus 112 KiB.
     pub bridge_capacity: usize,
     /// How long a dial that completed TLS without h2 makes its route key fail immediately; zero
     /// disables the negative cache.
@@ -200,8 +202,7 @@ impl ConnectOptions {
     /// The parameters of every attached session.
     pub(crate) fn session_params(
         &self,
-        lifecycle_observer: Rc<dyn LifecycleObserver>,
-        session_stats: Rc<dyn ClientSessionStats>,
+        upstream_observer: Rc<dyn OwnedUpstreamObserver>,
     ) -> SessionParams {
         let defaults = SessionParams::http_client_defaults(Some(Duration::ZERO));
         let mut settings = defaults.settings.clone();
@@ -217,8 +218,7 @@ impl ConnectOptions {
             stream_read_timeout: Some(Duration::ZERO),
             connection_read_timeout: Some(Duration::ZERO),
             write_timeout: Some(Duration::ZERO),
-            lifecycle_observer: Some(lifecycle_observer),
-            session_stats: Some(session_stats),
+            upstream_observer: Some(upstream_observer),
             header_indexing_strategy: Some(Rc::new(CredentialIndexingStrategy)),
             ping_probes: (!self.ping_interval.is_zero()).then_some(PingProbeConfig {
                 interval: self.ping_interval,
@@ -252,8 +252,7 @@ mod tests {
 
     use roxygen_http2::hpack::HeaderName;
     use roxygen_session::experimental::PingProbeConfig;
-    use roxygen_session::http2::stats::Http2SessionStats;
-    use roxygen_session::session::LifecycleObserver;
+    use roxygen_session::owned::OwnedUpstreamObserver;
 
     use super::ConnectOptions;
     use super::NATIVE_CONNECT_TIMEOUT;
@@ -262,11 +261,7 @@ mod tests {
 
     struct NoObserver;
 
-    impl LifecycleObserver for NoObserver {}
-
-    struct NoStats;
-
-    impl Http2SessionStats for NoStats {}
+    impl OwnedUpstreamObserver for NoObserver {}
 
     #[test]
     fn defaults_match_the_pooled_connect_specification() {
@@ -537,7 +532,7 @@ mod tests {
             connection_receive_window: 9_000_000,
             ..Default::default()
         };
-        let params = options.session_params(Rc::new(NoObserver), Rc::new(NoStats));
+        let params = options.session_params(Rc::new(NoObserver));
         assert_eq!(params.stream_read_timeout, Some(Duration::ZERO));
         assert_eq!(params.connection_read_timeout, Some(Duration::ZERO));
         assert_eq!(params.write_timeout, Some(Duration::ZERO));
@@ -551,8 +546,11 @@ mod tests {
             .map(|setting| setting.value)
             .collect();
         assert_eq!(windows, [300_000]);
-        assert!(params.lifecycle_observer.is_some());
-        assert!(params.session_stats.is_some());
+        assert!(params.upstream_observer.is_some());
+        assert!(
+            params.lifecycle_observer.is_none() && params.session_stats.is_none(),
+            "the owned driver takes the upstream observer alone"
+        );
         let strategy = params
             .header_indexing_strategy
             .expect("credential indexing strategy");
@@ -612,7 +610,7 @@ mod tests {
             ping_timeout: Duration::from_millis(70),
             ..Default::default()
         };
-        let params = options.session_params(Rc::new(NoObserver), Rc::new(NoStats));
+        let params = options.session_params(Rc::new(NoObserver));
         assert_eq!(
             params.ping_probes,
             Some(PingProbeConfig {
@@ -627,7 +625,7 @@ mod tests {
         assert_eq!(params.write_timeout, Some(Duration::ZERO));
         assert_eq!(
             ConnectOptions::default()
-                .session_params(Rc::new(NoObserver), Rc::new(NoStats))
+                .session_params(Rc::new(NoObserver))
                 .ping_probes
                 .map(|probes| (probes.interval, probes.timeout)),
             Some((Duration::from_secs(20), Duration::from_secs(10))),
@@ -638,9 +636,7 @@ mod tests {
             ..options
         };
         assert_eq!(
-            disabled
-                .session_params(Rc::new(NoObserver), Rc::new(NoStats))
-                .ping_probes,
+            disabled.session_params(Rc::new(NoObserver)).ping_probes,
             None,
             "a zero interval sends no probe",
         );

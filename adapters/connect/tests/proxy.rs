@@ -831,6 +831,11 @@ impl Proxy {
         self.senders.stop_reading.send_replace(true);
     }
 
+    /// Polls every connection again after `stop_reading`.
+    pub(crate) fn resume_reading(&self) {
+        self.senders.stop_reading.send_replace(false);
+    }
+
     /// Closes the gate that `gated-sink` streams wait on before reading, which resets
     /// `early-eof-gated-reset` and `greet-end-gated-reset` streams.
     pub(crate) fn close_gate(&self) {
@@ -976,8 +981,10 @@ async fn serve_connection<Io>(
             ConnectionEvent::Goaway => connection.graceful_shutdown(),
             ConnectionEvent::Abort => connection.abrupt_shutdown(Reason::INTERNAL_ERROR),
             ConnectionEvent::StopReading => {
-                let _ = stop.changed().await;
-                break;
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = stop_reading.wait_for(|stopped| !*stopped) => {}
+                }
             }
             ConnectionEvent::Command(Some(ConnectionCommand::GracefulShutdown(done))) => {
                 connection.graceful_shutdown();

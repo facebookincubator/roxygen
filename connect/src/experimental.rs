@@ -29,7 +29,6 @@ use roxygen_core::error::HttpError;
 use roxygen_core::message::HttpMessage;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::worker::WorkerContext;
-use roxygen_session::session::RequestReservation;
 
 use crate::async_transport::HttpConnectAsyncTransport;
 use crate::session::ConnectSession;
@@ -120,11 +119,13 @@ pub trait ConnectAbortExt {
     /// when it is repeated. After a proxy reset, the transport's reads keep
     /// reporting the proxy's error code.
     ///
-    /// Call it from owner-local code. Inside a session callout, such as an
-    /// egress source callback, the session cannot reset the stream. The call
-    /// then uses up the stream's one abort and only closes both directions
-    /// locally. While the upload is open, the failed upload resets the
-    /// stream. Otherwise the stream stays open until the proxy ends it.
+    /// Call it from owner-local code. An owned session records the cancel
+    /// and resets the stream in its driver's next turn. Inside a classic
+    /// session's callout, such as an egress source callback, that session
+    /// cannot reset the stream. The call then uses up the stream's one abort
+    /// and only closes both directions locally. While the upload is open, the
+    /// failed upload resets the stream. Otherwise the stream stays open
+    /// until the proxy ends it.
     ///
     /// # Panics
     ///
@@ -156,8 +157,10 @@ impl ConnectAbortExt for HttpConnectAsyncTransport {
 /// upgraded.
 ///
 /// The reset covers only the connect future. Once it returns the stream,
-/// dropping the stream closes it gracefully. To discard an established stream
-/// that was never handed on, reset it with [`ConnectAbortExt::abort`].
+/// dropping the stream takes the default teardown: a classic session keeps
+/// its upgraded-stream teardown, and an owned session resets a stream whose
+/// download is still open. To discard an established stream that was never
+/// handed on, reset it with [`ConnectAbortExt::abort`].
 ///
 /// # Panics
 ///
@@ -171,7 +174,7 @@ impl ConnectAbortExt for HttpConnectAsyncTransport {
 pub fn connect_with_reset_on_cancel<S: ConnectSession>(
     context: &WorkerContext,
     session: &S,
-    reservation: RequestReservation,
+    reservation: S::Reservation,
     authority: &str,
     timeout: Duration,
     connect_headers: RequestHeaderMap,
@@ -200,7 +203,7 @@ pub fn connect_with_reset_on_cancel<S: ConnectSession>(
 pub fn connect_unique_with_reset_on_cancel<S: ConnectSession>(
     context: &WorkerContext,
     session: S,
-    reservation: RequestReservation,
+    reservation: S::Reservation,
     authority: &str,
     timeout: Duration,
     connect_headers: RequestHeaderMap,

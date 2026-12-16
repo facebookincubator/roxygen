@@ -3371,6 +3371,15 @@ where
                 }
             }
             self.check_cancel_after(&mut ran);
+            if UPSTREAM
+                && self.eof_processed
+                && self.failure.fatal.is_none()
+                && self.fail_eof_blocked()
+            {
+                progress = true;
+                ran = true;
+                self.check_cancel_after(&mut ran);
+            }
             if !self.transport_reset
                 && (!self.egress.is_empty() || self.connection.state.zero_write_pending)
                 && self.can_start_write()
@@ -6852,6 +6861,46 @@ where
                 || observer.cancel_events(&self.context, &error),
             );
         }
+    }
+
+    /// Fails the upstream streams whose pending body needs send credit the peer's EOF made
+    /// final: a WINDOW_UPDATE or SETTINGS cannot arrive, so a flow-blocked upload would
+    /// otherwise hold the session open for a window that cannot open. An upload with credit,
+    /// one whose bytes have not arrived, and an empty end keep the session open, as a held
+    /// upload after EOF does. Returns whether any stream failed.
+    #[cold]
+    #[inline(never)]
+    fn fail_eof_blocked(&mut self) -> bool {
+        let connection_credit = self.connection.codec.available_send();
+        let mut blocked: Vec<StreamId> = self
+            .streams
+            .iter()
+            .filter(|(_, stream)| {
+                stream.awaits_credit()
+                    && !stream.ingress_rejected
+                    && (connection_credit == 0 || stream.send_window.non_negative_size() == 0)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        blocked.sort_unstable();
+        for id in &blocked {
+            self.handle_failure(Failure {
+                stream: *id,
+                error: failure(HttpErrorCode::TRANSPORT_EOF, b"transport EOF"),
+                status: None,
+                wire_code: None,
+                direction: HttpExceptionDirection::Ingress,
+                new_stream: false,
+                ingress: false,
+                header_rate_limit: false,
+                rejected_before: false,
+            });
+            self.check_cancel();
+            if self.failure.fatal.is_some() {
+                break;
+            }
+        }
+        !blocked.is_empty()
     }
 
     #[cold]

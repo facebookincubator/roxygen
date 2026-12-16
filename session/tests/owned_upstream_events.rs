@@ -2201,6 +2201,188 @@ fn upstream_observer_reports_a_stream_and_connection_failure_in_one_parse() {
     });
 }
 
+/// A stream refused before its submitter takes the response names itself
+/// in the release before delivery, its retirement, and the submission's
+/// retirement after it, so an observer can keep the stream's evidence until
+/// the submitter arrives and drop it after.
+#[test]
+fn upstream_observer_names_a_stream_released_before_delivery() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let (session, mut wire) = event_session(context, |_| {});
+            let (run, ()) = futures::join!(session.run(), async {
+                wire.settings();
+                let submission = wire.handle.reserve_request().unwrap().submit(
+                    request_head(HttpMethod::Get, true, None),
+                    HttpSourceHolder::empty(),
+                    CancellationToken::never(),
+                );
+                settle().await;
+                assert_eq!(wire.frames().header_streams, [StreamId::new(1)]);
+                let refused = reset(&mut wire, 1, H2ErrorCode::REFUSED_STREAM);
+                wire.data(refused);
+                until_event(&wire, "stream_retired(1)").await;
+                assert!(
+                    in_order(
+                        &wire.events(),
+                        &[
+                            "capacity_released_before_delivery(1)",
+                            "capacity_released(1)",
+                            "stream_retired(1)",
+                        ],
+                    ),
+                    "{:?}",
+                    wire.events()
+                );
+                let error = submission.await.err().expect("the peer refused the stream");
+                assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+                assert!(
+                    in_order(
+                        &wire.events(),
+                        &[
+                            "stream_retired(1)",
+                            "released_submission_retired(1,ErrorTaken)"
+                        ],
+                    ),
+                    "{:?}",
+                    wire.events()
+                );
+                wire.handle.close_when_idle().unwrap();
+                settle().await;
+            });
+            run.expect("the finished session closes cleanly");
+        })
+    });
+}
+
+/// A malformed response head and a refusal of its stream in one read, while
+/// the submitter has not taken the response: the peer bytes came first, so
+/// the request stays processed, its committed response is delivered with
+/// the ingress error, and the observer does not receive a peer reset. An
+/// RST_STREAM(`REFUSED_STREAM`) and a GOAWAY whose last-stream-id is below
+/// the stream behave the same.
+#[test]
+fn a_malformed_response_before_a_refusal_leaves_the_request_processed() {
+    for goaway_refusal in [false, true] {
+        run_on_worker(move |context| {
+            Box::pin(async move {
+                let (session, mut wire) = event_session(context, |_| {});
+                let (run, ()) = futures::join!(session.run(), async {
+                    wire.settings();
+                    let submission = wire.handle.reserve_request().unwrap().submit(
+                        request_head(HttpMethod::Get, true, None),
+                        HttpSourceHolder::empty(),
+                        CancellationToken::never(),
+                    );
+                    settle().await;
+                    assert_eq!(wire.frames().header_streams, [StreamId::new(1)]);
+                    let mut batch = server_duplicate_content_length_response();
+                    batch.extend(if goaway_refusal {
+                        goaway(&mut wire, 0, H2ErrorCode::NO_ERROR)
+                    } else {
+                        reset(&mut wire, 1, H2ErrorCode::REFUSED_STREAM)
+                    });
+                    wire.data(batch);
+                    until_event(&wire, "ingress_error(1)").await;
+                    settle().await;
+                    assert!(
+                        !submission.request_unprocessed(),
+                        "the malformed response proves the peer processed the request"
+                    );
+                    assert_eq!(
+                        wire.log.count("peer_reset(1,REFUSED_STREAM)"),
+                        0,
+                        "{:?}",
+                        wire.events()
+                    );
+                    let (stream, mut source, control) = submission
+                        .await
+                        .expect("the committed response is delivered")
+                        .into_source_parts();
+                    assert_eq!(stream, StreamId::new(1));
+                    assert!(!control.request_unprocessed());
+                    let error = source
+                        .read_header_event()
+                        .await
+                        .err()
+                        .expect("the malformed response fails the source");
+                    assert_eq!(error.code(), HttpErrorCode::PROTOCOL_ERROR);
+                    drop((source, control));
+                    if !goaway_refusal {
+                        wire.handle.close_when_idle().unwrap();
+                    }
+                    settle().await;
+                });
+                run.expect("the finished session closes cleanly");
+            })
+        });
+    }
+}
+
+/// Malformed heads for streams the driver does not hold -- a closed stream and many
+/// fresh ids -- are not reported, so an observer does not accumulate an entry per id
+/// and a future stream does not inherit a response it never received.
+#[test]
+fn upstream_observer_ignores_ingress_errors_of_unknown_streams() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let (session, mut wire) = event_session(context, |_| {});
+            let (run, ()) = futures::join!(session.run(), async {
+                wire.settings();
+                let first = get(&wire).await;
+                let head = response_head(&mut wire.peer, StreamId::new(1), 200, true, Some(0));
+                wire.data(head);
+                until_event(&wire, "capacity_released(1)").await;
+                drop(first);
+                settle().await;
+                let mut malformed = Vec::new();
+                for stream in [1_u64, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 101, 10_001] {
+                    let mut message = HttpMessage::new();
+                    message.set_status_code(200).unwrap();
+                    message
+                        .headers_mut()
+                        .add(HttpHeaderCode::ContentLength, b"100");
+                    message
+                        .headers_mut()
+                        .add(HttpHeaderCode::ContentLength, b"200");
+                    malformed.extend(peer_frame(
+                        &mut wire,
+                        EgressFrame::Headers {
+                            stream: StreamId::new(stream),
+                            message: &message,
+                            end_stream: true,
+                            extra_headers: None,
+                        },
+                    ));
+                }
+                wire.data(malformed);
+                settle().await;
+                assert!(
+                    !wire
+                        .events()
+                        .iter()
+                        .any(|event| event.starts_with("ingress_error")),
+                    "an unknown stream does not get an observer entry: {:?}",
+                    wire.events()
+                );
+                // Stream 3 was one of the fresh ids. It opens cleanly, and an
+                // ingress error was not recorded against it before its response.
+                let (stream, mut source, _control) = get(&wire).await;
+                assert_eq!(stream, StreamId::new(3));
+                let head = response_head(&mut wire.peer, stream, 200, true, Some(0));
+                wire.data(head);
+                let head = source.read_header_event().await.expect("the 200 head");
+                assert_eq!(head.headers().response_status(), Some(200));
+                until_event(&wire, "capacity_released(3)").await;
+                assert_eq!(wire.log.count("ingress_error(3)"), 0, "{:?}", wire.events());
+                wire.handle.close_when_idle().unwrap();
+                settle().await;
+            });
+            run.expect("the finished session closes cleanly");
+        })
+    });
+}
+
 /// An error GOAWAY is a connection ingress error, not a drain, and the GOAWAY itself is
 /// reported before the failure it causes.
 #[test]
