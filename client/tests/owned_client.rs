@@ -3282,12 +3282,14 @@ mod http3 {
         }
     }
 
-    /// Connects an HTTP/3 session to `localhost` at `address` from a new endpoint on the worker.
-    pub(super) async fn connect(
+    /// Builds the endpoint and the parameters that a dial to `localhost` at `address` needs.
+    /// The first call in a process also generates `LOCALHOST`, so a test that times a dial
+    /// calls this before it starts its clock.
+    fn prepared(
         context: &WorkerContext,
         address: SocketAddr,
         dial: Dial,
-    ) -> Result<OwnedClientSession, HttpError> {
+    ) -> Result<(H3ClientEndpoint, Http3ConnectParams, CancellationToken), HttpError> {
         let config = client_config(dial.transport, dial.tls);
         let endpoint = H3ClientEndpoint::spawn(context, config.tls().secure_random())?;
         let params = Http3ConnectParams {
@@ -3297,7 +3299,17 @@ mod http3 {
             settings: dial.settings,
             connect_timeout: dial.connect_timeout,
         };
-        OwnedClientSession::connect_http3(context, &endpoint, params, dial.cancellation).await
+        Ok((endpoint, params, dial.cancellation))
+    }
+
+    /// Connects an HTTP/3 session to `localhost` at `address` from a new endpoint on the worker.
+    pub(super) async fn connect(
+        context: &WorkerContext,
+        address: SocketAddr,
+        dial: Dial,
+    ) -> Result<OwnedClientSession, HttpError> {
+        let (endpoint, params, cancellation) = prepared(context, address, dial)?;
+        OwnedClientSession::connect_http3(context, &endpoint, params, cancellation).await
     }
 
     fn limited_to(max_concurrent_requests: u32) -> Dial {
@@ -3446,8 +3458,10 @@ mod http3 {
         let timeout = Duration::from_millis(200);
         let (failed, elapsed, datagrams) = run_on_worker(move |context| async move {
             let peer = tokio::net::UdpSocket::from_std(peer).expect("the peer's socket");
-            let started = Instant::now();
-            let failed = connect(
+            // The connect timeout bounds the handshake from the start of the connection.
+            // Building the config and the endpoint first keeps the certificate that the
+            // process generates once, and the rest of the caller's setup, out of that bound.
+            let (endpoint, params, cancellation) = prepared(
                 &context,
                 address,
                 Dial {
@@ -3455,9 +3469,13 @@ mod http3 {
                     ..Dial::default()
                 },
             )
-            .await
-            .err()
-            .map(|error| (error.code(), H3Failure::of(&error).map(H3Failure::kind)));
+            .expect("the endpoint starts");
+            let started = Instant::now();
+            let failed =
+                OwnedClientSession::connect_http3(&context, &endpoint, params, cancellation)
+                    .await
+                    .err()
+                    .map(|error| (error.code(), H3Failure::of(&error).map(H3Failure::kind)));
             let elapsed = started.elapsed();
             let initial = receives_within(&peer, CLOSE_BOUND).await;
             (
