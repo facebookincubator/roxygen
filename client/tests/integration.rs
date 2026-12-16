@@ -298,7 +298,7 @@ fn start_plain_server() -> (ScopedHttpServer, Arc<ServerStats>) {
     (server, stats)
 }
 
-fn start_tls_server(protocols: &[&[u8]]) -> (ScopedHttpServer, Vec<u8>) {
+pub(crate) fn start_tls_server(protocols: &[&[u8]]) -> (ScopedHttpServer, Vec<u8>) {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .expect("test certificate is generated");
     let certificate = generated.cert.der().to_vec();

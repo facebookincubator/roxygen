@@ -62,13 +62,14 @@ pub(crate) use waiter_queue::take_waiter_search_skips_for_test;
 use crate::connector::CertVerifyLogFn;
 use crate::connector::ClientSession;
 use crate::connector::ConnectionParams;
-use crate::connector::CoroDnsResolver;
 use crate::connector::DnsResolver;
 use crate::connector::HttpConnector;
 use crate::connector::LocalClientFuture;
 use crate::connector::ResolvedHost;
 use crate::connector::SessionConnector;
 use crate::connector::SessionParams;
+use crate::connector::resolve_destination;
+use crate::experimental::owned::OwnedAttachedSessionFactory;
 use crate::experimental::owned::OwnedClientSession;
 use crate::experimental::owned::OwnedGetSessionResult;
 use crate::experimental::owned::OwnedPoolStats;
@@ -411,6 +412,21 @@ impl Future for NativeConnectFuture {
     }
 }
 
+struct OwnedConnectFuture {
+    future: LocalClientFuture<Result<OwnedClientSession, HttpError>>,
+}
+
+impl Future for OwnedConnectFuture {
+    type Output = Result<OwnedClientSession, AttachedConnectFailure>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        self.future
+            .as_mut()
+            .poll(context)
+            .map(|result| result.map_err(AttachedConnectFailure::from))
+    }
+}
+
 struct LegacyAttachedSessionFactory(Rc<dyn AttachedSessionFactory>);
 
 impl AttachedSessionFactoryWithCause for LegacyAttachedSessionFactory {
@@ -426,6 +442,26 @@ impl AttachedSessionFactoryWithCause for LegacyAttachedSessionFactory {
     }
 }
 
+/// An attached pool's factory. The pool takes it when it drains, and the
+/// variant stays, so that the pool's session kind survives the drain.
+enum AttachedFactory {
+    Uniplex(Option<Rc<dyn AttachedSessionFactoryWithCause>>),
+    Owned(Option<Rc<dyn OwnedAttachedSessionFactory>>),
+}
+
+impl AttachedFactory {
+    fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
+    }
+
+    fn take(&mut self) -> Self {
+        match self {
+            Self::Uniplex(factory) => Self::Uniplex(factory.take()),
+            Self::Owned(factory) => Self::Owned(factory.take()),
+        }
+    }
+}
+
 enum PoolBackend {
     Native {
         address: SocketAddress,
@@ -435,7 +471,7 @@ enum PoolBackend {
     },
     Attached {
         security: TransportSecurity,
-        factory: Option<Rc<dyn AttachedSessionFactoryWithCause>>,
+        factory: AttachedFactory,
         max_retiring: Option<u32>,
         pending_connect_credit: u32,
     },
@@ -462,12 +498,25 @@ impl PoolBackend {
         }
     }
 
-    /// Only an owned HTTP/1.1 pool indexes its sessions and fails the acquisition that
-    /// started a failed dial.
+    /// Whether the pool's sessions are owned client sessions, dialed or attached.
+    fn holds_owned(&self) -> bool {
+        match self {
+            Self::Native { .. } => false,
+            Self::Attached { factory, .. } => factory.is_owned(),
+            Self::Owned { .. } => true,
+        }
+    }
+
+    /// Only a plaintext owned HTTP/1.1 pool indexes its sessions and fails the
+    /// acquisition that started a failed dial. A TLS dial lands on the protocol
+    /// ALPN selects and an attached session has its own protocol, so those pools can
+    /// hold both protocols.
     fn is_owned_http1(&self) -> bool {
         matches!(
             self,
-            Self::Owned { connection, .. } if connection.plaintext_protocol == CodecProtocol::Http11
+            Self::Owned { connection, .. }
+                if matches!(connection.transport, crate::connector::ClientTransportOptions::Plaintext)
+                    && connection.plaintext_protocol == CodecProtocol::Http11
         )
     }
 }
@@ -585,8 +634,8 @@ impl HttpSessionFactory for SimpleHttpSessionFactory {
     }
 }
 
-/// A pooled session. Each pool holds one kind: native and attached pools hold
-/// uniplex `ClientSession`s, and owned pools hold owned client sessions.
+/// A pooled session. Each pool holds one kind, uniplex `ClientSession`s or
+/// owned client sessions, dialed or attached.
 #[derive(Clone)]
 pub(crate) enum PooledSession {
     Uniplex(ClientSession),
@@ -605,6 +654,14 @@ impl PooledSession {
         match self {
             Self::Uniplex(session) => session.is_draining(),
             Self::Owned(session) => session.is_draining(),
+        }
+    }
+
+    /// Whether the driver closed admission without a pool to report it to.
+    fn is_admission_closed(&self) -> bool {
+        match self {
+            Self::Uniplex(_) => false,
+            Self::Owned(session) => session.is_admission_closed(),
         }
     }
 
@@ -675,6 +732,15 @@ impl PooledSession {
     fn release_claim(&self, waiter: u64) {
         if let Self::Owned(session) = self {
             session.release_claim(waiter);
+        }
+    }
+
+    /// Whether a reservation or an exchange is outstanding, as an attached
+    /// pool checks a factory's session.
+    fn has_outstanding_requests(&self) -> bool {
+        match self {
+            Self::Uniplex(session) => session.active_transactions() != 0,
+            Self::Owned(session) => session.has_outstanding_requests(),
         }
     }
 
@@ -790,11 +856,18 @@ impl PooledSession {
         }
     }
 
-    /// The uniplex session of a native or attached pool's entry.
+    fn protocol(&self) -> CodecProtocol {
+        match self {
+            Self::Uniplex(session) => session.protocol(),
+            Self::Owned(session) => session.protocol(),
+        }
+    }
+
+    /// The uniplex session of a classic pool's entry.
     fn into_client_session(self) -> ClientSession {
         match self {
             Self::Uniplex(session) => session,
-            Self::Owned(_) => unreachable!("native and attached pools hold uniplex sessions"),
+            Self::Owned(_) => unreachable!("classic pools hold uniplex sessions"),
         }
     }
 }
@@ -2042,7 +2115,7 @@ impl PoolState {
     /// worker's admission here for all of its sessions, once per acquisition step and
     /// again after a drain the step runs. A `ClientSession` checks its own.
     fn admits_reservations(&self) -> bool {
-        !matches!(self.backend, PoolBackend::Owned { .. }) || worker_admits(self.context.handle())
+        !self.backend.holds_owned() || worker_admits(self.context.handle())
     }
 
     /// When the longest-idle session became idle, or `None` while every session is busy.
@@ -2462,12 +2535,13 @@ pub(crate) fn record_reservation(
     }
 }
 
-/// Lists an owned HTTP/1.1 session whose slot turned returning as a busy session that can
-/// take an exchange. The slot turns returning when the exchange's consumer completes, or when
-/// a reservation taken on that slot is released. As for a returned slot's release, the
-/// session moves to the back of the pool's order and joins the index's busy list, so that
-/// selection can take it before its driver retires the exchange. Returns false without
-/// changes when the pool is borrowed further up the stack.
+/// Records an owned HTTP/1.1 session whose slot turned returning, when the exchange's
+/// consumer completes or a reservation taken on that slot is released. As for a returned
+/// slot's release, the session moves to the back of the pool's order, so that selection
+/// can take it before its driver retires the exchange. An indexed pool also lists it as a
+/// busy session that can take an exchange; a pool that scans finds it in its order, with
+/// the indexing a no-op. Returns false without changes when the pool is borrowed further
+/// up the stack.
 pub(crate) fn record_returning(pool: &Rc<RefCell<PoolState>>, session: &PooledSession) -> bool {
     let Ok(mut state) = pool.try_borrow_mut() else {
         return false;
@@ -2664,11 +2738,17 @@ enum ConnectionFactory {
     },
     Attached {
         security: TransportSecurity,
-        factory: Rc<dyn AttachedSessionFactoryWithCause>,
+        factory: AttachedConnection,
     },
     Owned {
         address: SocketAddress,
     },
+}
+
+/// The factory of one attached connection attempt.
+enum AttachedConnection {
+    Uniplex(Rc<dyn AttachedSessionFactoryWithCause>),
+    Owned(Rc<dyn OwnedAttachedSessionFactory>),
 }
 
 /// The configuration of one native or owned connection attempt, read from the
@@ -2681,7 +2761,7 @@ enum DialConfig {
 /// One connection attempt's dial: a uniplex session's, or an owned session's.
 enum Dial {
     Uniplex(LocalClientFuture<Result<ClientSession, AttachedConnectFailure>>),
-    Owned(LocalClientFuture<Result<OwnedClientSession, HttpError>>),
+    Owned(LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>),
 }
 
 impl Future for Dial {
@@ -2693,11 +2773,10 @@ impl Future for Dial {
                 .as_mut()
                 .poll(context)
                 .map(|result| result.map(PooledSession::Uniplex)),
-            Self::Owned(future) => future.as_mut().poll(context).map(|result| {
-                result
-                    .map(PooledSession::Owned)
-                    .map_err(AttachedConnectFailure::from)
-            }),
+            Self::Owned(future) => future
+                .as_mut()
+                .poll(context)
+                .map(|result| result.map(PooledSession::Owned)),
         }
     }
 }
@@ -2787,9 +2866,10 @@ impl HttpSessionPool {
         context: WorkerContext,
         address: SocketAddress,
         pool_params: PoolParams,
-        connection: ConnectionParams,
+        mut connection: ConnectionParams,
         session: SessionParams,
     ) -> Self {
+        configure_connection_params(&mut connection, pool_params);
         let pool = Self::build(
             context,
             pool_params,
@@ -2852,6 +2932,36 @@ impl HttpSessionPool {
         security: TransportSecurity,
         factory: Rc<dyn AttachedSessionFactoryWithCause>,
     ) -> Result<Self, PoolError> {
+        Self::attached(
+            context,
+            params,
+            security,
+            AttachedFactory::Uniplex(Some(factory)),
+        )
+    }
+
+    /// Creates an owned attached pool, as `try_with_attached_factory_with_cause`
+    /// creates a classic one.
+    pub(crate) fn try_with_owned_attached_factory(
+        context: WorkerContext,
+        params: AttachedPoolParams,
+        security: TransportSecurity,
+        factory: Rc<dyn OwnedAttachedSessionFactory>,
+    ) -> Result<Self, PoolError> {
+        Self::attached(
+            context,
+            params,
+            security,
+            AttachedFactory::Owned(Some(factory)),
+        )
+    }
+
+    fn attached(
+        context: WorkerContext,
+        params: AttachedPoolParams,
+        security: TransportSecurity,
+        factory: AttachedFactory,
+    ) -> Result<Self, PoolError> {
         if !context.handle().is_accepting() {
             return Err(PoolError::Draining);
         }
@@ -2871,7 +2981,7 @@ impl HttpSessionPool {
             },
             PoolBackend::Attached {
                 security,
-                factory: Some(factory),
+                factory,
                 max_retiring: params.max_retiring,
                 pending_connect_credit: params.pending_connect_credit.max(1),
             },
@@ -3195,8 +3305,15 @@ impl HttpSessionPool {
                 state.connects_in_progress,
                 state.waiters.len(),
             ),
-            PoolBackend::Attached { security, .. } => format!(
-                "HttpSessionPool(attached, security={security:?}, sessions={}, pending={}, owned={}, waiters={})",
+            PoolBackend::Attached {
+                security, factory, ..
+            } => format!(
+                "{}(attached, security={security:?}, sessions={}, pending={}, owned={}, waiters={})",
+                if factory.is_owned() {
+                    "OwnedHttpSessionPool"
+                } else {
+                    "HttpSessionPool"
+                },
                 state.sessions.len(),
                 state.connects_in_progress,
                 state.owned_connections,
@@ -3292,7 +3409,9 @@ impl HttpSessionPool {
                     payloads.session_params = Some(std::mem::take(session));
                     payloads.connector = Some(std::mem::replace(connector, Rc::new(HttpConnector)));
                 }
-                PoolBackend::Attached { factory, .. } => payloads.attached_factory = factory.take(),
+                PoolBackend::Attached { factory, .. } => {
+                    payloads.attached_factory = Some(factory.take())
+                }
                 PoolBackend::Owned {
                     connection,
                     session,
@@ -3374,7 +3493,7 @@ impl HttpSessionPool {
     /// on its next turn, regardless of when the session closes.
     pub fn detach_idle_session(&self) -> Option<DetachedClientSession> {
         let mut state = self.state.borrow_mut();
-        if !state.waiters.is_empty() {
+        if state.backend.holds_owned() || !state.waiters.is_empty() {
             return None;
         }
         let slot = state.sessions.find(|entry| entry.session.is_idle())?;
@@ -3400,6 +3519,9 @@ impl HttpSessionPool {
         let owned = {
             let mut state = self.state.borrow_mut();
             ensure_pool_open(&state)?;
+            if state.backend.holds_owned() {
+                return Err(PoolError::InvalidSessionState);
+            }
             if session.worker_id() != state.context.worker_id() {
                 return Err(PoolError::WrongWorker);
             }
@@ -3682,7 +3804,7 @@ struct PoolPayloads {
     connection_params: Option<ConnectionParams>,
     session_params: Option<SessionParams>,
     connector: Option<Rc<dyn SessionConnector>>,
-    attached_factory: Option<Rc<dyn AttachedSessionFactoryWithCause>>,
+    attached_factory: Option<AttachedFactory>,
 }
 
 fn ensure_pool_open(state: &PoolState) -> Result<(), PoolError> {
@@ -3943,6 +4065,14 @@ fn start_connection(state: &Rc<RefCell<PoolState>>, attempt: ConnectionAttempt) 
     }
 }
 
+/// Counts one failed connection attempt: a dial or factory failure, or a
+/// session the pool refused.
+fn count_connect_failure(state: &Weak<RefCell<PoolState>>) {
+    if let Some(pool) = state.upgrade() {
+        pool.borrow_mut().stats.connect_failures += 1;
+    }
+}
+
 async fn run_connection_attempt(
     state: Weak<RefCell<PoolState>>,
     attempt: &mut ConnectionAttempt,
@@ -4014,17 +4144,30 @@ async fn run_connection_attempt(
             (
                 ConnectionFactory::Owned { address },
                 Some(DialConfig::Owned(connection, session)),
-            ) => Dial::Owned(OwnedClientSession::connect(
-                context,
-                address.clone(),
-                timeout,
-                connection,
-                session,
-                cancellation.clone(),
-            )),
-            (ConnectionFactory::Attached { factory, .. }, _) => {
-                Dial::Uniplex(factory.create(context.clone(), timeout, cancellation.clone()))
-            }
+            ) => Dial::Owned(Box::pin(OwnedConnectFuture {
+                future: OwnedClientSession::connect(
+                    context,
+                    address.clone(),
+                    timeout,
+                    connection,
+                    session,
+                    cancellation.clone(),
+                ),
+            })),
+            (
+                ConnectionFactory::Attached {
+                    factory: AttachedConnection::Uniplex(factory),
+                    ..
+                },
+                _,
+            ) => Dial::Uniplex(factory.create(context.clone(), timeout, cancellation.clone())),
+            (
+                ConnectionFactory::Attached {
+                    factory: AttachedConnection::Owned(factory),
+                    ..
+                },
+                _,
+            ) => Dial::Owned(factory.create(context.clone(), timeout, cancellation.clone())),
             _ => unreachable!("a native or owned backend retains its dial configuration"),
         };
         drop(pool);
@@ -4035,15 +4178,38 @@ async fn run_connection_attempt(
         match outcome {
             Ok(connected) => {
                 if let ConnectionFactory::Attached { security, .. } = &*factory {
-                    if connected.worker_id() != context.worker_id() {
-                        last_error = Some(PoolError::WrongWorker);
+                    // An owned session is checked for a pool binding first, and a bound
+                    // one is not drained. An unbound one refused for its worker or its
+                    // requests is drained without a join, since dropping its handles
+                    // does not close it and a join would wait for a busy exchange.
+                    let owned = matches!(connected, PooledSession::Owned(_));
+                    let refused = if owned && connected.is_bound_to_pool() {
+                        Some(PoolError::InvalidSessionState)
+                    } else if connected.worker_id() != context.worker_id() {
+                        if owned {
+                            drain_sessions(vec![connected.clone()]);
+                        }
+                        Some(PoolError::WrongWorker)
+                    } else if connected.is_bound_to_pool() || connected.has_outstanding_requests() {
+                        if owned {
+                            drain_sessions(vec![connected.clone()]);
+                        }
+                        Some(PoolError::InvalidSessionState)
+                    } else {
+                        None
+                    };
+                    if let Some(error) = refused {
+                        count_connect_failure(&state);
+                        last_error = Some(error);
                         continue;
                     }
-                    if connected.is_bound_to_pool() || connected.active_transactions() != 0 {
-                        last_error = Some(PoolError::InvalidSessionState);
-                        continue;
-                    }
-                    let invalid = if connected.is_finished() || connected.is_draining() {
+                    let invalid = if connected.is_finished()
+                        || connected.is_draining()
+                        || connected.is_admission_closed()
+                        || !matches!(
+                            connected.protocol(),
+                            CodecProtocol::Http11 | CodecProtocol::Http2
+                        ) {
                         Some(PoolError::InvalidSessionState)
                     } else if connected.connection_context().security() != *security {
                         Some(PoolError::SecurityMismatch)
@@ -4051,6 +4217,7 @@ async fn run_connection_attempt(
                         None
                     };
                     if let Some(error) = invalid {
+                        count_connect_failure(&state);
                         let completion = SessionCompletion::new(&connected, Rc::clone(ownership));
                         drain_sessions(vec![connected]);
                         completion.observe(tasks).await;
@@ -4116,9 +4283,7 @@ async fn run_connection_attempt(
                 return Some(completion);
             }
             Err(source) => {
-                if let Some(pool) = state.upgrade() {
-                    pool.borrow_mut().stats.connect_failures += 1;
-                }
+                count_connect_failure(&state);
                 last_error = Some(if source.external_cause().is_some() {
                     PoolError::AttachedConnectFailed { source }
                 } else {
@@ -4356,11 +4521,22 @@ fn next_step(
                         security, factory, ..
                     } => ConnectionFactory::Attached {
                         security: *security,
-                        factory: Rc::clone(
-                            factory
-                                .as_ref()
-                                .expect("open attached pool retains its factory"),
-                        ),
+                        factory: match factory {
+                            AttachedFactory::Uniplex(factory) => {
+                                AttachedConnection::Uniplex(Rc::clone(
+                                    factory
+                                        .as_ref()
+                                        .expect("open attached pool retains its factory"),
+                                ))
+                            }
+                            AttachedFactory::Owned(factory) => {
+                                AttachedConnection::Owned(Rc::clone(
+                                    factory
+                                        .as_ref()
+                                        .expect("open attached pool retains its factory"),
+                                ))
+                            }
+                        },
                     },
                     PoolBackend::Owned { address, .. } => ConnectionFactory::Owned {
                         address: address.clone(),
@@ -4426,7 +4602,15 @@ struct PoolKey {
     options_key: Option<usize>,
 }
 
+/// Which sessions a cache's pools hold.
+#[derive(Clone, Copy)]
+enum CacheKind {
+    Uniplex,
+    Owned,
+}
+
 pub struct ClientConnectionCache {
+    kind: CacheKind,
     context: WorkerContext,
     pools: Rc<RefCell<BTreeMap<PoolKey, Rc<HttpSessionPool>>>>,
     lru: Rc<RefCell<VecDeque<PoolKey>>>,
@@ -4453,6 +4637,15 @@ struct CachePayloads {
 
 impl ClientConnectionCache {
     pub fn new(context: WorkerContext, maximum_pools: usize) -> Self {
+        Self::with_kind(context, maximum_pools, CacheKind::Uniplex)
+    }
+
+    /// A cache whose pools dial owned client sessions.
+    pub(crate) fn owned(context: WorkerContext, maximum_pools: usize) -> Self {
+        Self::with_kind(context, maximum_pools, CacheKind::Owned)
+    }
+
+    fn with_kind(context: WorkerContext, maximum_pools: usize, kind: CacheKind) -> Self {
         let resolver_generation = Rc::new(RefCell::new(CancellationSource::new()));
         let payloads = Rc::new(CachePayloads {
             connection_params: Rc::new(RefCell::new(None)),
@@ -4463,6 +4656,7 @@ impl ClientConnectionCache {
             cert_verify_log: Rc::new(RefCell::new(None)),
         });
         let cache = Self {
+            kind,
             context,
             pools: Rc::new(RefCell::new(BTreeMap::new())),
             lru: Rc::new(RefCell::new(VecDeque::new())),
@@ -4576,6 +4770,30 @@ impl ClientConnectionCache {
         connection: Option<ConnectionParams>,
         cancellation: CancellationToken,
     ) -> LocalClientFuture<Result<GetSessionResult, PoolError>> {
+        let pool = self.pool_for_destination(
+            host,
+            port,
+            secure,
+            timeout,
+            server_address,
+            connection,
+            cancellation.clone(),
+        );
+        Box::pin(async move { pool.await?.get_session_with_reservation(cancellation).await })
+    }
+
+    /// The destination's pool, resolving `host` unless `server_address` gives
+    /// the address, and creating the pool within the cache's bound.
+    pub(crate) fn pool_for_destination(
+        &self,
+        host: impl Into<Box<str>>,
+        port: u16,
+        secure: bool,
+        timeout: Duration,
+        server_address: Option<Box<str>>,
+        connection: Option<ConnectionParams>,
+        cancellation: CancellationToken,
+    ) -> LocalClientFuture<Result<Rc<HttpSessionPool>, PoolError>> {
         if let Err(error) = ensure_cache_open(&self.context, &self.draining) {
             return Box::pin(std::future::ready(Err(error)));
         }
@@ -4591,6 +4809,7 @@ impl ClientConnectionCache {
         let session_store = Rc::clone(&self.session_store);
         let cert_verify_log = Rc::clone(&self.cert_verify_log);
         let maximum_pools = self.maximum_pools;
+        let kind = self.kind;
         let draining = self.draining.clone();
         Box::pin(async move {
             if cancellation.is_cancellation_requested() {
@@ -4599,17 +4818,18 @@ impl ClientConnectionCache {
             let address = match server_address {
                 Some(address) => SocketAddress::new(address.as_bytes(), port),
                 None => {
-                    let resolution = CoroDnsResolver::resolve_host(
+                    let resolution = resolve_destination(
                         &context,
                         host.clone(),
+                        port,
                         timeout,
                         cancellation.clone(),
                         resolver,
                     );
-                    let resolved = await_cache_resolution(resolution, resolver_generation)
+                    await_cache_resolution(resolution, resolver_generation)
                         .await
-                        .map_err(|source| PoolError::ConnectFailed { source })?;
-                    SocketAddress::new(resolved.primary.host(), port)
+                        .map_err(|source| PoolError::ConnectFailed { source })?
+                        .primary
                 }
             };
             if cancellation.is_cancellation_requested() {
@@ -4643,7 +4863,8 @@ impl ClientConnectionCache {
                 options_key,
             };
             reap_empty(&pools, &lru, DEFAULT_REAP_SCAN);
-            let pool = get_or_insert_pool(
+            Ok(get_or_insert_pool(
+                kind,
                 &context,
                 &pools,
                 &lru,
@@ -4653,8 +4874,7 @@ impl ClientConnectionCache {
                 pool_params,
                 connection,
                 session_params,
-            );
-            pool.get_session_with_reservation(cancellation).await
+            ))
         })
     }
 
@@ -4713,6 +4933,7 @@ impl ClientConnectionCache {
             self.cert_verify_log.borrow().clone(),
         );
         Ok(get_or_insert_pool(
+            self.kind,
             &self.context,
             &self.pools,
             &self.lru,
@@ -4849,6 +5070,7 @@ impl Drop for ClientConnectionCache {
 }
 
 fn get_or_insert_pool(
+    kind: CacheKind,
     context: &WorkerContext,
     pools: &RefCell<BTreeMap<PoolKey, Rc<HttpSessionPool>>>,
     lru: &RefCell<VecDeque<PoolKey>>,
@@ -4872,13 +5094,14 @@ fn get_or_insert_pool(
             let _ = pool.drain();
         }
     }
-    let pool = Rc::new(HttpSessionPool::new(
-        context.clone(),
-        address,
-        pool_params,
-        connection,
-        session,
-    ));
+    let pool = Rc::new(match kind {
+        CacheKind::Uniplex => {
+            HttpSessionPool::new(context.clone(), address, pool_params, connection, session)
+        }
+        CacheKind::Owned => {
+            HttpSessionPool::owned(context.clone(), address, pool_params, connection, session)
+        }
+    });
     pools.borrow_mut().insert(key.clone(), Rc::clone(&pool));
     lru.borrow_mut().push_front(key);
     pool

@@ -142,10 +142,10 @@ body events with the driver directly, through `HttpServer::start_owned`.
 
 The client still has two drivers. `ClientSession` runs `UniplexSession` by
 default. The experimental `roxygen_client::experimental::owned` provides
-`OwnedClientSession` and a pool, `OwnedHttpSessionPool`: you reserve a slot,
-submit a request head and body, and read the response from the
-`HttpResponseSource` that the submission returns. See
-[`examples/owned_client.rs`][owned-client].
+`OwnedClientSession`, a pool, `OwnedHttpSessionPool`, and a connection cache,
+`OwnedClientConnectionCache`: you reserve a slot, submit a request head and
+body, and read the response from the `HttpResponseSource` that the submission
+returns. See [`examples/owned_client.rs`][owned-client].
 
 Current limits of the owned drivers:
 
@@ -153,12 +153,9 @@ Current limits of the owned drivers:
 - The server does not record session statistics or support general session
   lifecycle observers; `ServerConfig::lifecycle_observer` observes each
   connection's acceptance, handshake and close.
-- `OwnedClientSession::connect` and the pool dial plaintext TCP only. For TLS,
-  set up the connection yourself and pass it to `OwnedClientSession::attach`,
-  as the example does. Owned client sessions do not support lifecycle
-  observers, session statistics or PING probes, and HTTP/2 sessions refuse
-  server push. Dropping every handle does not close a session, so call
-  `close_when_idle`.
+- Owned client sessions do not support lifecycle observers, session
+  statistics or PING probes, and HTTP/2 sessions refuse server push. Dropping
+  every handle does not close a session, so call `close_when_idle`.
 
 ## More examples
 

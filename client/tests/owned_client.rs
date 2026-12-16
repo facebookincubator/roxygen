@@ -78,11 +78,13 @@ use crate::connector::ClientSession;
 use crate::connector::ClientTransportOptions;
 use crate::connector::ConnectionParams;
 use crate::connector::HttpConnector;
+use crate::connector::IdentityValidation;
 use crate::connector::SessionParams;
 use crate::experimental::owned::OwnedClientPullThroughBody;
 use crate::experimental::owned::OwnedClientReservation;
 use crate::experimental::owned::OwnedClientSession;
 use crate::experimental::owned::OwnedHttpSessionPool;
+use crate::integration_tests::start_tls_server;
 use crate::pool::PoolParams;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1416,23 +1418,47 @@ fn connect_refuses_what_the_owned_drivers_cannot_honor_before_dialing() {
             .await;
             observed.push(refusal(case.protocol, case.field, result));
         }
-        let tls = ConnectionParams {
+        // Over TLS the dial itself refuses a non-abortive close, so the ping
+        // probes are the case that only the check before the dial can refuse
+        // before a connection is made.
+        let tls = || ConnectionParams {
             transport: ClientTransportOptions::Tls(TlsClientOptions::new("origin.example")),
             ..plaintext(CodecProtocol::Http11)
         };
-        let result = OwnedClientSession::connect(
-            &context,
-            socket_address(address),
-            TIMEOUT,
-            tls,
-            untimed(),
-            CancellationToken::never(),
-        )
-        .await;
-        observed.push(refusal(CodecProtocol::Http11, "TLS", result));
+        for (session, field) in [
+            (
+                SessionParams {
+                    non_abortive_close: true,
+                    ..untimed()
+                },
+                "non_abortive_close",
+            ),
+            (
+                SessionParams {
+                    ping_probes: Some(PingProbeConfig {
+                        interval: Duration::from_secs(1),
+                        timeout: Duration::from_secs(1),
+                        ..PingProbeConfig::default()
+                    }),
+                    ..untimed()
+                },
+                "ping_probes",
+            ),
+        ] {
+            let result = OwnedClientSession::connect(
+                &context,
+                socket_address(address),
+                TIMEOUT,
+                tls(),
+                session,
+                CancellationToken::never(),
+            )
+            .await;
+            observed.push(refusal(CodecProtocol::Http11, field, result));
+        }
         observed
     });
-    assert_eq!(observed.len(), 10, "every case ran");
+    assert_eq!(observed.len(), 11, "every case ran");
     assert_eq!(
         observed,
         refused_as(HttpErrorCode::INVALID_STATE_TRANSITION, &observed)
@@ -1491,6 +1517,166 @@ fn attach_refuses_what_the_owned_drivers_cannot_honor() {
         refused_as(HttpErrorCode::INVALID_STATE_TRANSITION, &observed)
     );
     assert_eq!(unsupported, Some(HttpErrorCode::CONNECT_ERROR));
+}
+
+/// TLS to the test server's `localhost` certificate, offering `alpn` alone
+/// when it is set and the connector's `h2` and `http/1.1` otherwise.
+fn tls_connection(certificate: Vec<u8>, alpn: Option<&[u8]>) -> ConnectionParams {
+    let mut tls = TlsClientOptions::new("localhost");
+    tls.add_root_certificate(certificate);
+    if let Some(alpn) = alpn {
+        tls.set_alpn_protocols([alpn]);
+    }
+    ConnectionParams {
+        transport: ClientTransportOptions::Tls(tls),
+        identity_validation: IdentityValidation::Enforcing,
+        ..ConnectionParams::default()
+    }
+}
+
+async fn connect_tls(
+    context: &WorkerContext,
+    address: SocketAddr,
+    connection: ConnectionParams,
+    session: SessionParams,
+) -> Result<OwnedClientSession, HttpError> {
+    OwnedClientSession::connect(
+        context,
+        socket_address(address),
+        TIMEOUT,
+        connection,
+        session,
+        CancellationToken::never(),
+    )
+    .await
+}
+
+/// The dial runs TLS and starts the driver that ALPN selects: HTTP/2 for
+/// `h2`, and HTTP/1.1 for `http/1.1` or a protocol that neither side maps to
+/// HTTP/2. The session parameters keep their default timers, so the HTTP/1.1
+/// exchange runs timed.
+#[test]
+fn connect_dials_tls_and_alpn_selects_the_driver() {
+    let cases: [(Vec<&[u8]>, Option<&[u8]>, CodecProtocol); 3] = [
+        (vec![b"h2", b"http/1.1"], None, CodecProtocol::Http2),
+        (vec![b"http/1.1"], None, CodecProtocol::Http11),
+        (vec![b"spdy/3"], Some(b"spdy/3"), CodecProtocol::Http11),
+    ];
+    for (protocols, alpn, expected) in cases {
+        let (server, certificate) = start_tls_server(&protocols);
+        let address = server.address().expect("server address");
+        let alpn = alpn.map(<[u8]>::to_vec);
+        let observed = run_on_worker(move |context| async move {
+            let session = connect_tls(
+                &context,
+                address,
+                tls_connection(certificate, alpn.as_deref()),
+                SessionParams::default(),
+            )
+            .await
+            .expect("owned TLS session connects");
+            let received = exchange(&session, Exchange::Fixed).await;
+            let observed = (
+                session.protocol(),
+                session.connection_context().security(),
+                session.peer_address().port(),
+                session.tls_session_reused(),
+                session.transport_retirement().is_some(),
+                received.status,
+                received.error,
+            );
+            close(&session).await;
+            observed
+        });
+        assert_eq!(
+            observed,
+            (
+                expected,
+                TransportSecurity::Tls,
+                address.port(),
+                false,
+                true,
+                Some(200),
+                None
+            ),
+            "{protocols:?}"
+        );
+    }
+}
+
+#[test]
+fn a_second_tls_dial_with_the_same_options_reuses_the_session() {
+    let (server, certificate) = start_tls_server(&[b"http/1.1"]);
+    let address = server.address().expect("server address");
+    let reused = run_on_worker(move |context| async move {
+        let connection = tls_connection(certificate, None);
+        let first = connect_tls(&context, address, connection.clone(), untimed())
+            .await
+            .expect("first TLS session");
+        assert_eq!(exchange(&first, Exchange::Fixed).await.status, Some(200));
+        // The ticket arrives after the handshake, as in the classic connector's test.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let second = connect_tls(&context, address, connection, untimed())
+            .await
+            .expect("second TLS session");
+        let reused = second.tls_session_reused();
+        close(&first).await;
+        close(&second).await;
+        reused
+    });
+    assert!(reused, "the dial keeps the TLS options' resumption state");
+}
+
+/// `ENABLE_PUSH` is checked against the protocol ALPN selects, so a setting
+/// that HTTP/2 refuses does not refuse the HTTP/1.1 session that ignores it.
+#[test]
+fn enable_push_is_checked_after_alpn() {
+    let push = || SessionParams {
+        settings: vec![CodecSetting {
+            identifier: ENABLE_PUSH,
+            value: 1,
+        }],
+        ..untimed()
+    };
+    let (http1, certificate) = start_tls_server(&[b"http/1.1"]);
+    let http1_address = http1.address().expect("server address");
+    let served = run_on_worker(move |context| async move {
+        let session = connect_tls(
+            &context,
+            http1_address,
+            tls_connection(certificate, None),
+            push(),
+        )
+        .await
+        .expect("HTTP/1.1 ignores the HTTP/2 setting");
+        let status = exchange(&session, Exchange::Fixed).await.status;
+        close(&session).await;
+        status
+    });
+    assert_eq!(served, Some(200));
+
+    let (http2, certificate) = start_tls_server(&[b"h2"]);
+    let http2_address = http2.address().expect("server address");
+    let refused = run_on_worker(move |context| async move {
+        connect_tls(
+            &context,
+            http2_address,
+            tls_connection(certificate, None),
+            push(),
+        )
+        .await
+        .err()
+        .map(|error| {
+            (
+                error.code(),
+                String::from_utf8_lossy(error.message()).contains("ENABLE_PUSH"),
+            )
+        })
+    });
+    assert_eq!(
+        refused,
+        Some((HttpErrorCode::INVALID_STATE_TRANSITION, true))
+    );
 }
 
 /// Counts the HPACK encoder's indexing queries and returns `false` for each.

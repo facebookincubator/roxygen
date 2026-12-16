@@ -40,14 +40,14 @@
 //!
 //! # Session parameters
 //!
-//! These are rejected before any dial with `INVALID_STATE_TRANSITION` and an error that names
-//! the field, instead of being ignored:
+//! These are rejected with `INVALID_STATE_TRANSITION` and an error that names the field,
+//! instead of being ignored, before any dial unless ALPN must select the protocol first:
 //!
 //! - `lifecycle_observer`, `session_stats`, `header_codec_stats`, and `ping_probes` with a
 //!   nonzero interval.
-//! - On HTTP/2, an `ENABLE_PUSH` setting other than 0.
-//! - TLS: `connect` dials plaintext TCP only, and `attach` rejects `non_abortive_close` on a
-//!   TLS transport, as `ClientSession::attach_transport` does.
+//! - On HTTP/2, an `ENABLE_PUSH` setting other than 0. A TLS dial checks it against the
+//!   protocol ALPN selects, so an HTTP/1.1 session ignores the setting.
+//! - `non_abortive_close` on TLS, in a dial or an attachment, as for a `ClientSession`.
 //!
 //! These behave as they do on `ClientSession`:
 //!
@@ -76,12 +76,13 @@
 //!
 //! # Pooling
 //!
-//! [`OwnedHttpSessionPool`] pools owned sessions to one address with `HttpSessionPool`'s
-//! scheduler and `PoolParams`. See [`OwnedSessionAcquisition`] for how acquisitions select,
-//! wait and dial. A reservation taken on a pooled session's handle counts in the
-//! pool as one made by the pool's acquisition. A session the pool retires or drains rejects
-//! the handle's reservations, as a `ClientSession`'s draining flag does. The pool dials
-//! HTTP/1.1 and HTTP/2 sessions only.
+//! [`OwnedHttpSessionPool`] pools owned sessions with `HttpSessionPool`'s scheduler: sessions
+//! it dials to one address under `PoolParams`, or attached sessions a factory creates under
+//! `AttachedPoolParams`. [`OwnedClientConnectionCache`] keeps a dialing pool for each
+//! destination. See [`OwnedSessionAcquisition`] for how acquisitions select, wait and dial. A
+//! reservation taken on a pooled session's handle counts in the pool as one made by the pool's
+//! acquisition. A session the pool retires or drains rejects the handle's reservations, as a
+//! `ClientSession`'s draining flag does. A pool holds HTTP/1.1 and HTTP/2 sessions only.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -149,6 +150,7 @@ use roxygen_session::owned_h2::OwnedH2UpstreamRequest;
 use roxygen_session::owned_h2::OwnedH2UpstreamReservation;
 use roxygen_session::owned_h2::OwnedH2UpstreamSession;
 use roxygen_transport::byte_stream::OwnedByteStream;
+use roxygen_transport::byte_stream::TransportRetirement;
 
 use crate::connector::ClientAttachOptions;
 use crate::connector::ClientTransportOptions;
@@ -158,10 +160,9 @@ use crate::connector::SessionCompletion;
 use crate::connector::SessionCompletionPublisher;
 use crate::connector::SessionParams;
 use crate::connector::check_attachment_admission;
-use crate::connector::client_byte_stream_limits;
 use crate::connector::client_error;
 use crate::connector::connection_context;
-use crate::connector::dial_plaintext;
+use crate::connector::dial;
 use crate::connector::http2_session_config;
 use crate::connector::non_abortive_close_with_tls;
 #[cfg(all(target_os = "linux", feature = "http3"))]
@@ -182,6 +183,8 @@ mod pool;
 
 #[cfg(all(target_os = "linux", feature = "http3"))]
 pub use http3::Http3ConnectParams;
+pub use pool::OwnedAttachedSessionFactory;
+pub use pool::OwnedClientConnectionCache;
 pub use pool::OwnedGetSessionResult;
 pub use pool::OwnedHttpSessionPool;
 pub use pool::OwnedPoolStats;
@@ -201,6 +204,10 @@ pub struct OwnedClientSession {
 struct SessionInner {
     upstream: Upstream,
     connection: Arc<ConnectionContext>,
+    local_address: SocketAddress,
+    peer_address: SocketAddress,
+    tls_session_reused: bool,
+    transport_retirement: Option<TransportRetirement>,
     completion: SessionCompletion,
     attachment: CancellationToken,
     worker: WorkerHandle,
@@ -373,9 +380,11 @@ fn notify_pool(inner: &Rc<SessionInner>, event: PoolEvent) {
     );
 }
 
-/// Adds a pooled HTTP/1.1 session to its pool's selection index once its slot is returning,
-/// since a pool event does not report that. If the pool is borrowed further up the stack,
-/// its index is marked unsettled instead, so that its next pass includes the session.
+/// Records a pooled HTTP/1.1 session whose slot is returning, since a pool event does not
+/// report that: it moves to the back of the pool's order, and an indexed pool lists it for
+/// selection. If the pool is borrowed further up the stack, its index is marked unsettled
+/// instead, so that its next pass includes the session; a pool that scans finds the session
+/// where it is.
 fn report_returning(inner: &Rc<SessionInner>) {
     let Some(pool) = inner.pool.pool.borrow().as_ref().and_then(Weak::upgrade) else {
         return;
@@ -457,10 +466,12 @@ impl Upstream {
 }
 
 impl OwnedClientSession {
-    /// Dials `address` over plaintext TCP with `connection`'s TCP options and starts the
-    /// owned driver for `connection.plaintext_protocol`, as `HttpConnector::connect` starts
-    /// a `ClientSession`. TLS and parameters the driver cannot support are rejected before
-    /// the dial.
+    /// Dials `address` through the connector's dial, as `HttpConnector::connect` dials a
+    /// `ClientSession`: TCP with `connection`'s TCP options, then TLS when `connection`
+    /// selects it, with its identity validation and session caching. The owned driver runs
+    /// `connection.plaintext_protocol`, or the protocol ALPN selects. Parameters the drivers
+    /// cannot support are rejected before the dial, except `ENABLE_PUSH` over TLS, which is
+    /// checked against the protocol ALPN selects.
     pub fn connect(
         context: &WorkerContext,
         address: SocketAddress,
@@ -472,25 +483,30 @@ impl OwnedClientSession {
         let context = context.clone();
         Box::pin(async move {
             check_attachment_admission(&context, &cancellation)?;
-            refuse_tls(&connection)?;
-            let config = DriverConfig::new(connection.plaintext_protocol, &session)?;
-            let post_connect_cancellation = cancellation.clone();
-            let (transport, metadata) = dial_plaintext(
+            let config = DriverConfig::before_dial(&connection, &session)?;
+            let dialed = dial(
                 &context,
                 address,
-                client_byte_stream_limits(),
                 timeout,
-                cancellation,
-                connection.tcp_options,
+                connection,
                 session.non_abortive_close,
+                cancellation.clone(),
             )
             .await?;
-            check_attachment_admission(&context, &post_connect_cancellation)?;
+            check_attachment_admission(&context, &cancellation)?;
+            let config = match config {
+                Some(config) => config,
+                None => DriverConfig::new(dialed.protocol, &session)?,
+            };
             start(
                 &context,
-                Rc::new(transport),
+                dialed.transport,
                 config,
-                metadata,
+                ConnectionMetadata {
+                    connection: dialed.connection,
+                    tls_session_reused: dialed.tls_session_reused,
+                    transport_retirement: dialed.transport_retirement,
+                },
                 CancellationToken::never(),
             )
         })
@@ -513,12 +529,16 @@ impl OwnedClientSession {
             transport.enable_non_abortive_close(worker)?;
         }
         let limits = transport.limits(worker)?;
-        let metadata = connection_context(
-            worker,
-            &transport,
-            options.security,
-            options.upstream_origin,
-        )?;
+        let metadata = ConnectionMetadata {
+            connection: connection_context(
+                worker,
+                &transport,
+                options.security,
+                options.upstream_origin,
+            )?,
+            tls_session_reused: false,
+            transport_retirement: transport.retirement(),
+        };
         let io = config.io_mut();
         io.maximum_read_size = io.maximum_read_size.min(limits.maximum_read_size());
         io.read_allocation_size = io.read_allocation_size.min(limits.maximum_read_size());
@@ -540,6 +560,27 @@ impl OwnedClientSession {
     /// Immutable connection metadata that can cross a thread boundary.
     pub fn connection_context(&self) -> &Arc<ConnectionContext> {
         &self.inner.connection
+    }
+
+    /// Whether the dial's TLS handshake resumed a session. Attached and HTTP/3
+    /// sessions report false.
+    pub fn tls_session_reused(&self) -> bool {
+        self.inner.tls_session_reused
+    }
+
+    pub fn local_address(&self) -> &SocketAddress {
+        &self.inner.local_address
+    }
+
+    pub fn peer_address(&self) -> &SocketAddress {
+        &self.inner.peer_address
+    }
+
+    /// An observer that reports when the transport's I/O value and close scope
+    /// are retired, as `ClientSession::transport_retirement` reports. HTTP/3
+    /// sessions do not have one.
+    pub fn transport_retirement(&self) -> Option<TransportRetirement> {
+        self.inner.transport_retirement.clone()
     }
 
     /// The number of requests the connection can take now.
@@ -682,6 +723,19 @@ impl OwnedClientSession {
         self.inner.pool.draining.get()
     }
 
+    /// Whether the driver closed admission, reported to a pool or not. An
+    /// attached factory's session does not have a pool observer yet, so its
+    /// draining flag does not record a drain or a GOAWAY that already happened.
+    pub(crate) fn is_admission_closed(&self) -> bool {
+        self.inner.attachment.is_cancellation_requested()
+            || match &self.inner.upstream {
+                Upstream::Http1(handle) => handle.is_admission_closed(),
+                Upstream::Http2(handle) => handle.is_admission_closed(),
+                #[cfg(all(target_os = "linux", feature = "http3"))]
+                Upstream::Http3(_) => false,
+            }
+    }
+
     /// Whether the session is idle and admitting after its first reservation, as
     /// a pool counts a `ClientSession` idle. Until then an acquisition selects a
     /// session the pool dialed as one that can take an exchange, so that the
@@ -739,6 +793,19 @@ impl OwnedClientSession {
     #[inline]
     pub(crate) fn admitted_transactions(&self) -> u32 {
         u32::from(!self.is_idle())
+    }
+
+    /// Whether a reservation or an exchange is outstanding, as the driver
+    /// tracks it. A driver that has not run yet, or has a write pending, is
+    /// not idle, but it does not hold a request: an attached factory returns
+    /// such a session.
+    pub(crate) fn has_outstanding_requests(&self) -> bool {
+        match &self.inner.upstream {
+            Upstream::Http1(handle) => handle.has_outstanding_requests(),
+            Upstream::Http2(handle) => handle.has_outstanding_requests(),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Upstream::Http3(handle) => handle.admitted_streams() != 0,
+        }
     }
 
     /// The exchanges in flight that a least-loaded pool compares. On HTTP/2 that is the
@@ -849,16 +916,6 @@ pub(crate) fn admission_closed_error() -> HttpError {
     client_error(HttpErrorCode::DROPPED, b"client session admission closed")
 }
 
-/// Rejects TLS, since owned sessions dial plaintext TCP only.
-fn refuse_tls(connection: &ConnectionParams) -> Result<(), HttpError> {
-    if matches!(connection.transport, ClientTransportOptions::Tls(_)) {
-        return Err(refusal(
-            "owned client sessions do not support TLS: they dial plaintext TCP",
-        ));
-    }
-    Ok(())
-}
-
 /// The driver configuration a session's parameters select.
 enum DriverConfig {
     Http1(SessionConfig),
@@ -866,11 +923,34 @@ enum DriverConfig {
 }
 
 impl DriverConfig {
+    /// What a dial can check before it connects. A plaintext dial has its
+    /// protocol, so its configuration is complete. A TLS dial checks the
+    /// parameters that neither driver supports and leaves the rest to the
+    /// protocol ALPN selects, so that an HTTP/1.1 session ignores an
+    /// `ENABLE_PUSH` setting that HTTP/2 refuses.
+    fn before_dial(
+        connection: &ConnectionParams,
+        session: &SessionParams,
+    ) -> Result<Option<Self>, HttpError> {
+        match &connection.transport {
+            ClientTransportOptions::Plaintext => {
+                Ok(Some(Self::new(connection.plaintext_protocol, session)?))
+            }
+            ClientTransportOptions::Tls(_) => {
+                if session.non_abortive_close {
+                    return Err(non_abortive_close_with_tls());
+                }
+                Self::check_session_params(None, session)?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Rejects the parameters the owned drivers cannot support, naming the field.
     fn new(protocol: CodecProtocol, session: &SessionParams) -> Result<Self, HttpError> {
-        let (http2, name) = match protocol {
-            CodecProtocol::Http11 => (false, "HTTP/1.1"),
-            CodecProtocol::Http2 => (true, "HTTP/2"),
+        let http2 = match protocol {
+            CodecProtocol::Http11 => false,
+            CodecProtocol::Http2 => true,
             _ => {
                 return Err(client_error(
                     HttpErrorCode::CONNECT_ERROR,
@@ -878,22 +958,7 @@ impl DriverConfig {
                 ));
             }
         };
-        let unsupported = [
-            ("lifecycle_observer", session.lifecycle_observer.is_some()),
-            ("session_stats", session.session_stats.is_some()),
-            ("header_codec_stats", session.header_codec_stats.is_some()),
-            (
-                "ping_probes",
-                session
-                    .ping_probes
-                    .is_some_and(|probes| !probes.interval.is_zero()),
-            ),
-        ];
-        if let Some((field, _)) = unsupported.iter().find(|(_, refused)| *refused) {
-            return Err(refusal(format!(
-                "owned {name} client sessions do not support {field}"
-            )));
-        }
+        Self::check_session_params(Some(protocol), session)?;
         let io = session_config_for_params(session);
         if !http2 {
             return Ok(Self::Http1(io));
@@ -918,11 +983,46 @@ impl DriverConfig {
         Ok(Self::Http2(io, http2))
     }
 
+    fn check_session_params(
+        protocol: Option<CodecProtocol>,
+        session: &SessionParams,
+    ) -> Result<(), HttpError> {
+        let unsupported = [
+            ("lifecycle_observer", session.lifecycle_observer.is_some()),
+            ("session_stats", session.session_stats.is_some()),
+            ("header_codec_stats", session.header_codec_stats.is_some()),
+            (
+                "ping_probes",
+                session
+                    .ping_probes
+                    .is_some_and(|probes| !probes.interval.is_zero()),
+            ),
+        ];
+        if let Some((field, _)) = unsupported.iter().find(|(_, refused)| *refused) {
+            let name = match protocol {
+                Some(CodecProtocol::Http11) => "HTTP/1.1 ",
+                Some(CodecProtocol::Http2) => "HTTP/2 ",
+                _ => "",
+            };
+            return Err(refusal(format!(
+                "owned {name}client sessions do not support {field}"
+            )));
+        }
+        Ok(())
+    }
+
     fn io_mut(&mut self) -> &mut SessionConfig {
         match self {
             Self::Http1(io) | Self::Http2(io, _) => io,
         }
     }
+}
+
+/// What a session reports about its connection, from its dial or attachment.
+struct ConnectionMetadata {
+    connection: Arc<ConnectionContext>,
+    tls_session_reused: bool,
+    transport_retirement: Option<TransportRetirement>,
 }
 
 fn refusal(message: impl AsRef<[u8]>) -> HttpError {
@@ -934,7 +1034,7 @@ fn start(
     context: &WorkerContext,
     transport: Rc<dyn SessionTransport>,
     config: DriverConfig,
-    connection: Arc<ConnectionContext>,
+    connection: ConnectionMetadata,
     attachment: CancellationToken,
 ) -> Result<OwnedClientSession, HttpError> {
     match config {
@@ -977,7 +1077,7 @@ fn start(
 fn register(
     context: &WorkerContext,
     upstream: Upstream,
-    connection: Arc<ConnectionContext>,
+    connection: ConnectionMetadata,
     attachment: CancellationToken,
     run: impl Future<Output = Result<RunSummary, HttpError>> + 'static,
 ) -> Result<OwnedClientSession, HttpError> {
@@ -992,9 +1092,26 @@ fn register(
         draining: false,
         failure: None,
     };
+    let ConnectionMetadata {
+        connection,
+        tls_session_reused,
+        transport_retirement,
+    } = connection;
     let inner = Rc::new(SessionInner {
         upstream,
+        local_address: connection
+            .local_endpoint()
+            .socket_address()
+            .cloned()
+            .unwrap_or_default(),
+        peer_address: connection
+            .peer_endpoint()
+            .socket_address()
+            .cloned()
+            .unwrap_or_default(),
         connection,
+        tls_session_reused,
+        transport_retirement,
         completion,
         attachment,
         worker: context.handle().clone(),

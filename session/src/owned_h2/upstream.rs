@@ -120,6 +120,9 @@ pub(super) struct Admission {
     maximum: u32,
     peer_maximum: Cell<u32>,
     pub(super) used: Cell<u32>,
+    /// Committed exchanges the driver holds, including unread ones whose
+    /// admission slot was already released.
+    live_exchanges: Cell<u32>,
     /// The number of requests committed on the connection.
     committed: Cell<u64>,
     closed: RefCell<Option<HttpError>>,
@@ -146,6 +149,7 @@ impl Admission {
             maximum,
             peer_maximum: Cell::new(u32::MAX),
             used: Cell::new(0),
+            live_exchanges: Cell::new(0),
             committed: Cell::new(0),
             closed: RefCell::new(None),
             peer_goaway: Cell::new(None),
@@ -343,6 +347,13 @@ impl OwnedH2UpstreamHandle {
         self.admission.used.get()
     }
 
+    /// Whether a reservation or a committed exchange is outstanding, whatever
+    /// admission reports. An unread exchange counts until it retires, also
+    /// after its admission slot was released or the connection started draining.
+    pub fn has_outstanding_requests(&self) -> bool {
+        self.admission.used.get() != 0 || self.admission.live_exchanges.get() != 0
+    }
+
     pub fn reserve_request(&self) -> Result<OwnedH2UpstreamReservation, HttpError> {
         if self.available_capacity() == 0
             || self.control.complete.get()
@@ -383,6 +394,16 @@ impl OwnedH2UpstreamHandle {
 
     pub fn is_finished(&self) -> bool {
         self.control.complete.get()
+    }
+
+    /// Whether admission is closed: the connection is draining, cancelled or
+    /// finished, the peer sent GOAWAY, or its worker is cancelled. A stream
+    /// limit of zero is not a closure.
+    pub fn is_admission_closed(&self) -> bool {
+        self.control.complete.get()
+            || self.control.cancel.get()
+            || self.admission.closed.borrow().is_some()
+            || self.admission.context.is_cancelled()
     }
 
     /// Whether the live session has no outstanding work. Response consumers, upload
@@ -1309,6 +1330,14 @@ impl Drop for Exchange {
         capture(&mut panic, || drop(self.cancellation_wake.take()));
         capture(&mut panic, || drop(self.transfer.take()));
         capture(&mut panic, || drop(self.unused_source.take()));
+        self.status.admission.live_exchanges.set(
+            self.status
+                .admission
+                .live_exchanges
+                .get()
+                .checked_sub(1)
+                .expect("one committed exchange is live"),
+        );
         capture(&mut panic, || self.status.release());
         capture(&mut panic, || self.status.publish_response());
         capture(&mut panic, || self.retire_response_observer());
@@ -1662,6 +1691,10 @@ where
         };
         let send_window = Window::new(self.connection.state.peer_initial_window)
             .expect("peer initial window was validated");
+        status
+            .admission
+            .live_exchanges
+            .set(status.admission.live_exchanges.get() + 1);
         // Allocating before the value is built lets it be written in place instead of copied.
         let stream = Box::write(
             Box::new_uninit(),

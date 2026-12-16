@@ -16,10 +16,9 @@
 //! Pass `--h2c` to use HTTP/2 with prior knowledge, against
 //! `hello_server --h2c`. An HTTPS URL negotiates HTTP/2 or HTTP/1.1 with ALPN.
 //!
-//! The owned client takes a `SocketAddress` and a request head, not a URL, and
-//! `OwnedClientSession::connect` dials plaintext TCP only. The example builds
-//! the head itself, and for HTTPS it makes the TLS connection and attaches the
-//! session to it.
+//! The owned client takes a `SocketAddress` and a request head, not a URL, so
+//! the example builds the head itself. `OwnedClientSession::connect` dials
+//! TCP, and TLS for an HTTPS URL.
 
 use std::error::Error;
 use std::io::Write;
@@ -27,11 +26,11 @@ use std::time::Duration;
 
 use roxygen_client::HttpClient;
 use roxygen_client::Response;
-use roxygen_client::connector::ClientAttachOptions;
+use roxygen_client::connector::ClientTransportOptions;
 use roxygen_client::connector::ConnectionParams;
+use roxygen_client::connector::IdentityValidation;
 use roxygen_client::connector::SessionParams;
 use roxygen_client::experimental::owned::OwnedClientSession;
-use roxygen_core::connection::TransportSecurity;
 use roxygen_core::error::HttpError;
 use roxygen_core::events::HttpHeaderEvent;
 use roxygen_core::http::CodecProtocol;
@@ -45,9 +44,7 @@ use roxygen_core::url::UrlMode;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::tokio_host::ManagedWorker;
 use roxygen_runtime::worker::WorkerContext;
-use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::tls::TlsClientOptions;
-use roxygen_transport::tls::TlsTransport;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -131,38 +128,33 @@ async fn connect(
         write_timeout: Some(Duration::ZERO),
         ..SessionParams::default()
     };
-    if !url.is_secure() {
-        let connection = ConnectionParams {
+    let connection = if url.is_secure() {
+        // These options verify the certificate chain and reject certificates issued for other
+        // names.
+        ConnectionParams {
+            transport: ClientTransportOptions::Tls(TlsClientOptions::new(String::from_utf8_lossy(
+                url.host(),
+            ))),
+            identity_validation: IdentityValidation::Enforcing,
+            ..ConnectionParams::default()
+        }
+    } else {
+        ConnectionParams {
             plaintext_protocol: if h2c {
                 CodecProtocol::Http2
             } else {
                 CodecProtocol::Http11
             },
             ..ConnectionParams::default()
-        };
-        return OwnedClientSession::connect(
-            context,
-            address,
-            TIMEOUT,
-            connection,
-            session,
-            CancellationToken::never(),
-        )
-        .await;
-    }
-    // These options verify the certificate chain and reject certificates issued for other names.
-    let tls = TlsClientOptions::new(String::from_utf8_lossy(url.host()));
-    // `HttpConnector` uses these read, write and byte-event limits.
-    let limits = ByteStreamLimits::new(256 * 1024, 256 * 1024, 1024)?;
-    let cancellation = CancellationToken::never();
-    let tls = TlsTransport::connect(context, address, tls, limits, TIMEOUT, cancellation).await?;
-    let protocol = match tls.connection_info().application_protocol() {
-        Some(b"h2") => CodecProtocol::Http2,
-        _ => CodecProtocol::Http11,
+        }
     };
-    let options = ClientAttachOptions {
+    OwnedClientSession::connect(
+        context,
+        address,
+        TIMEOUT,
+        connection,
         session,
-        ..ClientAttachOptions::new(protocol, TransportSecurity::Tls)
-    };
-    OwnedClientSession::attach(context, tls.into_byte_stream(), options)
+        CancellationToken::never(),
+    )
+    .await
 }

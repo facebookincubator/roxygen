@@ -31,6 +31,7 @@ use roxygen_runtime::worker::WorkerContext;
 use roxygen_session::driver::RunSummary;
 use rustls::pki_types::ServerName;
 
+use super::ConnectionMetadata;
 use super::OwnedClientSession;
 use super::Upstream;
 use super::refusal;
@@ -102,7 +103,11 @@ impl OwnedClientSession {
         let session = register(
             context,
             Upstream::Http3(handle),
-            connection(remote),
+            ConnectionMetadata {
+                connection: connection(remote),
+                tls_session_reused: false,
+                transport_retirement: None,
+            },
             CancellationToken::never(),
             async move { closed.await.map(|()| RunSummary::default()) },
         )?;

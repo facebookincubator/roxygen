@@ -52,6 +52,7 @@ use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
 use roxygen_core::buf_queue::BufQueue;
 use roxygen_core::connection::TransportEndpoint;
+use roxygen_core::connection::TransportSecurity;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpHeaderEvent;
@@ -81,12 +82,22 @@ use roxygen_session::experimental::OwnedRequestProgressExt;
 use roxygen_session::experimental::PingProbeConfig;
 use roxygen_session::http2::rate_limit::Http2RateLimitConfig;
 use roxygen_session::http2::rate_limit::RateLimitConfig;
+use roxygen_transport::byte_stream::ByteStreamLimits;
+use roxygen_transport::established::EstablishedIo;
+use roxygen_transport::established::adopt_local;
 use roxygen_transport::tls::TlsClientOptions;
+use tokio::sync::Notify;
 
+use crate::connector::ClientAttachOptions;
 use crate::connector::ClientSession;
 use crate::connector::ClientTransportOptions;
 use crate::connector::ConnectionParams;
+use crate::connector::DnsResolver;
+use crate::connector::IdentityValidation;
+use crate::connector::LocalClientFuture;
 use crate::connector::SessionParams;
+use crate::experimental::owned::OwnedAttachedSessionFactory;
+use crate::experimental::owned::OwnedClientConnectionCache;
 use crate::experimental::owned::OwnedClientReservation;
 use crate::experimental::owned::OwnedClientResponse;
 use crate::experimental::owned::OwnedClientSession;
@@ -95,10 +106,14 @@ use crate::experimental::owned::OwnedHttpSessionPool;
 use crate::experimental::owned::OwnedPoolStats;
 use crate::experimental::owned::OwnedSessionSelection;
 use crate::experimental::owned::worker_admission_checks_for_test;
+use crate::integration_tests::start_tls_server;
+use crate::pool::AttachedConnectFailure;
+use crate::pool::AttachedPoolParams;
 use crate::pool::GetSessionResult;
 use crate::pool::HttpSessionPool;
 use crate::pool::IdleSweep;
 use crate::pool::PoolError;
+use crate::pool::PoolObserver;
 use crate::pool::PoolParams;
 use crate::pool::SessionReuseOrder;
 use crate::pool::take_batch_passes_for_test;
@@ -1234,7 +1249,14 @@ fn the_pool_refuses_what_owned_sessions_cannot_honor_before_dialing() {
             ..untimed()
         };
         let cases = [
-            ("TLS", tls, untimed()),
+            (
+                "non_abortive_close",
+                tls,
+                SessionParams {
+                    non_abortive_close: true,
+                    ..untimed()
+                },
+            ),
             ("ping_probes", plaintext(CodecProtocol::Http11), probes),
         ];
         cases
@@ -1261,7 +1283,10 @@ fn the_pool_refuses_what_owned_sessions_cannot_honor_before_dialing() {
     assert_eq!(
         refusals,
         [
-            ("TLS", Some((HttpErrorCode::INVALID_STATE_TRANSITION, true))),
+            (
+                "non_abortive_close",
+                Some((HttpErrorCode::INVALID_STATE_TRANSITION, true)),
+            ),
             (
                 "ping_probes",
                 Some((HttpErrorCode::INVALID_STATE_TRANSITION, true)),
@@ -6174,4 +6199,1170 @@ fn stats_count_a_no_error_reset_only_before_the_whole_response() {
         (0, 1),
         "(refused, reset)"
     );
+}
+
+/// TLS to the test server's `localhost` certificate.
+fn tls_connection(certificate: Vec<u8>) -> ConnectionParams {
+    let mut tls = TlsClientOptions::new("localhost");
+    tls.add_root_certificate(certificate);
+    ConnectionParams {
+        transport: ClientTransportOptions::Tls(tls),
+        identity_validation: IdentityValidation::Enforcing,
+        ..ConnectionParams::default()
+    }
+}
+
+/// A pool that dials TLS starts each session on the driver ALPN selects and
+/// reuses it. Its sessions are not indexed: the index is for a pool whose
+/// sessions are all HTTP/1.1, and a TLS pool's next dial can land on either
+/// protocol. The default session timers stay on.
+#[test]
+fn a_tls_pool_dials_the_protocol_alpn_selects_and_reuses_it() {
+    for (protocols, expected) in [
+        (&[b"http/1.1".as_slice()][..], CodecProtocol::Http11),
+        (
+            &[b"h2".as_slice(), b"http/1.1".as_slice()][..],
+            CodecProtocol::Http2,
+        ),
+    ] {
+        let (server, certificate) = start_tls_server(protocols);
+        let address = server.address().expect("server address");
+        let observed = run_on_worker(move |context| async move {
+            let pool = OwnedHttpSessionPool::new(
+                context.clone(),
+                socket_address(address),
+                params(1),
+                tls_connection(certificate),
+                SessionParams::default(),
+            )
+            .expect("the pool accepts TLS");
+            let first = acquire(&pool).await;
+            let dialed = first.reservation.dialed_for_acquisition();
+            let protocol = first.session.protocol();
+            let first_local = local(&first.session);
+            assert!(exchange(first.reservation, "/").await.is_empty());
+            settle(&first.session).await;
+            let second = acquire(&pool).await;
+            let reused = local(&second.session) == first_local;
+            assert!(exchange(second.reservation, "/").await.is_empty());
+            let stats = pool.stats();
+            (
+                protocol,
+                dialed,
+                reused,
+                pool.indexed_sessions_for_test(),
+                (
+                    stats.sessions_opened,
+                    stats.connect_attempts,
+                    stats.connect_failures,
+                ),
+                pool.drain_and_join().await.is_ok(),
+            )
+        });
+        assert_eq!(
+            observed,
+            (expected, true, true, (0, 0), (1, 1, 0), true),
+            "{expected:?}"
+        );
+    }
+}
+
+struct OwnedFactoryFn<Make>(Make);
+
+impl<Make> OwnedAttachedSessionFactory for OwnedFactoryFn<Make>
+where
+    Make: Fn(
+            WorkerContext,
+            Duration,
+            CancellationToken,
+        ) -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>
+        + 'static,
+{
+    fn create(
+        &self,
+        context: WorkerContext,
+        timeout: Duration,
+        cancellation: CancellationToken,
+    ) -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>> {
+        (self.0)(context, timeout, cancellation)
+    }
+}
+
+fn owned_factory<Make>(make: Make) -> Rc<dyn OwnedAttachedSessionFactory>
+where
+    Make: Fn(
+            WorkerContext,
+            Duration,
+            CancellationToken,
+        ) -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>
+        + 'static,
+{
+    Rc::new(OwnedFactoryFn(make))
+}
+
+/// An application connector's work: TCP to the origin, adopted and attached.
+async fn attach_origin(
+    context: &WorkerContext,
+    address: SocketAddr,
+    protocol: CodecProtocol,
+) -> OwnedClientSession {
+    attach_origin_with(context, address, protocol, untimed()).await
+}
+
+async fn attach_origin_with(
+    context: &WorkerContext,
+    address: SocketAddr,
+    protocol: CodecProtocol,
+    session: SessionParams,
+) -> OwnedClientSession {
+    let stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("application connector");
+    let local =
+        TransportEndpoint::Socket(socket_address(stream.local_addr().expect("local address")));
+    let transport = adopt_local(
+        context,
+        EstablishedIo::new(
+            stream,
+            local,
+            TransportEndpoint::Socket(socket_address(address)),
+            None,
+        ),
+        ByteStreamLimits::new(256 * 1024, 256 * 1024, 1024).expect("bounded transport"),
+    )
+    .expect("I/O adopted");
+    let mut options = ClientAttachOptions::new(protocol, TransportSecurity::Plaintext);
+    options.session = session;
+    OwnedClientSession::attach(context, transport, options).expect("owned session attaches")
+}
+
+/// A plaintext attached pool on `factory`.
+fn attached_pool(
+    context: &WorkerContext,
+    params: AttachedPoolParams,
+    factory: Rc<dyn OwnedAttachedSessionFactory>,
+) -> OwnedHttpSessionPool {
+    OwnedHttpSessionPool::try_with_attached_factory(
+        context.clone(),
+        params,
+        TransportSecurity::Plaintext,
+        factory,
+    )
+    .expect("attached pool")
+}
+
+/// An attached HTTP/1.1 pool to `address` that counts its factory calls.
+fn counting_http1_pool(
+    context: &WorkerContext,
+    address: SocketAddr,
+    params: AttachedPoolParams,
+    calls: &Rc<Cell<usize>>,
+) -> OwnedHttpSessionPool {
+    let counted = Rc::clone(calls);
+    attached_pool(
+        context,
+        params,
+        owned_factory(move |context, _timeout, _cancellation| {
+            counted.set(counted.get() + 1);
+            Box::pin(
+                async move { Ok(attach_origin(&context, address, CodecProtocol::Http11).await) },
+            )
+        }),
+    )
+}
+
+fn attached_params(max_connections: u32) -> AttachedPoolParams {
+    AttachedPoolParams {
+        max_connections,
+        max_connection_attempts: 1,
+        connect_timeout: Duration::from_secs(5),
+        max_age: Duration::ZERO,
+        ..AttachedPoolParams::default()
+    }
+}
+
+struct PendingDials(Rc<RefCell<Vec<i32>>>);
+
+impl PoolObserver for PendingDials {
+    fn on_pending_connections_changed(&self, delta: i32) {
+        self.0.borrow_mut().push(delta);
+    }
+}
+
+/// An attached pool runs the classic attached scheduler on owned sessions:
+/// the factory is called within the connection bounds with the pool's
+/// timeout, its session is reused, the observer sees the pending dial, and
+/// the drain joins the session. The dial does not hand a reservation over, as
+/// in a classic attached pool, so `dialed_for_acquisition` stays false.
+#[test]
+fn an_attached_factory_pools_owned_sessions() {
+    for protocol in PROTOCOLS {
+        let origin = Origin::start(protocol);
+        let address = origin.address;
+        let observed = run_on_worker(move |context| async move {
+            let calls = Rc::new(Cell::new(0_usize));
+            let counted = Rc::clone(&calls);
+            let pool = OwnedHttpSessionPool::try_with_attached_factory(
+                context.clone(),
+                attached_params(1),
+                TransportSecurity::Plaintext,
+                owned_factory(move |context, timeout, _cancellation| {
+                    assert_eq!(timeout, Duration::from_secs(5));
+                    counted.set(counted.get() + 1);
+                    Box::pin(async move { Ok(attach_origin(&context, address, protocol).await) })
+                }),
+            )
+            .expect("attached pool");
+            let deltas = Rc::new(RefCell::new(Vec::new()));
+            pool.set_observer(Some(Rc::new(PendingDials(Rc::clone(&deltas)))))
+                .expect("observer");
+            let first = acquire(&pool).await;
+            let dialed = first.reservation.dialed_for_acquisition();
+            let first_local = local(&first.session);
+            assert_eq!(exchange(first.reservation, "/").await, b"ok");
+            settle(&first.session).await;
+            let second = acquire(&pool).await;
+            let reused = local(&second.session) == first_local;
+            assert_eq!(exchange(second.reservation, "/").await, b"ok");
+            let joined = pool.drain_and_join().await.is_ok();
+            let stats = pool.stats();
+            (
+                calls.get(),
+                dialed,
+                reused,
+                deltas.borrow().clone(),
+                (stats.sessions_opened, stats.sessions_closed),
+                joined,
+                first.session.is_finished(),
+            )
+        });
+        assert_eq!(
+            observed,
+            (1, false, true, vec![1, -1], (1, 1), true, true),
+            "{protocol:?}"
+        );
+        assert_eq!(origin.accepted(), 1, "{protocol:?}");
+    }
+}
+
+/// `pending_connect_credit` absorbs the acquisitions that arrive while one
+/// factory call is pending, and its session serves them all.
+#[test]
+fn an_attached_connect_absorbs_credited_acquisitions() {
+    let origin = Origin::start(CodecProtocol::Http2);
+    let address = origin.address;
+    let observed = run_on_worker(move |context| async move {
+        let calls = Rc::new(Cell::new(0_usize));
+        let counted = Rc::clone(&calls);
+        let gate = Rc::new(Notify::new());
+        let held = Rc::clone(&gate);
+        let pool = Rc::new(
+            OwnedHttpSessionPool::try_with_attached_factory(
+                context.clone(),
+                AttachedPoolParams {
+                    pending_connect_credit: 3,
+                    ..attached_params(4)
+                },
+                TransportSecurity::Plaintext,
+                owned_factory(move |context, _timeout, _cancellation| {
+                    counted.set(counted.get() + 1);
+                    let held = Rc::clone(&held);
+                    Box::pin(async move {
+                        held.notified().await;
+                        Ok(attach_origin(&context, address, CodecProtocol::Http2).await)
+                    })
+                }),
+            )
+            .expect("attached pool"),
+        );
+        let acquisitions = futures::stream::iter(
+            (0..3).map(|_| pool.get_session_with_reservation(CancellationToken::never())),
+        )
+        .buffered(3)
+        .collect::<Vec<_>>();
+        let releasing = async {
+            until(|| pool.stats().waiters == 3 && calls.get() == 1).await;
+            let pending_calls = calls.get();
+            gate.notify_one();
+            pending_calls
+        };
+        let (acquired, pending_calls) = tokio::join!(acquisitions, releasing);
+        let acquired: Vec<_> = acquired
+            .into_iter()
+            .map(|acquired| acquired.expect("credited acquisition"))
+            .collect();
+        let shared = local(&acquired[0].session);
+        let same = acquired
+            .iter()
+            .all(|acquired| local(&acquired.session) == shared);
+        for acquired in acquired {
+            assert_eq!(exchange(acquired.reservation, "/").await, b"ok");
+        }
+        (
+            pending_calls,
+            calls.get(),
+            same,
+            pool.drain_and_join().await.is_ok(),
+        )
+    });
+    assert_eq!(observed, (1, 1, true, true));
+    assert_eq!(origin.accepted(), 1);
+}
+
+/// A factory failure keeps its application cause through the retries, and a
+/// session whose security is not the pool's is drained and refused.
+#[test]
+fn an_attached_factory_failure_keeps_its_cause_and_a_wrong_hop_is_refused() {
+    let origin = Origin::start(CodecProtocol::Http11);
+    let address = origin.address;
+    let observed = run_on_worker(move |context| async move {
+        let calls = Rc::new(Cell::new(0_usize));
+        let counted = Rc::clone(&calls);
+        let failing = OwnedHttpSessionPool::try_with_attached_factory(
+            context.clone(),
+            AttachedPoolParams {
+                max_connection_attempts: 2,
+                ..attached_params(1)
+            },
+            TransportSecurity::Plaintext,
+            owned_factory(move |_context, _timeout, _cancellation| {
+                counted.set(counted.get() + 1);
+                Box::pin(async {
+                    Err(AttachedConnectFailure::with_cause(
+                        HttpError::with_message(
+                            HttpErrorCode::CONNECT_ERROR,
+                            b"application connector failed",
+                        ),
+                        Arc::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+                    ))
+                })
+            }),
+        )
+        .expect("attached pool");
+        let failure = failing
+            .get_session_with_reservation(CancellationToken::never())
+            .await
+            .err()
+            .map(|error| match error {
+                PoolError::AttachedConnectFailed { source } => (
+                    source.http_error().code(),
+                    source
+                        .external_cause()
+                        .is_some_and(|cause| cause.downcast_ref::<std::io::Error>().is_some()),
+                ),
+                other => panic!("the cause is kept: {other:?}"),
+            });
+        let stats = failing.stats();
+
+        let wrong = OwnedHttpSessionPool::try_with_attached_factory(
+            context.clone(),
+            attached_params(1),
+            TransportSecurity::Tls,
+            owned_factory(move |context, _timeout, _cancellation| {
+                Box::pin(async move {
+                    Ok(attach_origin(&context, address, CodecProtocol::Http11).await)
+                })
+            }),
+        )
+        .expect("attached pool");
+        let mismatch = wrong
+            .get_session_with_reservation(CancellationToken::never())
+            .await
+            .err();
+        // A session that already holds a reservation is refused.
+        let held = Rc::new(RefCell::new(None));
+        let holding = Rc::clone(&held);
+        let busy = OwnedHttpSessionPool::try_with_attached_factory(
+            context.clone(),
+            attached_params(1),
+            TransportSecurity::Plaintext,
+            owned_factory(move |context, _timeout, _cancellation| {
+                let holding = Rc::clone(&holding);
+                Box::pin(async move {
+                    let session = attach_origin(&context, address, CodecProtocol::Http11).await;
+                    *holding.borrow_mut() =
+                        Some(session.reserve_request().expect("the slot is free"));
+                    Ok(session)
+                })
+            }),
+        )
+        .expect("attached pool");
+        let refused = busy
+            .get_session_with_reservation(CancellationToken::never())
+            .await
+            .err();
+        drop(held.borrow_mut().take());
+        (
+            calls.get(),
+            failure,
+            (stats.connect_attempts, stats.connect_failures),
+            matches!(mismatch, Some(PoolError::SecurityMismatch)),
+            wrong.session_count(),
+            matches!(refused, Some(PoolError::InvalidSessionState)),
+            failing.drain_and_join().await.is_ok()
+                && wrong.drain_and_join().await.is_ok()
+                && busy.drain_and_join().await.is_ok(),
+        )
+    });
+    assert_eq!(
+        observed,
+        (
+            2,
+            Some((HttpErrorCode::CONNECT_ERROR, true)),
+            (2, 2),
+            true,
+            0,
+            true,
+            true
+        )
+    );
+}
+
+/// Resolves every name but one to loopback, counting the queries.
+struct LoopbackResolver(Rc<Cell<usize>>);
+
+impl DnsResolver for LoopbackResolver {
+    fn resolve(
+        &self,
+        hostname: Box<str>,
+        _timeout: Duration,
+        _cancellation: CancellationToken,
+    ) -> LocalClientFuture<Result<Vec<SocketAddress>, HttpError>> {
+        self.0.set(self.0.get() + 1);
+        Box::pin(async move {
+            if &*hostname == "missing.example" {
+                Err(HttpError::with_message(
+                    HttpErrorCode::CONNECT_ERROR,
+                    b"no such host",
+                ))
+            } else {
+                Ok(vec![SocketAddress::new("127.0.0.1", 0)])
+            }
+        })
+    }
+}
+
+fn owned_cache(context: &WorkerContext, maximum_pools: usize) -> OwnedClientConnectionCache {
+    let cache = OwnedClientConnectionCache::new(context.clone(), maximum_pools);
+    cache
+        .set_pool_params(PoolParams {
+            max_connections: 1,
+            max_connection_attempts: 1,
+            connect_timeout: Duration::from_secs(5),
+            max_age: Duration::ZERO,
+            ..PoolParams::default()
+        })
+        .expect("pool parameters");
+    cache
+}
+
+/// The cache resolves through its resolver, keeps one owned pool for the
+/// destination, and hands that pool back by address so that its connection
+/// bound can be raised once the protocol is known, as a parallel client does.
+#[test]
+fn the_owned_cache_resolves_reuses_and_retunes_a_pool() {
+    let origin = Origin::start(CodecProtocol::Http11);
+    let address = origin.address;
+    let observed = run_on_worker(move |context| async move {
+        let queries = Rc::new(Cell::new(0_usize));
+        let cache = owned_cache(&context, 4);
+        cache
+            .set_dns_resolver(Some(Rc::new(LoopbackResolver(Rc::clone(&queries)))))
+            .expect("resolver");
+        let missing = cache
+            .get_session_with_connection_params(
+                "missing.example",
+                address.port(),
+                false,
+                Duration::from_secs(5),
+                None,
+                Some(ConnectionParams::default()),
+                CancellationToken::never(),
+            )
+            .await
+            .err();
+        let acquire = |cache: &OwnedClientConnectionCache| {
+            cache.get_session_with_connection_params(
+                "origin.example",
+                address.port(),
+                false,
+                Duration::from_secs(5),
+                None,
+                Some(ConnectionParams::default()),
+                CancellationToken::never(),
+            )
+        };
+        let first = acquire(&cache).await.expect("cached session");
+        let first_local = local(&first.session);
+        let peer = first.session.peer_address().clone();
+        assert_eq!(exchange(first.reservation, "/").await, b"ok");
+        settle(&first.session).await;
+        let second = acquire(&cache).await.expect("cached session again");
+        let reused = local(&second.session) == first_local;
+        assert_eq!(exchange(second.reservation, "/").await, b"ok");
+        settle(&second.session).await;
+
+        let pool = cache
+            .pool_for_address(
+                "origin.example",
+                "127.0.0.1",
+                address.port(),
+                false,
+                Some(ConnectionParams::default()),
+            )
+            .expect("the destination's pool");
+        let pooled = pool.session_count();
+        pool.set_max_connections(2).expect("raise the bound");
+        // One reservation held, the raised bound dials a second connection
+        // instead of waiting for the HTTP/1.1 slot.
+        let held = acquire(&cache).await.expect("held session");
+        let extra = acquire(&cache).await.expect("second connection");
+        let distinct = local(&held.session) != local(&extra.session);
+        assert_eq!(exchange(held.reservation, "/").await, b"ok");
+        assert_eq!(exchange(extra.reservation, "/").await, b"ok");
+        (
+            matches!(missing, Some(PoolError::ConnectFailed { .. })),
+            queries.get(),
+            peer,
+            reused,
+            pooled,
+            distinct,
+            cache.drain(),
+        )
+    });
+    assert_eq!(
+        observed,
+        (
+            true,
+            5,
+            SocketAddress::new("127.0.0.1", address.port()),
+            true,
+            1,
+            true,
+            true
+        )
+    );
+    assert_eq!(origin.accepted(), 2);
+}
+
+#[test]
+fn the_owned_cache_dials_tls_for_a_secure_destination() {
+    for (protocols, expected) in [
+        (&[b"http/1.1".as_slice()][..], CodecProtocol::Http11),
+        (
+            &[b"h2".as_slice(), b"http/1.1".as_slice()][..],
+            CodecProtocol::Http2,
+        ),
+    ] {
+        let (server, certificate) = start_tls_server(protocols);
+        let address = server.address().expect("server address");
+        let observed = run_on_worker(move |context| async move {
+            let cache = owned_cache(&context, 4);
+            cache
+                .set_dns_resolver(Some(Rc::new(LoopbackResolver(Rc::new(Cell::new(0))))))
+                .expect("resolver");
+            let acquired = cache
+                .get_session_with_connection_params(
+                    "localhost",
+                    address.port(),
+                    true,
+                    Duration::from_secs(5),
+                    None,
+                    Some(tls_connection(certificate)),
+                    CancellationToken::never(),
+                )
+                .await
+                .expect("secure cached session");
+            let observed = (
+                acquired.session.protocol(),
+                acquired.session.connection_context().security(),
+            );
+            assert!(exchange(acquired.reservation, "/").await.is_empty());
+            (observed, cache.drain())
+        });
+        assert_eq!(
+            observed,
+            ((expected, TransportSecurity::Tls), true),
+            "{expected:?}"
+        );
+    }
+}
+
+/// A cache at its pool bound drains the least recently used pool for a new
+/// destination, as the classic cache does.
+#[test]
+fn the_owned_cache_evicts_the_least_recently_used_pool() {
+    let first_origin = Origin::start(CodecProtocol::Http11);
+    let second_origin = Origin::start(CodecProtocol::Http11);
+    let (first_address, second_address) = (first_origin.address, second_origin.address);
+    let observed = run_on_worker(move |context| async move {
+        let cache = owned_cache(&context, 1);
+        let acquire = |cache: &OwnedClientConnectionCache, port: u16| {
+            cache.get_session_with_connection_params(
+                "origin.example",
+                port,
+                false,
+                Duration::from_secs(5),
+                Some("127.0.0.1".into()),
+                Some(ConnectionParams::default()),
+                CancellationToken::never(),
+            )
+        };
+        let first = acquire(&cache, first_address.port())
+            .await
+            .expect("first destination");
+        assert_eq!(exchange(first.reservation, "/").await, b"ok");
+        settle(&first.session).await;
+        let second = acquire(&cache, second_address.port())
+            .await
+            .expect("second destination");
+        assert_eq!(exchange(second.reservation, "/").await, b"ok");
+        until(|| first.session.is_finished()).await;
+        (
+            first.session.is_finished(),
+            second.session.is_finished(),
+            cache.drain(),
+        )
+    });
+    assert_eq!(observed, (true, false, true));
+    assert_eq!((first_origin.accepted(), second_origin.accepted()), (1, 1));
+}
+
+/// A handle from `pool_for_address` shares ownership with the cache. Dropping
+/// it while the cache holds the pool does not drain the pool, and reaping the
+/// empty pool for another destination below the bound only detaches it: the
+/// held pool can still be tuned and serve, and dropping it then drains it.
+#[test]
+fn the_owned_cache_detaches_a_held_empty_pool_without_draining_it() {
+    let first_origin = Origin::start(CodecProtocol::Http11);
+    let second_origin = Origin::start(CodecProtocol::Http11);
+    let (first_address, second_address) = (first_origin.address, second_origin.address);
+    let observed = run_on_worker(move |context| async move {
+        let cache = owned_cache(&context, 4);
+        let pool_for_first = |cache: &OwnedClientConnectionCache| {
+            cache
+                .pool_for_address(
+                    "origin.example",
+                    "127.0.0.1",
+                    first_address.port(),
+                    false,
+                    Some(ConnectionParams::default()),
+                )
+                .expect("the first destination's pool")
+        };
+        drop(pool_for_first(&cache));
+        let held = pool_for_first(&cache);
+        let open_after_drop = held.set_max_connections(1).is_ok();
+        let empty = held.empty();
+        let second = cache
+            .get_session_with_connection_params(
+                "origin.example",
+                second_address.port(),
+                false,
+                Duration::from_secs(5),
+                Some("127.0.0.1".into()),
+                Some(ConnectionParams::default()),
+                CancellationToken::never(),
+            )
+            .await
+            .expect("second destination");
+        assert_eq!(exchange(second.reservation, "/").await, b"ok");
+        let tuned = held.set_max_connections(2).is_ok();
+        let first = acquire(&held).await;
+        assert_eq!(exchange(first.reservation, "/").await, b"ok");
+        settle(&first.session).await;
+        let sessions = held.session_count();
+        drop(held);
+        let closed = tokio::time::timeout(Duration::from_secs(5), first.session.wait_closed())
+            .await
+            .expect("dropping the detached pool drains it")
+            .is_ok();
+        (
+            open_after_drop,
+            empty,
+            tuned,
+            sessions,
+            closed,
+            cache.drain(),
+        )
+    });
+    assert_eq!(observed, (true, true, true, 1, true, true));
+    assert_eq!((first_origin.accepted(), second_origin.accepted()), (1, 1));
+}
+
+/// The pool's TLS session caching choice reaches its dials, as in a classic
+/// pool: a replacement connection resumes the session with caching on and
+/// handshakes in full with it off.
+#[test]
+fn a_tls_pool_applies_its_session_caching_choice() {
+    let (server, certificate) = start_tls_server(&[b"http/1.1"]);
+    let address = server.address().expect("server address");
+    for enabled in [true, false] {
+        let certificate = certificate.clone();
+        let reused = run_on_worker(move |context| async move {
+            let pool = OwnedHttpSessionPool::new(
+                context.clone(),
+                socket_address(address),
+                PoolParams {
+                    enable_tls_session_caching: enabled,
+                    ..params(1)
+                },
+                tls_connection(certificate),
+                untimed(),
+            )
+            .expect("the pool accepts TLS");
+            let first = acquire(&pool).await;
+            assert!(exchange(first.reservation, "/").await.is_empty());
+            // The ticket arrives after the handshake, as in the connector's test.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            first.session.close_when_idle().expect("session drains");
+            first.session.wait_closed().await.expect("session closes");
+            let second = acquire(&pool).await;
+            let reused = second.session.tls_session_reused();
+            assert!(exchange(second.reservation, "/").await.is_empty());
+            (reused, pool.drain_and_join().await.is_ok())
+        });
+        assert_eq!(reused, (enabled, true), "caching: {enabled}");
+    }
+}
+
+/// A drain cancels a factory still pending and joins its task, and the
+/// acquisition that waited for it fails draining.
+#[test]
+fn an_attached_drain_joins_a_pending_factory() {
+    let observed = run_on_worker(move |context| async move {
+        let calls = Rc::new(Cell::new(0_usize));
+        let counted = Rc::clone(&calls);
+        let pool = Rc::new(
+            OwnedHttpSessionPool::try_with_attached_factory(
+                context.clone(),
+                attached_params(1),
+                TransportSecurity::Plaintext,
+                owned_factory(move |_context, _timeout, cancellation| {
+                    counted.set(counted.get() + 1);
+                    Box::pin(async move {
+                        while !cancellation.is_cancellation_requested() {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        Err(AttachedConnectFailure::new(HttpError::with_message(
+                            HttpErrorCode::CORO_CANCELLED,
+                            b"factory cancelled",
+                        )))
+                    })
+                }),
+            )
+            .expect("attached pool"),
+        );
+        let acquisition = pool.get_session_with_reservation(CancellationToken::never());
+        let draining = async {
+            until(|| calls.get() == 1).await;
+            pool.drain_and_join().await
+        };
+        let (acquired, joined) = tokio::join!(acquisition, draining);
+        (
+            matches!(acquired.err(), Some(PoolError::Draining)),
+            joined.is_ok(),
+        )
+    });
+    assert_eq!(observed, (true, true));
+}
+
+/// A factory session that is already draining is refused at once. It does not
+/// have a pool observer yet, so only its driver records the closure.
+#[test]
+fn an_attached_factory_s_draining_session_is_refused() {
+    let origin = Origin::start(CodecProtocol::Http2);
+    let address = origin.address;
+    let observed = run_on_worker(move |context| async move {
+        let calls = Rc::new(Cell::new(0_usize));
+        let counted = Rc::clone(&calls);
+        let pool = OwnedHttpSessionPool::try_with_attached_factory(
+            context.clone(),
+            attached_params(1),
+            TransportSecurity::Plaintext,
+            owned_factory(move |context, _timeout, _cancellation| {
+                counted.set(counted.get() + 1);
+                Box::pin(async move {
+                    let session = attach_origin(&context, address, CodecProtocol::Http2).await;
+                    session.close_when_idle().expect("session drains");
+                    Ok(session)
+                })
+            }),
+        )
+        .expect("attached pool");
+        let refused = pool
+            .get_session_with_reservation(CancellationToken::never())
+            .await
+            .err();
+        (
+            calls.get(),
+            matches!(refused, Some(PoolError::InvalidSessionState)),
+            pool.session_count(),
+            pool.drain_and_join().await.is_ok(),
+        )
+    });
+    assert_eq!(observed, (1, true, 0, true));
+}
+
+/// A factory session that holds an unread exchange whose capacity was already
+/// released is refused at once, whether its admission is still open or a drain
+/// already closed it. Reading the capacity that remains would miss the
+/// exchange and, on the draining session, leave the attempt waiting for a
+/// close that only the reader can bring about. The pool drains the unbound
+/// session without joining it, so the connection closes once the exchange
+/// retires, and the attempt counts as a connect failure.
+#[test]
+fn an_attached_factory_s_session_with_an_unread_exchange_is_refused_and_drained() {
+    for protocol in PROTOCOLS {
+        for draining in [false, true] {
+            let origin = Origin::start(protocol);
+            let address = origin.address;
+            let observed = run_on_worker(move |context| async move {
+                let held = Rc::new(RefCell::new(None));
+                let holding = Rc::clone(&held);
+                let pool = attached_pool(
+                    &context,
+                    attached_params(1),
+                    owned_factory(move |context, _timeout, _cancellation| {
+                        let holding = Rc::clone(&holding);
+                        Box::pin(async move {
+                            let session = attach_origin(&context, address, protocol).await;
+                            let reservation = session.reserve_request().expect("the slot is free");
+                            let response = submit(reservation, "/").await;
+                            // The response is produced and its capacity released,
+                            // but it stays unread, so the live exchange is the
+                            // only thing that reports a request outstanding.
+                            until(|| response.request.capacity_released()).await;
+                            if draining {
+                                session.close_when_idle().expect("session drains");
+                            }
+                            let released_and_outstanding = response.request.capacity_released()
+                                && session.has_outstanding_requests();
+                            *holding.borrow_mut() =
+                                Some((session.clone(), response, released_and_outstanding));
+                            Ok(session)
+                        })
+                    }),
+                );
+                let refused = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    pool.get_session_with_reservation(CancellationToken::never()),
+                )
+                .await
+                .expect("the refusal does not wait for the unread exchange")
+                .err();
+                let (session, response, released_and_outstanding) =
+                    held.borrow_mut().take().expect("the factory session");
+                let unfinished = !session.is_finished();
+                let stats = pool.stats();
+                let body = read_body(response).await;
+                let closed = tokio::time::timeout(Duration::from_secs(5), session.wait_closed())
+                    .await
+                    .expect("the refused session closes once its exchange retires")
+                    .is_ok();
+                (
+                    released_and_outstanding,
+                    matches!(refused, Some(PoolError::InvalidSessionState)),
+                    unfinished,
+                    (
+                        stats.connect_attempts,
+                        stats.connect_failures,
+                        stats.sessions_opened,
+                    ),
+                    pool.session_count(),
+                    body,
+                    closed,
+                    pool.drain_and_join().await.is_ok(),
+                )
+            });
+            assert_eq!(
+                observed,
+                (true, true, true, (1, 1, 0), 0, b"ok".to_vec(), true, true),
+                "{protocol:?}, draining: {draining}"
+            );
+        }
+    }
+}
+
+/// A session that another pool holds is refused without a drain, so its own
+/// pool keeps serving on it.
+#[test]
+fn an_attached_factory_s_bound_session_stays_usable_in_its_own_pool() {
+    let origin = Origin::start(CodecProtocol::Http11);
+    let address = origin.address;
+    let observed = run_on_worker(move |context| async move {
+        let calls = Rc::new(Cell::new(0_usize));
+        let counted = Rc::clone(&calls);
+        let own = attached_pool(
+            &context,
+            attached_params(1),
+            owned_factory(move |context, _timeout, _cancellation| {
+                counted.set(counted.get() + 1);
+                Box::pin(async move {
+                    Ok(attach_origin(&context, address, CodecProtocol::Http11).await)
+                })
+            }),
+        );
+        let first = acquire(&own).await;
+        assert_eq!(exchange(first.reservation, "/").await, b"ok");
+        settle(&first.session).await;
+        let bound = first.session.clone();
+        let other = attached_pool(
+            &context,
+            attached_params(1),
+            owned_factory(move |_context, _timeout, _cancellation| {
+                let bound = bound.clone();
+                Box::pin(async move { Ok(bound) })
+            }),
+        );
+        let refused = other
+            .get_session_with_reservation(CancellationToken::never())
+            .await
+            .err();
+        let stats = other.stats();
+        let again = acquire(&own).await;
+        let same = local(&again.session) == local(&first.session);
+        let body = exchange(again.reservation, "/").await;
+        (
+            matches!(refused, Some(PoolError::InvalidSessionState)),
+            (stats.connect_attempts, stats.connect_failures),
+            other.session_count(),
+            calls.get(),
+            same,
+            body,
+            own.drain_and_join().await.is_ok() && other.drain_and_join().await.is_ok(),
+        )
+    });
+    assert_eq!(observed, (true, (1, 1), 0, 1, true, b"ok".to_vec(), true));
+}
+
+/// One attached pool holds both protocols live. While the HTTP/1.1 session
+/// holds its slot, acquisitions pack onto the HTTP/2 session and it serves an
+/// exchange. Once that session is full and the HTTP/1.1 exchange is read to
+/// its end, the scan that a non-indexed pool makes takes the returning
+/// HTTP/1.1 session in the acquisition's first poll, before its driver
+/// retires the exchange.
+#[test]
+fn an_attached_pool_scans_a_returning_http1_session_beside_http2() {
+    let http1 = Origin::start(CodecProtocol::Http11);
+    let http2 = Origin::start(CodecProtocol::Http2);
+    let (http1_address, http2_address) = (http1.address, http2.address);
+    let observed = run_on_worker(move |context| async move {
+        let calls = Rc::new(Cell::new(0_usize));
+        let counted = Rc::clone(&calls);
+        let pool = attached_pool(
+            &context,
+            attached_params(2),
+            owned_factory(move |context, _timeout, _cancellation| {
+                counted.set(counted.get() + 1);
+                let call = counted.get();
+                Box::pin(async move {
+                    Ok(if call == 1 {
+                        attach_origin(&context, http1_address, CodecProtocol::Http11).await
+                    } else {
+                        attach_origin_with(
+                            &context,
+                            http2_address,
+                            CodecProtocol::Http2,
+                            SessionParams {
+                                max_concurrent_outgoing_streams: Some(2),
+                                ..untimed()
+                            },
+                        )
+                        .await
+                    })
+                })
+            }),
+        );
+        let first = acquire(&pool).await;
+        let second = acquire(&pool).await;
+        let third = acquire(&pool).await;
+        let packed = local(&third.session) == local(&second.session);
+        let protocols = (first.session.protocol(), second.session.protocol());
+        assert_eq!(exchange(second.reservation, "/").await, b"ok");
+        let fourth = acquire(&pool).await;
+        let repacked = local(&fourth.session) == local(&second.session);
+        assert_eq!(exchange(first.reservation, "/").await, b"ok");
+        // This task has not yielded since the read, so the HTTP/1.1 session is
+        // returning, and the HTTP/2 session beside it holds both of its streams.
+        let returning = first.session.is_returning();
+        let mut next = pin!(pool.get_session_with_reservation(CancellationToken::never()));
+        let Poll::Ready(next) = poll_once(next.as_mut()).await else {
+            panic!("the returning session is taken in the first poll");
+        };
+        let next = next.expect("the acquisition succeeds");
+        let taken = local(&next.session) == local(&first.session);
+        let body = exchange(next.reservation, "/").await;
+        drop((third.reservation, fourth.reservation));
+        (
+            protocols,
+            packed,
+            repacked,
+            returning,
+            taken,
+            body,
+            calls.get(),
+            pool.indexed_sessions_for_test(),
+            pool.drain_and_join().await.is_ok(),
+        )
+    });
+    assert_eq!(
+        observed,
+        (
+            (CodecProtocol::Http11, CodecProtocol::Http2),
+            true,
+            true,
+            true,
+            true,
+            b"ok".to_vec(),
+            2,
+            (0, 0),
+            true
+        )
+    );
+    assert_eq!((http1.accepted(), http2.accepted()), (1, 1));
+}
+
+/// At `max_connections` an attached acquisition waits for the busy HTTP/1.1
+/// session, and the driver's capacity report at the exchange's retirement
+/// wakes it onto that session. The factory is not called again.
+#[test]
+fn an_attached_waiter_takes_the_http1_session_its_driver_releases() {
+    let origin = Origin::start(CodecProtocol::Http11);
+    let address = origin.address;
+    let observed = run_on_worker(move |context| async move {
+        let calls = Rc::new(Cell::new(0_usize));
+        let pool = counting_http1_pool(&context, address, attached_params(1), &calls);
+        let first = acquire(&pool).await;
+        let response = submit(first.reservation, "/").await;
+        let acquisition = pool.get_session_with_reservation(CancellationToken::never());
+        let releasing = async {
+            until(|| pool.stats().waiters == 1).await;
+            let calls_while_waiting = calls.get();
+            (calls_while_waiting, read_body(response).await)
+        };
+        let (next, (calls_while_waiting, body)) = tokio::join!(acquisition, releasing);
+        let next = next.expect("the waiter is served");
+        let same = local(&next.session) == local(&first.session);
+        let again = exchange(next.reservation, "/").await;
+        (
+            calls_while_waiting,
+            body,
+            same,
+            again,
+            calls.get(),
+            pool.drain_and_join().await.is_ok(),
+        )
+    });
+    assert_eq!(observed, (1, b"ok".to_vec(), true, b"ok".to_vec(), 1, true));
+    assert_eq!(origin.accepted(), 1);
+}
+
+/// With `max_retiring` set, a draining owned session frees its
+/// `max_connections` slot for a replacement, and the two retiring sessions
+/// together block the next replacement. The first session's completion
+/// releases its ownership, which wakes the waiting acquisition to call the
+/// factory again.
+#[test]
+fn attached_retiring_sessions_block_a_replacement_until_one_completes() {
+    let origin = Origin::start(CodecProtocol::Http11);
+    let address = origin.address;
+    let observed = run_on_worker(move |context| async move {
+        let calls = Rc::new(Cell::new(0_usize));
+        let pool = counting_http1_pool(
+            &context,
+            address,
+            AttachedPoolParams {
+                max_retiring: Some(1),
+                ..attached_params(1)
+            },
+            &calls,
+        );
+        let first = acquire(&pool).await;
+        let first_response = submit(first.reservation, "/").await;
+        first.session.close_when_idle().expect("session drains");
+        let draining = first.session.is_draining();
+        let second = acquire(&pool).await;
+        let replaced = local(&second.session) != local(&first.session);
+        let second_response = submit(second.reservation, "/").await;
+        second.session.close_when_idle().expect("session drains");
+        let acquisition = pool.get_session_with_reservation(CancellationToken::never());
+        let completing = async {
+            until(|| pool.stats().waiters == 1).await;
+            let calls_while_waiting = calls.get();
+            let body = read_body(first_response).await;
+            first
+                .session
+                .wait_closed()
+                .await
+                .expect("the retiring session closes");
+            (calls_while_waiting, body)
+        };
+        let (third, (calls_while_waiting, body)) = tokio::join!(acquisition, completing);
+        let third = third.expect("the waiter is served");
+        let fresh = local(&third.session) != local(&first.session)
+            && local(&third.session) != local(&second.session);
+        let served = exchange(third.reservation, "/").await;
+        let second_body = read_body(second_response).await;
+        (
+            draining,
+            replaced,
+            calls_while_waiting,
+            body,
+            fresh,
+            served,
+            second_body,
+            calls.get(),
+            pool.drain_and_join().await.is_ok(),
+        )
+    });
+    assert_eq!(
+        observed,
+        (
+            true,
+            true,
+            2,
+            b"ok".to_vec(),
+            true,
+            b"ok".to_vec(),
+            b"ok".to_vec(),
+            3,
+            true
+        )
+    );
+    assert_eq!(origin.accepted(), 3);
+}
+
+/// The slot of a connection that is not reusable stays spent after its
+/// exchange retires, and a cancelled connection drops its exchange. Each
+/// session does not hold a request then.
+#[test]
+fn a_retired_http1_exchange_is_not_outstanding() {
+    let origin = Origin::start(CodecProtocol::Http11);
+    let address = origin.address;
+    let observed = run_on_worker(move |context| async move {
+        let closed = attach_origin(&context, address, CodecProtocol::Http11).await;
+        let reservation = closed.reserve_request().expect("the slot is free");
+        assert_eq!(exchange(reservation, "/close").await, b"ok");
+        let _ = closed.wait_closed().await;
+        let cancelled = attach_origin(&context, address, CodecProtocol::Http11).await;
+        let reservation = cancelled.reserve_request().expect("the slot is free");
+        let response = submit(reservation, "/").await;
+        // Unread after its capacity was released, the live exchange alone
+        // reports a request outstanding.
+        until(|| response.request.capacity_released()).await;
+        let outstanding =
+            response.request.capacity_released() && cancelled.has_outstanding_requests();
+        cancelled.cancel();
+        let _ = cancelled.wait_closed().await;
+        drop(response);
+        (
+            closed.is_finished(),
+            closed.has_outstanding_requests(),
+            outstanding,
+            cancelled.is_finished(),
+            cancelled.has_outstanding_requests(),
+        )
+    });
+    assert_eq!(observed, (true, false, true, true, false));
 }

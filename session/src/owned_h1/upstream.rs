@@ -146,8 +146,11 @@ struct Shared {
     drain: Cell<bool>,
     idle: Cell<bool>,
     used: Cell<u32>,
-    /// A committed exchange holds the slot until it retires.
+    /// A committed exchange holds the slot until it retires. It stays set when
+    /// the connection is not reusable, so it does not report occupancy.
     spent: Cell<bool>,
+    /// The driver holds a committed exchange, from its commit until it is dropped.
+    live_exchange: Cell<bool>,
     /// The live exchange's response signals once only its consumer's completion keeps the
     /// driver from retiring it and returning the slot. From that completion on, the slot is
     /// returning, and admission counts it free.
@@ -737,6 +740,20 @@ impl OwnedH1UpstreamHandle {
 
     pub fn is_finished(&self) -> bool {
         self.0.complete.get()
+    }
+
+    /// Whether admission is closed: the connection is draining, cancelled or
+    /// finished, or its worker is cancelled. A taken slot is not a closure.
+    pub fn is_admission_closed(&self) -> bool {
+        self.0.complete.get() || self.0.refuses()
+    }
+
+    /// Whether a reservation or a committed exchange is outstanding, whatever
+    /// admission reports. An unread exchange on a draining connection counts
+    /// until it retires, and a finished exchange does not count when the
+    /// connection is not reusable.
+    pub fn has_outstanding_requests(&self) -> bool {
+        self.0.used.get() != 0 || self.0.live_exchange.get()
     }
 
     /// Whether the connection is idle. Idleness accounts for response consumers, upload
@@ -2233,6 +2250,7 @@ impl Drop for Exchange {
         capture(&mut panic, || drop(self.transfer.take()));
         capture(&mut panic, || drop(self.unused_source.take()));
         self.status.live.set(false);
+        self.status.shared.live_exchange.set(false);
         capture(&mut panic, || self.status.release());
         capture(&mut panic, || self.status.publish_response());
         capture(&mut panic, || self.retire_response_observer());
@@ -2907,6 +2925,7 @@ impl UpstreamDriver {
             idle: Cell::new(true),
             used: Cell::new(0),
             spent: Cell::new(false),
+            live_exchange: Cell::new(false),
             retiring: RefCell::new(None),
             returning_hook: RefCell::new(None),
             committed: Cell::new(0),
@@ -4019,6 +4038,7 @@ impl UpstreamDriver {
         status.counted.set(true);
         status.live.set(true);
         self.shared.spent.set(true);
+        self.shared.live_exchange.set(true);
         self.exchange = Some(Box::new(Exchange {
             status: Rc::clone(&status),
             id,

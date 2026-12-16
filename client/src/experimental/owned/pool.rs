@@ -13,11 +13,11 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Context;
 use std::task::Poll;
-#[cfg(test)]
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
 
+use roxygen_core::connection::TransportSecurity;
 use roxygen_core::error::HttpError;
 use roxygen_core::message::SocketAddress;
 use roxygen_runtime::cancellation::CancellationToken;
@@ -27,28 +27,56 @@ use roxygen_runtime::worker::WorkerId;
 use super::DriverConfig;
 use super::OwnedClientReservation;
 use super::OwnedClientSession;
-use super::refuse_tls;
 use crate::connector::ConnectionParams;
+use crate::connector::DnsResolver;
 use crate::connector::LocalClientFuture;
 use crate::connector::SessionParams;
 use crate::pool::AcquisitionStart;
+use crate::pool::AttachedConnectFailure;
+use crate::pool::AttachedPoolParams;
+use crate::pool::ClientConnectionCache;
 use crate::pool::HttpSessionPool;
 use crate::pool::PoolError;
+use crate::pool::PoolObserver;
 use crate::pool::PoolParams;
 use crate::pool::PoolReservation;
 use crate::pool::PoolState;
 use crate::pool::PooledSession;
 use crate::pool::start_acquisition;
 
-/// A worker-local pool of [`OwnedClientSession`]s to one address.
+/// Creates one unbound owned session on the supplied worker, keeping the original
+/// application error of a failure.
 ///
-/// It shares `HttpSessionPool`'s scheduler and [`PoolParams`], with the same connection,
-/// waiter, connect-timeout, acquisition-timeout, maximum-age, idle-timeout, reuse-order and
-/// idle-sweep behavior. An HTTP/1.1 pool keeps the sessions that can take an exchange in an
-/// index, so that an acquisition that takes one, and a release, do not scan the pool's
-/// sessions. The scheduler selects the session unless
-/// [`OwnedHttpSessionPool::set_session_selection`] switches to the least loaded one.
-pub struct OwnedHttpSessionPool(HttpSessionPool);
+/// It has the execution, timeout, cancellation and cleanup requirements of
+/// `AttachedSessionFactory`: `cancellation` belongs to the pool, a nonzero `timeout` must be
+/// enforced, and a cancelled future disposes of its resources and joins its work before
+/// returning, or returns the session for the pool to drain and join. The session must be an
+/// HTTP/1.1 or HTTP/2 session on that worker that is not bound to a pool, does not hold an
+/// exchange or a reservation, still admits, and reports the pool's immediate-hop security.
+/// A session that does not meet those terms is refused: an unbound one is drained, and a
+/// bound one stays with the pool that holds it.
+pub trait OwnedAttachedSessionFactory: 'static {
+    fn create(
+        &self,
+        context: WorkerContext,
+        timeout: Duration,
+        cancellation: CancellationToken,
+    ) -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>;
+}
+
+/// A worker-local pool of [`OwnedClientSession`]s: sessions it dials to one address, or
+/// attached sessions a factory creates.
+///
+/// It shares `HttpSessionPool`'s scheduler. A dialing pool takes [`PoolParams`], with the same
+/// connection, waiter, connect-timeout, acquisition-timeout, maximum-age, idle-timeout,
+/// reuse-order and idle-sweep behavior. A plaintext HTTP/1.1 pool keeps the sessions that can
+/// take an exchange in an index, so that an acquisition that takes one, and a release, do not
+/// scan the pool's sessions; a TLS pool, whose dials can land on either protocol, and an
+/// attached pool scan. An attached pool takes [`AttachedPoolParams`] and keeps the classic
+/// attached scheduler's admission, ownership bounds, pending-connect credit and cleanup. The
+/// scheduler selects the session unless [`OwnedHttpSessionPool::set_session_selection`]
+/// switches to the least loaded one.
+pub struct OwnedHttpSessionPool(Rc<HttpSessionPool>);
 
 /// Which session an [`OwnedHttpSessionPool`]'s acquisition takes among its established
 /// sessions that can take an exchange.
@@ -71,19 +99,19 @@ pub enum OwnedSessionSelection {
 
 /// A snapshot of an [`OwnedHttpSessionPool`]'s counters.
 ///
-/// The pool keeps them on its worker and updates them only on slow paths: dials, waits,
-/// admission closes, session completions and peer stream resets. Every field but
-/// `waiters` only grows.
+/// The pool keeps them on its worker and updates them only on slow paths: connection
+/// attempts, waits, admission closes, session completions and peer stream resets. Every
+/// field but `waiters` only grows.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct OwnedPoolStats {
-    /// Sessions the pool's dials established and added to the pool.
+    /// Sessions the pool dialed or its factory created, and added to the pool.
     pub sessions_opened: u64,
     /// Of those, the sessions whose run has completed, cleanly or not.
     pub sessions_closed: u64,
-    /// Dial attempts, retries included.
+    /// Dial or factory attempts, retries included.
     pub connect_attempts: u64,
-    /// Dial attempts that failed.
+    /// Attempts that failed, and attempts whose session the pool refused.
     pub connect_failures: u64,
     /// Sessions whose admission was closed by a peer GOAWAY, with `NO_ERROR` or an error
     /// code. Counted when admission closes, before the session's streams finish. A GOAWAY
@@ -146,20 +174,22 @@ impl PoolReservation for OwnedGetSessionResult {
 /// continues in a boxed future.
 ///
 /// While the waiter queue is empty, an HTTP/1.1 session whose slot is returning is taken
-/// immediately. Below `max_connections`, an acquisition that cannot take a session waits
-/// for such a returning session instead of dialing, unless another acquisition already
-/// waits for it. That session's next notification wakes it ahead of earlier waiters.
+/// immediately. In a dialing pool below `max_connections`, an acquisition that cannot take a
+/// session waits for such a returning session instead of dialing, unless another acquisition
+/// already waits for it. That session's next notification wakes it ahead of earlier waiters.
 ///
 /// An acquisition that starts a dial and is still waiting when the dial ends takes its
 /// outcome, as hyper-util sends a request on the connection it dialed for it. A new
 /// session is reserved for it while the worker accepts reservations, so that a peer close
 /// read before the acquisition runs fails its request unprocessed instead of causing
 /// another dial. [`OwnedClientReservation::dialed_for_acquisition`] reports such a
-/// reservation. In an HTTP/1.1 pool a failed dial fails it with
+/// reservation. In a plaintext HTTP/1.1 pool a failed dial fails it with
 /// [`PoolError::ConnectFailed`], whatever other sessions or dials the pool has, as
-/// hyper-util fails a request whose connect fails. In an HTTP/2 pool, as in
+/// hyper-util fails a request whose connect fails. In the other dialing pools, as in
 /// `HttpSessionPool`, a failed dial fails waiters only when it was the last pending dial of
-/// a pool without sessions, and then it fails all of them.
+/// a pool without sessions, and then it fails all of them. An attached pool does not hand
+/// a reservation over: a factory's session wakes the waiters it can serve and the waiters its
+/// connect credited, and a failure fails waiters as in a classic attached pool.
 ///
 /// Dropping it before it resolves abandons the acquisition and leaves a returning session
 /// it waited for to the next acquisition.
@@ -206,10 +236,11 @@ impl Future for OwnedSessionAcquisition {
 }
 
 impl OwnedHttpSessionPool {
-    /// Creates a pool that dials `address` over plaintext TCP, as
-    /// [`OwnedClientSession::connect`] does, with `connection` and `session`.
-    /// TLS and parameters an owned session cannot support are rejected here,
-    /// as `connect` rejects them, before any dial.
+    /// Creates a pool that dials `address`, as [`OwnedClientSession::connect`] does, with
+    /// `connection` and `session`: plaintext TCP, or TLS, where each dial runs the protocol
+    /// ALPN selects, so the pool can hold both. Parameters an owned session cannot support
+    /// are rejected here, as `connect` rejects them before a dial; over TLS that leaves
+    /// `ENABLE_PUSH`, which each dial checks against the protocol ALPN selects.
     pub fn new(
         context: WorkerContext,
         address: SocketAddress,
@@ -217,14 +248,29 @@ impl OwnedHttpSessionPool {
         connection: ConnectionParams,
         session: SessionParams,
     ) -> Result<Self, HttpError> {
-        refuse_tls(&connection)?;
-        DriverConfig::new(connection.plaintext_protocol, &session)?;
-        Ok(Self(HttpSessionPool::owned(
+        DriverConfig::before_dial(&connection, &session)?;
+        Ok(Self(Rc::new(HttpSessionPool::owned(
             context,
             address,
             pool_params,
             connection,
             session,
+        ))))
+    }
+
+    /// Creates a pool of attached sessions from `factory`, as
+    /// `HttpSessionPool::try_with_attached_factory_with_cause` creates a classic one:
+    /// `security` describes the immediate hop, pending factories and retiring sessions count
+    /// against the connection bounds, a failure keeps its application error, and construction
+    /// fails with [`PoolError::Draining`] once the worker is quiescing.
+    pub fn try_with_attached_factory(
+        context: WorkerContext,
+        params: AttachedPoolParams,
+        security: TransportSecurity,
+        factory: Rc<dyn OwnedAttachedSessionFactory>,
+    ) -> Result<Self, PoolError> {
+        Ok(Self(Rc::new(
+            HttpSessionPool::try_with_owned_attached_factory(context, params, security, factory)?,
         )))
     }
 
@@ -246,6 +292,19 @@ impl OwnedHttpSessionPool {
     /// setters.
     pub fn set_session_selection(&self, selection: OwnedSessionSelection) -> Result<(), PoolError> {
         self.0.set_session_selection(selection)
+    }
+
+    /// Sets `max_connections` from the next acquisition step on, as
+    /// `HttpSessionPool::set_max_connections` does. Zero disables reuse and retains one
+    /// connection slot. Lowering the bound does not evict a session.
+    pub fn set_max_connections(&self, maximum: u32) -> Result<(), PoolError> {
+        self.0.set_max_connections(maximum)
+    }
+
+    /// Sets the observer of the pool's pending connects, as `HttpSessionPool::set_observer`
+    /// does.
+    pub fn set_observer(&self, observer: Option<Rc<dyn PoolObserver>>) -> Result<(), PoolError> {
+        self.0.set_observer(observer)
     }
 
     pub fn session_count(&self) -> usize {
@@ -357,5 +416,84 @@ impl OwnedHttpSessionPool {
     #[cfg(test)]
     pub(crate) fn idle_retirement_retiring_passes_for_test(&self) -> u64 {
         self.0.idle_retirement_retiring_passes_for_test()
+    }
+}
+
+/// A worker-local cache of [`OwnedHttpSessionPool`]s, one for each destination.
+///
+/// It shares `ClientConnectionCache`'s destination handling: DNS through the cache's
+/// resolver or the worker's, a pool keyed by address, port, security and connection options,
+/// the shared TLS session store of a destination without its own connection parameters, empty
+/// pools reaped as destinations arrive, and the least recently used pool drained at the bound.
+/// A pool dials with the cache's pool parameters and the client's default session parameters,
+/// whose timers stay on. Dropping the cache drains its pools.
+pub struct OwnedClientConnectionCache(ClientConnectionCache);
+
+impl OwnedClientConnectionCache {
+    pub fn new(context: WorkerContext, maximum_pools: usize) -> Self {
+        Self(ClientConnectionCache::owned(context, maximum_pools))
+    }
+
+    /// Sets the parameters of the pools the cache creates from now on.
+    pub fn set_pool_params(&self, params: PoolParams) -> Result<(), PoolError> {
+        self.0.set_pool_params(params)
+    }
+
+    /// Sets the resolver of the destinations the cache resolves from now on. A resolution
+    /// still running through the old resolver fails.
+    pub fn set_dns_resolver(&self, resolver: Option<Rc<dyn DnsResolver>>) -> Result<(), PoolError> {
+        self.0.set_dns_resolver(resolver)
+    }
+
+    /// Acquires a reservation on the destination's pool, resolving `host` within `timeout`
+    /// unless `server_address` gives the address. `secure` selects TLS, and `connection`
+    /// configures the dial and keys the pool among the destination's pools; without it the
+    /// dial takes the default CA paths and certificate verifier and the cache's TLS session
+    /// store.
+    pub fn get_session_with_connection_params(
+        &self,
+        host: impl Into<Box<str>>,
+        port: u16,
+        secure: bool,
+        timeout: Duration,
+        server_address: Option<Box<str>>,
+        connection: Option<ConnectionParams>,
+        cancellation: CancellationToken,
+    ) -> LocalClientFuture<Result<OwnedGetSessionResult, PoolError>> {
+        let pool = self.0.pool_for_destination(
+            host,
+            port,
+            secure,
+            timeout,
+            server_address,
+            connection,
+            cancellation.clone(),
+        );
+        Box::pin(async move {
+            let pool = OwnedHttpSessionPool(pool.await?);
+            pool.get_session_with_reservation(cancellation).await
+        })
+    }
+
+    /// The pool for `host` at `address`, created within the cache's bound when the cache
+    /// does not have one for it. The handle shares ownership with the cache, so dropping
+    /// it while the cache holds the pool does not drain the pool, and reaping an empty
+    /// pool only detaches it.
+    pub fn pool_for_address(
+        &self,
+        host: impl AsRef<str>,
+        address: impl AsRef<str>,
+        port: u16,
+        secure: bool,
+        connection: Option<ConnectionParams>,
+    ) -> Result<OwnedHttpSessionPool, PoolError> {
+        Ok(OwnedHttpSessionPool(self.0.pool_for_address(
+            host, address, port, secure, connection,
+        )?))
+    }
+
+    /// Drains the cache and its pools. Returns whether this call changed its state.
+    pub fn drain(&self) -> bool {
+        self.0.drain()
     }
 }

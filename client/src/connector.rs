@@ -2030,103 +2030,34 @@ impl SessionConnector for HttpConnector {
         context: WorkerContext,
         address: SocketAddress,
         timeout: Duration,
-        mut connection: ConnectionParams,
+        connection: ConnectionParams,
         session: SessionParams,
         cancellation: CancellationToken,
     ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
         Box::pin(async move {
             check_attachment_admission(&context, &cancellation)?;
-            if session.non_abortive_close
-                && matches!(connection.transport, ClientTransportOptions::Tls(_))
-            {
-                return Err(non_abortive_close_with_tls());
-            }
-            let limits = client_byte_stream_limits();
-            connection.configure_tls_options();
-            let tcp_options = connection.tcp_options.clone();
-            let tls_stats = connection.tls_stats.clone();
-            let post_connect_cancellation = cancellation.clone();
-            let (transport, protocol, metadata, tls_session_reused, transport_retirement) =
-                match connection.transport {
-                    ClientTransportOptions::Plaintext => {
-                        let (transport, metadata) = dial_plaintext(
-                            &context,
-                            address,
-                            limits,
-                            timeout,
-                            cancellation,
-                            tcp_options,
-                            session.non_abortive_close,
-                        )
-                        .await?;
-                        let transport_retirement = transport.retirement();
-                        (
-                            Rc::new(transport) as Rc<dyn SessionTransport>,
-                            connection.plaintext_protocol,
-                            metadata,
-                            false,
-                            transport_retirement,
-                        )
-                    }
-                    ClientTransportOptions::Tls(options) => {
-                        let connected = TlsTransport::connect_with_tcp_options(
-                            &context,
-                            address,
-                            options,
-                            limits,
-                            timeout,
-                            cancellation,
-                            tcp_options,
-                        )
-                        .await;
-                        tokio::task::yield_now().await;
-                        if post_connect_cancellation.is_cancellation_requested() {
-                            if let Ok(transport) = &connected {
-                                let _ = ByteStreamTransport::close(transport, &context);
-                            }
-                            return Err(client_error(
-                                HttpErrorCode::CORO_CANCELLED,
-                                b"client connect cancelled after transport completion",
-                            ));
-                        }
-                        let transport = match connected {
-                            Ok(transport) => transport,
-                            Err(error) => {
-                                notify_tls_error(tls_stats.as_ref(), false);
-                                return Err(error);
-                            }
-                        };
-                        let protocol = match transport.connection_info().application_protocol() {
-                            Some(b"h2") => CodecProtocol::Http2,
-                            Some(b"http/1.1") | Some(_) | None => CodecProtocol::Http11,
-                        };
-                        let metadata =
-                            connection_context(&context, &transport, TransportSecurity::Tls, None)?;
-                        let tls_session_reused = transport.connection_info().session_resumed();
-                        notify_tls_connection(tls_stats.as_ref(), !tls_session_reused);
-                        let transport_retirement = transport.retirement();
-                        (
-                            Rc::new(transport) as Rc<dyn SessionTransport>,
-                            protocol,
-                            metadata,
-                            tls_session_reused,
-                            transport_retirement,
-                        )
-                    }
-                };
-            check_attachment_admission(&context, &post_connect_cancellation)?;
+            let dialed = dial(
+                &context,
+                address,
+                timeout,
+                connection,
+                session.non_abortive_close,
+                cancellation.clone(),
+            )
+            .await?;
+            check_attachment_admission(&context, &cancellation)?;
             let config = session_config_for_params(&session);
             start_client_session(
                 &context,
-                transport,
+                dialed.transport,
                 ClientSessionSetup {
-                    protocol,
-                    connection: metadata,
+                    protocol: dialed.protocol,
+                    connection: dialed.connection,
                     session,
                     config,
-                    tls_session_reused,
+                    tls_session_reused: dialed.tls_session_reused,
                     cancellation: CancellationToken::never(),
-                    transport_retirement,
+                    transport_retirement: dialed.transport_retirement,
                 },
             )
         })
@@ -2139,10 +2070,131 @@ pub(crate) fn client_byte_stream_limits() -> ByteStreamLimits {
         .expect("client byte-stream limits are nonzero")
 }
 
+/// One dialed connection, before a session starts on it. Its protocol is
+/// `ConnectionParams::plaintext_protocol`, or the protocol ALPN selected:
+/// HTTP/2 for `h2`, and HTTP/1.1 otherwise.
+pub(crate) struct DialedConnection {
+    pub(crate) transport: Rc<dyn SessionTransport>,
+    pub(crate) protocol: CodecProtocol,
+    pub(crate) connection: Arc<ConnectionContext>,
+    pub(crate) tls_session_reused: bool,
+    pub(crate) transport_retirement: Option<TransportRetirement>,
+}
+
+/// Dials `address` as `connection` selects: TCP, then TLS with its identity
+/// validation, session caching and statistics when it selects TLS. The
+/// classic and owned clients start their sessions on what this returns, so
+/// both see the same ALPN, cancellation and failure behavior. A cancellation
+/// that lands while the connect completes closes the connected transport.
+pub(crate) async fn dial(
+    context: &WorkerContext,
+    address: SocketAddress,
+    timeout: Duration,
+    mut connection: ConnectionParams,
+    non_abortive_close: bool,
+    cancellation: CancellationToken,
+) -> Result<DialedConnection, HttpError> {
+    if non_abortive_close && matches!(connection.transport, ClientTransportOptions::Tls(_)) {
+        return Err(non_abortive_close_with_tls());
+    }
+    let limits = client_byte_stream_limits();
+    connection.configure_tls_options();
+    let tcp_options = connection.tcp_options.clone();
+    let tls_stats = connection.tls_stats.clone();
+    match connection.transport {
+        ClientTransportOptions::Plaintext => {
+            let (transport, metadata) = dial_plaintext(
+                context,
+                address,
+                limits,
+                timeout,
+                cancellation,
+                tcp_options,
+                non_abortive_close,
+            )
+            .await?;
+            Ok(DialedConnection {
+                transport_retirement: transport.retirement(),
+                transport: Rc::new(transport),
+                protocol: connection.plaintext_protocol,
+                connection: metadata,
+                tls_session_reused: false,
+            })
+        }
+        ClientTransportOptions::Tls(options) => {
+            let post_connect_cancellation = cancellation.clone();
+            let connected = TlsTransport::connect_with_tcp_options(
+                context,
+                address,
+                options,
+                limits,
+                timeout,
+                cancellation,
+                tcp_options,
+            )
+            .await;
+            tokio::task::yield_now().await;
+            if post_connect_cancellation.is_cancellation_requested() {
+                if let Ok(transport) = &connected {
+                    let _ = ByteStreamTransport::close(transport, context);
+                }
+                return Err(client_error(
+                    HttpErrorCode::CORO_CANCELLED,
+                    b"client connect cancelled after transport completion",
+                ));
+            }
+            let transport = match connected {
+                Ok(transport) => transport,
+                Err(error) => {
+                    notify_tls_error(tls_stats.as_ref(), false);
+                    return Err(error);
+                }
+            };
+            let protocol = match transport.connection_info().application_protocol() {
+                Some(b"h2") => CodecProtocol::Http2,
+                Some(b"http/1.1") | Some(_) | None => CodecProtocol::Http11,
+            };
+            let metadata = connection_context(context, &transport, TransportSecurity::Tls, None)?;
+            let tls_session_reused = transport.connection_info().session_resumed();
+            notify_tls_connection(tls_stats.as_ref(), !tls_session_reused);
+            Ok(DialedConnection {
+                transport_retirement: transport.retirement(),
+                transport: Rc::new(transport),
+                protocol,
+                connection: metadata,
+                tls_session_reused,
+            })
+        }
+    }
+}
+
+/// Resolves `host` for a dial to `port`, through `resolver` or the worker's
+/// resolver. The primary address and the first of the other family keep
+/// `CoroDnsResolver::resolve_host`'s order, with `port` on both.
+pub(crate) fn resolve_destination(
+    context: &WorkerContext,
+    host: Box<str>,
+    port: u16,
+    timeout: Duration,
+    cancellation: CancellationToken,
+    resolver: Option<Rc<dyn DnsResolver>>,
+) -> LocalClientFuture<Result<ResolvedHost, HttpError>> {
+    let resolution = CoroDnsResolver::resolve_host(context, host, timeout, cancellation, resolver);
+    Box::pin(async move {
+        let resolved = resolution.await?;
+        Ok(ResolvedHost {
+            primary: SocketAddress::new(resolved.primary.host(), port),
+            fallback: resolved
+                .fallback
+                .map(|address| SocketAddress::new(address.host(), port)),
+        })
+    })
+}
+
 /// Dials a plaintext TCP connection and reads its connection context, enabling
 /// `non_abortive_close` first. A cancellation that lands while the connect
 /// completes closes the connected transport.
-pub(crate) async fn dial_plaintext(
+async fn dial_plaintext(
     context: &WorkerContext,
     address: SocketAddress,
     limits: ByteStreamLimits,
@@ -2490,7 +2542,7 @@ impl HttpConnector {
     ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
         let context = context.clone();
         Box::pin(async move {
-            let primary_future = connector.connect(
+            let primary = connector.connect(
                 context.clone(),
                 primary,
                 timeout,
@@ -2498,42 +2550,56 @@ impl HttpConnector {
                 session.clone(),
                 cancellation.clone(),
             );
-            tokio::pin!(primary_future);
-            let delay_future = tokio::time::sleep(delay);
-            tokio::pin!(delay_future);
-            let primary_failed = tokio::select! {
-                primary = &mut primary_future => match primary {
-                    Ok(session) => return Ok(session),
-                    Err(_) => true,
-                },
-                () = &mut delay_future => false,
-            };
-            let fallback_future = connector.connect(
-                context,
-                fallback,
-                timeout,
-                connection,
-                session,
-                cancellation,
-            );
-            tokio::pin!(fallback_future);
-            if primary_failed {
-                return fallback_future.await;
-            }
-            tokio::select! {
-                primary = &mut primary_future => match primary {
-                    Ok(session) => Ok(session),
-                    Err(_) => fallback_future.await,
-                },
-                fallback = &mut fallback_future => match fallback {
-                    Ok(session) => Ok(session),
-                    Err(fallback_error) => match primary_future.await {
-                        Ok(session) => Ok(session),
-                        Err(_) => Err(fallback_error),
-                    },
-                },
-            }
+            happy_eyeballs(primary, delay, move || {
+                connector.connect(
+                    context,
+                    fallback,
+                    timeout,
+                    connection,
+                    session,
+                    cancellation,
+                )
+            })
+            .await
         })
+    }
+}
+
+/// Races `primary` against the connection `fallback` starts after `delay`,
+/// or at once when `primary` fails. The first session wins, and when both
+/// fail the fallback's error is returned.
+pub(crate) async fn happy_eyeballs<Session>(
+    primary: LocalClientFuture<Result<Session, HttpError>>,
+    delay: Duration,
+    fallback: impl FnOnce() -> LocalClientFuture<Result<Session, HttpError>>,
+) -> Result<Session, HttpError> {
+    tokio::pin!(primary);
+    let delay_future = tokio::time::sleep(delay);
+    tokio::pin!(delay_future);
+    let primary_failed = tokio::select! {
+        primary = &mut primary => match primary {
+            Ok(session) => return Ok(session),
+            Err(_) => true,
+        },
+        () = &mut delay_future => false,
+    };
+    let fallback = fallback();
+    tokio::pin!(fallback);
+    if primary_failed {
+        return fallback.await;
+    }
+    tokio::select! {
+        primary = &mut primary => match primary {
+            Ok(session) => Ok(session),
+            Err(_) => fallback.await,
+        },
+        fallback = &mut fallback => match fallback {
+            Ok(session) => Ok(session),
+            Err(fallback_error) => match primary.await {
+                Ok(session) => Ok(session),
+                Err(_) => Err(fallback_error),
+            },
+        },
     }
 }
 

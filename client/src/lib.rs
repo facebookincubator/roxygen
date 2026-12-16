@@ -34,9 +34,10 @@
 //!   one future per connection. With an [`OwnedClientSession`], or a session from an
 //!   [`OwnedHttpSessionPool`], the caller reserves a slot, submits a request head and body, and
 //!   reads the response from an `HttpResponseSource`. `OwnedClientSession::connect` and the pool
-//!   dial plaintext TCP, and `OwnedClientSession::attach` takes a TLS connection that the caller
-//!   established. With the `http3` feature, on Linux, `OwnedClientSession::connect_http3` dials
-//!   HTTP/3 over QUIC.
+//!   dial TCP or TLS through the connector's dial, a pool can also take attached sessions from a
+//!   factory, and a connection cache keeps an owned pool for each destination.
+//!   `OwnedClientSession::attach` takes a connection that the caller established. With the
+//!   `http3` feature, on Linux, `OwnedClientSession::connect_http3` dials HTTP/3 over QUIC.
 //!
 //! TLS connections offer `h2` and `http/1.1` through ALPN by default. Plaintext connections use
 //! `ConnectionParams::plaintext_protocol`, which defaults to HTTP/1.1. The default
@@ -126,7 +127,6 @@ pub use roxygen_transport::tls::TlsCertificateVerifier;
 
 use crate::connector::ClientSession;
 use crate::connector::ConnectionParams;
-use crate::connector::CoroDnsResolver;
 use crate::connector::DnsResolver;
 use crate::connector::HttpConnector;
 use crate::connector::LocalClientFuture;
@@ -843,20 +843,15 @@ impl HttpClient {
                     fallback: None,
                 },
                 None => {
-                    let mut resolved = CoroDnsResolver::resolve_host(
+                    crate::connector::resolve_destination(
                         &context,
                         host.clone(),
+                        port,
                         timeout,
                         cancellation.clone(),
                         resolver,
                     )
-                    .await?;
-                    resolved.primary =
-                        roxygen_core::message::SocketAddress::new(resolved.primary.host(), port);
-                    resolved.fallback = resolved.fallback.map(|address| {
-                        roxygen_core::message::SocketAddress::new(address.host(), port)
-                    });
-                    resolved
+                    .await?
                 }
             };
             let connection = connection
@@ -908,20 +903,15 @@ async fn connect_for_url(
             fallback: None,
         },
         None => {
-            let mut resolved = CoroDnsResolver::resolve_host(
+            crate::connector::resolve_destination(
                 context,
                 host.clone(),
+                url.port(),
                 timeout,
                 options.cancellation.clone(),
                 options.resolver.clone(),
             )
-            .await?;
-            resolved.primary =
-                roxygen_core::message::SocketAddress::new(resolved.primary.host(), url.port());
-            resolved.fallback = resolved.fallback.map(|address| {
-                roxygen_core::message::SocketAddress::new(address.host(), url.port())
-            });
-            resolved
+            .await?
         }
     };
     let connection = options
