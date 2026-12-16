@@ -72,8 +72,9 @@ type SendFuture = LocalConnectFuture<Result<ConnectResponse, HttpError>>;
 /// The tunnel's egress is a request body source committed to the proxy
 /// session, and its ingress is the CONNECT response source. Dropping the
 /// stream closes both directions and, for `connect_unique`, drains the
-/// session. On an owned session, closing a download that is still open
-/// resets the stream with `CANCEL`, which can discard buffered upload.
+/// session. On an owned HTTP/2 session, closing a download that is still
+/// open resets the stream with `CANCEL`, which can discard buffered upload;
+/// an HTTP/1.1 tunnel discards what the proxy still sends instead.
 pub struct HttpConnectStream {
     state: Rc<StreamState>,
     /// Drains the session `connect_unique` took, once, at drop.
@@ -641,9 +642,9 @@ impl HttpConnectStream {
     }
 
     /// Ends both directions: stops reading, then ends the egress with EOM.
-    /// On an owned session, stopping a download that is still open resets
-    /// the stream with `CANCEL`, which can discard buffered upload instead
-    /// of sending that EOM.
+    /// On an owned HTTP/2 session, stopping a download that is still open
+    /// resets the stream with `CANCEL`, which can discard buffered upload
+    /// instead of sending that EOM.
     pub fn close(&mut self) {
         self.shutdown_read();
         self.shutdown_write();
@@ -659,9 +660,10 @@ impl HttpConnectStream {
         self.state.can_write()
     }
 
-    /// Stops reading the CONNECT response source. On an owned session,
-    /// stopping a download that is still open resets the stream with
-    /// `CANCEL`, which can discard buffered upload.
+    /// Stops reading the CONNECT response source. On an owned HTTP/2
+    /// session, stopping a download that is still open resets the stream
+    /// with `CANCEL`, which can discard buffered upload; an HTTP/1.1 tunnel
+    /// discards what the proxy still sends instead.
     pub fn shutdown_read(&mut self) {
         self.state.shutdown_read();
     }

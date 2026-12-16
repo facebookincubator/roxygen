@@ -2351,65 +2351,6 @@ fn response_bytes_without_a_request_fail_the_connection() {
 }
 
 #[test]
-fn upgrade_requests_are_refused_before_any_byte() {
-    let connect = || {
-        let mut message = roxygen_core::message::HttpMessage::new();
-        message.set_method(HttpMethod::Connect).unwrap();
-        message.set_url(b"origin:443", false).unwrap();
-        message.set_http_version(1, 1);
-        HttpHeaderEvent::new(message, false).unwrap()
-    };
-    let websocket = || {
-        let mut head = get_head();
-        head.headers_mut()
-            .headers_mut()
-            .set(HttpHeaderCode::Upgrade, b"websocket");
-        head.headers_mut()
-            .headers_mut()
-            .set(HttpHeaderCode::Connection, b"Upgrade");
-        head
-    };
-    // A message flagged for an egress websocket upgrade: the codec writes the `Upgrade` and
-    // `Sec-WebSocket-Key` lines itself, so the head does not carry an `Upgrade` header.
-    let flagged = || {
-        let mut head = get_head();
-        head.headers_mut().set_egress_websocket_upgrade();
-        head
-    };
-    let heads: [(&str, fn() -> HttpHeaderEvent); 3] = [
-        ("CONNECT", connect),
-        ("Upgrade", websocket),
-        ("websocket flag", flagged),
-    ];
-    for (name, head) in heads {
-        run_on_host(move |context| {
-            Box::pin(async move {
-                let (transport, state) = ScriptedTransport::new([]);
-                let (session, handle) =
-                    OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
-                let submission = handle.reserve_request().unwrap().submit(
-                    head(),
-                    HttpSourceHolder::empty(),
-                    CancellationToken::never(),
-                );
-                let (run, refused) = futures::join!(session.run(), async {
-                    let refused = submission
-                        .await
-                        .err()
-                        .unwrap_or_else(|| panic!("the {name} request is refused"));
-                    assert_eq!(handle.available_capacity(), 1, "the slot returns");
-                    assert!(handle.close_when_idle().unwrap());
-                    refused
-                });
-                assert_eq!(refused.code(), HttpErrorCode::HEADER_PARSE_ERROR, "{name}");
-                run.unwrap();
-                assert!(state.borrow().writes.is_empty(), "{name}");
-            })
-        });
-    }
-}
-
-#[test]
 fn cancel_before_the_response_is_claimed_fails_the_submission() {
     // (the explicit cause, or the request's cancellation token)
     for explicit in [true, false] {
@@ -2838,7 +2779,7 @@ fn cancel_from_the_write_queue_capacity_check_writes_nothing() {
 #[test]
 fn returned_slot_leaves_the_connection_idle() {
     // (how the slot returns uncommitted)
-    for case in ["dropped reservation", "refused upgrade", "cancelled token"] {
+    for case in ["dropped reservation", "refused request", "cancelled token"] {
         run_on_host(move |context| {
             Box::pin(async move {
                 let (transport, state) = ScriptedTransport::new([]);
@@ -2849,11 +2790,11 @@ fn returned_slot_leaves_the_connection_idle() {
                     assert!(!handle.is_idle(), "{case}: the slot is taken");
                     match case {
                         "dropped reservation" => drop(reservation),
-                        "refused upgrade" => {
+                        "refused request" => {
                             let mut head = get_head();
                             head.headers_mut()
                                 .headers_mut()
-                                .set(HttpHeaderCode::Upgrade, b"websocket");
+                                .set(HttpHeaderCode::ContentLength, b"3");
                             let submission = reservation.submit(
                                 head,
                                 HttpSourceHolder::empty(),
@@ -8445,7 +8386,7 @@ fn committed_requests_report_how_many_requests_their_connection_committed_before
 /// How a request fails on a fresh connection for a cause other than its connection's refusal.
 #[derive(Clone, Copy, Debug)]
 enum NotUnprocessed {
-    /// The driver rejects the request itself at commit (a CONNECT).
+    /// The driver rejects the request itself at commit (a length its head does not carry).
     RefusedRequest,
     /// The submission's consumer cancels it before the driver commits it.
     CancelledBeforeCommit,
@@ -8468,15 +8409,12 @@ fn not_unprocessed_outcome(case: NotUnprocessed) -> RequestProgress {
             let (transport, state) = ScriptedTransport::new(reads);
             let (session, handle) =
                 OwnedH1UpstreamSession::new(upstream_options(context, transport)).unwrap();
-            let head = if matches!(case, NotUnprocessed::RefusedRequest) {
-                let mut message = roxygen_core::message::HttpMessage::new();
-                message.set_method(HttpMethod::Connect).unwrap();
-                message.set_url(b"origin:443", false).unwrap();
-                message.set_http_version(1, 1);
-                HttpHeaderEvent::new(message, false).unwrap()
-            } else {
-                get_head()
-            };
+            let mut head = get_head();
+            if matches!(case, NotUnprocessed::RefusedRequest) {
+                head.headers_mut()
+                    .headers_mut()
+                    .set(HttpHeaderCode::ContentLength, b"3");
+            }
             let mut submission = handle.reserve_request().unwrap().submit(
                 head,
                 HttpSourceHolder::empty(),
@@ -8519,7 +8457,7 @@ fn failures_a_request_or_its_consumer_causes_are_not_unprocessed() {
     let cases = [
         (
             NotUnprocessed::RefusedRequest,
-            HttpErrorCode::HEADER_PARSE_ERROR,
+            HttpErrorCode::CONTENT_LENGTH_MISMATCH,
             None,
         ),
         (
@@ -10777,7 +10715,7 @@ fn owned_upstream_h1_writes_in_the_recorded_pieces() {
 /// that polls the driver only when woken observes the connection idle immediately.
 #[test]
 fn a_refused_submission_leaves_the_connection_idle_in_that_poll() {
-    for case in ["refused upgrade", "cancelled token"] {
+    for case in ["refused request", "cancelled token"] {
         run_on_host(move |context| {
             Box::pin(async move {
                 let (transport, state) = ScriptedTransport::new([]);
@@ -10790,10 +10728,10 @@ fn a_refused_submission_leaves_the_connection_idle_in_that_poll() {
                 let reservation = handle.reserve_request().unwrap();
                 let token = CancellationSource::new();
                 let mut head = get_head();
-                if case == "refused upgrade" {
+                if case == "refused request" {
                     head.headers_mut()
                         .headers_mut()
-                        .set(HttpHeaderCode::Upgrade, b"websocket");
+                        .set(HttpHeaderCode::ContentLength, b"3");
                 } else {
                     token.request_cancellation();
                 }
@@ -15177,3 +15115,5 @@ mod pull_through {
         });
     }
 }
+
+include!("owned_upstream_tunnel.rs");

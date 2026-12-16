@@ -1840,10 +1840,6 @@ mod tunnel {
         );
         for record in &records {
             let timeout = record.stream_read_timeout.expect("stream read timeout");
-            assert!(
-                !record.owned,
-                "a tunnel runs on the classic session: {record:?}"
-            );
             assert_eq!(record.max_concurrent_outgoing_streams, Some(1));
             assert_eq!(record.connection_read_timeout, Some(timeout));
             assert_eq!(record.write_timeout, Some(timeout));
@@ -1879,7 +1875,7 @@ mod tunnel {
                 limits,
             )
             .expect("adopted");
-            let session = roxygen_client::connector::ClientSession::attach_transport(
+            let session = roxygen_client::owned::OwnedClientSession::attach(
                 &context,
                 transport,
                 roxygen_client::connector::ClientAttachOptions::new(
@@ -2767,9 +2763,6 @@ mod tunnel {
                     leg.completion.clone(),
                     deadline,
                 );
-                // A second clone, as `connect_unique`'s is in a live tunnel, keeps the last
-                // handle's drop from draining the session, so only the guard's cancel closes it.
-                let held = leg.guard.session().clone();
                 let handed = TunnelHandoff {
                     inner: inner_control.completion(),
                     guard: leg.guard,
@@ -2782,7 +2775,7 @@ mod tunnel {
                     assert!(handoff.send(handed).is_err());
                 }
                 let shared = Arc::clone(&shared);
-                let closed = tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     eventually(|| {
                         shared
                             .connections
@@ -2793,9 +2786,7 @@ mod tunnel {
                     })
                 })
                 .await
-                .expect("blocking wait");
-                drop(held);
-                closed
+                .expect("blocking wait")
             });
             assert!(closed, "{:?}", proxy.connections());
         }

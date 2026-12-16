@@ -1977,6 +1977,19 @@ impl HttpStreamSourceProducer {
         is_eom_seen(&state) && state.error.is_none()
     }
 
+    /// Suppresses body-length validation, as
+    /// [`HttpStreamSource::skip_content_length_validation`] does. Call it
+    /// before delivering a final head whose body isn't length-framed.
+    /// Returns false if the source state has retired.
+    pub fn skip_content_length_validation(&self) -> bool {
+        let Some(shared) = self.shared.upgrade() else {
+            return false;
+        };
+        shared.assert_owner();
+        shared.state.borrow_mut().should_validate_content_length = false;
+        true
+    }
+
     pub fn headers(&self, message: HttpMessage, eom: bool) -> bool {
         self.headers_impl(message, eom)
     }

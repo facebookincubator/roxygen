@@ -44,7 +44,6 @@ use http::header;
 use http::uri::Authority;
 use http::uri::PathAndQuery;
 use roxygen_client::connector::ClientAttachOptions;
-use roxygen_client::connector::ClientSession;
 use roxygen_client::connector::SessionParams;
 use roxygen_client::owned::OwnedClientSession;
 use roxygen_core::connection::TransportEndpoint;
@@ -68,7 +67,6 @@ use roxygen_runtime::host::LocalFuture;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerState;
 use roxygen_transport::byte_stream::ByteStreamLimits;
-use roxygen_transport::byte_stream::OwnedByteStream;
 use roxygen_transport::established::AdoptedIoCompletion;
 use roxygen_transport::established::AdoptedIoControl;
 use roxygen_transport::established::EstablishedIo;
@@ -483,7 +481,7 @@ pub(crate) fn run_exchange<Io>(
 where
     Io: AsyncRead + AsyncWrite + 'static,
 {
-    start::<OwnedClientSession, _>(input, hooks, None)
+    start(input, hooks, None)
 }
 
 /// What the runtime's dial passes to the exchange with the stream it dialed.
@@ -505,27 +503,24 @@ pub(crate) struct Dialed<'a> {
     pub(crate) teardown_watch: TeardownWatch,
 }
 
-/// `run_exchange` over a stream that the runtime dialed, on `S`: the owned session for a direct
-/// target, and the classic session for a tunnel's inner stream.
-pub(crate) fn run_dialed_exchange<'a, S, Io>(
+/// `run_exchange` over a stream that the runtime dialed, a tunnel's inner stream included.
+pub(crate) fn run_dialed_exchange<'a, Io>(
     input: ExchangeInput<Io>,
     hooks: &'a ExchangeHooks,
     dialed: Dialed<'a>,
 ) -> impl Future<Output = Result<Response, ExplicitError>> + 'a
 where
-    S: ExchangeSession,
     Io: AsyncRead + AsyncWrite + 'static,
 {
-    start::<S, _>(input, hooks, Some(dialed))
+    start(input, hooks, Some(dialed))
 }
 
-fn start<'a, S, Io>(
+fn start<'a, Io>(
     input: ExchangeInput<Io>,
     hooks: &'a ExchangeHooks,
     dialed: Option<Dialed<'a>>,
 ) -> impl Future<Output = Result<Response, ExplicitError>> + 'a
 where
-    S: ExchangeSession,
     Io: AsyncRead + AsyncWrite + 'static,
 {
     let progress = Arc::clone(&input.progress);
@@ -537,7 +532,7 @@ where
         ))));
     }
     Either::Right(
-        attempt::<S, _>(input, hooks, dialed).map(move |result| match result {
+        attempt(input, hooks, dialed).map(move |result| match result {
             Ok(response) => Ok(response),
             Err(error) if progress.finish() => Err(error),
             Err(error) => Err(ExplicitError {
@@ -648,117 +643,27 @@ impl Drop for ControlGuard {
     }
 }
 
-/// The session that an exchange runs on. A direct connection runs on the owned driver. A
-/// tunnel's inner stream runs on the classic session, as its CONNECT does.
-pub(crate) trait ExchangeSession: 'static {
-    /// Whether this is the owned session.
-    const OWNED: bool;
-
-    fn attach(
-        worker: &WorkerContext,
-        transport: OwnedByteStream,
-        options: ClientAttachOptions,
-    ) -> Result<Self, HttpError>
-    where
-        Self: Sized;
-
-    /// Sends the exchange's one request, and resolves to its response source once the session
-    /// has committed the request.
-    fn send(
-        &self,
-        source: HttpSourceHolder,
-        cancellation: CancellationToken,
-    ) -> impl Future<Output = Result<HttpSourceHolder, HttpError>>;
-
-    fn cancel(&self);
-
-    fn close_when_idle(&self) -> Result<bool, HttpError>;
-
-    /// Closes the session when its guard drops without a `close_when_idle` that succeeded.
-    fn dropping(&self);
-}
-
-impl ExchangeSession for OwnedClientSession {
-    const OWNED: bool = true;
-
-    fn attach(
-        worker: &WorkerContext,
-        transport: OwnedByteStream,
-        options: ClientAttachOptions,
-    ) -> Result<Self, HttpError> {
-        OwnedClientSession::attach(worker, transport, options)
-    }
-
-    fn send(
-        &self,
-        source: HttpSourceHolder,
-        cancellation: CancellationToken,
-    ) -> impl Future<Output = Result<HttpSourceHolder, HttpError>> {
-        let send = self.send_request(source, cancellation);
-        async move { Ok(send.await?.source.into_source_owner().into_source_holder()) }
-    }
-
-    fn cancel(&self) {
-        OwnedClientSession::cancel(self);
-    }
-
-    fn close_when_idle(&self) -> Result<bool, HttpError> {
-        OwnedClientSession::close_when_idle(self)
-    }
-
-    fn dropping(&self) {
-        // Dropping an owned session's handles does not close it, and this exchange is the
-        // connection's only user. A panic in a cleanup callback that the close runs is
-        // discarded, as on the last classic session drop.
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            OwnedClientSession::close_when_idle(self)
-        }));
-    }
-}
-
-impl ExchangeSession for ClientSession {
-    const OWNED: bool = false;
-
-    fn attach(
-        worker: &WorkerContext,
-        transport: OwnedByteStream,
-        options: ClientAttachOptions,
-    ) -> Result<Self, HttpError> {
-        ClientSession::attach_transport(worker, transport, options)
-    }
-
-    fn send(
-        &self,
-        source: HttpSourceHolder,
-        cancellation: CancellationToken,
-    ) -> impl Future<Output = Result<HttpSourceHolder, HttpError>> {
-        let send = self.send_request(source, cancellation);
-        async move { Ok(send.await?.source) }
-    }
-
-    fn cancel(&self) {
-        ClientSession::cancel(self);
-    }
-
-    fn close_when_idle(&self) -> Result<bool, HttpError> {
-        ClientSession::close_when_idle(self)
-    }
-
-    fn dropping(&self) {
-        // The guard holds the session's only handle, and dropping it drains the session.
-    }
+/// Sends the exchange's one request, and resolves to its response source once the session has
+/// committed the request.
+fn send_request(
+    session: &OwnedClientSession,
+    source: HttpSourceHolder,
+    cancellation: CancellationToken,
+) -> impl Future<Output = Result<HttpSourceHolder, HttpError>> {
+    let send = session.send_request(source, cancellation);
+    async move { Ok(send.await?.source.into_source_owner().into_source_holder()) }
 }
 
 /// An exchange's session. It closes the session when dropped, unless the exchange already closed
 /// it when idle, so a claimed, panicking or dropped exchange does not leave a driver running on
 /// a connection that its `ControlGuard` has cancelled.
-struct SessionGuard<S: ExchangeSession> {
-    session: S,
+struct SessionGuard {
+    session: OwnedClientSession,
     armed: bool,
 }
 
-impl<S: ExchangeSession> SessionGuard<S> {
-    fn new(session: S) -> Self {
+impl SessionGuard {
+    fn new(session: OwnedClientSession) -> Self {
         Self {
             session,
             armed: true,
@@ -770,18 +675,21 @@ impl<S: ExchangeSession> SessionGuard<S> {
     }
 }
 
-impl<S: ExchangeSession> Deref for SessionGuard<S> {
-    type Target = S;
+impl Deref for SessionGuard {
+    type Target = OwnedClientSession;
 
-    fn deref(&self) -> &S {
+    fn deref(&self) -> &OwnedClientSession {
         &self.session
     }
 }
 
-impl<S: ExchangeSession> Drop for SessionGuard<S> {
+impl Drop for SessionGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.session.dropping();
+            // Dropping an owned session's handles does not close it, and this exchange is the
+            // connection's only user. A panic in a cleanup callback that the close runs is
+            // discarded.
+            let _ = catch_unwind(AssertUnwindSafe(|| self.session.close_when_idle()));
         }
     }
 }
@@ -854,13 +762,12 @@ impl Observer<'_> {
 /// The exchange runs as two futures, the second replacing the first. The first adopts the stream
 /// and hands the request to its session. The second holds the attached session until the
 /// exchange ends, and never holds the stream.
-fn attempt<'a, S, Io>(
+fn attempt<'a, Io>(
     input: ExchangeInput<Io>,
     hooks: &'a ExchangeHooks,
     dialed: Option<Dialed<'a>>,
 ) -> impl Future<Output = Result<Response, ExplicitError>> + 'a
 where
-    S: ExchangeSession,
     Io: AsyncRead + AsyncWrite + 'static,
 {
     let ExchangeInput {
@@ -984,9 +891,9 @@ where
         let mut options = ClientAttachOptions::new(CodecProtocol::Http11, security);
         options.cancellation = cancellation.clone();
         options.session = session_params(&host, deadline);
-        hooks.attaching(&options.session, S::OWNED);
+        hooks.attaching(&options.session);
         let session = SessionGuard::new(
-            S::attach(&worker, transport, options)
+            OwnedClientSession::attach(&worker, transport, options)
                 .map_err(|error| observer.classify(&error, attach))?,
         );
 
@@ -1020,8 +927,8 @@ where
 
 /// An exchange whose request is handed to its attached session. Fields drop in declaration
 /// order, so the session drops before the guard that cancels its stream.
-struct Attached<'a, S: ExchangeSession> {
-    session: SessionGuard<S>,
+struct Attached<'a> {
+    session: SessionGuard,
     control: ControlGuard,
     /// When `close_when_idle` was called, for the cleanup task of `TeardownWatch::CleanupTask`.
     closed_at: Option<Rc<Cell<Option<Instant>>>>,
@@ -1044,8 +951,8 @@ struct Attached<'a, S: ExchangeSession> {
     clippy::manual_async_fn,
     reason = "an `async fn` keeps a `mut` parameter twice, once as moved into its body"
 )]
-fn read_and_close<'a, S: ExchangeSession>(
-    mut attached: Attached<'a, S>,
+fn read_and_close<'a>(
+    mut attached: Attached<'a>,
     hooks: &'a ExchangeHooks,
 ) -> impl Future<Output = Result<Response, ExplicitError>> + 'a {
     async move {
@@ -1065,7 +972,7 @@ fn read_and_close<'a, S: ExchangeSession>(
             }
         };
         let read = read_response(
-            &*attached.session,
+            &attached.session,
             attached.source,
             &observer,
             sleep,
@@ -1142,8 +1049,8 @@ struct ReadOutcome {
     last_byte: Option<Duration>,
 }
 
-async fn read_response<S: ExchangeSession>(
-    session: &S,
+async fn read_response(
+    session: &OwnedClientSession,
     source: HttpSourceHolder,
     observer: &Observer<'_>,
     sleep: &mut LocalFuture,
@@ -1156,7 +1063,7 @@ async fn read_response<S: ExchangeSession>(
     let response = match race(
         observer,
         sleep,
-        session.send(source, observer.cancellation.clone()),
+        send_request(session, source, observer.cancellation.clone()),
     )
     .await
     {
@@ -1641,18 +1548,16 @@ pub(crate) struct ExchangeProbe {
     pub(crate) deadline_sleeps: AtomicUsize,
     /// Calls to `validate_request`.
     pub(crate) validations: AtomicUsize,
-    /// The session and parameters of each attach.
+    /// The parameters of each attach.
     pub(crate) attach_records: Mutex<Vec<AttachRecord>>,
     /// The limits of each adoption.
     pub(crate) adoption_limits: Mutex<Vec<ByteStreamLimits>>,
 }
 
-/// The session that an exchange attaches and the parameters it attaches it with, other than
-/// its observers.
+/// The parameters an exchange attaches its session with, other than its observers.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AttachRecord {
-    pub(crate) owned: bool,
     pub(crate) max_concurrent_outgoing_streams: Option<u32>,
     pub(crate) stream_read_timeout: Option<Duration>,
     pub(crate) connection_read_timeout: Option<Duration>,
@@ -1732,11 +1637,10 @@ impl ExchangeHooks {
         let _ = limits;
     }
 
-    pub(crate) fn attaching(&self, session: &SessionParams, owned: bool) {
+    pub(crate) fn attaching(&self, session: &SessionParams) {
         #[cfg(test)]
         if let Some(probe) = &self.probe {
             probe.attach_records.lock().unwrap().push(AttachRecord {
-                owned,
                 max_concurrent_outgoing_streams: session.max_concurrent_outgoing_streams,
                 stream_read_timeout: session.stream_read_timeout,
                 connection_read_timeout: session.connection_read_timeout,
@@ -1744,7 +1648,7 @@ impl ExchangeHooks {
             });
         }
         #[cfg(not(test))]
-        let _ = (session, owned);
+        let _ = session;
     }
 
     /// Whether the cleanup may confirm a retirement that `wait_retired` reports. A test build can

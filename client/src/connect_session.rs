@@ -125,8 +125,8 @@ impl Future for ConnectSubmission {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let caller_cancelled = this.registration.update_waker(context.waker());
-        // HTTP/2 only, so a submission without a completion was not
-        // submitted and cannot be committed.
+        // HTTP/1.1 and HTTP/2 only, so a submission without a completion
+        // was not submitted and cannot be committed.
         if caller_cancelled && !this.cancelled && this.submission.completion().is_none() {
             this.cancelled = true;
             this.internal.request_cancellation();
@@ -175,10 +175,9 @@ impl ConnectSession for OwnedClientSession {
         OwnedClientSession::reserve_request(self)
     }
 
-    /// Only HTTP/2 carries a CONNECT tunnel: an owned HTTP/1.1 session does
-    /// not have tunnel states and an HTTP/3 session does not have an exchange
-    /// completion, so both refuse the submission before it reaches the
-    /// driver, returning the reservation's slot.
+    /// An HTTP/3 session does not have an exchange completion, so it
+    /// refuses the submission before it reaches the driver, returning the
+    /// reservation's slot. HTTP/1.1 and HTTP/2 carry the tunnel.
     fn submit_connect(
         &self,
         request: HttpSourceHolder,
@@ -191,10 +190,13 @@ impl ConnectSession for OwnedClientSession {
                 b"reservation does not belong to this session",
             ))));
         }
-        if self.protocol() != CodecProtocol::Http2 {
+        if !matches!(
+            self.protocol(),
+            CodecProtocol::Http11 | CodecProtocol::Http2
+        ) {
             return Box::pin(std::future::ready(Err(client_error(
                 HttpErrorCode::INVALID_STATE_TRANSITION,
-                b"owned client sessions carry CONNECT tunnels on HTTP/2 only",
+                b"owned client sessions carry CONNECT tunnels on HTTP/1.1 and HTTP/2 only",
             ))));
         }
         let internal = CancellationSource::new();
@@ -209,7 +211,7 @@ impl ConnectSession for OwnedClientSession {
             let completion = response
                 .request
                 .completion()
-                .expect("an owned HTTP/2 request has an exchange completion");
+                .expect("an owned HTTP/1.1 or HTTP/2 request has an exchange completion");
             let request = response.request;
             Ok(ConnectResponse::new(
                 response.stream,

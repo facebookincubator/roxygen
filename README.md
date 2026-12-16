@@ -146,9 +146,8 @@ and `roxygen_client::owned` provides `OwnedClientSession`, a pool,
 you reserve a slot, submit a request head and body or a whole request
 source, and read the response from the `HttpResponseSource` that the
 submission returns. See [`examples/owned_client.rs`][owned-client].
-`ClientSession`, on `UniplexSession`, remains for CONNECT and explicit
-tunnels. A direct explicit send, the curl client and the Tower client run on
-the owned drivers.
+CONNECT tunnels, explicit sends, the curl client and the Tower client run on
+the owned drivers. `ClientSession`, on `UniplexSession`, remains available.
 
 Current limits of the owned drivers:
 

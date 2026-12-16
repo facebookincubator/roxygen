@@ -15,12 +15,14 @@
 //!
 //! # Capacity and reuse
 //!
-//! Capacity is one. It is released once the request is serialized and the response's EOM is
-//! parsed. After the response's reader is done and the request's bytes are written, a
-//! connection that `Http1xCodec` leaves reusable, between messages, returns its slot
-//! (`capacity_available`) and is idle. Any other connection closes admission and shuts down
-//! its write side. Response bytes after a finished response fail the connection before the
-//! next request is committed. Peer EOF closes admission.
+//! Capacity is one. The driver releases it once the request is serialized and the response's
+//! EOM is parsed successfully, or when it removes an exchange that ends without that EOM, as
+//! a discarding tunnel does. After the response's reader is done and the request's bytes are
+//! written, a connection that `Http1xCodec` leaves reusable, between messages, returns its
+//! slot (`capacity_available`) and is idle. Any other connection closes admission and shuts
+//! down its write side. Response bytes after a finished response outside a tunnel fail the
+//! connection before the next request is committed, while bytes that arrive after a tunnel
+//! retires are discarded as the connection closes. Peer EOF closes admission.
 //!
 //! A slot is returning (`OwnedH1UpstreamHandle::returning_capacity`) once its reader's
 //! completion is all that keeps the driver from retiring a finished exchange on a reusable
@@ -38,12 +40,32 @@
 //! connection. A request body that does not match its declared `Content-Length` fails the
 //! request with `CONTENT_LENGTH_MISMATCH`, and no byte past that length or after a short end is
 //! written. Trailers on a `Content-Length` request cannot be encoded in HTTP/1.1 and are
-//! dropped. Under the default [`Http1UpgradePolicy`], a request that can switch protocols
-//! (CONNECT, an `Upgrade` header or the egress websocket flag) is rejected. Under
-//! [`Http1UpgradePolicy::AsOrdinaryRequest`], CONNECT and `Upgrade` requests are sent as
+//! dropped. Byte events are cancelled, never fired.
+//!
+//! # Tunnels
+//!
+//! Under the default [`Http1UpgradePolicy`], a request that can switch protocols (CONNECT, an
+//! `Upgrade` header or the egress websocket flag) carries a tunnel when its final head accepts
+//! the upgrade: the bytes behind that head are the response body through the peer's EOF, the
+//! request body is sent as the codec frames it, and the connection does not carry another
+//! request. The driver ignores that head's `Content-Length`, because the tunnel behind it
+//! isn't length-framed. The upload may send before the head arrives. Its end shuts the
+//! transport's write side down once its bytes are written, while the download flows on; the
+//! peer's EOF ends only the download. A tunnel reader that stops without an error that resets
+//! an upgraded stream discards what the peer still sends while the upload finishes, as in
+//! `UniplexSession`. A resetting error stop resets the connection while the upload is still
+//! open, even after that EOF, and a cancel resets it too. A final head that rejects the
+//! upgrade stops an upload that did not send a byte behind a head that does not frame a body,
+//! so its framed response can leave the connection reusable when every head kept the
+//! connection alive. While admission stays open, a reader that abandons that response first
+//! does not change the outcome, because the driver discards the framed body through its end
+//! before it returns the slot. The driver resets the connection when admission closes
+//! before that abandoned body ends or the connection won't be reused, and an error
+//! stop still resets it. Bytes already sent, or framing the response did not account for,
+//! consume the connection.
+//! Under [`Http1UpgradePolicy::AsOrdinaryRequest`], CONNECT and `Upgrade` requests are sent as
 //! ordinary requests, a head that does not frame its body the way the codec writes it is
-//! rejected, a `101` fails the connection, and the egress websocket flag is still rejected. Byte
-//! events are cancelled, never fired.
+//! rejected, a `101` fails the connection, and the egress websocket flag is still rejected.
 //!
 //! # Timers and completion
 //!
@@ -136,6 +158,7 @@ use crate::owned::OwnedSubmissionRetirement;
 use crate::owned::OwnedUpstreamObserver;
 use crate::owned::UpstreamCompletionState;
 use crate::owned::upstream_completion;
+use crate::session::source_complete_reset_code;
 
 /// Connection state shared by the handle, reservations, submissions and the driver.
 struct Shared {
@@ -1476,8 +1499,8 @@ impl OwnedH1PullThroughBody {
     /// then keeps the deadline the driver stamped at that end. The read is polled first,
     /// so an event already ready beats an expiry. A different read, a ready event and a
     /// finished response disarm it; a changed waker keeps the deadline. Its expiry stops the
-    /// response with `READ_TIMEOUT`, which hands a held drive back for the driver to reset the
-    /// connection, and fails the read as the source's timeout does.
+    /// response with `READ_TIMEOUT`, which hands a held drive back for the driver to end the
+    /// exchange, and fails the read as the source's timeout does.
     fn timed<T>(
         &mut self,
         context: &mut Context<'_>,
@@ -1975,9 +1998,46 @@ struct Exchange {
     /// Response body bytes parsed so far, which a pause timer was armed behind.
     response_body_parsed: u64,
     write_boundary: u64,
+    /// A request that can switch protocols, under the default upgrade policy.
+    upgrade: bool,
+    /// The final head accepted the upgrade: the exchange carries a tunnel,
+    /// whose download ends only at the peer's EOF or its reader's stop.
+    tunnel: bool,
+    /// The final head rejected the upgrade and the driver has yet to settle
+    /// what that leaves on the wire.
+    upgrade_rejected: bool,
+    /// A rejected upgrade can leave the connection reusable: the head does
+    /// not frame a body, so an upload that does not send a byte ends where
+    /// the head did.
+    reuse_after_rejection: bool,
+    /// The final head rejected the upgrade cleanly, with the upload ended
+    /// or stopped there, so the framed response can leave the wire reusable.
+    rejected_cleanly: bool,
+    /// The tunnel's reader stopped without an error that resets it, so what
+    /// the peer still sends is discarded while the upload finishes.
+    discarding: bool,
+    /// The reader abandoned a clean rejection, so its framed body is
+    /// discarded through its end, with the reader's stop kept for the abort
+    /// if admission closes first. This state stays apart from `discarding`,
+    /// because a tunnel retires as soon as its upload ends while a rejection
+    /// must wait for `response_complete`.
+    draining_rejection: Option<HttpError>,
+    /// Keep-alive as the request and any interim heads left it, and as the
+    /// final head that rejected an upgrade wants it.
+    keepalive: bool,
+    response_keepalive: bool,
 }
 
 impl Exchange {
+    /// Whether the response source does not take more events: a tunnel or a
+    /// clean rejection whose reader has stopped, whether or not the exchange
+    /// poll has judged that stop yet.
+    fn discards_response(&self) -> bool {
+        self.discarding
+            || self.draining_rejection.is_some()
+            || ((self.tunnel || self.rejected_cleanly) && self.signals.source_complete.get())
+    }
+
     /// Notes the request's end of message: an ordinary response source's deferred stream
     /// read timeout arms, and a pull-through read waiting untimed gets its deadline stamped
     /// here and wakes.
@@ -2194,6 +2254,27 @@ impl Exchange {
             b"egress source failed",
         );
         error
+    }
+
+    /// Stops the upload with `error` and drops its transfer, under the
+    /// caller's unwind boundary.
+    fn stop_upload(&mut self, error: &HttpError) {
+        let retirement = self
+            .transfer
+            .as_mut()
+            .map(|transfer| transfer.prepare_stop_and_clear(error.clone()));
+        let mut panic = None;
+        if let Some(retirement) = retirement
+            && let Err(payload) = retirement.retire()
+        {
+            panic = Some(payload);
+        }
+        if let Some(transfer) = self.transfer.as_mut() {
+            capture(&mut panic, || transfer.drop_pending_read());
+        }
+        capture(&mut panic, || drop(self.resume.take()));
+        capture(&mut panic, || drop(self.transfer.take()));
+        finish_panic(panic);
     }
 
     /// Fails the response with `error` and stops the upload. A cancel the request's consumer
@@ -2674,6 +2755,12 @@ struct UpstreamDriver {
     timers: Option<Box<UpstreamTimers>>,
     /// A drained reader's next read is waiting, with its deadline stamped.
     read_parked: bool,
+    /// A tunnel's upload ended and its bytes are written, so the transport's
+    /// write side is shut down.
+    write_shutdown: bool,
+    /// A tunnel retired: bytes the peer still sends are its tunnel's, and are
+    /// discarded while the connection closes.
+    tunnel_done: bool,
 }
 
 /// The connection's session timeouts, installed when the first one is armed, so a session with
@@ -2783,7 +2870,21 @@ impl ResponseInput<'_> {
             return actions;
         }
         match event {
-            CodecEvent::HeadersComplete { message, .. } => {
+            CodecEvent::HeadersComplete { mut message, .. } => {
+                if exchange.upgrade {
+                    if message.is_final().unwrap_or(true) {
+                        if message.is_upgraded() {
+                            // The tunnel behind this head isn't length-framed,
+                            // so its `Content-Length` doesn't bound it.
+                            exchange.producer.skip_content_length_validation();
+                        } else {
+                            exchange.upgrade_rejected = true;
+                            exchange.response_keepalive = message.wants_keepalive();
+                        }
+                    } else {
+                        exchange.keepalive &= message.wants_keepalive();
+                    }
+                }
                 if !exchange.producer.headers_boxed(message, false) {
                     self.fail(failure(
                         HttpErrorCode::HEADER_PARSE_ERROR,
@@ -2798,6 +2899,13 @@ impl ResponseInput<'_> {
                 exchange.response_body_parsed = exchange
                     .response_body_parsed
                     .saturating_add(body.chain_length() as u64);
+                // A reader that stopped since the last exchange poll is
+                // judged there. Its source does not take more bytes
+                // meanwhile, and the bytes stay bounded by the ingress
+                // buffer either way.
+                if exchange.discards_response() {
+                    return actions;
+                }
                 match exchange.producer.body(body, padding, false) {
                     FlowControlState::Error => self.fail(failure(
                         HttpErrorCode::FLOW_CONTROL_ERROR,
@@ -2819,7 +2927,9 @@ impl ResponseInput<'_> {
                 // As OwnedH2: the source's `trailers` leaves the body open for a later EOM, and
                 // the trailers end this message, so EOM follows them here.
                 exchange.response_complete = true;
-                if !(exchange.producer.trailers(*trailers) && exchange.producer.eom()) {
+                if !exchange.discards_response()
+                    && !(exchange.producer.trailers(*trailers) && exchange.producer.eom())
+                {
                     self.fail(failure(
                         HttpErrorCode::INVALID_STATE_TRANSITION,
                         b"upstream source rejected trailers",
@@ -2827,12 +2937,19 @@ impl ResponseInput<'_> {
                 }
                 self.stream_wake.mark();
             }
+            // An accepted upgrade: the bytes that follow are the response's
+            // body, through EOF, so parsing does not pause for the next
+            // request and the source stays open.
+            CodecEvent::MessageComplete { upgraded: true, .. } => {
+                exchange.tunnel = true;
+                self.stream_wake.mark();
+            }
             CodecEvent::MessageComplete { .. } => {
                 if !exchange.response_complete {
                     exchange.response_complete = true;
                     // A rejected EOM leaves the response source terminal, and the caller reads
                     // that error from the source.
-                    if !exchange.producer.eom() {
+                    if !exchange.discards_response() && !exchange.producer.eom() {
                         exchange.status.publish_response();
                     }
                 }
@@ -3013,6 +3130,8 @@ impl UpstreamDriver {
                 teardown: None,
                 timers: None,
                 read_parked: false,
+                write_shutdown: false,
+                tunnel_done: false,
             },
             OwnedH1UpstreamHandle(shared),
         ))
@@ -3244,6 +3363,8 @@ impl UpstreamDriver {
             teardown: _,
             timers,
             read_parked: _,
+            write_shutdown: _,
+            tunnel_done: _,
         } = self;
         release_field(&context, transport);
         release_field(&context, shared);
@@ -3341,7 +3462,7 @@ impl UpstreamDriver {
             // While flow control pauses an unfinished response, the bytes read before the
             // failure are not all parsed yet: it waits for them.
             if self.failed_read.is_none()
-                && !(self.flow_pause && self.codec.is_busy())
+                && !self.flow_pause_holds()
                 && let Some(error) = self.read_error.take()
             {
                 self.fail_read(error);
@@ -3510,9 +3631,7 @@ impl UpstreamDriver {
                         && !self.ingress.is_empty()
                         && self.exchange.is_none())))
             || self.parse_due()
-            || (self.failed_read.is_none()
-                && self.read_error.is_some()
-                && !(self.flow_pause && self.codec.is_busy()))
+            || (self.failed_read.is_none() && self.read_error.is_some() && !self.flow_pause_holds())
             || (self.fatal.is_none() && self.settle_due())
             || (self.timers.is_some()
                 && self
@@ -3530,6 +3649,17 @@ impl UpstreamDriver {
             || (self.exchange.is_none()
                 && self.ingress.is_empty()
                 && self.shared.queued.borrow().is_some())
+    }
+
+    /// Whether flow control pauses a response that has not ended. Codec state doesn't answer
+    /// this: a half-closed tunnel leaves the codec holding no message open.
+    #[inline]
+    fn flow_pause_holds(&self) -> bool {
+        self.flow_pause
+            && self
+                .exchange
+                .as_ref()
+                .is_some_and(|exchange| !exchange.response_complete)
     }
 
     /// Whether the parse phase acts: the input or the codec changed since a parse consumed all
@@ -3551,9 +3681,15 @@ impl UpstreamDriver {
     fn settle_due(&self) -> bool {
         self.exchange.as_ref().is_some_and(|exchange| {
             exchange.request_complete
-                && exchange.response_complete
-                && ((exchange.status.counted.get() && exchange.status.ingress_succeeded())
-                    || (exchange.consumed && exchange.write_boundary <= self.summary.bytes_written))
+                && ((exchange.tunnel
+                    && !self.write_shutdown
+                    && exchange.write_boundary <= self.summary.bytes_written)
+                    || ((exchange.response_complete || exchange.discarding)
+                        && ((exchange.status.counted.get()
+                            && exchange.response_complete
+                            && exchange.status.ingress_succeeded())
+                            || (exchange.consumed
+                                && exchange.write_boundary <= self.summary.bytes_written))))
         })
     }
 
@@ -3924,21 +4060,40 @@ impl UpstreamDriver {
             ));
         }
         let method = headers.headers_mut().method().ok().flatten();
-        // This driver does not carry tunnels, so a request that can switch protocols is rejected
-        // before any byte is written. The codec switches on a CONNECT method, on an `Upgrade`
-        // header that a `101` accepts, and on the egress websocket flag, for which it writes the
-        // `Upgrade` header itself. Under `AsOrdinaryRequest` the codec sends CONNECT and
-        // `Upgrade` requests as ordinary requests, but the flag still requests a handshake.
-        if headers.headers().is_egress_websocket_upgrade()
-            || (!self.ordinary_upgrades
-                && (method == Some(HttpMethod::Connect)
-                    || headers.headers().headers().exists(HttpHeaderCode::Upgrade)))
-        {
+        // The codec switches protocols on a CONNECT method, on an `Upgrade`
+        // header that a `101` accepts, and on the egress websocket flag, for
+        // which it writes the `Upgrade` header itself. Under
+        // `AsOrdinaryRequest` the codec sends CONNECT and `Upgrade` requests
+        // as ordinary requests, but the flag still requests a handshake, so
+        // it is rejected before any byte is written.
+        if self.ordinary_upgrades && headers.headers().is_egress_websocket_upgrade() {
             return Err(failure(
                 HttpErrorCode::HEADER_PARSE_ERROR,
-                b"owned H1 upstream carries no upgrade",
+                b"owned H1 upstream does not send an egress websocket upgrade as an ordinary request",
             ));
         }
+        let upgrade = !self.ordinary_upgrades
+            && (method == Some(HttpMethod::Connect)
+                || headers.headers().is_egress_websocket_upgrade()
+                || headers.headers().headers().exists(HttpHeaderCode::Upgrade));
+        // A head that does not frame a body ends its request on the wire, so
+        // a rejection of an upload that does not send a byte can leave the
+        // connection reusable. The codec gives a `POST` and a chunked
+        // message chunk framing even without a framing line of their own,
+        // apart from a bodiless `POST` that `unframed_bodiless_requests`
+        // sends without framing. The `POST` exclusion stays conservative
+        // either way.
+        let reuse_after_rejection = upgrade
+            && method != Some(HttpMethod::Post)
+            && !headers.headers().is_chunked()
+            && !headers
+                .headers()
+                .headers()
+                .exists(HttpHeaderCode::ContentLength)
+            && !headers
+                .headers()
+                .headers()
+                .exists(HttpHeaderCode::TransferEncoding);
         let expected_request_length = crate::driver::message_content_length(headers.headers());
         // A head that ends the request cannot carry the body it declares.
         if headers.eom() && expected_request_length.is_some_and(|expected| expected != 0) {
@@ -4075,6 +4230,15 @@ impl UpstreamDriver {
                 .summary
                 .bytes_scheduled
                 .saturating_add(self.egress.chain_length() as u64),
+            upgrade,
+            tunnel: false,
+            upgrade_rejected: false,
+            reuse_after_rejection,
+            rejected_cleanly: false,
+            discarding: false,
+            draining_rejection: None,
+            keepalive: self.codec.keepalive(),
+            response_keepalive: false,
         }));
         if eom {
             self.exchange
@@ -4205,20 +4369,129 @@ impl UpstreamDriver {
         if let Some(error) = exchange.cancel_error() {
             return Err(error);
         }
+        if std::mem::take(&mut exchange.upgrade_rejected) {
+            // The rejection settles before the reader's stop is judged, so a
+            // reader that stopped in the same turn still gets the clean
+            // outcome. An upload that did not send a byte behind a head that
+            // does not frame a body is stopped there, so the framed response
+            // leaves the wire reusable. Bytes already sent, or framing the
+            // response did not account for, consume the connection, and that
+            // upload runs on as `UniplexSession` leaves it.
+            if exchange.reuse_after_rejection && exchange.request_body_length == 0 {
+                exchange.rejected_cleanly = true;
+                self.codec.get_mut().end_rejected_upstream_upgrade(
+                    exchange.keepalive && exchange.response_keepalive,
+                );
+                if !exchange.request_complete {
+                    let rejected = failure(HttpErrorCode::CANCEL, b"upgrade rejected");
+                    if let Err(panic) = guarded(|| exchange.stop_upload(&rejected)) {
+                        exchange.status.completion.mark_unconfirmed();
+                        return Err(exchange_panicked(
+                            &self.context,
+                            PanicSite::UploadBody,
+                            exchange.id,
+                            panic,
+                        ));
+                    }
+                    self.codec.get_mut().generate(
+                        &mut self.egress,
+                        EgressFrame::EndOfMessage {
+                            stream: exchange.id,
+                        },
+                        &mut NoopCallback,
+                    )?;
+                    exchange.request_complete = true;
+                    exchange.note_request_complete();
+                    exchange.write_boundary = self
+                        .summary
+                        .bytes_scheduled
+                        .saturating_add(self.egress.chain_length() as u64);
+                    if exchange.status.pull_through
+                        && exchange.write_boundary <= self.summary.bytes_written
+                    {
+                        self.shared.drive.written.set(Some(exchange.id));
+                    }
+                }
+            } else {
+                self.codec.get_mut().generate_immediate_goaway();
+            }
+        }
         if !exchange.consumed && exchange.signals.source_complete.get() {
             exchange.consumed = true;
             let completed = exchange.signals.completed.take();
-            if !exchange.response_complete {
-                // The caller stopped reading before the response ended: the rest of it cannot
+            // A tunnel's stop is judged while its upload is still open,
+            // even after the peer's EOF ended the download, as
+            // `UniplexSession` judges a stream that hasn't ended both ways. Every
+            // other stop matters only before the response ends: a completed
+            // clean rejection keeps its framed wire.
+            if !exchange.response_complete || (exchange.tunnel && !exchange.request_complete) {
+                let error = match completed {
+                    Some(Err(error)) => Some(error),
+                    _ => None,
+                };
+                // A tunnel does not have a stream to reset, so a reader that
+                // stopped without an error that resets an upgraded stream
+                // discards what the peer still sends while the upload
+                // finishes, as `UniplexSession` leaves an abandoned tunnel
+                // unreset. A reader that abandons a clean rejection gets the
+                // framed body discarded through its end instead, because the
+                // slot can only return once the wire is between messages.
+                // That drain runs only while the end can still return the
+                // slot, on a reusable codec with admission open. An error
+                // stop, a read timeout included, does not wait for a body the
+                // peer may never end. The rest of an ordinary response cannot
                 // be skipped, so the connection closes.
-                return Err(match completed {
-                    Some(Err(error)) => error,
-                    _ => failure(
+                let resets = error.as_ref().is_some_and(|error| {
+                    matches!(
+                        source_complete_reset_code(error.code()),
+                        HttpErrorCode::FLOW_CONTROL_ERROR
+                            | HttpErrorCode::PROTOCOL_ERROR
+                            | HttpErrorCode::INTERNAL_ERROR
+                    )
+                });
+                let abandoned = error.as_ref().is_none_or(|error| {
+                    matches!(
+                        error.code(),
+                        HttpErrorCode::NO_ERROR
+                            | HttpErrorCode::CANCEL
+                            | HttpErrorCode::CORO_CANCELLED
+                    )
+                });
+                let retired = || {
+                    failure(
                         HttpErrorCode::CANCEL,
                         b"response consumer retired before the response ended",
-                    ),
-                });
+                    )
+                };
+                if exchange.tunnel && !resets {
+                    if !exchange.response_complete {
+                        exchange.discarding = true;
+                    }
+                } else if !exchange.response_complete
+                    && exchange.rejected_cleanly
+                    && abandoned
+                    && self.codec.is_reusable()
+                    && !self.shared.refuses()
+                {
+                    exchange.draining_rejection = Some(error.unwrap_or_else(retired));
+                } else {
+                    return Err(error.unwrap_or_else(retired));
+                }
             }
+        }
+        // Closing admission marks the stream signal, so this poll runs for
+        // a drain that a read expiry, `close_when_idle` or any other closure
+        // caught. The parse ran first, so a body that completed this turn
+        // still settles. Only the abandoned drain aborts here: a live tunnel
+        // keeps flowing through the same closure.
+        if !exchange.response_complete
+            && exchange.draining_rejection.is_some()
+            && self.shared.refuses()
+        {
+            return Err(exchange
+                .draining_rejection
+                .take()
+                .expect("the drain kept its stop"));
         }
         if exchange.request_complete {
             return Ok(());
@@ -4374,8 +4647,25 @@ impl UpstreamDriver {
     /// admission. On such a connection, while only the consumer's completion is left, the
     /// exchange is published as retiring (`Shared::retiring`).
     fn settle_exchange(&mut self) -> bool {
+        let mut acted = false;
+        // A tunnel's ended upload half-closes the connection once its bytes
+        // are written, so the peer sees the FIN while its download flows.
+        if !self.write_shutdown
+            && self.exchange.as_ref().is_some_and(|exchange| {
+                exchange.tunnel
+                    && exchange.request_complete
+                    && exchange.write_boundary <= self.summary.bytes_written
+            })
+        {
+            acted = true;
+            self.write_shutdown = true;
+            if let Err(error) = self.transport.shutdown_write(&self.context) {
+                self.abort(error);
+                return true;
+            }
+        }
         let Some(exchange) = self.exchange.as_mut() else {
-            return false;
+            return acted;
         };
         let produced = exchange.request_complete
             && exchange.response_complete
@@ -4388,7 +4678,7 @@ impl UpstreamDriver {
         }
         let written = exchange.write_boundary <= self.summary.bytes_written;
         if !(exchange.request_complete
-            && exchange.response_complete
+            && (exchange.response_complete || exchange.discarding)
             && exchange.consumed
             && written)
         {
@@ -4405,10 +4695,14 @@ impl UpstreamDriver {
                     exchange.signals.returning.set(Some(hook));
                 }
             }
-            return false;
+            return acted;
         }
         self.shared.retiring.take();
         let exchange = self.exchange.take().expect("the exchange was present");
+        if exchange.tunnel {
+            self.tunnel_done = true;
+            self.ingress.trim_start_at_most(usize::MAX);
+        }
         let id = exchange.id;
         if let Err(panic) = guarded(|| drop(exchange)) {
             report_panic(
@@ -4516,7 +4810,9 @@ impl UpstreamDriver {
                 }
                 self.codec.reparse = true;
                 let mut data = read.into_data();
-                if self.ingress.append(&mut data).is_err() {
+                if self.tunnel_done {
+                    drop(data);
+                } else if self.ingress.append(&mut data).is_err() {
                     self.abort(failure(
                         HttpErrorCode::TRANSPORT_READ_ERROR,
                         b"transport read exceeded requested ingress capacity",
@@ -4649,6 +4945,9 @@ impl UpstreamDriver {
         }
         if self.read.is_reading() {
             return None;
+        }
+        if self.write_shutdown {
+            return Some(Ok(self.summary));
         }
         Some(
             self.transport

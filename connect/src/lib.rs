@@ -12,8 +12,8 @@
 //! body carries the bytes that come back. `roxygen_client` implements
 //! [`ConnectSession`](session::ConnectSession) for its `OwnedClientSession`
 //! and its classic `ClientSession`, so a client session can carry tunnels
-//! directly. An owned HTTP/1.1 or HTTP/3 session refuses a CONNECT instead
-//! of carrying it. For a pool of HTTP/2 tunnels
+//! directly. An owned HTTP/3 session refuses a CONNECT instead of carrying
+//! it. For a pool of HTTP/2 tunnels
 //! driven from Tokio code, use `roxygen_connect_client`, which builds on this
 //! crate.
 //!

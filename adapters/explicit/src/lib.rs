@@ -24,9 +24,8 @@
 //!   [`Response::connect_head`], or in [`ExplicitError::connect_head`] after a rejection or a
 //!   later failure.
 //!
-//! A direct send runs on an owned client session, one driver future for its connection. A
-//! tunnel's CONNECT and the exchange inside it run on the classic client session that CONNECT
-//! uses.
+//! Every send runs on owned client sessions, one driver future for each connection: a
+//! tunnel's CONNECT and the exchange inside it included.
 //!
 //! The crate has two layers:
 //!

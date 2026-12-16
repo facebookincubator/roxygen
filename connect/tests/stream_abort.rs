@@ -1550,11 +1550,9 @@ fn owned_h2_rejected_and_cancelled_connects_end_only_their_streams() {
     });
 }
 
-/// `connect_unique` drains the owned session it took when the tunnel drops,
-/// and an owned HTTP/1.1 session refuses a CONNECT before the driver sees
-/// it, returning the reservation's slot.
+/// `connect_unique` drains the owned session it took when the tunnel drops.
 #[test]
-fn owned_unique_drains_and_http1_refuses_a_connect() {
+fn owned_unique_drains_its_session() {
     run_on_worker(|context| {
         Box::pin(async move {
             let proxy = Proxy::start().await;
@@ -1588,6 +1586,28 @@ fn owned_unique_drains_and_http1_refuses_a_connect() {
             drop(tunnel);
             drop(session);
 
+            proxy.shutdown().await;
+        })
+    });
+}
+
+/// Reads one HTTP/1.1 head from a raw proxy socket.
+async fn read_proxy_head(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await.expect("a proxy head"));
+    }
+    head
+}
+
+/// An owned HTTP/1.1 session carries a CONNECT tunnel over a real socket: a
+/// rejected CONNECT leaves the session for the next one, bytes buffered
+/// behind the 200 arrive first, the upload's end is a FIN the proxy reads
+/// while it can still answer, and the proxy's close ends the download.
+#[test]
+fn owned_h1_connect_rejection_reuse_and_half_close() {
+    run_on_worker(|context| {
+        Box::pin(async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("listener");
@@ -1602,17 +1622,240 @@ fn owned_unique_drains_and_http1_refuses_a_connect() {
             )
             .await
             .expect("owned HTTP/1.1 session");
-            let error = owned_connect(&context, &session, CancellationToken::never())
-                .await
-                .err()
-                .expect("an owned HTTP/1.1 session refuses a CONNECT");
-            assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
+            let (mut socket, _) = listener.accept().await.expect("proxy socket");
+
+            let mut connect = owned_connect(&context, &session, CancellationToken::never());
+            poll_until_parked(&mut connect).await;
+            let head = read_proxy_head(&mut socket).await;
             assert!(
-                session.reserve_request().is_ok(),
-                "the refused submission returned its slot"
+                head.starts_with(b"CONNECT "),
+                "{:?}",
+                String::from_utf8_lossy(&head)
             );
+            socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno")
+                .await
+                .expect("rejection");
+            let error = connect.await.err().expect("a 403 fails the connect");
+            assert_eq!(error.code(), HttpErrorCode::CONNECT_ERROR);
+            assert_eq!(
+                connect_rejection(&error)
+                    .expect("the rejection")
+                    .status_code(),
+                403
+            );
+
+            eventually("the rejected slot to return", || {
+                session.available_capacity() == 1
+            })
+            .await;
+            let token = CancellationSource::new();
+            let mut connect = owned_connect(&context, &session, token.token());
+            poll_until_parked(&mut connect).await;
+            let head = read_proxy_head(&mut socket).await;
+            assert!(head.starts_with(b"CONNECT "), "the same socket carries it");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\ndown")
+                .await
+                .expect("acceptance");
+            let stream = connect.await.expect("owned HTTP/1.1 CONNECT");
+            let completion = stream.completion();
+            token.request_cancellation();
+            let mut transport = HttpConnectAsyncTransport::new(&context, stream);
+            let mut received = [0; 4];
+            transport
+                .read_exact(&mut received)
+                .await
+                .expect("buffered bytes");
+            assert_eq!(&received, b"down");
+            transport.write_all(b"up").await.expect("tunnel write");
+            transport.flush().await.expect("tunnel flush");
+            let mut uploaded = [0; 2];
+            socket.read_exact(&mut uploaded).await.expect("proxy read");
+            assert_eq!(&uploaded, b"up");
+            transport.shutdown().await.expect("upload half-close");
+            let mut rest = Vec::new();
+            socket
+                .read_to_end(&mut rest)
+                .await
+                .expect("the proxy reads the FIN");
+            assert!(rest.is_empty());
+            socket.write_all(b"answer").await.expect("a late answer");
+            let mut received = [0; 6];
+            transport
+                .read_exact(&mut received)
+                .await
+                .expect("late bytes");
+            assert_eq!(&received, b"answer");
+            socket.shutdown().await.expect("proxy close");
+            assert_eq!(transport.read(&mut [0; 1]).await.expect("download end"), 0);
+            assert_eq!(completion.wait().await, Ok(()));
+            drop(transport);
             session.cancel();
-            proxy.shutdown().await;
+        })
+    });
+}
+
+/// `roxygen_connect` returns at a rejected head and drops the ingress
+/// unread, so reuse depends on the driver draining the framed body itself.
+/// It does, over a real socket, when the body arrives late in pieces, runs
+/// in chunks behind trailers, or is large enough to pause parsing behind
+/// the unread limit before the connect is even polled again.
+#[test]
+fn owned_h1_connect_reuse_drains_the_rejection_it_dropped() {
+    for case in ["split", "chunked", "flow-paused"] {
+        run_on_worker(move |context| {
+            Box::pin(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("listener");
+                let address = listener.local_addr().expect("address");
+                let session = OwnedClientSession::connect(
+                    &context,
+                    socket_address(address),
+                    Duration::ZERO,
+                    ConnectionParams::default(),
+                    SessionParams::default(),
+                    CancellationToken::never(),
+                )
+                .await
+                .expect("owned HTTP/1.1 session");
+                let (mut socket, _) = listener.accept().await.expect("proxy socket");
+                let mut connect = owned_connect(&context, &session, CancellationToken::never());
+                poll_until_parked(&mut connect).await;
+                assert!(read_proxy_head(&mut socket).await.starts_with(b"CONNECT "));
+
+                let head: &[u8] = match case {
+                    "chunked" => b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    "flow-paused" => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 262144\r\n\r\n",
+                    _ => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\n\r\n",
+                };
+                socket.write_all(head).await.expect("rejection head");
+                if case == "flow-paused" {
+                    // The whole body lands while the connect isn't polled, so
+                    // parsing pauses behind the unread limit first.
+                    socket
+                        .write_all(&vec![b'x'; 262_144])
+                        .await
+                        .expect("the large rejection body");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let error = connect.await.err().expect("a 403 fails the connect");
+                assert_eq!(error.code(), HttpErrorCode::CONNECT_ERROR, "{case}");
+                assert_eq!(
+                    connect_rejection(&error)
+                        .expect("the rejection")
+                        .status_code(),
+                    403,
+                    "{case}"
+                );
+                match case {
+                    "split" => {
+                        assert_eq!(session.available_capacity(), 0, "{case}");
+                        socket.write_all(b"no").await.expect("half the body");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        assert_eq!(
+                            session.available_capacity(),
+                            0,
+                            "the slot waits for the framed end"
+                        );
+                        socket.write_all(b"pe").await.expect("the rest");
+                    }
+                    "chunked" => {
+                        socket.write_all(b"2\r\nno\r\n").await.expect("one chunk");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        assert_eq!(session.available_capacity(), 0, "{case}");
+                        socket
+                            .write_all(b"0\r\nX-Check: done\r\n\r\n")
+                            .await
+                            .expect("the trailers");
+                    }
+                    _ => {}
+                }
+
+                eventually("the drained slot to return", || {
+                    session.available_capacity() == 1
+                })
+                .await;
+                let mut connect = owned_connect(&context, &session, CancellationToken::never());
+                poll_until_parked(&mut connect).await;
+                let head = read_proxy_head(&mut socket).await;
+                assert!(
+                    head.starts_with(b"CONNECT "),
+                    "{case}: the same socket carries it"
+                );
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\n\r\ndown")
+                    .await
+                    .expect("acceptance");
+                let stream = connect.await.expect("the reused HTTP/1.1 CONNECT");
+                let mut transport = HttpConnectAsyncTransport::new(&context, stream);
+                let mut received = [0; 4];
+                transport
+                    .read_exact(&mut received)
+                    .await
+                    .expect("tunnel bytes");
+                assert_eq!(&received, b"down", "{case}");
+                drop(transport);
+                session.cancel();
+            })
+        });
+    }
+}
+
+/// `connect_unique` on owned HTTP/1.1 finishes draining its session when
+/// the proxy stalls a rejected CONNECT's framed body and keeps the socket
+/// open. The connect drops the ingress unread, and the drain on drop closes
+/// admission, so the driver doesn't wait for a body end that can't return
+/// the session to anyone.
+#[test]
+fn owned_h1_connect_unique_ends_a_stalled_rejection() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let session = OwnedClientSession::connect(
+                &context,
+                socket_address(address),
+                Duration::ZERO,
+                ConnectionParams::default(),
+                SessionParams::default(),
+                CancellationToken::never(),
+            )
+            .await
+            .expect("owned HTTP/1.1 session");
+            let (mut socket, _) = listener.accept().await.expect("proxy socket");
+            let mut connect = HttpConnectStream::connect_unique(
+                &context,
+                session.clone(),
+                session.reserve_request().expect("proxy reservation"),
+                AUTHORITY,
+                CONNECT_TIMEOUT,
+                headers(&[("Foo", "Bar")]),
+                EGRESS_BUFFER_SIZE,
+                CancellationToken::never(),
+            );
+            poll_until_parked(&mut connect).await;
+            assert!(read_proxy_head(&mut socket).await.starts_with(b"CONNECT "));
+            socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\n\r\nno")
+                .await
+                .expect("a stalled rejection");
+            let error = connect.await.err().expect("a 403 fails the connect");
+            assert_eq!(error.code(), HttpErrorCode::CONNECT_ERROR);
+            assert_eq!(
+                connect_rejection(&error)
+                    .expect("the rejection")
+                    .status_code(),
+                403
+            );
+            eventually("the unique session to finish its drain", || {
+                session.is_finished()
+            })
+            .await;
+            drop(socket);
         })
     });
 }

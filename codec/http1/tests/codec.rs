@@ -10847,3 +10847,84 @@ fn partial_message_survives_a_head_error() {
         );
     }
 }
+
+/// Ending a rejected upstream upgrade only acts where the call makes sense.
+/// A downstream codec and an accepted ingress upgrade keep their state, so
+/// a caller cannot clear a live tunnel or force keep-alive back on.
+#[test]
+fn ending_a_rejected_upgrade_guards_its_preconditions() {
+    // Downstream, with an accepted CONNECT on the wire.
+    let mut downstream = Http1xCodec::new(TransportDirection::Downstream);
+    let mut callback = Recorder::default();
+    parse(
+        &mut downstream,
+        &mut callback,
+        b"CONNECT example:443 HTTP/1.1\r\nHost: example\r\n\r\n",
+    );
+    let accepted = response(200, (1, 1));
+    let _ = generate(
+        &mut downstream,
+        EgressFrame::Headers {
+            stream: StreamId::new(1),
+            message: &accepted,
+            end_stream: false,
+            extra_headers: None,
+        },
+    );
+    assert!(downstream.egress_upgrade);
+    assert!(!downstream.keepalive);
+    downstream.end_rejected_upstream_upgrade(true);
+    assert!(downstream.egress_upgrade, "the downstream tunnel stays");
+    assert!(!downstream.keepalive, "keep-alive stays ended");
+    assert!(!downstream.is_reusable());
+
+    // Upstream, after the peer accepted the CONNECT.
+    let mut upstream = Http1xCodec::new(TransportDirection::Upstream);
+    let stream = upstream.create_stream();
+    let mut connect = request(HttpMethod::Connect, b"h:443", (1, 1));
+    connect.headers_mut().set(HttpHeaderCode::Host, b"h:443");
+    let _ = generate(
+        &mut upstream,
+        EgressFrame::Headers {
+            stream,
+            message: &connect,
+            end_stream: false,
+            extra_headers: None,
+        },
+    );
+    let mut callback = Recorder::default();
+    parse(&mut upstream, &mut callback, b"HTTP/1.1 200 OK\r\n\r\n");
+    assert!(upstream.ingress_upgrade && upstream.egress_upgrade);
+    upstream.end_rejected_upstream_upgrade(true);
+    assert!(upstream.ingress_upgrade, "the accepted tunnel stays");
+    assert!(upstream.egress_upgrade);
+    assert!(!upstream.keepalive);
+    assert!(!upstream.is_reusable());
+
+    // The call it exists for: a rejected websocket upgrade.
+    let mut upstream = Http1xCodec::new(TransportDirection::Upstream);
+    let stream = upstream.create_stream();
+    let mut websocket = request(HttpMethod::Get, b"/websocket", (1, 1));
+    websocket.set_egress_websocket_upgrade();
+    let _ = generate(
+        &mut upstream,
+        EgressFrame::Headers {
+            stream,
+            message: &websocket,
+            end_stream: false,
+            extra_headers: None,
+        },
+    );
+    let mut callback = Recorder::default();
+    parse(
+        &mut upstream,
+        &mut callback,
+        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno",
+    );
+    assert!(upstream.egress_upgrade);
+    assert!(upstream.websocket_accept_key.is_some());
+    upstream.end_rejected_upstream_upgrade(true);
+    assert!(!upstream.egress_upgrade);
+    assert!(upstream.websocket_accept_key.is_none());
+    assert!(upstream.keepalive);
+}

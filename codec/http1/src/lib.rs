@@ -560,6 +560,28 @@ impl Http1xCodec {
         GeneratedFrame::default()
     }
 
+    /// Whether the messages so far keep the connection alive, apart from an
+    /// upgrade's own state.
+    pub fn keepalive(&self) -> bool {
+        self.keepalive
+    }
+
+    /// Ends an upstream upgrade that its final head rejected, with
+    /// `keepalive` as the request and that head left it. Proxygen's codec
+    /// keeps the egress upgrade, so the connection does not become reusable
+    /// on its own. A caller that stopped an upload which did not send a byte
+    /// past its head can reuse the wire that its framed response leaves.
+    /// A downstream codec, or one whose ingress upgrade was accepted, does
+    /// not change.
+    pub fn end_rejected_upstream_upgrade(&mut self, keepalive: bool) {
+        if !self.direction.is_upstream() || self.ingress_upgrade {
+            return;
+        }
+        self.egress_upgrade = false;
+        self.websocket_accept_key = None;
+        self.keepalive = keepalive;
+    }
+
     /// Records the peer's EOF before the codec parses it, so a response
     /// generated after it carries `Connection: close`. Reuse apart from that
     /// EOF stays as the messages and drains left it.

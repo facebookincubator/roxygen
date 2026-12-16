@@ -400,12 +400,17 @@ pub struct Http1DriverConfig {
 /// How an upgrade or CONNECT request is handled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Http1UpgradePolicy {
-    /// Handle the upgrade downstream as `UniplexSession` does, and reject it upstream.
-    /// Downstream, parsing waits for the final response head. If that head accepts the
+    /// Handle the upgrade as `UniplexSession` does, apart from the upstream differences
+    /// below. Downstream, parsing waits for the final response head. If that head accepts the
     /// upgrade, the bytes that follow are the request body through EOF, and the response body
     /// is sent unframed. If it rejects the upgrade, the request ends and the connection closes
-    /// after the response. Upstream, the owned driver does not carry tunnels and rejects the
-    /// request before writing any of it.
+    /// after the response. Upstream, a head that accepts the upgrade carries a tunnel as the
+    /// exchange's bodies, and the driver ignores that head's `Content-Length`. The codec does
+    /// not restore reuse after a rejection on its own, so
+    /// `UniplexSession` does not reuse that connection; this driver ends a clean rejection's
+    /// upgrade itself when the upload did not send a byte behind a head that does not frame a
+    /// body and every head kept the connection alive. While admission stays open, that
+    /// connection stays reusable even when the reader abandons the framed response.
     #[default]
     Proxygen,
     /// Treat the request as an ordinary request, with its method, target and headers

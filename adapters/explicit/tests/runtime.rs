@@ -4354,7 +4354,6 @@ mod runtime {
     #[test]
     fn attached_session_timeouts_stay_the_remaining_deadline() {
         let record = |timeout| AttachRecord {
-            owned: true,
             max_concurrent_outgoing_streams: Some(1),
             stream_read_timeout: Some(timeout),
             connection_read_timeout: Some(timeout),

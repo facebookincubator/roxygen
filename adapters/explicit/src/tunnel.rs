@@ -20,7 +20,7 @@ use http::HeaderName;
 use http::HeaderValue;
 use http::header;
 use http::uri::Authority;
-use roxygen_client::connector::ClientSession;
+use roxygen_client::owned::OwnedClientSession;
 use roxygen_connect::async_transport::HttpConnectAsyncTransport;
 use roxygen_connect::experimental::ConnectResponseHeadExt as _;
 use roxygen_connect::session::LocalConnectFuture;
@@ -223,7 +223,7 @@ impl ConnectHead {
 /// proxy leg, and the returned future's failures belong to the CONNECT.
 pub(crate) fn connect(
     context: &WorkerContext,
-    proxy: &ClientSession,
+    proxy: &OwnedClientSession,
     tunnel: &Tunnel,
     timeout: Duration,
     cancellation: CancellationToken,
@@ -256,16 +256,16 @@ pub(crate) fn established(
 /// Owns a clone of the proxy session and cancels it, with the proxy leg's adopted I/O, when
 /// dropped.
 pub(crate) struct ProxyGuard {
-    session: ClientSession,
+    session: OwnedClientSession,
     control: AdoptedIoControl,
 }
 
 impl ProxyGuard {
-    pub(crate) fn new(session: ClientSession, control: AdoptedIoControl) -> Self {
+    pub(crate) fn new(session: OwnedClientSession, control: AdoptedIoControl) -> Self {
         Self { session, control }
     }
 
-    pub(crate) fn session(&self) -> &ClientSession {
+    pub(crate) fn session(&self) -> &OwnedClientSession {
         &self.session
     }
 }
