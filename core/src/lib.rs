@@ -81,27 +81,27 @@
 
 pub mod body_event_queue;
 pub use roxygen_bufqueue as buf_queue;
+pub use roxygen_core_types::error;
+pub use roxygen_core_types::flow_control;
+pub use roxygen_core_types::headers;
+pub use roxygen_core_types::http;
+pub use roxygen_core_types::ids;
+pub use roxygen_core_types::message;
+pub use roxygen_core_types::priority;
+pub use roxygen_core_types::url;
 pub mod byte_event;
 pub mod connection;
 pub mod egress_state;
-pub mod error;
 pub mod events;
 pub mod exchange;
 pub mod filter_chain;
 pub mod filter_factory;
 pub mod fixed_source;
-pub mod flow_control;
 pub mod handler;
 pub mod handler_chain;
-pub mod headers;
-pub mod http;
 pub mod hybrid_source;
-pub mod ids;
 pub mod ingress_completion;
 pub mod ingress_state;
-pub mod message;
-mod owned_bytes;
-pub mod priority;
 pub mod rfc2616;
 pub mod source;
 pub mod source_filter;
@@ -109,7 +109,6 @@ pub mod source_holder;
 pub mod source_reader;
 pub mod stream_source;
 pub mod stream_source_holder;
-pub mod url;
 
 pub use connection::TlsSessionFacts;
 
@@ -124,10 +123,6 @@ mod body_event_queue_tests;
 #[cfg(test)]
 #[path = "../tests/polled_body_reads.rs"]
 mod polled_body_reads_tests;
-
-#[cfg(test)]
-#[path = "../tests/flow_control.rs"]
-mod flow_control_tests;
 
 #[cfg(test)]
 #[path = "../tests/filter_factory_handler.rs"]
@@ -150,28 +145,8 @@ mod byte_event_registration_tests;
 mod egress_state_machine_tests;
 
 #[cfg(test)]
-#[path = "../tests/errors.rs"]
-mod errors_tests;
-
-#[cfg(test)]
-#[path = "../tests/http_headers.rs"]
-mod http_headers_tests;
-
-#[cfg(test)]
-#[path = "../tests/http_message.rs"]
-mod http_message_tests;
-
-#[cfg(test)]
-#[path = "../tests/http_types.rs"]
-mod http_types_tests;
-
-#[cfg(test)]
 #[path = "../tests/ingress_state_machine.rs"]
 mod ingress_state_machine_tests;
-
-#[cfg(test)]
-#[path = "../tests/http_priority.rs"]
-mod http_priority_tests;
 
 #[cfg(test)]
 #[path = "../tests/rfc2616.rs"]
@@ -192,10 +167,6 @@ mod source_reader_tests;
 #[cfg(test)]
 #[path = "../tests/stream_source.rs"]
 mod stream_source_tests;
-
-#[cfg(test)]
-#[path = "../tests/url.rs"]
-mod url_tests;
 
 #[cfg(test)]
 #[path = "../tests/exchange_completion.rs"]

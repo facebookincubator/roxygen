@@ -19,6 +19,7 @@ members = [
   "codec/huffman",
   "connect",
   "core",
+  "core/types",
   "curl",
   "examples",
   "h3",

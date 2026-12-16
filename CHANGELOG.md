@@ -11,6 +11,10 @@ Notable changes to Roxygen are recorded here. The format follows
 - `ferroxygen_h3_codec`: the HTTP/3 framing of `roxygen_h3::codec` as its own
   crate, which depends only on `bytes`. `roxygen_h3::codec` re-exports it, and
   its `varint` module is now public.
+- `ferroxygen_core_types`: the message, header, method, URL, priority, error,
+  stream ID and flow-control modules of `roxygen_core` as their own crate,
+  which depends only on `thiserror`. `roxygen_core` re-exports each module
+  under its old name.
 
 ## 0.2.0
 

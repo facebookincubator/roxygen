@@ -25,6 +25,7 @@ name = "roxygen_core"
 
 [dependencies]
 ferroxygen_bufqueue = { version = "0.2.0", path = "../bufqueue" }
+ferroxygen_core_types = { version = "0.2.0", path = "types" }
 ferroxygen_runtime = { version = "0.2.0", path = "../runtime" }
 thiserror = "2.0.21"
 

@@ -191,7 +191,8 @@ library: depend on `ferroxygen_server` and write `use roxygen_server::...`.
 
 | Package | Contents |
 | --- | --- |
-| `ferroxygen_core` | Messages, headers, URLs, body buffers, and the source, filter and handler traits |
+| `ferroxygen_core` | The source, filter and handler traits, with re-exports of the `ferroxygen_core_types` modules and of `BufQueue` |
+| `ferroxygen_core_types` | Messages, headers, methods, URLs, priorities and errors, with no runtime dependency, which `ferroxygen_core` re-exports |
 | `ferroxygen_bufqueue` | `BufQueue`, the queue of shared byte segments that holds bodies, which `ferroxygen_core` re-exports |
 | `ferroxygen_runtime` | Worker threads and their handles, timers, cancellation and task groups |
 | `ferroxygen_codec`, `ferroxygen_http1`, `ferroxygen_http2` | The codec interface and the HTTP/1.x and HTTP/2 codecs |

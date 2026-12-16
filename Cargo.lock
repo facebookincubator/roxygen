@@ -627,9 +627,17 @@ version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_bufqueue",
+ "ferroxygen_core_types",
  "ferroxygen_runtime",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "ferroxygen_core_types"
+version = "0.2.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]
