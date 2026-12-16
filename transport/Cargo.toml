@@ -2,7 +2,7 @@
 
 [package]
 name = "ferroxygen_transport"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "TCP and TLS byte streams for Roxygen"
@@ -25,8 +25,8 @@ name = "roxygen_transport"
 
 [dependencies]
 bytes = "1.12.2"
-ferroxygen_core = { version = "0.1.0", path = "../core" }
-ferroxygen_runtime = { version = "0.1.0", path = "../runtime" }
+ferroxygen_core = { version = "0.2.0", path = "../core" }
+ferroxygen_runtime = { version = "0.2.0", path = "../runtime" }
 libc = "0.2.191"
 rustls = { version = "0.23.48", features = ["std", "tls12"], default-features = false }
 rustls-native-certs = "0.8.3"

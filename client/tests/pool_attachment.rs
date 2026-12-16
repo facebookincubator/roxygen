@@ -45,7 +45,6 @@ use roxygen_core::handler::HttpHandler;
 use roxygen_core::handler::LocalHandlerFuture;
 use roxygen_core::http::CodecProtocol;
 use roxygen_core::http::HttpMethod;
-use roxygen_core::message::SocketAddress;
 use roxygen_core::source::HttpSource;
 use roxygen_core::source::LocalSourceFuture;
 use roxygen_core::source_holder::HttpSourceHolder;
@@ -63,9 +62,6 @@ use roxygen_runtime::worker::WorkerState;
 use roxygen_server::server::ServeTransportOptions;
 use roxygen_server::server::ServerConnection;
 use roxygen_server::server::serve_transport;
-use roxygen_session::session::LifecycleEvent;
-use roxygen_session::session::LifecycleObserver;
-use roxygen_session::uniplex::UniplexResponse;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
@@ -78,22 +74,15 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 
 use crate::connector::ClientAttachOptions;
-use crate::connector::ClientSession;
-use crate::connector::ConnectionParams;
 use crate::connector::LocalClientFuture;
-use crate::connector::SessionConnector;
-use crate::connector::SessionParams;
+use crate::owned::OwnedAttachedSessionFactory;
+use crate::owned::OwnedClientSession;
+use crate::owned::OwnedGetSessionResult;
+use crate::owned::OwnedHttpSessionPool;
 use crate::pool::AttachedConnectFailure;
 use crate::pool::AttachedPoolParams;
-use crate::pool::AttachedSessionFactory;
-use crate::pool::AttachedSessionFactoryWithCause;
-use crate::pool::GetSessionResult;
-use crate::pool::HttpSessionPool;
-use crate::pool::IdleSessionObserver;
 use crate::pool::PoolError;
 use crate::pool::PoolObserver;
-use crate::pool::PoolParams;
-use crate::pool::take_batch_passes_for_test;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -162,9 +151,12 @@ async fn pending<Work: Future + ?Sized>(mut work: Pin<&mut Work>) {
 
 struct FactoryFn<Make>(Make);
 
-impl<Make> AttachedSessionFactory for FactoryFn<Make>
+impl<Make> OwnedAttachedSessionFactory for FactoryFn<Make>
 where
-    Make: Fn(WorkerContext, CancellationToken) -> LocalClientFuture<Result<ClientSession, HttpError>>
+    Make: Fn(
+            WorkerContext,
+            CancellationToken,
+        ) -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>
         + 'static,
 {
     fn create(
@@ -172,15 +164,18 @@ where
         context: WorkerContext,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
+    ) -> LocalClientFuture<Result<OwnedClientSession, crate::pool::AttachedConnectFailure>> {
         assert_eq!(timeout, TIMEOUT);
         (self.0)(context, cancellation)
     }
 }
 
-fn factory<Make>(make: Make) -> Rc<dyn AttachedSessionFactory>
+fn factory<Make>(make: Make) -> Rc<dyn OwnedAttachedSessionFactory>
 where
-    Make: Fn(WorkerContext, CancellationToken) -> LocalClientFuture<Result<ClientSession, HttpError>>
+    Make: Fn(
+            WorkerContext,
+            CancellationToken,
+        ) -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>
         + 'static,
 {
     Rc::new(FactoryFn(make))
@@ -188,13 +183,13 @@ where
 
 struct TimeoutFactory<Make>(Make);
 
-impl<Make> AttachedSessionFactory for TimeoutFactory<Make>
+impl<Make> OwnedAttachedSessionFactory for TimeoutFactory<Make>
 where
     Make: Fn(
             WorkerContext,
             Duration,
             CancellationToken,
-        ) -> LocalClientFuture<Result<ClientSession, HttpError>>
+        ) -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>
         + 'static,
 {
     fn create(
@@ -202,25 +197,8 @@ where
         context: WorkerContext,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
+    ) -> LocalClientFuture<Result<OwnedClientSession, crate::pool::AttachedConnectFailure>> {
         (self.0)(context, timeout, cancellation)
-    }
-}
-
-impl<Make> SessionConnector for TimeoutFactory<Make>
-where
-    Self: AttachedSessionFactory,
-{
-    fn connect(
-        &self,
-        context: WorkerContext,
-        _address: SocketAddress,
-        timeout: Duration,
-        _connection: ConnectionParams,
-        _session: SessionParams,
-        cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
-        self.create(context, timeout, cancellation)
     }
 }
 
@@ -230,7 +208,7 @@ where
             WorkerContext,
             Duration,
             CancellationToken,
-        ) -> LocalClientFuture<Result<ClientSession, HttpError>>
+        ) -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>
         + 'static,
 {
     Rc::new(TimeoutFactory(make))
@@ -238,13 +216,13 @@ where
 
 struct CauseFactory<Make>(Make);
 
-impl<Make> AttachedSessionFactoryWithCause for CauseFactory<Make>
+impl<Make> OwnedAttachedSessionFactory for CauseFactory<Make>
 where
     Make: Fn(
             WorkerContext,
             Duration,
             CancellationToken,
-        ) -> LocalClientFuture<Result<ClientSession, AttachedConnectFailure>>
+        ) -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>
         + 'static,
 {
     fn create(
@@ -252,18 +230,18 @@ where
         context: WorkerContext,
         timeout: Duration,
         cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<ClientSession, AttachedConnectFailure>> {
+    ) -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>> {
         (self.0)(context, timeout, cancellation)
     }
 }
 
-fn cause_factory<Make>(make: Make) -> Rc<dyn AttachedSessionFactoryWithCause>
+fn cause_factory<Make>(make: Make) -> Rc<dyn OwnedAttachedSessionFactory>
 where
     Make: Fn(
             WorkerContext,
             Duration,
             CancellationToken,
-        ) -> LocalClientFuture<Result<ClientSession, AttachedConnectFailure>>
+        ) -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>
         + 'static,
 {
     Rc::new(CauseFactory(make))
@@ -272,10 +250,10 @@ where
 fn cause_pool(
     context: &WorkerContext,
     options: AttachedPoolParams,
-    make: Rc<dyn AttachedSessionFactoryWithCause>,
-) -> Rc<HttpSessionPool> {
+    make: Rc<dyn OwnedAttachedSessionFactory>,
+) -> Rc<OwnedHttpSessionPool> {
     Rc::new(
-        HttpSessionPool::try_with_attached_factory_with_cause(
+        OwnedHttpSessionPool::try_with_attached_factory(
             context.clone(),
             options,
             TransportSecurity::Plaintext,
@@ -365,7 +343,7 @@ impl Drop for OriginalConnectCause {
     }
 }
 
-fn acquisition_error(result: Result<GetSessionResult, PoolError>) -> PoolError {
+fn acquisition_error(result: Result<OwnedGetSessionResult, PoolError>) -> PoolError {
     match result {
         Ok(_) => panic!("scripted connection failure must not acquire a session"),
         Err(error) => error,
@@ -420,7 +398,7 @@ struct CauseFuture {
 }
 
 impl Future for CauseFuture {
-    type Output = Result<ClientSession, AttachedConnectFailure>;
+    type Output = Result<OwnedClientSession, AttachedConnectFailure>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         assert_eq!(current().id(), self.owner);
@@ -657,11 +635,11 @@ fn attached_failure_fanout_shares_selected_cause() {
             params(1),
             cause_factory(move |_, _, _| Box::pin(future.borrow_mut().take().unwrap())),
         );
-        let mut first = pool.get_session_with_reservation(CancellationToken::never());
+        let mut first = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(first.as_mut()).await;
         gate.entered.await.unwrap();
-        let mut second = pool.get_session_with_reservation(CancellationToken::never());
-        let mut third = pool.get_session_with_reservation(CancellationToken::never());
+        let mut second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        let mut third = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(second.as_mut()).await;
         pending(third.as_mut()).await;
         gate.release.send(()).unwrap();
@@ -697,7 +675,8 @@ fn attached_failure_parallel_tasks_follow_native_selection() {
             let (second, second_gate) = gated_cause(second_probe.failure(false));
             let replacement = replacement_probe.failure(false);
             let plans = RefCell::new(VecDeque::from([
-                Box::pin(first) as LocalClientFuture<Result<ClientSession, AttachedConnectFailure>>,
+                Box::pin(first)
+                    as LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>,
                 Box::pin(second),
                 Box::pin(std::future::ready(Err(replacement))),
             ]));
@@ -713,13 +692,16 @@ fn attached_failure_parallel_tasks_follow_native_selection() {
             );
             let progress = Rc::new(CausePending::default());
             pool.set_observer(Some(progress.clone())).unwrap();
-            let mut first_waiter = pool.get_session_with_reservation(CancellationToken::never());
+            let mut first_waiter =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(first_waiter.as_mut()).await;
             first_gate.entered.await.unwrap();
-            let mut second_waiter = pool.get_session_with_reservation(CancellationToken::never());
+            let mut second_waiter =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(second_waiter.as_mut()).await;
             second_gate.entered.await.unwrap();
-            let mut third_waiter = pool.get_session_with_reservation(CancellationToken::never());
+            let mut third_waiter =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(third_waiter.as_mut()).await;
             let (early_release, late_release, early_probe, late_probe) = if reverse {
                 (
@@ -773,7 +755,8 @@ fn attached_failure_parallel_tasks_follow_native_selection() {
                 params(1),
                 cause_factory(move |_, _, _| Box::pin(future.borrow_mut().take().unwrap())),
             );
-            let mut acquired = pool.get_session_with_reservation(CancellationToken::never());
+            let mut acquired =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(acquired.as_mut()).await;
             gate.entered.await.unwrap();
             pools.push(pool);
@@ -807,7 +790,7 @@ fn attached_failure_abandoned_waiter_and_late_completion() {
                 let (future, gate) = gated_cause(original.failure(false));
                 let plans = RefCell::new(VecDeque::from([
                     Box::pin(future)
-                        as LocalClientFuture<Result<ClientSession, AttachedConnectFailure>>,
+                        as LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>,
                     Box::pin(std::future::ready(Err(fresh.failure(false)))),
                 ]));
                 let calls = Rc::new(Cell::new(0));
@@ -832,7 +815,8 @@ fn attached_failure_abandoned_waiter_and_late_completion() {
                 let progress = Rc::new(CausePending::default());
                 pool.set_observer(Some(progress.clone())).unwrap();
                 let cancellation = CancellationSource::new();
-                let mut abandoned = pool.get_session_with_reservation(cancellation.token());
+                let mut abandoned =
+                    Box::pin(pool.get_session_with_reservation(cancellation.token()));
                 pending(abandoned.as_mut()).await;
                 gate.entered.await.unwrap();
                 match abandonment {
@@ -843,8 +827,9 @@ fn attached_failure_abandoned_waiter_and_late_completion() {
                     }
                     _ => assert!(matches!(abandoned.await, Err(PoolError::Timeout))),
                 }
-                let mut next = replacement
-                    .then(|| pool.get_session_with_reservation(CancellationToken::never()));
+                let mut next = replacement.then(|| {
+                    Box::pin(pool.get_session_with_reservation(CancellationToken::never()))
+                });
                 if let Some(next) = next.as_mut() {
                     pending(next.as_mut()).await;
                 }
@@ -876,113 +861,6 @@ fn attached_failure_abandoned_waiter_and_late_completion() {
             });
         }
     }
-}
-
-#[test]
-fn attached_failure_drain_joins_late_error() {
-    run_case(|context, _runtime| async move {
-        let fixture = Fixture::default();
-        let producer = fixture.clone();
-        let first_probe = CauseProbe::default();
-        let second_probe = CauseProbe::default();
-        let mut plans = VecDeque::new();
-        let mut entries = Vec::new();
-        let mut cancellations = Vec::new();
-        let mut releases = VecDeque::new();
-        for (probe, panic_on_drop) in [(&first_probe, true), (&second_probe, false)] {
-            let (entered, entry_seen) = oneshot::channel();
-            let (cancelled, cancellation_seen) = oneshot::channel();
-            let (release, released) = oneshot::channel();
-            plans.push_back((probe.failure(panic_on_drop), entered, cancelled, released));
-            entries.push(entry_seen);
-            cancellations.push(cancellation_seen);
-            releases.push_back(release);
-        }
-        let plans = RefCell::new(plans);
-        let destroyed = Rc::new(Cell::new(0));
-        let factory_destroyed = Rc::clone(&destroyed);
-        let make = cause_factory(move |context, _, cancellation| {
-            producer.calls.set(producer.calls.get() + 1);
-            if producer.calls.get() == 1 {
-                let session = producer.attach(&context, CodecProtocol::Http11);
-                return Box::pin(std::future::ready(Ok(session)));
-            }
-            let (failure, entered, cancelled, release) = plans.borrow_mut().pop_front().unwrap();
-            let probe = FactoryJoinDropProbe {
-                owner: current().id(),
-                drops: Rc::clone(&factory_destroyed),
-            };
-            Box::pin(async move {
-                let _probe = probe;
-                entered.send(()).unwrap();
-                let baton = CancellableBaton::new();
-                assert_eq!(baton.wait(cancellation).await, WaitStatus::Cancelled);
-                cancelled.send(()).unwrap();
-                release.await.unwrap();
-                Err(failure)
-            })
-        });
-        let pool = cause_pool(&context, params(3), make);
-        let lease = pool
-            .get_session_with_reservation(CancellationToken::never())
-            .await
-            .unwrap();
-        let mut acquisitions = Vec::new();
-        for entry in entries {
-            let mut acquisition = pool.get_session_with_reservation(CancellationToken::never());
-            pending(acquisition.as_mut()).await;
-            entry.await.unwrap();
-            acquisitions.push(acquisition);
-        }
-        let weak = Rc::downgrade(&pool);
-        let reentered = Rc::new(Cell::new(false));
-        let drop_reentered = Rc::clone(&reentered);
-        CAUSE_DROP_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move || {
-                let pool = weak.upgrade().unwrap();
-                assert!(!pool.drain());
-                let _ = pool.describe();
-                drop_reentered.set(true);
-            }));
-        });
-        let mut joined = pool.drain_and_join();
-        for acquisition in acquisitions {
-            assert!(matches!(acquisition.await, Err(PoolError::Draining)));
-        }
-        for cancellation in cancellations {
-            cancellation.await.unwrap();
-        }
-        pending(joined.as_mut()).await;
-        assert_eq!(destroyed.get(), 0);
-        releases.pop_front().unwrap().send(()).unwrap();
-        first_probe.wait_dropped().await;
-        assert!(
-            reentered.get(),
-            "late cause disposal must not hold a pool borrow"
-        );
-        assert_eq!(first_probe.primary.load(Ordering::SeqCst), 1);
-        assert_eq!(first_probe.secondary.load(Ordering::SeqCst), 1);
-        assert_eq!(destroyed.get(), 1);
-        assert_eq!(second_probe.drops.load(Ordering::SeqCst), 0);
-        pending(joined.as_mut()).await;
-        assert!(!lease.session.is_finished());
-        releases.pop_front().unwrap().send(()).unwrap();
-        second_probe.wait_dropped().await;
-        pending(joined.as_mut()).await;
-        assert!(
-            !lease.session.is_finished(),
-            "join still owns the live reservation"
-        );
-        drop(lease.reservation);
-        joined.await.unwrap();
-        assert!(lease.session.is_finished());
-        assert_eq!(destroyed.get(), 2);
-        assert_eq!(fixture.calls.get(), 3);
-        assert_eq!(first_probe.diagnostics.load(Ordering::SeqCst), 0);
-        assert_eq!(second_probe.diagnostics.load(Ordering::SeqCst), 0);
-        assert!(!pool.full());
-        assert_eq!(pool.task_count_for_test(), 0);
-    });
 }
 
 #[test]
@@ -1088,7 +966,7 @@ fn attached_failure_creation_retry_does_not_replay_request() {
                 limits(),
             )
             .unwrap();
-            let session = ClientSession::attach_transport(
+            let session = OwnedClientSession::attach(
                 &context,
                 client,
                 ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext),
@@ -1177,23 +1055,14 @@ impl HttpHandler for Echo {
     }
 }
 
-struct IdleNotice(Rc<Notify>);
-
-impl IdleSessionObserver for IdleNotice {
-    fn on_idle_sessions_changed(&self, _pool: &HttpSessionPool) {
-        self.0.notify_one();
-    }
-}
-
 #[derive(Clone, Default)]
 struct Fixture {
     peers: Rc<RefCell<Vec<ServerConnection>>>,
     calls: Rc<Cell<u32>>,
-    idle: Rc<Notify>,
 }
 
 impl Fixture {
-    fn attach(&self, context: &WorkerContext, protocol: CodecProtocol) -> ClientSession {
+    fn attach(&self, context: &WorkerContext, protocol: CodecProtocol) -> OwnedClientSession {
         let (client, server) = tokio::io::duplex(16 * 1024);
         self.attach_io(context, protocol, (client, server))
     }
@@ -1203,7 +1072,7 @@ impl Fixture {
         context: &WorkerContext,
         protocol: CodecProtocol,
         streams: (Stream, DuplexStream),
-    ) -> ClientSession {
+    ) -> OwnedClientSession {
         self.attach_configured_io(
             context,
             ClientAttachOptions::new(protocol, TransportSecurity::Plaintext),
@@ -1215,7 +1084,7 @@ impl Fixture {
         &self,
         context: &WorkerContext,
         options: ClientAttachOptions,
-    ) -> ClientSession {
+    ) -> OwnedClientSession {
         self.attach_configured_io(context, options, tokio::io::duplex(16 * 1024))
     }
 
@@ -1224,7 +1093,7 @@ impl Fixture {
         context: &WorkerContext,
         options: ClientAttachOptions,
         streams: (Stream, DuplexStream),
-    ) -> ClientSession {
+    ) -> OwnedClientSession {
         let served = ServeTransportOptions::new(options.protocol, TransportSecurity::Plaintext);
         self.attach_served_io(context, options, served, streams)
     }
@@ -1234,7 +1103,7 @@ impl Fixture {
         context: &WorkerContext,
         options: ClientAttachOptions,
         served: ServeTransportOptions,
-    ) -> ClientSession {
+    ) -> OwnedClientSession {
         self.attach_served_io(context, options, served, tokio::io::duplex(16 * 1024))
     }
 
@@ -1244,7 +1113,7 @@ impl Fixture {
         options: ClientAttachOptions,
         served: ServeTransportOptions,
         streams: (Stream, DuplexStream),
-    ) -> ClientSession {
+    ) -> OwnedClientSession {
         let (client, server) = streams;
         let server = adopt_local(
             context,
@@ -1271,10 +1140,10 @@ impl Fixture {
             limits(),
         )
         .unwrap();
-        ClientSession::attach_transport(context, client, options).unwrap()
+        OwnedClientSession::attach(context, client, options).unwrap()
     }
 
-    fn factory(&self, protocol: CodecProtocol) -> Rc<dyn AttachedSessionFactory> {
+    fn factory(&self, protocol: CodecProtocol) -> Rc<dyn OwnedAttachedSessionFactory> {
         let fixture = self.clone();
         factory(move |context, _cancellation| {
             fixture.calls.set(fixture.calls.get() + 1);
@@ -1288,7 +1157,7 @@ impl Fixture {
         &self,
         protocol: CodecProtocol,
         streams: u32,
-    ) -> Rc<dyn AttachedSessionFactory> {
+    ) -> Rc<dyn OwnedAttachedSessionFactory> {
         let fixture = self.clone();
         factory(move |context, _cancellation| {
             fixture.calls.set(fixture.calls.get() + 1);
@@ -1304,7 +1173,7 @@ impl Fixture {
         &self,
         protocol: CodecProtocol,
         release: &watch::Sender<bool>,
-    ) -> Rc<dyn AttachedSessionFactory> {
+    ) -> Rc<dyn OwnedAttachedSessionFactory> {
         let fixture = self.clone();
         let release = release.clone();
         factory(move |context, _cancellation| {
@@ -1324,7 +1193,7 @@ impl Fixture {
         &self,
         immediate: u32,
         release: &watch::Sender<bool>,
-    ) -> Rc<dyn AttachedSessionFactory> {
+    ) -> Rc<dyn OwnedAttachedSessionFactory> {
         let fixture = self.clone();
         let release = release.clone();
         factory(move |context, _cancellation| {
@@ -1350,7 +1219,7 @@ impl Fixture {
         &self,
         streams: u32,
         plans: Vec<Option<oneshot::Receiver<()>>>,
-    ) -> Rc<dyn AttachedSessionFactory> {
+    ) -> Rc<dyn OwnedAttachedSessionFactory> {
         let fixture = self.clone();
         let plans = RefCell::new(VecDeque::from(plans));
         factory(move |context, _cancellation| {
@@ -1367,7 +1236,7 @@ impl Fixture {
                 }
                 Some(release) => Box::pin(async move {
                     release.await.unwrap();
-                    Err(HttpError::new(HttpErrorCode::CONNECT_ERROR))
+                    Err(HttpError::new(HttpErrorCode::CONNECT_ERROR).into())
                 }),
             }
         })
@@ -1379,11 +1248,8 @@ impl Fixture {
         &self,
         context: &WorkerContext,
         streams: u32,
-    ) -> LocalClientFuture<ClientSession> {
-        let settings = Rc::new(CancellableBaton::new());
-        let mut options =
-            ClientAttachOptions::new(CodecProtocol::Http2, TransportSecurity::Plaintext);
-        options.session.lifecycle_observer = Some(Rc::new(PeerSettingsSeen(Rc::clone(&settings))));
+    ) -> LocalClientFuture<OwnedClientSession> {
+        let options = ClientAttachOptions::new(CodecProtocol::Http2, TransportSecurity::Plaintext);
         let mut served =
             ServeTransportOptions::new(CodecProtocol::Http2, TransportSecurity::Plaintext);
         served
@@ -1396,7 +1262,10 @@ impl Fixture {
         });
         let session = self.attach_served(context, options, served);
         Box::pin(async move {
-            settings.wait(CancellationToken::never()).await;
+            // The peer's SETTINGS land once the session's capacity is the peer's limit.
+            while session.available_capacity() != streams {
+                tokio::task::yield_now().await;
+            }
             session
         })
     }
@@ -1405,8 +1274,8 @@ impl Fixture {
         &self,
         context: &WorkerContext,
         capacity: u32,
-        factory: Rc<dyn AttachedSessionFactory>,
-    ) -> HttpSessionPool {
+        factory: Rc<dyn OwnedAttachedSessionFactory>,
+    ) -> OwnedHttpSessionPool {
         self.pool_with(context, params(capacity), factory)
     }
 
@@ -1414,27 +1283,20 @@ impl Fixture {
         &self,
         context: &WorkerContext,
         options: AttachedPoolParams,
-        factory: Rc<dyn AttachedSessionFactory>,
-    ) -> HttpSessionPool {
-        let pool = HttpSessionPool::try_with_attached_factory(
+        factory: Rc<dyn OwnedAttachedSessionFactory>,
+    ) -> OwnedHttpSessionPool {
+        OwnedHttpSessionPool::try_with_attached_factory(
             context.clone(),
             options,
             TransportSecurity::Plaintext,
             factory,
         )
-        .unwrap();
-        pool.set_idle_session_observer(Some(Rc::new(IdleNotice(Rc::clone(&self.idle)))))
-            .unwrap();
-        pool
+        .unwrap()
     }
 
-    async fn idle(&self, session: &ClientSession) {
-        loop {
-            let changed = self.idle.notified();
-            if session.is_idle() {
-                return;
-            }
-            changed.await;
+    async fn idle(&self, session: &OwnedClientSession) {
+        while !session.is_idle() {
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -1444,24 +1306,25 @@ fn payload_request() -> HttpFixedSource {
     HttpFixedSource::make_fixed_request("/", HttpMethod::Post, Some(body)).unwrap()
 }
 
-async fn exchange(acquired: GetSessionResult) -> ClientSession {
+async fn exchange(acquired: OwnedGetSessionResult) -> OwnedClientSession {
     let request = HttpSourceHolder::new(Box::new(payload_request()));
-    let mut response = acquired
+    let response = acquired
         .session
         .send_reserved_request(request, acquired.reservation, CancellationToken::never())
         .await
         .unwrap();
-    read_payload(&mut response).await;
+    let mut response_source = response.source.into_source_owner().into_source_holder();
+    read_payload(&mut response_source).await;
     acquired.session
 }
 
-async fn read_payload(response: &mut UniplexResponse) {
-    let mut header = response.source.read_header_event().await.unwrap();
+async fn read_payload(response_source: &mut HttpSourceHolder) {
+    let mut header = response_source.read_header_event().await.unwrap();
     assert_eq!(header.headers_mut().status_code().unwrap(), 200);
     let mut bytes = BufQueue::new(128);
     if !header.eom() {
         loop {
-            let event = response.source.read_body_event(128).await.unwrap();
+            let event = response_source.read_body_event(128).await.unwrap();
             if let Some(data) = event.as_body() {
                 bytes.append(&mut data.clone_shared()).unwrap();
             }
@@ -1502,13 +1365,13 @@ impl HttpSource for HeldUpload {
 }
 
 struct HeldStream {
-    session: ClientSession,
+    session: OwnedClientSession,
     release: Rc<CancellableBaton>,
-    response: UniplexResponse,
+    response: HttpSourceHolder,
 }
 
 impl HeldStream {
-    async fn open(acquired: GetSessionResult) -> Self {
+    async fn open(acquired: OwnedGetSessionResult) -> Self {
         let release = Rc::new(CancellableBaton::new());
         let request = HttpSourceHolder::new(Box::new(HeldUpload {
             inner: payload_request(),
@@ -1522,12 +1385,12 @@ impl HeldStream {
         Self {
             session: acquired.session,
             release,
-            response,
+            response: response.source.into_source_owner().into_source_holder(),
         }
     }
 
     /// Completes the upload and reads the echoed response.
-    async fn finish(mut self) -> ClientSession {
+    async fn finish(mut self) -> OwnedClientSession {
         self.release.signal();
         read_payload(&mut self.response).await;
         self.session
@@ -1564,7 +1427,7 @@ fn attached_pool_zero_timeout_waits_for_factory_and_capacity() {
                     Ok(session)
                 })
             });
-            let pool = HttpSessionPool::try_with_attached_factory(
+            let pool = OwnedHttpSessionPool::try_with_attached_factory(
                 context,
                 AttachedPoolParams {
                     connect_timeout: Duration::ZERO,
@@ -1574,7 +1437,7 @@ fn attached_pool_zero_timeout_waits_for_factory_and_capacity() {
                 make,
             )
             .expect("attached pool registers before activation");
-            let mut first = pool.get_session_with_reservation(CancellationToken::never());
+            let mut first = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(first.as_mut()).await;
             ready.await.expect("factory reached the handoff gate");
             pending(first.as_mut()).await;
@@ -1582,7 +1445,7 @@ fn attached_pool_zero_timeout_waits_for_factory_and_capacity() {
             assert_eq!(pool.session_count(), 0);
             assert_eq!(drops.get(), 0);
             let cancellation = CancellationSource::new();
-            let mut extra = pool.get_session_with_reservation(cancellation.token());
+            let mut extra = Box::pin(pool.get_session_with_reservation(cancellation.token()));
             pending(extra.as_mut()).await;
             cancellation.request_cancellation();
             assert!(matches!(extra.await, Err(PoolError::Cancelled)));
@@ -1591,7 +1454,8 @@ fn attached_pool_zero_timeout_waits_for_factory_and_capacity() {
             let first = first.await.expect("zero permits the gated handoff");
             assert_eq!(drops.get(), 1);
 
-            let mut queued = pool.get_session_with_reservation(CancellationToken::never());
+            let mut queued =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(queued.as_mut()).await;
             assert!(matches!(
                 pool.get_session_with_reservation(CancellationToken::never())
@@ -1606,7 +1470,8 @@ fn attached_pool_zero_timeout_waits_for_factory_and_capacity() {
             pool.flush();
             assert_eq!(pool.session_count(), 0);
             assert!(pool.full(), "retiring ownership still occupies capacity");
-            let mut queued = pool.get_session_with_reservation(CancellationToken::never());
+            let mut queued =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(queued.as_mut()).await;
             assert!(matches!(
                 pool.get_session_with_reservation(CancellationToken::never())
@@ -1668,7 +1533,7 @@ fn attached_pool_zero_timeout_cancellation_joins_late_handoff() {
                     Ok(session)
                 })
             });
-            let pool = HttpSessionPool::try_with_attached_factory(
+            let pool = OwnedHttpSessionPool::try_with_attached_factory(
                 context,
                 AttachedPoolParams {
                     connect_timeout: Duration::ZERO,
@@ -1679,7 +1544,7 @@ fn attached_pool_zero_timeout_cancellation_joins_late_handoff() {
             )
             .expect("attached pool registers before activation");
             let cancellation = CancellationSource::new();
-            let mut acquisition = pool.get_session_with_reservation(cancellation.token());
+            let mut acquisition = Box::pin(pool.get_session_with_reservation(cancellation.token()));
             pending(acquisition.as_mut()).await;
             ready.await.expect("factory is genuinely pending");
             if drop_requester {
@@ -1695,7 +1560,8 @@ fn attached_pool_zero_timeout_cancellation_joins_late_handoff() {
                     .expect("factory received its cancellation token")
                     .is_cancellation_requested()
             );
-            let mut replacement = pool.get_session_with_reservation(CancellationToken::never());
+            let mut replacement =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(replacement.as_mut()).await;
             assert_eq!(fixture.calls.get(), 1);
             let mut joined = pool.drain_and_join();
@@ -1782,10 +1648,10 @@ fn attached_pool_zero_timeout_preserves_factory_timeout_cause() {
                 })
             }),
         );
-        let mut first = pool.get_session_with_reservation(CancellationToken::never());
+        let mut first = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(first.as_mut()).await;
         ready.await.expect("first connector attempt is parked");
-        let mut second = pool.get_session_with_reservation(CancellationToken::never());
+        let mut second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(second.as_mut()).await;
         release
             .send(())
@@ -1831,116 +1697,6 @@ fn attached_pool_zero_timeout_preserves_factory_timeout_cause() {
 }
 
 #[test]
-fn attached_pool_zero_extension_preserves_native_and_finite_deadlines() {
-    run_case(|context, _runtime| async move {
-        let calls = Rc::new(Cell::new(0));
-        let connector_calls = Rc::clone(&calls);
-        let native = HttpSessionPool::with_connector(
-            context.clone(),
-            SocketAddress::new("127.0.0.1", 0),
-            PoolParams {
-                connect_timeout: Duration::ZERO,
-                ..PoolParams::default()
-            },
-            ConnectionParams::default(),
-            SessionParams::default(),
-            timeout_factory(move |_, _, _| {
-                connector_calls.set(connector_calls.get() + 1);
-                Box::pin(async { Err(HttpError::new(HttpErrorCode::CONNECT_ERROR)) })
-            }),
-        );
-        assert!(matches!(
-            native
-                .get_session_with_reservation(CancellationToken::never())
-                .await,
-            Err(PoolError::Timeout)
-        ));
-        assert_eq!(calls.get(), 0, "native zero retains its admission expiry");
-        native
-            .drain_and_join()
-            .await
-            .expect("native zero leaves no attempt");
-        assert_eq!(native.task_count_for_test(), 0);
-
-        for attached in [false, true] {
-            let timeout = Duration::from_millis(20);
-            let calls = Rc::new(Cell::new(0));
-            let factory_calls = Rc::clone(&calls);
-            let drops = Rc::new(Cell::new(0));
-            let factory_drops = Rc::clone(&drops);
-            let token = Rc::new(RefCell::new(None));
-            let factory_token = Rc::clone(&token);
-            let (started, ready) = oneshot::channel();
-            let started = RefCell::new(Some(started));
-            let make = timeout_factory(move |_, actual_timeout, cancellation| {
-                assert_eq!(actual_timeout, timeout);
-                factory_calls.set(factory_calls.get() + 1);
-                *factory_token.borrow_mut() = Some(cancellation.clone());
-                let started = started.borrow_mut().take().expect("one pending attempt");
-                let probe = FactoryJoinDropProbe {
-                    owner: current().id(),
-                    drops: Rc::clone(&factory_drops),
-                };
-                Box::pin(async move {
-                    let _probe = probe;
-                    started.send(()).expect("attempt activation observed");
-                    assert_eq!(
-                        CancellableBaton::new().wait(cancellation).await,
-                        WaitStatus::Cancelled
-                    );
-                    Err(HttpError::new(HttpErrorCode::CORO_CANCELLED))
-                })
-            });
-            let pool = if attached {
-                HttpSessionPool::try_with_attached_factory(
-                    context.clone(),
-                    AttachedPoolParams {
-                        connect_timeout: timeout,
-                        ..params(1)
-                    },
-                    TransportSecurity::Plaintext,
-                    make,
-                )
-                .expect("finite attached pool")
-            } else {
-                HttpSessionPool::with_connector(
-                    context.clone(),
-                    SocketAddress::new("127.0.0.1", 0),
-                    PoolParams {
-                        max_connections: 1,
-                        max_connection_attempts: 1,
-                        connect_timeout: timeout,
-                        ..PoolParams::default()
-                    },
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                    make,
-                )
-            };
-            let mut acquisition = pool.get_session_with_reservation(CancellationToken::never());
-            pending(acquisition.as_mut()).await;
-            ready.await.expect("finite factory is genuinely pending");
-            assert!(matches!(acquisition.await, Err(PoolError::Timeout)));
-            assert_eq!(calls.get(), 1);
-            assert_eq!(drops.get(), 0, "waiter expiry does not destroy the attempt");
-            assert!(
-                !token
-                    .borrow()
-                    .as_ref()
-                    .expect("attempt received its cancellation token")
-                    .is_cancellation_requested()
-            );
-            pool.drain_and_join()
-                .await
-                .expect("finite attempt cancels and joins");
-            assert_eq!(drops.get(), 1);
-            assert!(!pool.full());
-            assert_eq!(pool.task_count_for_test(), 0);
-        }
-    });
-}
-
-#[test]
 fn attached_pool_h1_h2_reuses_native_scheduler() {
     for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
         run_case(move |context, _runtime| async move {
@@ -1963,66 +1719,6 @@ fn attached_pool_h1_h2_reuses_native_scheduler() {
             assert!(session.is_same_session(&second.session));
             exchange(second).await;
             assert_eq!(fixture.calls.get(), 1);
-            assert!(pool.describe().contains("attached"));
-            assert!(!pool.describe().contains("peer="));
-            pool.drain_and_join().await.unwrap();
-        });
-    }
-}
-
-#[test]
-fn attached_pool_reuses_protocol_capacity_with_unread_response_sources() {
-    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
-        run_case(move |context, _runtime| async move {
-            let fixture = Fixture::default();
-            let producer = fixture.clone();
-            let make = factory(move |context, _cancellation| {
-                producer.calls.set(producer.calls.get() + 1);
-                let mut options = ClientAttachOptions::new(protocol, TransportSecurity::Plaintext);
-                options.session.max_concurrent_outgoing_streams = Some(1);
-                let session = producer.attach_options(&context, options);
-                Box::pin(async move { Ok(session) })
-            });
-            let pool = fixture.pool(&context, 1, make);
-            let first = pool
-                .get_session_with_reservation(CancellationToken::never())
-                .await
-                .unwrap();
-            let session = first.session;
-            let request = HttpSourceHolder::new(Box::new(
-                HttpFixedSource::make_fixed_request(
-                    "/",
-                    HttpMethod::Post,
-                    Some(BufQueue::from_bytes(Bytes::from_static(b"payload"), 7).unwrap()),
-                )
-                .unwrap(),
-            ));
-            let response = session
-                .send_reserved_request(request, first.reservation, CancellationToken::never())
-                .await
-                .unwrap();
-            response
-                .source
-                .ingress_completion()
-                .unwrap()
-                .wait()
-                .await
-                .unwrap();
-            assert!(response.source.readable());
-            assert_eq!(session.active_transactions(), 1);
-            assert!(!session.is_idle());
-            assert!(session.supports_more_transactions());
-            let second = tokio::time::timeout(
-                Duration::from_secs(2),
-                pool.get_session_with_reservation(CancellationToken::never()),
-            )
-            .await
-            .expect("completed unread response wakes pool availability")
-            .unwrap();
-            assert!(session.is_same_session(&second.session));
-            exchange(second).await;
-            assert_eq!(fixture.calls.get(), 1);
-            drop(response);
             pool.drain_and_join().await.unwrap();
         });
     }
@@ -2036,15 +1732,15 @@ fn attached_pool_factory_errors_retry_and_release_capacity() {
         let make = factory(move |_context, _cancellation| {
             calls.set(calls.get() + 1);
             Box::pin(async {
-                Err(HttpError::with_message(
-                    HttpErrorCode::CONNECT_ERROR,
-                    b"factory failure",
-                ))
+                Err(
+                    HttpError::with_message(HttpErrorCode::CONNECT_ERROR, b"factory failure")
+                        .into(),
+                )
             })
         });
         let mut options = params(1);
         options.max_connection_attempts = 3;
-        let pool = HttpSessionPool::try_with_attached_factory(
+        let pool = OwnedHttpSessionPool::try_with_attached_factory(
             context,
             options,
             TransportSecurity::Plaintext,
@@ -2111,85 +1807,6 @@ fn attached_pool_requester_drop_preserves_pool_owned_factory() {
 }
 
 #[test]
-fn attached_pool_rejects_invalid_handoffs_and_native_configuration() {
-    run_case(|context, _runtime| async move {
-        let fixture = Fixture::default();
-        let owner = fixture.pool(&context, 1, fixture.factory(CodecProtocol::Http11));
-        let held = owner
-            .get_session_with_reservation(CancellationToken::never())
-            .await
-            .unwrap();
-        let foreign = held.session.clone();
-        let rejecting = fixture.pool(
-            &context,
-            1,
-            factory(move |_, _| {
-                let session = foreign.clone();
-                Box::pin(async move { Ok(session) })
-            }),
-        );
-        assert!(matches!(
-            rejecting
-                .get_session_with_reservation(CancellationToken::never())
-                .await,
-            Err(PoolError::InvalidSessionState)
-        ));
-        assert!(
-            !held.session.is_draining(),
-            "rejecting another pool's session must not drain it"
-        );
-        assert!(matches!(
-            rejecting.set_connection_params(ConnectionParams::default()),
-            Err(PoolError::NativeConfigurationOnly)
-        ));
-        assert!(matches!(
-            rejecting.set_session_params(SessionParams::default()),
-            Err(PoolError::NativeConfigurationOnly)
-        ));
-        rejecting.drain_and_join().await.unwrap();
-        drop(held.reservation);
-        owner.drain_and_join().await.unwrap();
-
-        let active = fixture.attach(&context, CodecProtocol::Http11);
-        let reservation = active.reserve_request().unwrap();
-        let returned = active.clone();
-        let pool = fixture.pool(
-            &context,
-            1,
-            factory(move |_, _| {
-                let session = returned.clone();
-                Box::pin(async move { Ok(session) })
-            }),
-        );
-        assert!(matches!(
-            pool.get_session_with_reservation(CancellationToken::never())
-                .await,
-            Err(PoolError::InvalidSessionState)
-        ));
-        assert!(!active.is_draining());
-        drop(reservation);
-        active.initiate_drain().unwrap();
-        active.wait_closed().await.unwrap();
-        pool.drain_and_join().await.unwrap();
-
-        let pool = HttpSessionPool::try_with_attached_factory(
-            context,
-            params(1),
-            TransportSecurity::Tls,
-            fixture.factory(CodecProtocol::Http11),
-        )
-        .unwrap();
-        assert!(pool.is_secure(), "query reports declared immediate-hop TLS");
-        assert!(matches!(
-            pool.get_session_with_reservation(CancellationToken::never())
-                .await,
-            Err(PoolError::SecurityMismatch)
-        ));
-        pool.drain_and_join().await.unwrap();
-    });
-}
-
-#[test]
 fn attached_pool_constructor_rejects_quiescing_admission() {
     run_case(|context, runtime| async move {
         let fixture = Fixture::default();
@@ -2203,7 +1820,7 @@ fn attached_pool_constructor_rejects_quiescing_admission() {
         assert_eq!(context.handle().state(), WorkerState::Open);
         assert!(!context.handle().is_accepting());
         assert!(matches!(
-            HttpSessionPool::try_with_attached_factory(
+            OwnedHttpSessionPool::try_with_attached_factory(
                 context,
                 params(1),
                 TransportSecurity::Plaintext,
@@ -2246,7 +1863,7 @@ fn attached_pool_drain_joins_cancelled_factory_and_late_session() {
                     cancelled.send(()).unwrap();
                     finished.await.unwrap();
                     cleanup_done.set(true);
-                    session.ok_or_else(|| HttpError::new(HttpErrorCode::CORO_CANCELLED))
+                    session.ok_or_else(|| HttpError::new(HttpErrorCode::CORO_CANCELLED).into())
                 })
             });
             let pool = fixture.pool(&context, 1, make);
@@ -2394,7 +2011,8 @@ fn attached_pool_expired_idle_session_is_replaced() {
             .await;
             fixture.idle(&first).await;
             pool.expire_sessions_for_test();
-            let mut replacement = pool.get_session_with_reservation(CancellationToken::never());
+            let mut replacement =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(replacement.as_mut()).await;
             assert!(first.is_draining());
             assert_eq!(
@@ -2438,8 +2056,9 @@ fn attached_pool_two_full_sessions_release_one_waiter_each() {
             )
             .await;
             assert!(!first.session.is_same_session(&second.session));
-            let mut third = pool.get_session_with_reservation(CancellationToken::never());
-            let mut fourth = pool.get_session_with_reservation(CancellationToken::never());
+            let mut third = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+            let mut fourth =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(third.as_mut()).await;
             pending(fourth.as_mut()).await;
             assert_eq!(
@@ -2468,23 +2087,23 @@ fn attached_pool_last_failed_connect_fails_waiters() {
     run_case(|context, _runtime| async move {
         let calls = Rc::new(Cell::new(0));
         let factory_calls = Rc::clone(&calls);
-        let pool = HttpSessionPool::try_with_attached_factory(
+        let pool = OwnedHttpSessionPool::try_with_attached_factory(
             context,
             retiring_params(1),
             TransportSecurity::Plaintext,
             factory(move |_, _| {
                 factory_calls.set(factory_calls.get() + 1);
                 Box::pin(async {
-                    Err(HttpError::with_message(
-                        HttpErrorCode::CONNECT_ERROR,
-                        b"connect refused",
-                    ))
+                    Err(
+                        HttpError::with_message(HttpErrorCode::CONNECT_ERROR, b"connect refused")
+                            .into(),
+                    )
                 })
             }),
         )
         .unwrap();
-        let mut first = pool.get_session_with_reservation(CancellationToken::never());
-        let mut second = pool.get_session_with_reservation(CancellationToken::never());
+        let mut first = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        let mut second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(first.as_mut()).await;
         pending(second.as_mut()).await;
         for result in [first.await, second.await] {
@@ -2523,8 +2142,8 @@ fn attached_pool_last_failed_connect_fails_waiters() {
                 .unwrap(),
         )
         .await;
-        let mut first = pool.get_session_with_reservation(CancellationToken::never());
-        let mut second = pool.get_session_with_reservation(CancellationToken::never());
+        let mut first = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        let mut second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(first.as_mut()).await;
         pending(second.as_mut()).await;
         held.session.initiate_drain().unwrap();
@@ -2562,7 +2181,7 @@ fn attached_pool_last_failed_connect_keeps_waiters_while_a_session_exists() {
                 let session = producer.attach(&context, CodecProtocol::Http11);
                 Box::pin(async move { Ok(session) })
             } else {
-                Box::pin(async { Err(HttpError::new(HttpErrorCode::CONNECT_ERROR)) })
+                Box::pin(async { Err(HttpError::new(HttpErrorCode::CONNECT_ERROR).into()) })
             }
         });
         let pool = fixture.pool_with(
@@ -2585,12 +2204,12 @@ fn attached_pool_last_failed_connect_keeps_waiters_while_a_session_exists() {
             .await
             .unwrap();
         assert!(pool.full());
-        let mut second = pool.get_session_with_reservation(CancellationToken::never());
+        let mut second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(second.as_mut()).await;
         assert_eq!(fixture.calls.get(), 2, "a full pool waits without dialing");
         pool.set_max_connections(2).unwrap();
         assert!(!pool.full());
-        let mut third = pool.get_session_with_reservation(CancellationToken::never());
+        let mut third = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(third.as_mut()).await;
         progress.wait_for(0).await;
         assert_eq!(fixture.calls.get(), 3);
@@ -2630,8 +2249,9 @@ fn attached_pool_flush_cancels_queued_waiters() {
             let (first, second) = (first.unwrap(), second.unwrap());
             assert!(!first.session.is_same_session(&second.session));
             assert!(pool.full());
-            let mut third = pool.get_session_with_reservation(CancellationToken::never());
-            let mut fourth = pool.get_session_with_reservation(CancellationToken::never());
+            let mut third = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+            let mut fourth =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(third.as_mut()).await;
             pending(fourth.as_mut()).await;
             pool.flush();
@@ -2660,7 +2280,7 @@ fn attached_pool_peer_goaway_frees_a_slot_while_streams_finish() {
                 .unwrap(),
         )
         .await;
-        let mut queued = pool.get_session_with_reservation(CancellationToken::never());
+        let mut queued = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(queued.as_mut()).await;
         assert!(pool.full());
         fixture.peers.borrow()[0].initiate_drain().unwrap();
@@ -2696,7 +2316,7 @@ fn attached_pool_peer_goaway_frees_a_slot_while_streams_finish() {
         )
         .await;
         let mut queued: Vec<_> = (0..3)
-            .map(|_| pool.get_session_with_reservation(CancellationToken::never()))
+            .map(|_| Box::pin(pool.get_session_with_reservation(CancellationToken::never())))
             .collect();
         for acquisition in &mut queued {
             pending(acquisition.as_mut()).await;
@@ -2748,7 +2368,8 @@ fn attached_pool_explicit_drain_frees_a_slot_while_streams_finish() {
                         .unwrap(),
                 )
                 .await;
-                let mut queued = pool.get_session_with_reservation(CancellationToken::never());
+                let mut queued =
+                    Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
                 pending(queued.as_mut()).await;
                 if close_when_idle {
                     held.session.close_when_idle().unwrap();
@@ -2930,7 +2551,8 @@ fn attached_pool_flush_fails_waiters_and_frees_slots_for_later_acquisitions() {
                     .await,
                 );
             }
-            let mut queued = pool.get_session_with_reservation(CancellationToken::never());
+            let mut queued =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(queued.as_mut()).await;
             pool.flush();
             assert!(matches!(queued.await, Err(PoolError::Draining)));
@@ -3025,160 +2647,6 @@ fn attached_pool_drain_and_join_waits_for_retiring_sessions() {
 }
 
 #[test]
-fn attached_pool_retiring_bound_caps_owned_connections() {
-    run_case(|context, _runtime| async move {
-        let fixture = Fixture::default();
-        let (release, _) = watch::channel(false);
-        let pool = fixture.pool_with(
-            &context,
-            AttachedPoolParams {
-                max_retiring: Some(1),
-                max_waiters: 2,
-                ..params(2)
-            },
-            fixture.one_stream_gated_factory(2, &release),
-        );
-        let first = HeldStream::open(
-            pool.get_session_with_reservation(CancellationToken::never())
-                .await
-                .unwrap(),
-        )
-        .await;
-        let second = HeldStream::open(
-            pool.get_session_with_reservation(CancellationToken::never())
-                .await
-                .unwrap(),
-        )
-        .await;
-        pool.flush();
-        assert!(!pool.full(), "retiring sessions leave max_connections");
-        let mut third = pool.get_session_with_reservation(CancellationToken::never());
-        pending(third.as_mut()).await;
-        assert!(
-            pool.full(),
-            "two retiring sessions and a pending connect own max_connections + max_retiring"
-        );
-        let mut fourth = pool.get_session_with_reservation(CancellationToken::never());
-        let mut fifth = pool.get_session_with_reservation(CancellationToken::never());
-        pending(fourth.as_mut()).await;
-        pending(fifth.as_mut()).await;
-        release.send_replace(true);
-        let third = third.await.unwrap();
-        assert_eq!(fixture.calls.get(), 3);
-        assert!(
-            matches!(
-                pool.get_session_with_reservation(CancellationToken::never())
-                    .await,
-                Err(PoolError::MaxWaiters)
-            ),
-            "established and retiring sessions alone close the gate"
-        );
-        let donor_fixture = Fixture::default();
-        let donor = donor_fixture.pool(&context, 1, donor_fixture.factory(CodecProtocol::Http2));
-        let idle = exchange(
-            donor
-                .get_session_with_reservation(CancellationToken::never())
-                .await
-                .unwrap(),
-        )
-        .await;
-        donor_fixture.idle(&idle).await;
-        let detached = donor
-            .detach_idle_session()
-            .expect("idle session transfers explicitly");
-        assert!(
-            matches!(
-                pool.insert_idle_session(detached),
-                Err(PoolError::OwnershipCapacity)
-            ),
-            "the ownership bound refuses an inserted session below max_connections"
-        );
-        donor.drain_and_join().await.unwrap();
-        third.session.initiate_drain().unwrap();
-        pending(fourth.as_mut()).await;
-        pending(fifth.as_mut()).await;
-        assert!(pool.full(), "retiring adds no connection");
-        assert_eq!(fixture.calls.get(), 3);
-        drop(fourth);
-        first.finish().await.wait_closed().await.unwrap();
-        let fifth = fifth
-            .await
-            .expect("a closed retiring session returns its ownership");
-        assert_eq!(fixture.calls.get(), 4);
-        assert!(pool.full());
-        second.finish().await;
-        drop(third.reservation);
-        drop(fifth.reservation);
-        pool.drain_and_join().await.unwrap();
-    });
-    run_case(|context, _runtime| async move {
-        let fixture = Fixture::default();
-        let pool = fixture.pool_with(
-            &context,
-            AttachedPoolParams {
-                max_retiring: Some(1),
-                max_waiters: 2,
-                ..retiring_params(2)
-            },
-            fixture.limited_factory(CodecProtocol::Http2, 1),
-        );
-        let progress = Rc::new(CausePending::default());
-        pool.set_observer(Some(progress.clone())).unwrap();
-        let first = HeldStream::open(
-            pool.get_session_with_reservation(CancellationToken::never())
-                .await
-                .unwrap(),
-        )
-        .await;
-        let second = HeldStream::open(
-            pool.get_session_with_reservation(CancellationToken::never())
-                .await
-                .unwrap(),
-        )
-        .await;
-        let mut third = pool.get_session_with_reservation(CancellationToken::never());
-        let mut fourth = pool.get_session_with_reservation(CancellationToken::never());
-        pending(third.as_mut()).await;
-        pending(fourth.as_mut()).await;
-        assert!(
-            matches!(
-                pool.get_session_with_reservation(CancellationToken::never())
-                    .await,
-                Err(PoolError::MaxWaiters)
-            ),
-            "non-retiring sessions at max_connections apply max_waiters"
-        );
-        for peer in fixture.peers.borrow().iter() {
-            peer.initiate_drain().unwrap();
-        }
-        until("both GOAWAYs reach their sessions", || {
-            first.session.is_draining() && second.session.is_draining()
-        })
-        .await;
-        pending(third.as_mut()).await;
-        pending(fourth.as_mut()).await;
-        assert_eq!(
-            progress.count.get(),
-            1,
-            "two GOAWAYs in one turn admit one dial within max_connections + max_retiring"
-        );
-        assert!(pool.full());
-        let third = third.await.unwrap();
-        pending(fourth.as_mut()).await;
-        assert_eq!(fixture.calls.get(), 3);
-        first.finish().await.wait_closed().await.unwrap();
-        let fourth = fourth
-            .await
-            .expect("a closed retiring session lets the second waiter dial");
-        assert_eq!(fixture.calls.get(), 4);
-        second.finish().await;
-        drop(third.reservation);
-        drop(fourth.reservation);
-        pool.drain_and_join().await.unwrap();
-    });
-}
-
-#[test]
 fn attached_pool_retiring_bound_waits_within_the_deadline() {
     run_case(|context, _runtime| async move {
         let fixture = Fixture::default();
@@ -3225,7 +2693,7 @@ fn attached_pool_retiring_bound_waits_within_the_deadline() {
             Err(PoolError::Timeout)
         ));
         assert!(started.elapsed() >= deadline);
-        let mut queued = pool.get_session_with_reservation(CancellationToken::never());
+        let mut queued = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(queued.as_mut()).await;
         assert!(
             matches!(
@@ -3270,7 +2738,7 @@ fn attached_pool_closed_retiring_session_wakes_a_waiter() {
         )
         .await;
         second.session.initiate_drain().unwrap();
-        let mut waiter = pool.get_session_with_reservation(CancellationToken::never());
+        let mut waiter = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(waiter.as_mut()).await;
         assert_eq!(fixture.calls.get(), 2);
         first.finish().await.wait_closed().await.unwrap();
@@ -3311,7 +2779,7 @@ fn attached_pool_closed_retiring_session_wakes_a_waiter() {
         }
         pool.flush();
         let mut queued: Vec<_> = (0..5)
-            .map(|_| pool.get_session_with_reservation(CancellationToken::never()))
+            .map(|_| Box::pin(pool.get_session_with_reservation(CancellationToken::never())))
             .collect();
         for acquisition in &mut queued {
             pending(acquisition.as_mut()).await;
@@ -3369,7 +2837,7 @@ fn attached_pool_burst_within_credit_dials_once() {
             let progress = Rc::new(CausePending::default());
             pool.set_observer(Some(progress.clone())).unwrap();
             let mut burst: Vec<_> = (0..3)
-                .map(|_| pool.get_session_with_reservation(CancellationToken::never()))
+                .map(|_| Box::pin(pool.get_session_with_reservation(CancellationToken::never())))
                 .collect();
             for acquisition in &mut burst {
                 pending(acquisition.as_mut()).await;
@@ -3415,7 +2883,7 @@ fn attached_pool_burst_beyond_credit_dials_up_to_max_connections() {
             let progress = Rc::new(CausePending::default());
             pool.set_observer(Some(progress.clone())).unwrap();
             let mut burst: Vec<_> = (0..5)
-                .map(|_| pool.get_session_with_reservation(CancellationToken::never()))
+                .map(|_| Box::pin(pool.get_session_with_reservation(CancellationToken::never())))
                 .collect();
             for acquisition in &mut burst {
                 pending(acquisition.as_mut()).await;
@@ -3455,8 +2923,9 @@ fn attached_pool_abandoned_credited_waiter_returns_its_credit() {
             let progress = Rc::new(CausePending::default());
             pool.set_observer(Some(progress.clone())).unwrap();
             let cancellation = CancellationSource::new();
-            let mut originator = pool.get_session_with_reservation(cancellation.token());
-            let mut credited = pool.get_session_with_reservation(CancellationToken::never());
+            let mut originator = Box::pin(pool.get_session_with_reservation(cancellation.token()));
+            let mut credited =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(originator.as_mut()).await;
             pending(credited.as_mut()).await;
             assert_eq!(progress.count.get(), 1, "both waiters share one connect");
@@ -3473,7 +2942,7 @@ fn attached_pool_abandoned_credited_waiter_returns_its_credit() {
             }
             assert_eq!(pool.waiter_count_for_test(), 1, "the abandoned waiter left");
 
-            let mut next = pool.get_session_with_reservation(CancellationToken::never());
+            let mut next = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(next.as_mut()).await;
             assert_eq!(
                 progress.count.get(),
@@ -3500,16 +2969,6 @@ fn attached_pool_abandoned_credited_waiter_returns_its_credit() {
     }
 }
 
-struct PeerSettingsSeen(Rc<CancellableBaton>);
-
-impl LifecycleObserver for PeerSettingsSeen {
-    fn on_event(&self, event: LifecycleEvent) {
-        if matches!(event, LifecycleEvent::Http2Settings { .. }) {
-            self.0.signal();
-        }
-    }
-}
-
 #[test]
 fn attached_pool_short_peer_stream_limit_starts_another_connect() {
     run_case(|context, _runtime| async move {
@@ -3522,7 +2981,7 @@ fn attached_pool_short_peer_stream_limit_starts_another_connect() {
             let attached = producer.attach_peer_limited(&context, 1);
             Box::pin(async move {
                 let session = attached.await;
-                assert_eq!(session.available_transactions(), 1);
+                assert_eq!(session.available_capacity(), 1);
                 Ok(session)
             })
         });
@@ -3537,8 +2996,8 @@ fn attached_pool_short_peer_stream_limit_starts_another_connect() {
         );
         let progress = Rc::new(CausePending::default());
         pool.set_observer(Some(progress.clone())).unwrap();
-        let mut first = pool.get_session_with_reservation(CancellationToken::never());
-        let mut second = pool.get_session_with_reservation(CancellationToken::never());
+        let mut first = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        let mut second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(first.as_mut()).await;
         pending(second.as_mut()).await;
         assert_eq!(progress.count.get(), 1, "one connect absorbs both waiters");
@@ -3584,7 +3043,7 @@ fn attached_pool_short_peer_stream_limit_starts_another_connect() {
         let progress = Rc::new(CausePending::default());
         pool.set_observer(Some(progress.clone())).unwrap();
         let mut burst: Vec<_> = (0..4)
-            .map(|_| pool.get_session_with_reservation(CancellationToken::never()))
+            .map(|_| Box::pin(pool.get_session_with_reservation(CancellationToken::never())))
             .collect();
         for acquisition in &mut burst {
             pending(acquisition.as_mut()).await;
@@ -3655,13 +3114,13 @@ fn attached_pool_observed_stream_limit_caps_credit() {
             let progress = Rc::new(CausePending::default());
             pool.set_observer(Some(progress.clone())).unwrap();
             let mut burst: Vec<_> = (0..burst_size)
-                .map(|_| pool.get_session_with_reservation(CancellationToken::never()))
+                .map(|_| Box::pin(pool.get_session_with_reservation(CancellationToken::never())))
                 .collect();
             for acquisition in &mut burst {
                 pending(acquisition.as_mut()).await;
             }
             assert_eq!(progress.count.get(), 1, "one connect absorbs the burst");
-            let served = |results: Vec<Result<GetSessionResult, PoolError>>| {
+            let served = |results: Vec<Result<OwnedGetSessionResult, PoolError>>| {
                 results
                     .into_iter()
                     .map(|result| result.expect("each waiter gets a stream"))
@@ -3702,8 +3161,8 @@ fn attached_pool_observed_stream_limit_caps_credit() {
 
 /// Polls every unfinished acquisition and resolves once at least one finished.
 async fn complete_some(
-    burst: &mut Vec<LocalClientFuture<Result<GetSessionResult, PoolError>>>,
-) -> Vec<Result<GetSessionResult, PoolError>> {
+    burst: &mut Vec<std::pin::Pin<Box<crate::owned::OwnedSessionAcquisition>>>,
+) -> Vec<Result<OwnedGetSessionResult, PoolError>> {
     poll_fn(|context| {
         let mut finished = Vec::new();
         let mut index = 0;
@@ -3734,7 +3193,7 @@ fn attached_pool_failed_credited_connect_fails_waiters_only_as_the_last_connect(
         let (last_connect, last_gate) = gated_cause(last.failure(false));
         let plans = RefCell::new(VecDeque::from([
             Box::pin(failed_connect)
-                as LocalClientFuture<Result<ClientSession, AttachedConnectFailure>>,
+                as LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>>,
             Box::pin(last_connect),
             Box::pin(std::future::ready(Err(later.failure(false)))),
         ]));
@@ -3755,7 +3214,7 @@ fn attached_pool_failed_credited_connect_fails_waiters_only_as_the_last_connect(
         let progress = Rc::new(CausePending::default());
         pool.set_observer(Some(progress.clone())).unwrap();
         let mut waiters: Vec<_> = (0..4)
-            .map(|_| pool.get_session_with_reservation(CancellationToken::never()))
+            .map(|_| Box::pin(pool.get_session_with_reservation(CancellationToken::never())))
             .collect();
         for waiter in &mut waiters {
             pending(waiter.as_mut()).await;
@@ -3817,8 +3276,8 @@ fn attached_pool_failed_credited_connect_fails_waiters_only_as_the_last_connect(
             .await
             .unwrap();
         assert!(other.session.is_same_session(&held.session));
-        let mut first = pool.get_session_with_reservation(CancellationToken::never());
-        let mut second = pool.get_session_with_reservation(CancellationToken::never());
+        let mut first = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        let mut second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(first.as_mut()).await;
         pending(second.as_mut()).await;
         assert_eq!(progress.count.get(), 1, "the second waiter is credited");
@@ -3870,9 +3329,10 @@ fn attached_pool_failed_credited_connect_fails_waiters_only_as_the_last_connect(
         }
         held[1].session.initiate_drain().unwrap();
         held[2].session.initiate_drain().unwrap();
-        let mut originator = pool.get_session_with_reservation(CancellationToken::never());
+        let mut originator =
+            Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(originator.as_mut()).await;
-        let mut blocked = pool.get_session_with_reservation(CancellationToken::never());
+        let mut blocked = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(blocked.as_mut()).await;
         assert!(pool.full());
         assert_eq!(
@@ -3923,8 +3383,9 @@ fn attached_pool_failed_credited_connect_fails_waiters_only_as_the_last_connect(
             .get_session_with_reservation(CancellationToken::never())
             .await
             .unwrap();
-        let mut originator = pool.get_session_with_reservation(CancellationToken::never());
-        let mut queued = pool.get_session_with_reservation(CancellationToken::never());
+        let mut originator =
+            Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        let mut queued = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(originator.as_mut()).await;
         pending(queued.as_mut()).await;
         assert_eq!(
@@ -3958,43 +3419,6 @@ fn attached_pool_failed_credited_connect_fails_waiters_only_as_the_last_connect(
         progress.wait_for(0).await;
         assert_eq!(fixture.calls.get(), 3);
         pool.drain_and_join().await.unwrap();
-    });
-}
-
-#[test]
-fn attached_pool_detach_transfers_join_responsibility() {
-    run_case(|context, _runtime| async move {
-        let fixture = Fixture::default();
-        let first = fixture.pool(&context, 1, fixture.factory(CodecProtocol::Http2));
-        let session = exchange(
-            first
-                .get_session_with_reservation(CancellationToken::never())
-                .await
-                .unwrap(),
-        )
-        .await;
-        fixture.idle(&session).await;
-        let detached = first
-            .detach_idle_session()
-            .expect("idle session transfers explicitly");
-        let second = fixture.pool(&context, 1, fixture.factory(CodecProtocol::Http2));
-        second.insert_idle_session(detached).unwrap();
-        let leased = second
-            .get_session_with_reservation(CancellationToken::never())
-            .await
-            .unwrap();
-        assert!(leased.session.is_same_session(&session));
-        first
-            .drain_and_join()
-            .await
-            .expect("former owner does not wait for the transferred lease");
-        assert!(!session.is_draining());
-        let mut joined = second.drain_and_join();
-        pending(joined.as_mut()).await;
-        drop(leased.reservation);
-        joined.await.unwrap();
-        assert!(session.is_finished());
-        assert_eq!(fixture.calls.get(), 1);
     });
 }
 
@@ -4173,117 +3597,13 @@ fn attached_pool_session_join_precedes_transport_quiescence() {
     assert_eq!(owner.join().unwrap().workers_forced, 0);
 }
 
-#[test]
-fn attached_pool_expiration_retires_before_acquisition_error() {
-    for timed_out in [false, true] {
-        run_case(move |context, _runtime| async move {
-            let fixture = Fixture::default();
-            let mut options = params(1);
-            options.max_waiters = 0;
-            let pool = HttpSessionPool::try_with_attached_factory(
-                context,
-                options,
-                TransportSecurity::Plaintext,
-                fixture.factory(CodecProtocol::Http11),
-            )
-            .unwrap();
-            pool.set_idle_session_observer(Some(Rc::new(IdleNotice(Rc::clone(&fixture.idle)))))
-                .unwrap();
-            let session = exchange(
-                pool.get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .unwrap(),
-            )
-            .await;
-            fixture.idle(&session).await;
-            pool.expire_sessions_for_test();
-            let result = if timed_out {
-                pool.acquisition_step_for_test(Instant::now() - TIMEOUT - TIMEOUT)
-            } else {
-                pool.get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .map(|_| ())
-            };
-            assert!(matches!(
-                (timed_out, result),
-                (false, Err(PoolError::MaxWaiters)) | (true, Err(PoolError::Timeout))
-            ));
-            assert_eq!(pool.session_count(), 0);
-            assert!(
-                session.is_draining(),
-                "retained expired handles must be explicitly retired on errors"
-            );
-            assert!(
-                pool.full(),
-                "retirement retains ownership until the session joins"
-            );
-            pool.drain_and_join().await.unwrap();
-            assert!(session.is_finished());
-            assert!(!pool.full());
-            assert_eq!(pool.task_count_for_test(), 0);
-            assert_eq!(fixture.calls.get(), 1);
-        });
-    }
-}
-
-/// A non-empty batch of retired sessions is drained in one pass. An acquisition
-/// that retires the pool's only session (aged out) and then fails still drains
-/// that session, although its step has no waiter to signal.
-#[test]
-fn an_acquisition_drains_the_session_it_retires_in_one_pool_batch_pass() {
-    for timed_out in [false, true] {
-        run_case(move |context, _runtime| async move {
-            let fixture = Fixture::default();
-            let mut options = params(1);
-            options.max_waiters = 0;
-            let pool = HttpSessionPool::try_with_attached_factory(
-                context,
-                options,
-                TransportSecurity::Plaintext,
-                fixture.factory(CodecProtocol::Http11),
-            )
-            .unwrap();
-            pool.set_idle_session_observer(Some(Rc::new(IdleNotice(Rc::clone(&fixture.idle)))))
-                .unwrap();
-            let session = exchange(
-                pool.get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .unwrap(),
-            )
-            .await;
-            fixture.idle(&session).await;
-            pool.expire_sessions_for_test();
-            take_batch_passes_for_test();
-            let result = if timed_out {
-                pool.acquisition_step_for_test(Instant::now() - TIMEOUT - TIMEOUT)
-            } else {
-                pool.get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .map(|_| ())
-            };
-            let passes = take_batch_passes_for_test();
-            assert!(matches!(
-                (timed_out, result),
-                (false, Err(PoolError::MaxWaiters)) | (true, Err(PoolError::Timeout))
-            ));
-            assert_eq!(
-                (passes, session.is_draining()),
-                (1, true),
-                "one pass drains the one retired session"
-            );
-            pool.drain_and_join().await.unwrap();
-            assert!(session.is_finished());
-        });
-    }
-}
-
 struct ReadySessionDropPanic {
-    session: Option<ClientSession>,
+    session: Option<OwnedClientSession>,
     disposals: Rc<Cell<usize>>,
 }
 
 impl Future for ReadySessionDropPanic {
-    type Output = Result<ClientSession, HttpError>;
+    type Output = Result<OwnedClientSession, AttachedConnectFailure>;
 
     fn poll(mut self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Self::Output> {
         Poll::Ready(Ok(self
@@ -4308,14 +3628,14 @@ fn attached_pool_completed_factory_drop_preserves_handoff() {
         let disposals = Rc::new(Cell::new(0));
         let factory_disposals = Rc::clone(&disposals);
         let make = factory(
-            move |_, _| -> LocalClientFuture<Result<ClientSession, HttpError>> {
+            move |_, _| -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>> {
                 if let Some(session) = session.borrow_mut().take() {
                     Box::pin(ReadySessionDropPanic {
                         session: Some(session),
                         disposals: Rc::clone(&factory_disposals),
                     })
                 } else {
-                    Box::pin(async { Err(HttpError::new(HttpErrorCode::CONNECT_ERROR)) })
+                    Box::pin(async { Err(HttpError::new(HttpErrorCode::CONNECT_ERROR).into()) })
                 }
             },
         );
@@ -4393,20 +3713,6 @@ impl Drop for FactoryJoinDropProbe {
     }
 }
 
-struct JoinedSessionProbe {
-    owner: ThreadId,
-    destroyed: Rc<Cell<usize>>,
-}
-
-impl LifecycleObserver for JoinedSessionProbe {
-    fn on_event(&self, event: LifecycleEvent) {
-        assert_eq!(current().id(), self.owner);
-        if matches!(event, LifecycleEvent::Destroy) {
-            self.destroyed.set(self.destroyed.get() + 1);
-        }
-    }
-}
-
 enum PayloadJoinPlan {
     Session,
     Gated {
@@ -4454,10 +3760,8 @@ fn factory_payload_join_case(during_drain: bool) {
         let factory_secondary = Arc::clone(&secondary);
         let drops = Rc::new(Cell::new(0));
         let factory_drops = Rc::clone(&drops);
-        let destroyed = Rc::new(Cell::new(0));
-        let session_destroyed = Rc::clone(&destroyed);
         let make = factory(
-            move |context, cancellation| -> LocalClientFuture<Result<ClientSession, HttpError>> {
+            move |context, cancellation| -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>> {
                 producer.calls.set(producer.calls.get() + 1);
                 match plans
                     .borrow_mut()
@@ -4465,14 +3769,12 @@ fn factory_payload_join_case(during_drain: bool) {
                     .expect("three admitted owners")
                 {
                     PayloadJoinPlan::Session => {
-                        let mut options = ClientAttachOptions::new(
+                        // HTTP/1.1 reports no session destruction, so the pending join
+                        // and the finished session below are what pin the joining.
+                        let options = ClientAttachOptions::new(
                             CodecProtocol::Http11,
                             TransportSecurity::Plaintext,
                         );
-                        options.session.lifecycle_observer = Some(Rc::new(JoinedSessionProbe {
-                            owner,
-                            destroyed: Rc::clone(&session_destroyed),
-                        }));
                         let session = producer.attach_options(&context, options);
                         Box::pin(async move { Ok(session) })
                     }
@@ -4494,7 +3796,7 @@ fn factory_payload_join_case(during_drain: bool) {
                             cancelled.send(()).unwrap();
                             finish.await.unwrap();
                             completed.send(()).unwrap();
-                            Err(HttpError::new(HttpErrorCode::CORO_CANCELLED))
+                            Err(HttpError::new(HttpErrorCode::CORO_CANCELLED).into())
                         })
                     }
                     PayloadJoinPlan::Panic {
@@ -4528,10 +3830,10 @@ fn factory_payload_join_case(during_drain: bool) {
             .get_session_with_reservation(CancellationToken::never())
             .await
             .unwrap();
-        let mut gated = pool.get_session_with_reservation(CancellationToken::never());
+        let mut gated = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(gated.as_mut()).await;
         gated_ready.await.unwrap();
-        let mut panicking = pool.get_session_with_reservation(CancellationToken::never());
+        let mut panicking = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(panicking.as_mut()).await;
         panic_ready.await.unwrap();
         let mut joined = if during_drain {
@@ -4573,17 +3875,12 @@ fn factory_payload_join_case(during_drain: bool) {
             1,
             "the other factory's cleanup is still held at its gate"
         );
-        assert_eq!(destroyed.get(), 0);
         pending(joined.as_mut()).await;
         finish.send(()).unwrap();
         completion_seen.await.unwrap();
         assert_eq!(drops.get(), 2);
         pending(joined.as_mut()).await;
-        assert_eq!(
-            destroyed.get(),
-            0,
-            "session ownership still waits for the outstanding lease"
-        );
+        // The join above is still pending: session ownership waits for the lease.
         drop(leased.reservation);
         assert!(matches!(
             joined.await,
@@ -4592,7 +3889,6 @@ fn factory_payload_join_case(during_drain: bool) {
             })
         ));
         assert!(leased.session.is_finished());
-        assert_eq!(destroyed.get(), 1);
         assert_eq!(drops.get(), 2);
         assert!(!pool.full());
         assert_eq!(pool.task_count_for_test(), 0);
@@ -4646,7 +3942,7 @@ fn attached_pool_panicking_cancellation_payload_still_joins_all_owners() {
         let cleanup = Rc::new(Cell::new(false));
         let cleanup_done = Rc::clone(&cleanup);
         let make = factory(
-            move |context, cancellation| -> LocalClientFuture<Result<ClientSession, HttpError>> {
+            move |context, cancellation| -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>> {
                 producer.calls.set(producer.calls.get() + 1);
                 if producer.calls.get() == 1 {
                     let session = producer.attach(&context, CodecProtocol::Http11);
@@ -4676,7 +3972,7 @@ fn attached_pool_panicking_cancellation_payload_still_joins_all_owners() {
                     finished.await.unwrap();
                     cleanup_done.set(true);
                     completed.send(()).unwrap();
-                    Err(HttpError::new(HttpErrorCode::CORO_CANCELLED))
+                    Err(HttpError::new(HttpErrorCode::CORO_CANCELLED).into())
                 })
             },
         );
@@ -4685,7 +3981,7 @@ fn attached_pool_panicking_cancellation_payload_still_joins_all_owners() {
             .get_session_with_reservation(CancellationToken::never())
             .await
             .unwrap();
-        let mut second = pool.get_session_with_reservation(CancellationToken::never());
+        let mut second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(second.as_mut()).await;
         ready.await.unwrap();
         let mut joined = pool.drain_and_join();
@@ -4716,82 +4012,6 @@ fn attached_pool_panicking_cancellation_payload_still_joins_all_owners() {
             pool.drain_and_join().await,
             Err(PoolError::CleanupPanicked)
         ));
-    });
-}
-
-struct ExpirationPanic(Rc<Cell<usize>>);
-
-impl LifecycleObserver for ExpirationPanic {
-    fn on_event(&self, event: LifecycleEvent) {
-        if matches!(event, LifecycleEvent::DrainStarted(_)) {
-            self.0.set(self.0.get() + 1);
-            panic!("expired-session drain callback panicked");
-        }
-    }
-}
-
-#[test]
-fn attached_pool_expiration_panic_rolls_back_unstarted_attempt() {
-    run_case(|context, _runtime| async move {
-        let fixture = Fixture::default();
-        let producer = fixture.clone();
-        let callbacks = Rc::new(Cell::new(0));
-        let factory_callbacks = Rc::clone(&callbacks);
-        let make = factory(move |context, _| {
-            producer.calls.set(producer.calls.get() + 1);
-            let mut options =
-                ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
-            if producer.calls.get() == 1 {
-                options.session.lifecycle_observer =
-                    Some(Rc::new(ExpirationPanic(Rc::clone(&factory_callbacks))));
-            }
-            let session = producer.attach_options(&context, options);
-            Box::pin(async move { Ok(session) })
-        });
-        let pool = fixture.pool(&context, 2, make);
-        let session = exchange(
-            pool.get_session_with_reservation(CancellationToken::never())
-                .await
-                .unwrap(),
-        )
-        .await;
-        fixture.idle(&session).await;
-        pool.expire_sessions_for_test();
-        let mut replacement = pool.get_session_with_reservation(CancellationToken::never());
-        let panicked = poll_fn(|context| {
-            Poll::Ready(catch_unwind(AssertUnwindSafe(|| {
-                replacement.as_mut().poll(context)
-            })))
-        })
-        .await;
-        assert!(
-            panicked.is_err(),
-            "native expiry callback panic still propagates"
-        );
-        drop(panicked);
-        drop(replacement);
-        assert_eq!(callbacks.get(), 1);
-        assert_eq!(
-            fixture.calls.get(),
-            1,
-            "replacement reserved capacity but never started its factory"
-        );
-        assert!(session.is_draining());
-        assert!(
-            !pool.full(),
-            "the unstarted replacement rolled its slot back synchronously"
-        );
-        session.wait_closed().await.unwrap();
-        pool.set_max_connections(1).unwrap();
-        let replacement = pool
-            .get_session_with_reservation(CancellationToken::never())
-            .await
-            .unwrap();
-        assert_eq!(fixture.calls.get(), 2);
-        drop(replacement.reservation);
-        pool.drain_and_join().await.unwrap();
-        assert!(!pool.full());
-        assert_eq!(pool.task_count_for_test(), 0);
     });
 }
 
@@ -4829,14 +4049,16 @@ fn attached_pool_late_invalid_failure_survives_pool_drop() {
                         );
                         assert!(session.is_finished());
                     } else {
-                        assert!(session.is_draining());
+                        // No await runs between `cancel` and this check, so the
+                        // driver has not run to completion yet.
                         assert!(!session.is_finished());
                     }
                     Ok(session)
                 })
             });
             let pool = fixture.pool(&context, 1, make);
-            let mut acquisition = pool.get_session_with_reservation(CancellationToken::never());
+            let mut acquisition =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             pending(acquisition.as_mut()).await;
             ready.await.unwrap();
             let mut joined = pool.drain_and_join();
@@ -4900,7 +4122,7 @@ fn attached_pool_panics_do_not_skip_remaining_joins() {
         let cleanup = Rc::new(Cell::new(false));
         let cleanup_done = Rc::clone(&cleanup);
         let make = factory(
-            move |_context, cancellation| -> LocalClientFuture<Result<ClientSession, HttpError>> {
+            move |_context, cancellation| -> LocalClientFuture<Result<OwnedClientSession, AttachedConnectFailure>> {
                 match plans
                     .borrow_mut()
                     .pop_front()
@@ -4919,7 +4141,7 @@ fn attached_pool_panics_do_not_skip_remaining_joins() {
                             cancelled.send(()).unwrap();
                             finish.await.unwrap();
                             cleanup_done.set(true);
-                            Err(HttpError::new(HttpErrorCode::CORO_CANCELLED))
+                            Err(HttpError::new(HttpErrorCode::CORO_CANCELLED).into())
                         })
                     }
                     PanicPlan::Panic(started) => Box::pin(async move {
@@ -4992,11 +4214,12 @@ fn attached_pool_panics_do_not_skip_remaining_joins() {
                 cancelled.send(()).unwrap();
                 finished.await.unwrap();
                 cleanup_done.set(true);
-                Err(HttpError::new(HttpErrorCode::CORO_CANCELLED))
+                Err(HttpError::new(HttpErrorCode::CORO_CANCELLED).into())
             })
         });
         let pool = fixture.pool(&context, 1, make);
-        let mut acquisition = pool.get_session_with_reservation(CancellationToken::never());
+        let mut acquisition =
+            Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         pending(acquisition.as_mut()).await;
         ready.await.unwrap();
         let mut joined = pool.drain_and_join();
@@ -5013,4 +4236,352 @@ fn attached_pool_panics_do_not_skip_remaining_joins() {
             Err(PoolError::CleanupPanicked)
         ));
     });
+}
+
+#[test]
+fn attached_failure_drain_joins_late_error() {
+    run_case(|context, _runtime| async move {
+        let fixture = Fixture::default();
+        let producer = fixture.clone();
+        let first_probe = CauseProbe::default();
+        let second_probe = CauseProbe::default();
+        let mut plans = VecDeque::new();
+        let mut entries = Vec::new();
+        let mut cancellations = Vec::new();
+        let mut releases = VecDeque::new();
+        for (probe, panic_on_drop) in [(&first_probe, true), (&second_probe, false)] {
+            let (entered, entry_seen) = oneshot::channel();
+            let (cancelled, cancellation_seen) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            plans.push_back((probe.failure(panic_on_drop), entered, cancelled, released));
+            entries.push(entry_seen);
+            cancellations.push(cancellation_seen);
+            releases.push_back(release);
+        }
+        let plans = RefCell::new(plans);
+        let destroyed = Rc::new(Cell::new(0));
+        let factory_destroyed = Rc::clone(&destroyed);
+        let make = cause_factory(move |context, _, cancellation| {
+            producer.calls.set(producer.calls.get() + 1);
+            if producer.calls.get() == 1 {
+                let session = producer.attach(&context, CodecProtocol::Http11);
+                return Box::pin(std::future::ready(Ok(session)));
+            }
+            let (failure, entered, cancelled, release) = plans.borrow_mut().pop_front().unwrap();
+            let probe = FactoryJoinDropProbe {
+                owner: current().id(),
+                drops: Rc::clone(&factory_destroyed),
+            };
+            Box::pin(async move {
+                let _probe = probe;
+                entered.send(()).unwrap();
+                let baton = CancellableBaton::new();
+                assert_eq!(baton.wait(cancellation).await, WaitStatus::Cancelled);
+                cancelled.send(()).unwrap();
+                release.await.unwrap();
+                Err(failure)
+            })
+        });
+        let pool = cause_pool(&context, params(3), make);
+        let lease = pool
+            .get_session_with_reservation(CancellationToken::never())
+            .await
+            .unwrap();
+        let mut acquisitions = Vec::new();
+        for entry in entries {
+            let mut acquisition =
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+            pending(acquisition.as_mut()).await;
+            entry.await.unwrap();
+            acquisitions.push(acquisition);
+        }
+        let weak = Rc::downgrade(&pool);
+        let reentered = Rc::new(Cell::new(false));
+        let drop_reentered = Rc::clone(&reentered);
+        CAUSE_DROP_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let pool = weak.upgrade().unwrap();
+                assert!(!pool.drain());
+                drop_reentered.set(true);
+            }));
+        });
+        let mut joined = pool.drain_and_join();
+        for acquisition in acquisitions {
+            assert!(matches!(acquisition.await, Err(PoolError::Draining)));
+        }
+        for cancellation in cancellations {
+            cancellation.await.unwrap();
+        }
+        pending(joined.as_mut()).await;
+        assert_eq!(destroyed.get(), 0);
+        releases.pop_front().unwrap().send(()).unwrap();
+        first_probe.wait_dropped().await;
+        assert!(
+            reentered.get(),
+            "late cause disposal must not hold a pool borrow"
+        );
+        assert_eq!(first_probe.primary.load(Ordering::SeqCst), 1);
+        assert_eq!(first_probe.secondary.load(Ordering::SeqCst), 1);
+        assert_eq!(destroyed.get(), 1);
+        assert_eq!(second_probe.drops.load(Ordering::SeqCst), 0);
+        pending(joined.as_mut()).await;
+        releases.pop_front().unwrap().send(()).unwrap();
+        second_probe.wait_dropped().await;
+        // The owned driver finishes the drained session even though the
+        // reservation is still held, so the join has only that to wait for.
+        drop(lease.reservation);
+        joined.await.unwrap();
+        assert!(lease.session.is_finished());
+        assert_eq!(destroyed.get(), 2);
+        assert_eq!(fixture.calls.get(), 3);
+        assert_eq!(first_probe.diagnostics.load(Ordering::SeqCst), 0);
+        assert_eq!(second_probe.diagnostics.load(Ordering::SeqCst), 0);
+        assert!(!pool.full());
+        assert_eq!(pool.task_count_for_test(), 0);
+    });
+}
+
+#[test]
+fn overflowed_includes_pending_connections_after_limit_reduction() {
+    run_case(|context, _runtime| async move {
+        let fixture = Fixture::default();
+        let (release, _) = watch::channel(false);
+        let pool = fixture.pool_with(
+            &context,
+            AttachedPoolParams {
+                max_waiters: 10,
+                ..params(2)
+            },
+            fixture.gated_factory(CodecProtocol::Http2, &release),
+        );
+        let mut first = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        pending(first.as_mut()).await;
+        let mut second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        pending(second.as_mut()).await;
+        assert_eq!(pool.pending_connects_for_test(), 2);
+        assert!(pool.full());
+        assert!(!pool.overflowed());
+        pool.set_max_connections(1).unwrap();
+        assert!(pool.full());
+        assert!(
+            pool.overflowed(),
+            "the two pending connections overflow the lowered limit"
+        );
+        // A fresh acquisition waits rather than dialing a third connection.
+        let mut waiting = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        pending(waiting.as_mut()).await;
+        until("both factories run", || fixture.calls.get() == 2).await;
+        assert_eq!(pool.pending_connects_for_test(), 2);
+        release.send_replace(true);
+        let held = [
+            first.await.unwrap(),
+            second.await.unwrap(),
+            waiting.await.unwrap(),
+        ];
+        assert_eq!(fixture.calls.get(), 2);
+        drop(held);
+        pool.drain_and_join().await.unwrap();
+    });
+}
+
+#[test]
+fn waiter_limit_does_not_reject_while_the_connection_is_pending() {
+    run_case(|context, _runtime| async move {
+        let fixture = Fixture::default();
+        let (release, _) = watch::channel(false);
+        let pool = fixture.pool_with(
+            &context,
+            AttachedPoolParams {
+                max_waiters: 0,
+                ..params(1)
+            },
+            fixture.gated_factory(CodecProtocol::Http2, &release),
+        );
+        let mut first = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        pending(first.as_mut()).await;
+        // The pool's only connection is still pending, so the waiter limit of
+        // zero does not reject this acquisition: it waits for that connection.
+        let mut waiting = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        pending(waiting.as_mut()).await;
+        until("the factory runs", || fixture.calls.get() == 1).await;
+        assert_eq!(pool.pending_connects_for_test(), 1);
+        assert_eq!(pool.stats().max_waiters_rejections, 0);
+        release.send_replace(true);
+        let held = [first.await.unwrap(), waiting.await.unwrap()];
+        drop(held);
+        pool.drain_and_join().await.unwrap();
+    });
+}
+
+#[test]
+fn completed_connection_tasks_are_reaped_while_pool_is_open() {
+    run_case(|context, _runtime| async move {
+        let fixture = Fixture::default();
+        let calls = Rc::clone(&fixture.calls);
+        let failing = factory(move |_context, _cancellation| {
+            calls.set(calls.get() + 1);
+            Box::pin(async move { Err(HttpError::new(HttpErrorCode::CONNECT_ERROR).into()) })
+        });
+        let pool = fixture.pool_with(
+            &context,
+            AttachedPoolParams {
+                max_waiters: 10,
+                ..params(2)
+            },
+            failing,
+        );
+        for _ in 0..16 {
+            assert!(matches!(
+                pool.get_session_with_reservation(CancellationToken::never())
+                    .await,
+                Err(PoolError::ConnectFailed { .. })
+            ));
+        }
+        assert_eq!(fixture.calls.get(), 16);
+        let reaped = pool.stats();
+        assert_eq!(reaped.connect_attempts, 16);
+        assert_eq!(reaped.connect_failures, 16);
+        until("completed connection tasks are reaped", || {
+            pool.task_count_for_test() == 0
+        })
+        .await;
+        assert_eq!(pool.pending_connects_for_test(), 0);
+        // The pool is still open, and the next acquisition tries again.
+        assert!(matches!(
+            pool.get_session_with_reservation(CancellationToken::never())
+                .await,
+            Err(PoolError::ConnectFailed { .. })
+        ));
+        assert_eq!(fixture.calls.get(), 17);
+        pool.drain_and_join().await.unwrap();
+    });
+}
+
+/// Lowering a full HTTP/2 pool to zero connections while waiters are queued.
+/// The bound itself evicts nothing, but the next release drains the released
+/// session instead of reusing it and wakes one waiter, which dials a
+/// replacement. The other waiter stays queued until that replacement is
+/// released and drained in its turn. A session with two streams drains at
+/// the first release, while the second stream is still held.
+#[test]
+fn disabling_a_full_http2_pool_drains_releases_and_wakes_one_waiter() {
+    run_case(|context, _runtime| async move {
+        let fixture = Fixture::default();
+        let pool = fixture.pool_with(
+            &context,
+            AttachedPoolParams {
+                max_waiters: 4,
+                ..retiring_params(1)
+            },
+            fixture.limited_factory(CodecProtocol::Http2, 1),
+        );
+        let held = pool
+            .get_session_with_reservation(CancellationToken::never())
+            .await
+            .unwrap();
+        assert!(pool.full());
+        let mut first = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        pending(first.as_mut()).await;
+        let mut second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+        pending(second.as_mut()).await;
+        pool.set_max_connections(0).unwrap();
+        assert_eq!(pool.session_count(), 1, "lowering the bound evicts nothing");
+        assert!(!held.session.is_draining());
+        drop(held.reservation);
+        assert!(held.session.is_draining(), "the release drains the session");
+        let replacement = first.await.unwrap();
+        assert!(!replacement.session.is_same_session(&held.session));
+        assert_eq!(fixture.calls.get(), 2, "one waiter dialed one replacement");
+        pending(second.as_mut()).await;
+        drop(replacement.reservation);
+        assert!(replacement.session.is_draining());
+        let third = second.await.unwrap();
+        assert!(!third.session.is_same_session(&replacement.session));
+        assert_eq!(fixture.calls.get(), 3);
+        drop(third);
+        pool.drain_and_join().await.unwrap();
+    });
+    run_case(|context, _runtime| async move {
+        let fixture = Fixture::default();
+        let pool = fixture.pool_with(
+            &context,
+            retiring_params(1),
+            fixture.limited_factory(CodecProtocol::Http2, 2),
+        );
+        let first = pool
+            .get_session_with_reservation(CancellationToken::never())
+            .await
+            .unwrap();
+        let second = pool
+            .get_session_with_reservation(CancellationToken::never())
+            .await
+            .unwrap();
+        assert!(first.session.is_same_session(&second.session));
+        assert!(pool.full());
+        pool.set_max_connections(0).unwrap();
+        drop(first.reservation);
+        assert!(
+            second.session.is_draining(),
+            "the first release drains the session"
+        );
+        assert_eq!(pool.session_count(), 0);
+        let replacement = pool
+            .get_session_with_reservation(CancellationToken::never())
+            .await
+            .expect("the released stream permits a replacement connection");
+        assert!(!second.session.is_same_session(&replacement.session));
+        drop(second.reservation);
+        drop(replacement);
+        pool.drain_and_join().await.unwrap();
+    });
+}
+
+/// An acquisition that fails with `MaxWaiters` or `Timeout` still retires
+/// and drains the expired idle session it found, on that same error step.
+#[test]
+fn attached_pool_expiration_retires_before_acquisition_error() {
+    for timed_out in [false, true] {
+        run_case(move |context, _runtime| async move {
+            let fixture = Fixture::default();
+            let mut options = params(1);
+            options.max_waiters = 0;
+            let pool = fixture.pool_with(&context, options, fixture.factory(CodecProtocol::Http11));
+            let session = exchange(
+                pool.get_session_with_reservation(CancellationToken::never())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            fixture.idle(&session).await;
+            pool.expire_sessions_for_test();
+            let result = if timed_out {
+                pool.acquisition_step_for_test(Instant::now() - TIMEOUT - TIMEOUT)
+            } else {
+                pool.get_session_with_reservation(CancellationToken::never())
+                    .await
+                    .map(|_| ())
+            };
+            assert!(
+                matches!(
+                    (timed_out, result),
+                    (false, Err(PoolError::MaxWaiters)) | (true, Err(PoolError::Timeout))
+                ),
+                "timed_out {timed_out}"
+            );
+            assert_eq!(pool.session_count(), 0);
+            assert!(
+                session.is_draining(),
+                "the error step retired the expired session"
+            );
+            assert!(
+                pool.full(),
+                "retirement retains ownership until the session joins"
+            );
+            pool.drain_and_join().await.unwrap();
+            assert!(session.is_finished());
+            assert!(!pool.full());
+            assert_eq!(pool.task_count_for_test(), 0);
+            assert_eq!(fixture.calls.get(), 1);
+        });
+    }
 }

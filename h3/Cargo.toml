@@ -2,7 +2,7 @@
 
 [package]
 name = "ferroxygen_h3"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Roxygen's HTTP/3: framing, a server session over mvfstr that hosts Roxygen applications, and an experimental owned client"
@@ -25,10 +25,10 @@ name = "roxygen_h3"
 
 [dependencies]
 bytes = "1.12.2"
-ferroxygen_core = { version = "0.1.0", path = "../core" }
-ferroxygen_qpack = { version = "0.1.0", path = "../qpack" }
-ferroxygen_runtime = { version = "0.1.0", path = "../runtime" }
-ferroxygen_session = { version = "0.1.0", path = "../session", default-features = false }
+ferroxygen_core = { version = "0.2.0", path = "../core" }
+ferroxygen_qpack = { version = "0.2.0", path = "../qpack" }
+ferroxygen_runtime = { version = "0.2.0", path = "../runtime" }
+ferroxygen_session = { version = "0.2.0", path = "../session", default-features = false }
 thiserror = "2.0.21"
 
 [target.'cfg(target_os = "linux")'.dependencies]

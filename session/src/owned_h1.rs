@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Experimental owned HTTP/1.1 downstream driver, and its upstream counterpart,
+//! Owned HTTP/1.1 downstream driver, and its upstream counterpart,
 //! [`OwnedH1UpstreamSession`], which the [`upstream`] module documents.
 //!
 //! This is the poll-driven HTTP/1.1 counterpart of [`crate::owned_h2`]: one driver future per
@@ -24,13 +24,12 @@
 //! - `maximum_read_size` and `read_allocation_size`.
 //! - `maximum_write_size`: the bound on each write, and on each response body poll together
 //!   with the output already queued and its chunk framing.
-//! - `abort_exchanges_on_eof`: a peer EOF fails the connection while the live exchange is open,
-//!   as it does under `UniplexSession`. The EOF is judged at the point where `UniplexSession`
-//!   would read it.
+//! - `abort_exchanges_on_eof`: a peer EOF fails the connection while the live exchange is open.
+//!   The EOF is judged only once the bytes read before it have been parsed.
 //! - `add_date_header_to_response`.
 //! - `read_timeout`: bounds each transport read, whose expiry drains the connection, and an
 //!   ingress pause behind an unread request body or an unresolved upgrade, whose expiry fails
-//!   the connection with `READ_TIMEOUT`, as in `UniplexSession`.
+//!   the connection with `READ_TIMEOUT`.
 //! - `stream_read_timeout`: bounds a request head still arriving and each wait for request body.
 //!   An expiry before the final response head gets a 408, from a running handler when it
 //!   responds with one and otherwise a bare 408; a later expiry resets the connection once the
@@ -56,11 +55,10 @@
 //! - `deliver_ingress_before_abort` true.
 //! - a `maximum_write_size` above `buffer_limit`, or too small to carry a chunk's framing
 //!   beside one body byte.
-//! - a transport with byte-event capability.
 //! - a context that is not on the owner thread or is already cancelled.
 //!
-//! Under the default [`Http1UpgradePolicy`], framing, close and upgrade follow
-//! `UniplexSession`. Trailers are carried in both directions, and the application sends any
+//! Under the default [`Http1UpgradePolicy`], an upgrade or CONNECT carries a
+//! tunnel. Trailers are carried in both directions, and the application sends any
 //! `100 Continue`. A request the codec rejects gets its error response before the connection
 //! is reset. An accepted upgrade or CONNECT carries the tunnel as the exchange's request and
 //! response bodies, and the connection does not carry another request after it. Under
@@ -141,7 +139,6 @@ use roxygen_runtime::panic::discard_panic;
 use roxygen_runtime::task_group::in_forced_teardown;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_transport::byte_event::ByteEventWriteFlags;
-use roxygen_transport::byte_stream::ByteEventCapability;
 use roxygen_transport::byte_stream::LocalTransportFuture;
 use roxygen_transport::byte_stream::TransportWriteError;
 use roxygen_transport::byte_stream::WriteInfo;
@@ -376,7 +373,7 @@ fn count(counter: &'static std::thread::LocalKey<Cell<usize>>) {
     counter.with(|count| count.set(count.get() + 1));
 }
 
-/// Inputs selected once, before starting an experimental HTTP/1.1 connection.
+/// Inputs selected once, before starting an owned HTTP/1.1 connection.
 pub struct OwnedH1Options {
     pub context: WorkerContext,
     pub transport: Rc<dyn SessionTransport>,
@@ -400,14 +397,13 @@ pub struct Http1DriverConfig {
 /// How an upgrade or CONNECT request is handled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Http1UpgradePolicy {
-    /// Handle the upgrade as `UniplexSession` does, apart from the upstream differences
-    /// below. Downstream, parsing waits for the final response head. If that head accepts the
+    /// Carry the upgrade as a tunnel, with the upstream differences below.
+    /// Downstream, parsing waits for the final response head. If that head accepts the
     /// upgrade, the bytes that follow are the request body through EOF, and the response body
     /// is sent unframed. If it rejects the upgrade, the request ends and the connection closes
     /// after the response. Upstream, a head that accepts the upgrade carries a tunnel as the
     /// exchange's bodies, and the driver ignores that head's `Content-Length`. The codec does
-    /// not restore reuse after a rejection on its own, so
-    /// `UniplexSession` does not reuse that connection; this driver ends a clean rejection's
+    /// not restore reuse after a rejection on its own, so this driver ends a clean rejection's
     /// upgrade itself when the upload did not send a byte behind a head that does not frame a
     /// body and every head kept the connection alive. While admission stays open, that
     /// connection stays reusable even when the reader abandons the framed response.
@@ -1109,7 +1105,7 @@ impl HttpCodecCallback for NoopCallback {
     fn on_event(&mut self, _event: CodecEvent<'_>) {}
 }
 
-/// As `UniplexSession`'s HTTP/1.1 drain: the codec stops keep-alive, so the next response
+/// Drains the HTTP/1.1 connection: the codec stops keep-alive, so the next response
 /// carries `Connection: close`, and the idle connection closes. With `wait`, a reusable codec
 /// only marks keep-alive to stop at the next response head, so admission stays open until then
 /// (`wait_for_http1_response_on_drain`).
@@ -1393,7 +1389,7 @@ struct Driver<A: OwnedApplication> {
     exchange_pause: bool,
     flow_pause: bool,
     /// Parsing waits past an upgrade or CONNECT request head until its final response head
-    /// resolves the upgrade in the codec, as `UniplexSession`'s upgrade pause.
+    /// resolves the upgrade in the codec.
     upgrade_pending: bool,
     /// The request's reader stopped it without error before it ended, so the rest of the input
     /// is not parsed.
@@ -1412,8 +1408,8 @@ struct Driver<A: OwnedApplication> {
     closing_error: Option<HttpError>,
     /// The status of that error response, while it waits for the next write to make room.
     held_error_status: Option<u16>,
-    /// A failed read that resets the connection once the serialized bytes are written. As in
-    /// `UniplexSession`, it stays the run's error if another failure resets first.
+    /// A failed read that resets the connection once the serialized bytes are written. It
+    /// stays the run's error if another failure resets first.
     failed_read: Option<HttpError>,
     panic: Option<PanicPayload>,
     transport_reset: bool,
@@ -1544,6 +1540,17 @@ impl<A: OwnedApplication> HttpCodecCallback for CodecInput<'_, A> {
                 stream,
                 mut message,
             } => {
+                if crate::driver::request_has_forbidden_body(&mut message) {
+                    let mut error = failure(
+                        HttpErrorCode::HEADER_PARSE_ERROR,
+                        b"RFC2616 request body is not allowed for this method",
+                    );
+                    error.set_http_message(Some(*message));
+                    self.failure = Some((error, false));
+                    self.error_status = Some(400);
+                    actions.push(CodecCallbackAction::SetParserPaused(true));
+                    return actions;
+                }
                 let Some(exchange) = self.exchange.as_mut() else {
                     return actions;
                 };
@@ -1597,7 +1604,7 @@ impl<A: OwnedApplication> HttpCodecCallback for CodecInput<'_, A> {
                         HttpErrorCode::FLOW_CONTROL_ERROR,
                         b"ingress source rejected body bytes",
                     )),
-                    // As `UniplexSession`: parsing stops while the unread body is at the limit.
+                    // Parsing stops while the unread body is at the limit.
                     state
                         if state == FlowControlState::Closed
                             || exchange.producer.body_bytes_buffered().is_some_and(
@@ -1624,7 +1631,7 @@ impl<A: OwnedApplication> HttpCodecCallback for CodecInput<'_, A> {
                 let Some(exchange) = self.exchange.as_mut() else {
                     return actions;
                 };
-                // As `UniplexSession`: the trailers are an event the exchange reads from its
+                // The trailers are an event the exchange reads from its
                 // body source; the message completion that follows ends the body.
                 exchange.body_events = true;
                 if !exchange.producer.trailers(*trailers) {
@@ -1684,7 +1691,6 @@ impl<A: OwnedApplication> Driver<A> {
             || io.maximum_write_size > io.buffer_limit
             || io.maximum_write_size <= CHUNK_OVERHEAD
             || io.deliver_ingress_before_abort
-            || transport.byte_event_capability(&context)? != ByteEventCapability::Unsupported
         {
             return Err(failure(
                 HttpErrorCode::INVALID_STATE_TRANSITION,
@@ -2087,8 +2093,8 @@ impl<A: OwnedApplication> Driver<A> {
 
     /// Whether the parse phase acts: the input or the codec changed since a parse consumed all
     /// of its input, and there is something to parse. A busy codec may hold a completion it
-    /// deferred while the parser was paused. As in `UniplexSession`, an idle draining connection
-    /// does not admit another request.
+    /// deferred while the parser was paused. An idle draining connection does not admit
+    /// another request.
     fn parse_due(&self) -> bool {
         self.codec.reparse
             && self.fatal.is_none()
@@ -2289,8 +2295,8 @@ impl<A: OwnedApplication> Driver<A> {
 
     /// The ingress pause the read timeout bounds, when one holds: parsing waits behind an unread
     /// request body at its limit, or for an upgrade's final response head. A complete request
-    /// awaiting its exchange's retirement is not such a pause, as in `UniplexSession`, whose
-    /// anti-pipelining pause this serial driver does not have.
+    /// awaiting its exchange's retirement is not such a pause, because this serial driver
+    /// has no anti-pipelining pause for the timeout to bound.
     fn pause_wait(&self) -> Option<PauseWait> {
         if self.fatal.is_some()
             || self.closing_error.is_some()
@@ -2470,7 +2476,7 @@ impl<A: OwnedApplication> Driver<A> {
                     .on_ingress(&self.ingress, &mut callback, &mut self.egress);
             (result.consumed, result.egress_results)
         };
-        // As `UniplexSession`, entering the upgrade is progress: the tunnel's bytes are parsed
+        // Entering the upgrade is progress: the tunnel's bytes are parsed
         // before EOF.
         let upgrade_completed = callback.upgrade_completed;
         // The codec ignores EOF while its parser is paused, so EOF waits behind every pause:
@@ -2522,7 +2528,7 @@ impl<A: OwnedApplication> Driver<A> {
         }
         if let Some((error, peer)) = failed {
             match error_status {
-                // As `UniplexSession`: a request whose final response head is not yet serialized
+                // A request whose final response head is not yet serialized
                 // gets the codec's error response before the connection is reset.
                 Some(status)
                     if !self
@@ -2532,8 +2538,8 @@ impl<A: OwnedApplication> Driver<A> {
                 {
                     self.fail_with_response(error, peer, status)?;
                 }
-                // As `UniplexSession`'s `reset_h1_ingress_stream`: a peer EOF inside a request
-                // whose response has started resets once the serialized bytes are written.
+                // A peer EOF inside a request whose response has started resets once the
+                // serialized bytes are written.
                 _ if peer => self.fail_read(error),
                 _ => self.fail(error, peer),
             }
@@ -2551,12 +2557,11 @@ impl<A: OwnedApplication> Driver<A> {
         self.exchange_pause || self.flow_pause || self.upgrade_pending || self.ingress_stopped
     }
 
-    /// Whether a failed read waits for what was read before it. `UniplexSession` reads only once
-    /// it has parsed everything read so far, so it handles the failure after that. The wait
+    /// Whether a failed read waits for what was read before it. The driver handles the
+    /// failure only once it has parsed everything read so far. The wait
     /// covers a pending upgrade, bytes a pause keeps unparsed (an unfinished request's body
     /// behind flow control, or a pipelined request behind the exchange), and a whole request the
-    /// exchange has not received. `UniplexSession`'s handler still reads a request that ended
-    /// before the failure, but not an unfinished one.
+    /// exchange has not received.
     fn holds_read_error(&self) -> bool {
         self.upgrade_pending
             || (self.flow_pause && self.codec.is_busy())
@@ -2570,7 +2575,7 @@ impl<A: OwnedApplication> Driver<A> {
     /// bare 408 for a stream read timeout before the final response head without a running
     /// handler, or a reset once the serialized bytes are written for a later timeout, except on
     /// an established tunnel, which closes without a reset. A timeout while the handler ran
-    /// expects its 408 and closes the connection after it, as the session core does. Another
+    /// expects its 408 and closes the connection after it. Another
     /// source error fails the connection, once the serialized bytes are written if the
     /// response has ended. A reader that stopped without error does not fail an ordinary
     /// request, whose response still finishes, or a request whose response has ended; the
@@ -2735,15 +2740,14 @@ impl<A: OwnedApplication> Driver<A> {
                 .expect("the application remains owned")
                 .request_body(head, source, eom);
             check_cancel(&self.control, &self.context)?;
-            // `UniplexSession`'s read loop handles a failed read it already holds before the
-            // request's handler runs, so here too the failure ends the exchange first.
+            // A failed read the driver already holds ends the exchange before the
+            // request's handler runs.
             if self.read_error.is_some() && !self.holds_read_error() {
                 return Ok(false);
             }
         }
         // Under `abort_exchanges_on_eof`, an EOF already read is judged before another response
-        // event is serialized, as `UniplexSession`'s `handle_eof` runs in its read loop before
-        // its egress task. The application is still polled, but what it returns is not
+        // event is serialized. The application is still polled, but what it returns is not
         // serialized, because the exchange is open and the judgment aborts it.
         let eof_due = self.eof_abort_due() && self.exchange_open();
         let mut exchange = self
@@ -2862,7 +2866,7 @@ impl<A: OwnedApplication> Driver<A> {
             exchange.response_headers = final_headers;
             exchange.expects_408 &= !final_headers;
             if final_headers && self.upgrade_pending {
-                // As `UniplexSession`: the final head accepts or rejects the upgrade, and parsing
+                // The final head accepts or rejects the upgrade, and parsing
                 // resumes, into the tunnel or on to the request's end.
                 self.upgrade_pending = false;
                 let stopped = exchange.take_stopped_upgrade();
@@ -2872,7 +2876,7 @@ impl<A: OwnedApplication> Driver<A> {
                 let codec = self.codec.get_mut();
                 let rejected = codec.resolve_downstream_upgrade(headers.headers()) == Some(false);
                 if rejected {
-                    // As `UniplexSession`, a rejected upgrade closes the connection after its
+                    // A rejected upgrade closes the connection after its
                     // request. It is an ordinary request from here, so a reader that stopped
                     // without error gets the staged close.
                     exchange.closing_request = true;
@@ -2892,7 +2896,7 @@ impl<A: OwnedApplication> Driver<A> {
             }
             eom
         } else {
-            // As `UniplexSession`'s egress read, a suspended read is read again once it resumes,
+            // A suspended read is read again once it resumes,
             // whatever its status. The resume future is caller code.
             if let Some(resume) = &mut exchange.resume {
                 if resume.as_mut().poll(&mut context).is_pending() {
@@ -3086,7 +3090,7 @@ impl<A: OwnedApplication> Driver<A> {
         }
         // A closing connection does not admit a read-ahead request, and the idle check closes it.
         // Under `abort_exchanges_on_eof`, a request read before a peer EOF that is not yet judged
-        // is parsed, as `UniplexSession` parses what it read before it reads the EOF.
+        // is parsed before the driver judges the EOF.
         if self.codec.is_reusable() || self.eof_abort_watched() {
             self.exchange_pause = false;
             self.flow_pause = false;
@@ -3095,8 +3099,8 @@ impl<A: OwnedApplication> Driver<A> {
         true
     }
 
-    /// Consumes ready reads, so that a peer EOF already read is handled before the next parse,
-    /// as in `UniplexSession`'s read loop. Each read after the first uses up one of the poll's
+    /// Consumes ready reads, so that a peer EOF already read is handled before the next
+    /// parse. Each read after the first uses up one of the poll's
     /// remaining turns, and an empty read ends the batch. `None` when no read was polled.
     fn poll_read(&mut self, turn: &mut usize) -> Option<bool> {
         let mut read = self.poll_read_once()?;
@@ -3169,7 +3173,7 @@ impl<A: OwnedApplication> Driver<A> {
                     deadline.note_progress();
                 }
                 if read.is_eof() {
-                    // As `UniplexSession`: a response generated after peer EOF closes.
+                    // A response generated after peer EOF closes.
                     self.eof = true;
                     self.codec.get_mut().note_peer_eof();
                 }
@@ -3343,16 +3347,15 @@ impl<A: OwnedApplication> Driver<A> {
             && self.closing_error.is_none()
     }
 
-    /// Whether the peer EOF is judged now. Like a failed read, it waits for what was read before
-    /// it (`holds_read_error`), the point where `UniplexSession` would read it.
+    /// Whether the peer EOF is judged now. Like a failed read, it waits for what was read
+    /// before it (`holds_read_error`).
     #[inline]
     fn eof_abort_due(&self) -> bool {
         self.eof_abort_watched() && !self.holds_read_error()
     }
 
-    /// Whether the live exchange is open in `UniplexSession`'s sense: its request
-    /// head arrived, it carries no established tunnel, and its response's end is not yet
-    /// serialized (`UniplexSession` detaches a stream once that end is serialized).
+    /// Whether the live exchange is open: its request head arrived, it carries no
+    /// established tunnel, and its response's end is not yet serialized.
     #[inline]
     fn exchange_open(&self) -> bool {
         self.exchange.as_ref().is_some_and(|exchange| {
@@ -3362,8 +3365,8 @@ impl<A: OwnedApplication> Driver<A> {
         })
     }
 
-    /// Fails the connection for the peer's EOF while the live exchange is open, as
-    /// `UniplexSession`'s `fail_connection` does. The exchange is cancelled immediately with the
+    /// Fails the connection for the peer's EOF while the live exchange is open. The
+    /// exchange is cancelled immediately with the
     /// peer as the cause, and the transport resets once the bytes already serialized are written
     /// (`fail_read`). Otherwise the EOF takes the default path.
     #[cold]
@@ -3377,7 +3380,7 @@ impl<A: OwnedApplication> Driver<A> {
         }
     }
 
-    /// Starts the EOF watch, as `UniplexSession` does: the input read after a complete request
+    /// Starts the EOF watch: the input read after a complete request
     /// that closes the connection is discarded, and so are later reads.
     #[cold]
     fn start_eof_watch(&mut self) {
@@ -3473,7 +3476,7 @@ impl<A: OwnedApplication> Driver<A> {
         }
     }
 
-    /// Fails the connection for a failed read. As in `UniplexSession`, the exchange is cancelled
+    /// Fails the connection for a failed read. The exchange is cancelled
     /// immediately with the peer as the cause, and the transport resets once the bytes already
     /// serialized are written.
     #[cold]
@@ -3524,8 +3527,7 @@ impl<A: OwnedApplication> Driver<A> {
         self.exchange_pause = false;
     }
 
-    /// Cancels the live exchange and queues a bare 408 that closes the connection gracefully,
-    /// as the session core's error response for a stream read timeout does.
+    /// Cancels the live exchange and queues a bare 408 that closes the connection gracefully.
     #[cold]
     fn fail_with_408(&mut self, error: &HttpError) {
         self.cancel_exchange(error, false);
@@ -3541,8 +3543,8 @@ impl<A: OwnedApplication> Driver<A> {
     }
 
     /// Cancels an established tunnel's handler for a stream read timeout and drains the
-    /// connection, so the serialized bytes are written and it closes without a reset, as the
-    /// session core leaves an upgraded stream unreset for a `READ_TIMEOUT`.
+    /// connection, so the serialized bytes are written and it closes without a reset. An
+    /// upgraded stream stays unreset for a `READ_TIMEOUT`.
     #[cold]
     fn close_tunnel(&mut self, error: &HttpError) {
         self.cancel_exchange(error, false);

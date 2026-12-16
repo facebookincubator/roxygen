@@ -16,16 +16,15 @@
 //! run waits for the connection to close, and worker quiescence drains the connection through
 //! both the endpoint driver and the run.
 //!
-//! It takes `ClientSession`'s inputs ([`ConnectionParams`], [`SessionParams`],
-//! [`ClientAttachOptions`]) and keeps its lifetime rules. The driver's run is rooted in a
+//! It takes [`ConnectionParams`], [`SessionParams`] and
+//! [`ClientAttachOptions`]. The driver's run is rooted in a
 //! worker scope rather than in the handle. The attachment's cancellation cancels the session,
 //! and worker quiescence closes its admission. Both close admission immediately, before the
 //! run observes them. The attachment's cancellation takes precedence over quiescence and is
 //! observed until the run's cleanup completes. [`OwnedClientSession::wait_closed`] reports the
 //! run's outcome.
 //!
-//! A panic in the quiescence drain cancels the session and fails it with `INTERNAL_ERROR`, as
-//! for a `ClientSession`. A panic the driver contains fails only its request, drains the
+//! A panic in the quiescence drain cancels the session and fails it with `INTERNAL_ERROR`. A panic the driver contains fails only its request, drains the
 //! session, or ends the session with `Err(INTERNAL_ERROR)`, which `wait_closed` reports. On
 //! HTTP/1.1, which cannot drop half a message, a request-scoped panic also ends the session.
 //! Both kinds are counted in the worker's `WorkerPollStats`, and the worker keeps serving.
@@ -36,7 +35,7 @@
 //! [`OwnedClientSession::send_request`], which read its head under cancellation first.
 //! Submissions and requests report progress through `OwnedRequestProgressExt`.
 //!
-//! Unlike with a `ClientSession`, dropping every handle does not drain the session, because a
+//! Dropping every handle does not drain the session, because a
 //! drain would reject a submission the driver has not committed yet. The connection stays
 //! open until `close_when_idle`, `cancel`, the peer or worker quiescence closes it.
 //!
@@ -45,7 +44,6 @@
 //! These are rejected with `INVALID_STATE_TRANSITION` and an error that names the field,
 //! instead of being ignored, before any dial unless ALPN must select the protocol first:
 //!
-//! - `lifecycle_observer`, `session_stats` and `header_codec_stats`.
 //! - On HTTP/2, an `ENABLE_PUSH` setting other than 0. A TLS dial checks it against the
 //!   protocol ALPN selects, so an HTTP/1.1 session ignores the setting.
 //! - On HTTP/1.1, `ping_probes` with a nonzero interval, since PING is an HTTP/2 frame. A
@@ -54,9 +52,9 @@
 //! - `ping_probes` with a nonzero interval and a zero timeout, which the protocols a TLS
 //!   dial can select both refuse, so a dial and a dialing pool refuse it before any
 //!   connection is made.
-//! - `non_abortive_close` on TLS, in a dial or an attachment, as for a `ClientSession`.
+//! - `non_abortive_close` on TLS, in a dial or an attachment.
 //!
-//! These behave as they do on `ClientSession`:
+//! The remaining parameters apply as follows:
 //!
 //! - On HTTP/2, `settings`, `max_concurrent_outgoing_streams`, `connection_flow_control`,
 //!   `header_indexing_strategy` and `ping_probes`, whose timeout the upstream observer
@@ -67,16 +65,14 @@
 //!   bounds the pause behind an unread response body, and the stream read timeout bounds each
 //!   response read, a pull-through body's included, once the request's end is serialized.
 //!
-//! `upstream_observer` is the owned drivers' alone, and a classic `ClientSession` rejects
-//! it. It is installed before the session runs and composed with its pool's observer.
+//! `upstream_observer` is installed before the session runs and composed with its pool's observer.
 //! Only HTTP/2 calls its stream and connection events; HTTP/1.1 calls its admission
 //! events. `connect_http3` does not take this field.
 //!
-//! The one difference in the parameters above is that an HTTP/2 session adds
-//! `ENABLE_PUSH=0` to settings that lack it, where `ClientSession` advertises 1. HTTP/1.1
+//! An HTTP/2 session adds `ENABLE_PUSH=0` to settings that lack it. HTTP/1.1
 //! sessions ignore the other HTTP/2-only fields and reject a nonzero `ping_probes`
 //! interval.
-//! Like uniplex sessions, HTTP/1.1 sessions read before committing a request, fail an
+//! HTTP/1.1 sessions read before committing a request, fail an
 //! unstarted request when the peer closes, and batch ready output.
 //!
 //! # Pull-through reads
@@ -91,13 +87,12 @@
 //!
 //! # Pooling
 //!
-//! [`OwnedHttpSessionPool`] pools owned sessions with `HttpSessionPool`'s scheduler: sessions
+//! [`OwnedHttpSessionPool`] pools owned sessions with the pool scheduler: sessions
 //! it dials to one address under `PoolParams`, or attached sessions a factory creates under
 //! `AttachedPoolParams`. [`OwnedClientConnectionCache`] keeps a dialing pool for each
 //! destination. See [`OwnedSessionAcquisition`] for how acquisitions select, wait and dial. A
 //! reservation taken on a pooled session's handle counts in the pool as one made by the pool's
-//! acquisition. A session the pool retires or drains rejects the handle's reservations, as a
-//! `ClientSession`'s draining flag does. A pool holds HTTP/1.1 and HTTP/2 sessions only.
+//! acquisition. A session the pool retires or drains rejects the handle's reservations. A pool holds HTTP/1.1 and HTTP/2 sessions only.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -151,8 +146,8 @@ use roxygen_runtime::worker::WorkerQuiescing;
 use roxygen_session::driver::RunSummary;
 use roxygen_session::driver::SessionConfig;
 use roxygen_session::driver::SessionTransport;
-use roxygen_session::experimental::OwnedRequestProgressExt;
 use roxygen_session::http2::Http2SessionConfig;
+use roxygen_session::owned::OwnedRequestProgressExt;
 use roxygen_session::owned::OwnedSubmissionRetirement;
 use roxygen_session::owned::OwnedUpstreamDrain;
 use roxygen_session::owned::OwnedUpstreamObserver;
@@ -193,7 +188,6 @@ use crate::connector::session_completed;
 use crate::connector::session_config_for_params;
 use crate::connector::wait_session_completion;
 use crate::pool::PoolState;
-use crate::pool::PooledSession;
 use crate::pool::SessionSlot;
 use crate::pool::count_pool_stats;
 use crate::pool::notify_session_event;
@@ -227,7 +221,7 @@ pub struct OwnedClientSession {
 }
 
 /// `cancellation` is requested by `cancel`, so a request head read that has
-/// not reached the driver fails as a `ClientSession`'s does.
+/// not reached the driver fails too.
 struct SessionInner {
     upstream: Upstream,
     connection: Arc<ConnectionContext>,
@@ -255,8 +249,7 @@ struct PoolBinding {
     /// The session was idle at its last report to the pool, or it is not pooled.
     reported_idle: Cell<bool>,
     /// The session has taken a reservation since it was pooled. Until then the
-    /// pool does not count it idle, as a `ClientSession` is not idle before its
-    /// first `DeactivateConnection`.
+    /// pool does not count it idle.
     reserved: Cell<bool>,
     /// The waiter of the acquisition that waits for the slot the driver is
     /// about to return, instead of dialing.
@@ -294,17 +287,14 @@ impl SessionInner {
     }
 }
 
-/// What a pooled session reports to its pool, as a `ClientSession`'s lifecycle
-/// events report to an `HttpSessionPool`.
+/// What a pooled session reports to its pool.
 #[derive(Clone, Copy)]
 enum PoolEvent {
-    /// A released slot left capacity available (`TransactionDetached`,
-    /// `OutgoingCapacityReleased`).
+    /// A released slot left capacity available.
     CapacityAvailable,
-    /// The driver closed admission (`OutgoingAdmissionClosed`).
+    /// The driver closed admission.
     AdmissionClosed,
-    /// The driver published the connection idle at the end of a turn
-    /// (`DeactivateConnection`).
+    /// The driver published the connection idle at the end of a turn.
     Idle,
 }
 
@@ -491,9 +481,8 @@ impl OwnedUpstreamObserver for SessionObserver {
 
 /// Reports `event` to the session's pool, if it is pooled. A session with
 /// capacity again wakes as many waiters as it can serve, and one whose
-/// admission closed wakes one, which dials its replacement. As for a
-/// `ClientSession`, the wake count ignores the worker's admission state, which
-/// the woken acquisitions check.
+/// admission closed wakes one, which dials its replacement. The wake count
+/// ignores the worker's admission state, which the woken acquisitions check.
 fn notify_pool(inner: &Rc<SessionInner>, event: PoolEvent) {
     let Some(pool) = inner.pool.pool.borrow().as_ref().and_then(Weak::upgrade) else {
         return;
@@ -526,7 +515,7 @@ fn notify_pool(inner: &Rc<SessionInner>, event: PoolEvent) {
     notify_session_event(
         &pool,
         inner.worker_id,
-        Some(&PooledSession::Owned(session)),
+        Some(&session),
         enqueue_back,
         wake_count,
         release_idle,
@@ -548,7 +537,7 @@ fn report_returning(inner: &Rc<SessionInner>) {
     if session.is_draining() || !session.is_returning() {
         return;
     }
-    if !record_returning(&pool, &PooledSession::Owned(session)) {
+    if !record_returning(&pool, &session) {
         inner.unsettle_pool();
     }
 }
@@ -643,8 +632,7 @@ impl Upstream {
 }
 
 impl OwnedClientSession {
-    /// Dials `address` through the connector's dial, as `HttpConnector::connect` dials a
-    /// `ClientSession`: TCP with `connection`'s TCP options, then TLS when `connection`
+    /// Dials `address`: TCP with `connection`'s TCP options, then TLS when `connection`
     /// selects it, with its identity validation and session caching. The owned driver runs
     /// `connection.plaintext_protocol`, or the protocol ALPN selects. Parameters the drivers
     /// cannot support are rejected before the dial, except `ENABLE_PUSH` and the
@@ -692,7 +680,7 @@ impl OwnedClientSession {
     }
 
     /// Starts the owned driver for `options.protocol` on an established transport, on its
-    /// owner worker, as `ClientSession::attach_transport` does. Cancelling
+    /// owner worker. Cancelling
     /// `options.cancellation` cancels the session.
     pub fn attach(
         worker: &WorkerContext,
@@ -757,7 +745,7 @@ impl OwnedClientSession {
     }
 
     /// An observer that reports when the transport's I/O value and close scope
-    /// are retired, as `ClientSession::transport_retirement` reports. HTTP/3
+    /// are retired. HTTP/3
     /// sessions do not have one.
     pub fn transport_retirement(&self) -> Option<TransportRetirement> {
         self.inner.transport_retirement.clone()
@@ -798,7 +786,7 @@ impl OwnedClientSession {
 
     /// Takes one admission slot.
     ///
-    /// Fails with `DROPPED`, as `ClientSession::reserve_request` does, once the session
+    /// Fails with `DROPPED`, once the session
     /// or its attachment is cancelled, the worker stops accepting work or the pool closes its
     /// admission, even before the run observes it. Otherwise fails with `REFUSED_STREAM`
     /// when no slot is available. A pooled session's pool records the reservation as if
@@ -903,8 +891,7 @@ impl OwnedClientSession {
         self.reserve_for_pool(pool)
     }
 
-    /// Reserves a slot and records it with `pool`, as a `ClientSession`'s
-    /// `TransactionAttached` event does. The session stops being idle, and
+    /// Reserves a slot and records it with `pool`. The session stops being idle, and
     /// moves to the back if it was idle or became full.
     fn reserve_for_pool(
         &self,
@@ -916,12 +903,7 @@ impl OwnedClientSession {
         self.inner.pool.full.set(full);
         self.inner.pool.reported_idle.set(false);
         self.inner.pool.reserved.set(true);
-        record_reservation(
-            pool,
-            &PooledSession::Owned(self.clone()),
-            was_idle,
-            was_idle || full,
-        );
+        record_reservation(pool, self, was_idle || full);
         Ok(reservation)
     }
 
@@ -983,7 +965,7 @@ impl OwnedClientSession {
         wait_session_completion(&self.inner.completion)
     }
 
-    /// Like `ClientSession`'s admission check, before the run's next poll.
+    /// Whether admission is closed, checked before the run's next poll.
     fn admission_closed(&self) -> bool {
         self.session_admission_closed() || !worker_admits(&self.inner.worker)
     }
@@ -1016,8 +998,8 @@ impl OwnedClientSession {
             }
     }
 
-    /// Whether the session is idle and admitting after its first reservation, as
-    /// a pool counts a `ClientSession` idle. Until then an acquisition selects a
+    /// Whether the session is idle and admitting after its first reservation,
+    /// which is how the pool counts it idle. Until then an acquisition selects a
     /// session the pool dialed as one that can take an exchange, so that the
     /// dialing acquisition takes it before the idle checkout can retire it.
     pub(crate) fn is_pooled_idle(&self) -> bool {
@@ -1273,29 +1255,16 @@ impl DriverConfig {
         protocol: Option<CodecProtocol>,
         session: &SessionParams,
     ) -> Result<(), HttpError> {
-        let unsupported = [
-            ("lifecycle_observer", session.lifecycle_observer.is_some()),
-            ("session_stats", session.session_stats.is_some()),
-            ("header_codec_stats", session.header_codec_stats.is_some()),
-            (
-                "ping_probes",
-                // PING is an HTTP/2 frame. A TLS dial leaves this to the protocol ALPN
-                // selects, as it leaves ENABLE_PUSH.
-                protocol == Some(CodecProtocol::Http11)
-                    && session
-                        .ping_probes
-                        .is_some_and(|probes| !probes.interval.is_zero()),
-            ),
-        ];
-        if let Some((field, _)) = unsupported.iter().find(|(_, refused)| *refused) {
-            let name = match protocol {
-                Some(CodecProtocol::Http11) => "HTTP/1.1 ",
-                Some(CodecProtocol::Http2) => "HTTP/2 ",
-                _ => "",
-            };
-            return Err(refusal(format!(
-                "owned {name}client sessions do not support {field}"
-            )));
+        // PING is an HTTP/2 frame. A TLS dial leaves this to the protocol ALPN
+        // selects, as it leaves ENABLE_PUSH.
+        if protocol == Some(CodecProtocol::Http11)
+            && session
+                .ping_probes
+                .is_some_and(|probes| !probes.interval.is_zero())
+        {
+            return Err(refusal(
+                "owned HTTP/1.1 client sessions do not support ping_probes",
+            ));
         }
         // Before ALPN selects a protocol too: HTTP/1.1 refuses the interval and
         // HTTP/2 the zero timeout, so a TLS dial or pool does not honor either outcome.
@@ -1441,7 +1410,7 @@ fn register(
     Ok(OwnedClientSession { inner })
 }
 
-/// The session's worker scope, the counterpart of `ClientSession`'s run owner.
+/// The session's worker scope.
 /// The attachment's cancellation cancels the session, and worker quiescence
 /// closes its admission, so that the session closes once its exchanges retire.
 struct RunScope {
@@ -1457,8 +1426,8 @@ struct RunScope {
 
 impl RunScope {
     /// Runs the driver, then publishes its outcome. An attachment cancellation or a
-    /// failure to close admission replaces the outcome. As for a `ClientSession`'s
-    /// run owner, the stop requests are polled before each poll of the run and once
+    /// failure to close admission replaces the outcome. The stop requests are
+    /// polled before each poll of the run and once
     /// after the run completes, so that a cancellation requested during the run's
     /// final poll, including the driver's destruction, is observed.
     async fn run(
@@ -1480,8 +1449,7 @@ impl RunScope {
         self.completed.publish(self.failure.map_or(outcome, Err));
     }
 
-    /// Reports a pooled session that became idle to its pool, as a
-    /// `ClientSession`'s `DeactivateConnection` does. The driver publishes
+    /// Reports a pooled session that became idle to its pool. The driver publishes
     /// idleness at the end of a quiescent turn, after the callback that released
     /// the last slot, so that the pool can retire the session and reuse it in order.
     fn report_idle(&self) {
@@ -1493,7 +1461,7 @@ impl RunScope {
         }
     }
 
-    /// As in `ClientSessionOwner::poll_stop`, the attachment's cancellation takes
+    /// The attachment's cancellation takes
     /// precedence over quiescence, which does not drain a cancelled session.
     fn poll_stop(&mut self, upstream: &Upstream, context: &mut Context<'_>) {
         if !self.aborting && self.attachment.update_waker(context.waker()) {
@@ -1529,7 +1497,7 @@ impl RunScope {
     }
 }
 
-/// Closes admission for worker quiescence, as `ClientSessionOwner::stop` does.
+/// Closes admission for worker quiescence.
 /// A failure, or a panic in a callback the close runs (such as a rejected
 /// request's source cleanup), cancels the session and is returned. The run then
 /// completes its I/O cleanup. A panic is counted at connection scope on `worker`.

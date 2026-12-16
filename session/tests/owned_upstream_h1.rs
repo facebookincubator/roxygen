@@ -5,8 +5,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// Owned HTTP/1.1 upstream session tests. Each byte comparison runs a `UniplexSession` HTTP/1.1
-// client with the same request, the same zero-timeout `SessionConfig` and the same origin bytes.
+// Owned HTTP/1.1 upstream session tests, over scripted origin bytes with a
+// zero-timeout `SessionConfig`.
 
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -27,7 +27,6 @@ use roxygen_runtime::worker::WorkerPollStats;
 use thiserror::Error;
 
 use super::*;
-use crate::experimental::OwnedRequestProgressExt;
 use crate::external_host_tests::WakerCounts;
 use crate::external_host_tests::after_forced_teardown;
 use crate::external_host_tests::counted_waker;
@@ -36,6 +35,7 @@ use crate::external_host_tests::panic_text;
 use crate::external_host_tests::poll_once;
 use crate::external_host_tests::run_on_host;
 use crate::external_host_tests::run_on_host_with;
+use crate::owned::OwnedRequestProgressExt;
 use crate::owned::PanicSite;
 use crate::owned::take_contained_panics;
 use crate::owned_h1::Http1DriverConfig;
@@ -57,7 +57,7 @@ const OK_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
 const CLOSE_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
 
-/// The configuration both sessions share in every comparison.
+/// The configuration these sessions run under, with every timeout zero.
 fn upstream_config() -> SessionConfig {
     SessionConfig {
         read_timeout: Duration::ZERO,
@@ -101,8 +101,8 @@ fn get_head() -> HttpHeaderEvent {
     HttpHeaderEvent::new(message, true).unwrap()
 }
 
-/// A scripted request: an optional head (a `UniplexSession` client reads it from the source;
-/// an owned submission takes it separately), then body events.
+/// A scripted request: an optional head, which an owned submission takes
+/// separately or reads from the source, then body events.
 struct RequestSource {
     head: Option<HttpHeaderEvent>,
     body: VecDeque<HttpBodyEvent>,
@@ -309,83 +309,10 @@ fn owned_exchange_run(
     })
 }
 
-/// The bytes a `UniplexSession` HTTP/1.1 client writes for the same request.
-fn uniplex_request_wire(chunked: bool) -> Vec<u8> {
-    uniplex_wire_for(move || scripted_request(chunked))
-}
-
-/// As `uniplex_request_wire`, for the request `request` builds.
-fn uniplex_wire_for(
-    request: impl FnOnce() -> (HttpHeaderEvent, Vec<HttpBodyEvent>) + Send + 'static,
-) -> Vec<u8> {
-    uniplex_exchange_wire(request, OK_RESPONSE, b"ok")
-}
-
-/// As `uniplex_wire_for`, with an origin that responds with `response`, whose body is
-/// `response_body`.
-fn uniplex_exchange_wire(
-    request: impl FnOnce() -> (HttpHeaderEvent, Vec<HttpBodyEvent>) + Send + 'static,
-    response: &'static [u8],
-    response_body: &'static [u8],
-) -> Vec<u8> {
-    let (run, read, writes) = uniplex_exchange_outcome(request, response);
-    assert_eq!(run, None);
-    assert_eq!(read.body, response_body);
-    writes
-}
-
-/// A `UniplexSession` HTTP/1.1 client's exchange: its run's error code, if it failed, what the
-/// response source yielded, and the bytes it wrote.
-fn uniplex_exchange_outcome(
-    request: impl FnOnce() -> (HttpHeaderEvent, Vec<HttpBodyEvent>) + Send + 'static,
-    response: &'static [u8],
-) -> (Option<HttpErrorCode>, ReadResponse, Vec<u8>) {
-    run_on_host(move |context| {
-        Box::pin(async move {
-            let gate = Arc::new(tokio::sync::Notify::new());
-            let (transport, state) = ScriptedTransport::new([
-                ReadAction::WaitData(Arc::clone(&gate), response.to_vec()),
-                ReadAction::Eof,
-            ]);
-            let (session, handle) = UniplexSession::new(
-                context,
-                TransportDirection::Upstream,
-                transport,
-                None,
-                upstream_config(),
-            )
-            .unwrap();
-            let (head, body) = request();
-            let (run, read) = futures::join!(session.run(), async {
-                let mut response = handle
-                    .send_request(
-                        RequestSource::held(Some(head), body),
-                        CancellationToken::never(),
-                    )
-                    .await
-                    .unwrap();
-                gate.notify_one();
-                read_response(&mut response.source).await
-            });
-            (
-                run.err().map(|error| error.code()),
-                read,
-                state.borrow().writes.concat(),
-            )
-        })
-    })
-}
-
 #[test]
-fn owned_h1_upstream_writes_what_uniplex_writes() {
+fn owned_h1_upstream_writes_the_request() {
     for chunked in [false, true] {
         let owned = owned_request_wire(chunked);
-        let uniplex = uniplex_request_wire(chunked);
-        assert_eq!(
-            String::from_utf8_lossy(&owned),
-            String::from_utf8_lossy(&uniplex),
-            "chunked: {chunked}"
-        );
         assert!(owned.ends_with(if chunked {
             b"0\r\n\r\n"
         } else {
@@ -395,7 +322,7 @@ fn owned_h1_upstream_writes_what_uniplex_writes() {
 }
 
 #[test]
-fn bodyless_requests_match_uniplex() {
+fn bodyless_requests_carry_their_end_in_the_head() {
     let head = || {
         let mut head = get_head();
         head.headers_mut().set_method(HttpMethod::Head).unwrap();
@@ -412,12 +339,6 @@ fn bodyless_requests_match_uniplex() {
     ];
     for (name, request, response, body) in requests {
         let owned = owned_exchange_wire(move || (request(), Vec::new()), response, body);
-        let uniplex = uniplex_exchange_wire(move || (request(), Vec::new()), response, body);
-        assert_eq!(
-            String::from_utf8_lossy(&owned),
-            String::from_utf8_lossy(&uniplex),
-            "{name}"
-        );
         assert!(
             owned.ends_with(b"\r\n\r\n"),
             "{name}: the head carries the request's end"
@@ -1743,21 +1664,6 @@ impl SessionTransport for PolledCancellationTransport {
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.0.close_with_reset(context)
     }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.0.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.0.register_byte_event(context, registration)
-    }
 }
 
 /// The idle close polls the outstanding read again after requesting its cancellation, so a read
@@ -1998,59 +1904,37 @@ fn submit_exclusive_and_source_parts_match_h2_contracts() {
 #[test]
 fn owned_h1_upstream_rejects_unsupported_config() {
     type Change = fn(&mut OwnedH1Options);
-    let cases: [(&str, Change, ByteEventCapability); 9] = [
-        (
-            "drain_request_body_on_drop",
-            |options| options.io.drain_request_body_on_drop = true,
-            ByteEventCapability::Unsupported,
-        ),
-        (
-            "wait_for_http1_response_on_drain",
-            |options| options.io.wait_for_http1_response_on_drain = true,
-            ByteEventCapability::Unsupported,
-        ),
-        (
-            "abort_exchanges_on_eof",
-            |options| options.io.abort_exchanges_on_eof = true,
-            ByteEventCapability::Unsupported,
-        ),
-        (
-            "exact_method_tokens",
-            |options| options.io.exact_method_tokens = true,
-            ByteEventCapability::Unsupported,
-        ),
-        (
-            "byte-event-capable transport",
-            |_| {},
-            ByteEventCapability::TransportEvents,
-        ),
-        (
-            "zero maximum_write_size",
-            |options| options.io.maximum_write_size = 0,
-            ByteEventCapability::Unsupported,
-        ),
-        (
-            "maximum_write_size above buffer_limit",
-            |options| options.io.maximum_write_size = options.io.buffer_limit + 1,
-            ByteEventCapability::Unsupported,
-        ),
+    let cases: [(&str, Change); 8] = [
+        ("drain_request_body_on_drop", |options| {
+            options.io.drain_request_body_on_drop = true
+        }),
+        ("wait_for_http1_response_on_drain", |options| {
+            options.io.wait_for_http1_response_on_drain = true
+        }),
+        ("abort_exchanges_on_eof", |options| {
+            options.io.abort_exchanges_on_eof = true
+        }),
+        ("exact_method_tokens", |options| {
+            options.io.exact_method_tokens = true
+        }),
+        ("zero maximum_write_size", |options| {
+            options.io.maximum_write_size = 0
+        }),
+        ("maximum_write_size above buffer_limit", |options| {
+            options.io.maximum_write_size = options.io.buffer_limit + 1
+        }),
         (
             "maximum_write_size with no room beside chunk framing",
             |options| options.io.maximum_write_size = 17,
-            ByteEventCapability::Unsupported,
         ),
-        (
-            "a cancelled context",
-            |options| {
-                assert!(options.context.handle().begin_shutdown());
-            },
-            ByteEventCapability::Unsupported,
-        ),
+        ("a cancelled context", |options| {
+            assert!(options.context.handle().begin_shutdown());
+        }),
     ];
-    for (name, change, capability) in cases {
+    for (name, change) in cases {
         let rejected = run_on_host(move |context| {
             Box::pin(async move {
-                let (transport, _state) = ScriptedTransport::with_capability([], capability);
+                let (transport, _state) = ScriptedTransport::new([]);
                 let mut options = upstream_options(context, transport);
                 change(&mut options);
                 match OwnedH1UpstreamSession::new(options) {
@@ -2068,13 +1952,8 @@ fn owned_h1_upstream_rejects_unsupported_config() {
 }
 
 #[test]
-fn request_trailers_match_uniplex() {
+fn request_trailers_become_a_chunked_trailer_section() {
     let owned = owned_wire_for(trailered_request);
-    let uniplex = uniplex_wire_for(trailered_request);
-    assert_eq!(
-        String::from_utf8_lossy(&owned),
-        String::from_utf8_lossy(&uniplex)
-    );
     assert!(
         owned.ends_with(b"0\r\nx-checksum: abc\r\n\r\n"),
         "{:?}",
@@ -2095,14 +1974,17 @@ fn padded_request(chunked: bool) -> (HttpHeaderEvent, Vec<HttpBodyEvent>) {
 }
 
 #[test]
-fn request_padding_matches_uniplex() {
+fn request_padding_is_not_written() {
     for chunked in [false, true] {
         let owned = owned_wire_for(move || padded_request(chunked));
-        let uniplex = uniplex_wire_for(move || padded_request(chunked));
-        assert_eq!(
-            String::from_utf8_lossy(&owned),
-            String::from_utf8_lossy(&uniplex),
-            "chunked: {chunked}"
+        assert!(
+            owned.ends_with(if chunked {
+                b"lo\r\n0\r\n\r\n"
+            } else {
+                b"Content-Length: 5\r\n\r\nhello"
+            }),
+            "chunked: {chunked}: {:?}",
+            String::from_utf8_lossy(&owned)
         );
     }
 }
@@ -2132,26 +2014,6 @@ fn padding_with_eom_ends_the_request() {
             "chunked: {chunked}: {:?}",
             String::from_utf8_lossy(&owned)
         );
-        // Uniplex passes the event to the codec as padding alone, so the codec's message never
-        // ends and the exchange fails at EOF.
-        let (run, _read, uniplex) =
-            uniplex_exchange_outcome(move || padding_eom_request(chunked), OK_RESPONSE);
-        assert_eq!(
-            run,
-            Some(HttpErrorCode::TRANSPORT_EOF),
-            "chunked: {chunked}"
-        );
-        if chunked {
-            assert_eq!(
-                String::from_utf8_lossy(&uniplex),
-                String::from_utf8_lossy(&owned[..owned.len() - 5])
-            );
-        } else {
-            assert_eq!(
-                String::from_utf8_lossy(&uniplex),
-                String::from_utf8_lossy(&owned)
-            );
-        }
     }
 }
 
@@ -2707,21 +2569,6 @@ impl SessionTransport for QueuedTransport {
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.inner.close_with_reset(context)
     }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
-    }
 }
 
 #[test]
@@ -2841,14 +2688,8 @@ fn large_request() -> (HttpHeaderEvent, Vec<HttpBodyEvent>) {
 }
 
 #[test]
-fn large_upload_matches_uniplex() {
+fn large_upload_writes_every_byte() {
     let owned = owned_wire_for(large_request);
-    let uniplex = uniplex_wire_for(large_request);
-    assert_eq!(owned.len(), uniplex.len());
-    assert!(
-        owned == uniplex,
-        "the owned request bytes equal the Uniplex client's"
-    );
     assert!(owned.ends_with(&patterned(256 << 10)));
 }
 
@@ -3336,13 +3177,8 @@ fn trace_request() -> (HttpHeaderEvent, Vec<HttpBodyEvent>) {
 }
 
 #[test]
-fn trace_request_with_a_body_matches_uniplex() {
+fn trace_request_with_a_body_is_written() {
     let owned = owned_wire_for(trace_request);
-    let uniplex = uniplex_wire_for(trace_request);
-    assert_eq!(
-        String::from_utf8_lossy(&owned),
-        String::from_utf8_lossy(&uniplex)
-    );
     assert!(owned.starts_with(b"TRACE /upload HTTP/1.1\r\n"));
     assert!(owned.ends_with(b"Content-Length: 5\r\n\r\nhello"));
 }
@@ -3446,14 +3282,6 @@ fn request_body_longer_than_its_content_length_fails() {
             "{name}: no byte past the declared length is written: {:?}",
             String::from_utf8_lossy(&owned.wire)
         );
-        // `UniplexSession` records the mismatch, writes every byte and completes the exchange.
-        let (run, read, uniplex) = uniplex_exchange_outcome(request, OK_RESPONSE);
-        assert_eq!((run, read.error), (None, None), "{name}");
-        assert_eq!(
-            uniplex,
-            [declared_head_wire(5), b"hello world".to_vec()].concat(),
-            "{name}"
-        );
     }
 }
 
@@ -3496,10 +3324,6 @@ fn request_body_shorter_than_its_content_length_fails() {
             "{name}: {:?}",
             String::from_utf8_lossy(&owned.wire)
         );
-        // `UniplexSession` records the mismatch, writes the short body and completes.
-        let (run, read, uniplex) = uniplex_exchange_outcome(request, OK_RESPONSE);
-        assert_eq!((run, read.error), (None, None), "{name}");
-        assert!(uniplex.starts_with(&declared), "{name}");
     }
 }
 
@@ -3517,10 +3341,6 @@ fn header_only_request_declaring_a_length_is_refused_before_any_byte() {
         "{:?}",
         String::from_utf8_lossy(&owned.wire)
     );
-    // `UniplexSession` records the mismatch, writes the head and completes the exchange.
-    let (run, read, uniplex) = uniplex_exchange_outcome(request, OK_RESPONSE);
-    assert_eq!((run, read.error), (None, None));
-    assert_eq!(uniplex, declared_head_wire(5));
     // A declared length of zero is a complete request.
     let zero = owned_exchange_outcome(|| (post_head(Some(0), true), Vec::new()));
     assert_eq!((zero.run, zero.request), (None, None));
@@ -3550,11 +3370,6 @@ fn trailers_on_a_content_length_request_end_it_without_them() {
         String::from_utf8_lossy(&declared)
     );
     assert_eq!(owned.close, CloseKind::ShutdownWrite);
-    // Uniplex passes the trailers to the codec alone, so the codec's message never ends and the
-    // exchange fails at EOF.
-    let (run, _read, uniplex) = uniplex_exchange_outcome(request, OK_RESPONSE);
-    assert_eq!(run, Some(HttpErrorCode::TRANSPORT_EOF));
-    assert_eq!(uniplex, declared);
 }
 
 /// An upstream observer that cancels the connection from one named callback. The test takes
@@ -4097,8 +3912,8 @@ struct ReadErrorOutcome {
     read: Option<HttpErrorCode>,
 }
 
-/// Runs that exchange through an owned upstream session, or a `UniplexSession` client.
-fn paused_read_error_outcome(owned: bool) -> ReadErrorOutcome {
+/// Runs that exchange through an owned upstream session.
+fn paused_read_error_outcome() -> ReadErrorOutcome {
     let body = patterned(24 << 10);
     let mut first =
         format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
@@ -4151,7 +3966,7 @@ fn paused_read_error_outcome(owned: bool) -> ReadErrorOutcome {
                     }
                 }
             };
-            let (run, mut outcome) = if owned {
+            let (run, mut outcome) = {
                 let mut options = upstream_options(context, transport);
                 options.io = config;
                 let (session, handle) = OwnedH1UpstreamSession::new(options).unwrap();
@@ -4165,26 +3980,6 @@ fn paused_read_error_outcome(owned: bool) -> ReadErrorOutcome {
                     gate.notify_one();
                     read_body(source).await
                 })
-            } else {
-                let (session, handle) = UniplexSession::new(
-                    context,
-                    TransportDirection::Upstream,
-                    transport,
-                    None,
-                    config,
-                )
-                .unwrap();
-                futures::join!(session.run(), async {
-                    let response = handle
-                        .send_request(
-                            RequestSource::held(Some(get_head()), Vec::new()),
-                            CancellationToken::never(),
-                        )
-                        .await
-                        .unwrap();
-                    gate.notify_one();
-                    read_body(response.source).await
-                })
             };
             outcome.run = run.err().map(|error| error.code());
             outcome
@@ -4193,26 +3988,22 @@ fn paused_read_error_outcome(owned: bool) -> ReadErrorOutcome {
 }
 
 #[test]
-fn bytes_read_before_a_read_error_reach_the_response_as_uniplex() {
-    let uniplex = paused_read_error_outcome(false);
+fn bytes_read_before_a_read_error_reach_the_response() {
+    let owned = paused_read_error_outcome();
     assert!(
-        uniplex.eom && uniplex.body == patterned(24 << 10),
-        "Uniplex parses every byte read before the error: {} bytes, eom {}",
-        uniplex.body.len(),
-        uniplex.eom
-    );
-    let owned = paused_read_error_outcome(true);
-    assert!(
-        owned.eom && owned.body == uniplex.body,
-        "every byte read before the error reaches the response: {} bytes, eom {}, read error {:?}",
+        owned.eom && owned.body == patterned(24 << 10),
+        "every byte read before the error is parsed: {} bytes, eom {}",
         owned.body.len(),
-        owned.eom,
-        owned.read
+        owned.eom
     );
     assert_eq!(
-        (owned.run, owned.read),
-        (uniplex.run, uniplex.read),
-        "the read error fails the connection after the response"
+        owned.run,
+        Some(HttpErrorCode::TRANSPORT_READ_ERROR),
+        "the run still reports the failed read behind the finished response"
+    );
+    assert_eq!(
+        owned.read, None,
+        "the body ended at its EOM, not at an error"
     );
 }
 
@@ -4222,16 +4013,13 @@ struct ResumeThresholdOutcome {
     body: Vec<u8>,
     /// `bytes_processed` callbacks the response source gave its session.
     callbacks: usize,
-    /// The `record_buffered_read_bytes` deltas of a `UniplexSession` that reports stats.
-    buffered_read_deltas: Vec<i64>,
 }
 
 /// A 22 KiB response body, between `ingress_buffer_limit` (16 KiB) and `buffer_limit`
-/// (64 KiB), read 4 KiB at a time by an owned upstream session's caller, or a `UniplexSession`
-/// client's. The first transport read carries 20 KiB of it, which pause parsing; the last 2 KiB
-/// wait behind that pause, and with them the response's end. Every read arrives as one buffer,
-/// so parsing pauses once. With `stats`, the `UniplexSession` reports session stats.
-fn resume_threshold_outcome(owned: bool, stats: bool) -> ResumeThresholdOutcome {
+/// (64 KiB), read 4 KiB at a time by an owned upstream session's caller. The first transport
+/// read carries 20 KiB of it, which pause parsing; the last 2 KiB wait behind that pause, and
+/// with them the response's end. Every read arrives as one buffer, so parsing pauses once.
+fn resume_threshold_outcome() -> ResumeThresholdOutcome {
     let body = patterned(22 << 10);
     let mut first = format!(
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
@@ -4242,8 +4030,7 @@ fn resume_threshold_outcome(owned: bool, stats: bool) -> ResumeThresholdOutcome 
     let second = body[20 << 10..].to_vec();
     run_on_host(move |context| {
         Box::pin(async move {
-            super::owned_h1::take_ingress_credit_callbacks(owned);
-            let deltas = Rc::new(super::owned_h1::BufferedReadDeltas::default());
+            super::owned_h1::take_ingress_credit_callbacks();
             let gate = Arc::new(tokio::sync::Notify::new());
             let (transport, _state) = ScriptedTransport::new([
                 ReadAction::WaitData(Arc::clone(&gate), first),
@@ -4271,7 +4058,7 @@ fn resume_threshold_outcome(owned: bool, stats: bool) -> ResumeThresholdOutcome 
                     }
                 }
             };
-            let (run, body) = if owned {
+            let (run, body) = {
                 let mut options = upstream_options(context, transport);
                 options.io = config;
                 let (session, handle) = OwnedH1UpstreamSession::new(options).unwrap();
@@ -4285,43 +4072,11 @@ fn resume_threshold_outcome(owned: bool, stats: bool) -> ResumeThresholdOutcome 
                     gate.notify_one();
                     read_body(source).await
                 })
-            } else {
-                let (session, handle) = if stats {
-                    UniplexSession::new_with_stats(
-                        context,
-                        TransportDirection::Upstream,
-                        transport,
-                        None,
-                        config,
-                        Rc::clone(&deltas) as Rc<dyn crate::http2::stats::Http2SessionStats>,
-                    )
-                } else {
-                    UniplexSession::new(
-                        context,
-                        TransportDirection::Upstream,
-                        transport,
-                        None,
-                        config,
-                    )
-                }
-                .unwrap();
-                futures::join!(session.run(), async {
-                    let response = handle
-                        .send_request(
-                            RequestSource::held(Some(get_head()), Vec::new()),
-                            CancellationToken::never(),
-                        )
-                        .await
-                        .unwrap();
-                    gate.notify_one();
-                    read_body(response.source).await
-                })
             };
             ResumeThresholdOutcome {
                 run: run.err().map(|error| error.code()),
                 body,
-                callbacks: super::owned_h1::take_ingress_credit_callbacks(owned),
-                buffered_read_deltas: deltas.0.take(),
+                callbacks: super::owned_h1::take_ingress_credit_callbacks(),
             }
         })
     })
@@ -4343,137 +4098,80 @@ fn assert_resumed_once_below_the_threshold(outcome: &ResumeThresholdOutcome) {
 }
 
 #[test]
-fn uniplex_client_resumes_below_the_ingress_threshold() {
-    assert_resumed_once_below_the_threshold(&resume_threshold_outcome(false, false));
-}
-
-#[test]
 fn owned_client_resumes_below_the_ingress_threshold() {
-    assert_resumed_once_below_the_threshold(&resume_threshold_outcome(true, false));
+    assert_resumed_once_below_the_threshold(&resume_threshold_outcome());
 }
 
-/// HTTP/1.1 session stats count buffered response bytes down on every read, so a Uniplex
-/// client that reports them keeps a callback per read.
-#[test]
-fn uniplex_client_with_stats_keeps_a_callback_per_read() {
-    let outcome = resume_threshold_outcome(false, true);
-    assert_eq!(outcome.run, None);
-    assert!(outcome.body == patterned(22 << 10));
-    let deltas = &outcome.buffered_read_deltas;
-    let reads: Vec<i64> = deltas.iter().copied().filter(|delta| *delta < 0).collect();
-    assert_eq!(
-        reads,
-        [-4096, -4096, -4096, -4096, -4096, -2048],
-        "one delta per 4 KiB read of the 22 KiB body; all deltas: {deltas:?}"
-    );
-    assert_eq!(
-        deltas.iter().sum::<i64>(),
-        0,
-        "every buffered byte is counted out"
-    );
-    assert_eq!(outcome.callbacks, 6);
-}
-
-/// With 400 bytes of a 700-byte response window unread and the pause at 500, both clients parse
-/// the next 400-byte read only up to the window and pause there instead of failing the
+/// With 400 bytes of a 700-byte response window unread and the pause at 500, the client parses
+/// the next 400-byte read only up to the window and pauses there instead of failing the
 /// response. Once the caller reads, it gets all 850 bytes.
 #[test]
 fn h1_response_body_events_stop_at_the_window() {
     let body = patterned(850);
-    for owned in [true, false] {
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        let chunks: Vec<_> = body.chunks(400).map(<[u8]>::to_vec).collect();
-        let (run, parsed, received) = run_on_host(move |context| {
-            Box::pin(async move {
-                let gate = Arc::new(tokio::sync::Notify::new());
-                // Each body read yields first, so the client parses the bytes before it within
-                // its 700-byte buffer.
-                let (transport, _state) = ScriptedTransport::new(
-                    std::iter::once(ReadAction::WaitData(Arc::clone(&gate), head))
-                        .chain(chunks.into_iter().map(ReadAction::YieldData)),
-                );
-                let config = SessionConfig {
-                    buffer_limit: 700,
-                    ingress_buffer_limit: 500,
-                    maximum_read_size: 700,
-                    read_allocation_size: 700,
-                    maximum_write_size: 700,
-                    ..upstream_config()
-                };
-                let read_body = |mut source: HttpSourceHolder| async move {
-                    source.read_header_event().await.unwrap();
-                    let completion = source.ingress_completion().unwrap();
-                    yield_until(|| {
-                        completion.body_bytes_received() >= 700 || completion.snapshot().is_some()
-                    })
-                    .await;
-                    let parsed = completion.body_bytes_received();
-                    let mut received = Vec::new();
-                    loop {
-                        let event = source.read_body_event(u32::MAX).await.unwrap();
-                        if let Some(bytes) = event.as_body() {
-                            let length = bytes.chain_length();
-                            received.extend_from_slice(&bytes.coalesce(length).unwrap());
-                        }
-                        if event.eom() {
-                            return (parsed, received);
-                        }
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    let chunks: Vec<_> = body.chunks(400).map(<[u8]>::to_vec).collect();
+    let (run, parsed, received) = run_on_host(move |context| {
+        Box::pin(async move {
+            let gate = Arc::new(tokio::sync::Notify::new());
+            // Each body read yields first, so the client parses the bytes before it within
+            // its 700-byte buffer.
+            let (transport, _state) = ScriptedTransport::new(
+                std::iter::once(ReadAction::WaitData(Arc::clone(&gate), head))
+                    .chain(chunks.into_iter().map(ReadAction::YieldData)),
+            );
+            let config = SessionConfig {
+                buffer_limit: 700,
+                ingress_buffer_limit: 500,
+                maximum_read_size: 700,
+                read_allocation_size: 700,
+                maximum_write_size: 700,
+                ..upstream_config()
+            };
+            let read_body = |mut source: HttpSourceHolder| async move {
+                source.read_header_event().await.unwrap();
+                let completion = source.ingress_completion().unwrap();
+                yield_until(|| {
+                    completion.body_bytes_received() >= 700 || completion.snapshot().is_some()
+                })
+                .await;
+                let parsed = completion.body_bytes_received();
+                let mut received = Vec::new();
+                loop {
+                    let event = source.read_body_event(u32::MAX).await.unwrap();
+                    if let Some(bytes) = event.as_body() {
+                        let length = bytes.chain_length();
+                        received.extend_from_slice(&bytes.coalesce(length).unwrap());
                     }
-                };
-                let (run, (parsed, received)) = if owned {
-                    let mut options = upstream_options(context, transport);
-                    options.io = config;
-                    let (session, handle) = OwnedH1UpstreamSession::new(options).unwrap();
-                    let submission = handle.reserve_request().unwrap().submit(
-                        get_head(),
-                        HttpSourceHolder::empty(),
-                        CancellationToken::never(),
-                    );
-                    futures::join!(session.run(), async {
-                        let (_stream, source, _control) =
-                            submission.await.unwrap().into_source_parts();
-                        gate.notify_one();
-                        read_body(source).await
-                    })
-                } else {
-                    let (session, handle) = UniplexSession::new(
-                        context,
-                        TransportDirection::Upstream,
-                        transport,
-                        None,
-                        config,
-                    )
-                    .unwrap();
-                    futures::join!(session.run(), async {
-                        let response = handle
-                            .send_request(
-                                RequestSource::held(Some(get_head()), Vec::new()),
-                                CancellationToken::never(),
-                            )
-                            .await
-                            .unwrap();
-                        gate.notify_one();
-                        read_body(response.source).await
-                    })
-                };
-                (run.err().map(|error| error.code()), parsed, received)
-            })
-        });
-        assert_eq!(
-            parsed, 700,
-            "owned {owned}: the client paused at the window"
-        );
-        assert!(
-            received == body,
-            "owned {owned}: {} body bytes arrived",
-            received.len()
-        );
-        assert_eq!(run, None, "owned {owned}");
-    }
+                    if event.eom() {
+                        return (parsed, received);
+                    }
+                }
+            };
+            let (run, (parsed, received)) = {
+                let mut options = upstream_options(context, transport);
+                options.io = config;
+                let (session, handle) = OwnedH1UpstreamSession::new(options).unwrap();
+                let submission = handle.reserve_request().unwrap().submit(
+                    get_head(),
+                    HttpSourceHolder::empty(),
+                    CancellationToken::never(),
+                );
+                futures::join!(session.run(), async {
+                    let (_stream, source, _control) = submission.await.unwrap().into_source_parts();
+                    gate.notify_one();
+                    read_body(source).await
+                })
+            };
+            (run.err().map(|error| error.code()), parsed, received)
+        })
+    });
+    assert_eq!(parsed, 700, "the client paused at the window");
+    assert!(received == body, "{} body bytes arrived", received.len());
+    assert_eq!(run, None, "the run succeeds");
 }
 
 /// A scripted request whose last body event waits for `gate`.
@@ -4511,7 +4209,7 @@ impl HttpSource for GatedTail {
     }
 }
 
-/// The request source both sessions read: with `tail`, its last body event waits for it.
+/// A request source: with `tail`, its last body event waits for it.
 fn reuse_request_source(
     head: Option<HttpHeaderEvent>,
     body: Vec<HttpBodyEvent>,
@@ -4650,131 +4348,26 @@ fn owned_reuse_outcome_with(
     })
 }
 
-/// As `owned_reuse_outcome`, through a `UniplexSession` HTTP/1.1 client. Its connection
-/// finishes on its own when it is not reused, so the decision is read once the session is
-/// idle or finished and a bounded number of turns has passed.
-fn uniplex_reuse_outcome(
-    request: impl FnOnce() -> (HttpHeaderEvent, Vec<HttpBodyEvent>) + Send + 'static,
-    response: &'static [u8],
-    eof: bool,
-    tail: Option<Arc<tokio::sync::Notify>>,
-) -> ReuseOutcome {
-    uniplex_reuse_outcome_with(upstream_config(), request, response, eof, tail)
-}
-
-/// As `uniplex_reuse_outcome`, with `config` for the session.
-fn uniplex_reuse_outcome_with(
-    config: SessionConfig,
-    request: impl FnOnce() -> (HttpHeaderEvent, Vec<HttpBodyEvent>) + Send + 'static,
-    response: &'static [u8],
-    eof: bool,
-    tail: Option<Arc<tokio::sync::Notify>>,
-) -> ReuseOutcome {
-    run_on_host(move |context| {
-        Box::pin(async move {
-            let first_ready = Arc::new(tokio::sync::Notify::new());
-            let second_ready = Arc::new(tokio::sync::Notify::new());
-            let (transport, state) =
-                ScriptedTransport::new(reuse_reads(&first_ready, &second_ready, response, eof));
-            let (session, handle) = UniplexSession::new(
-                context,
-                TransportDirection::Upstream,
-                transport,
-                None,
-                config,
-            )
-            .unwrap();
-            let (head, body) = request();
-            let (run, (first, reused, second_wire)) = futures::join!(session.run(), async {
-                let mut response = handle
-                    .send_request(
-                        reuse_request_source(Some(head), body, tail.as_ref()),
-                        CancellationToken::never(),
-                    )
-                    .await
-                    .unwrap();
-                first_ready.notify_one();
-                let first = read_response(&mut response.source).await;
-                drop(response);
-                if let Some(tail) = &tail {
-                    for _ in 0..64 {
-                        tokio::task::yield_now().await;
-                    }
-                    tail.notify_one();
-                }
-                yield_until(|| handle.is_idle() || handle.is_finished()).await;
-                for _ in 0..64 {
-                    tokio::task::yield_now().await;
-                }
-                if handle.is_finished() {
-                    return (first, false, Vec::new());
-                }
-                let written = state.borrow().writes.concat().len();
-                let mut response = handle
-                    .send_request(
-                        RequestSource::held(Some(get_head()), Vec::new()),
-                        CancellationToken::never(),
-                    )
-                    .await
-                    .unwrap();
-                second_ready.notify_one();
-                assert_eq!(read_response(&mut response.source).await.body, b"ok");
-                drop(response);
-                yield_until(|| handle.is_idle()).await;
-                assert!(handle.close_when_idle().unwrap());
-                let second_wire = state.borrow().writes.concat()[written..].to_vec();
-                (first, true, second_wire)
-            });
-            let state = state.borrow();
-            ReuseOutcome {
-                first,
-                reused,
-                second_wire,
-                wire: state.writes.concat(),
-                log: Vec::new(),
-                run: run.err().map(|error| error.code()),
-                close: state.close,
-            }
-        })
-    })
-}
-
 #[test]
 fn reusable_connection_returns_capacity_after_the_exchange() {
     let request = || scripted_request(false);
-    let uniplex = uniplex_reuse_outcome(request, OK_RESPONSE, false, None);
-    assert!(uniplex.reused, "Uniplex reuses a keep-alive connection");
     let owned = owned_reuse_outcome(request, OK_RESPONSE, false, None);
     assert_eq!(owned.first.body, b"ok");
     assert_eq!(owned.log, ["capacity_released(1)", "capacity_available"]);
     assert!(owned.reused, "the connection returns its slot and is idle");
-    assert_eq!(
-        String::from_utf8_lossy(&owned.second_wire),
-        String::from_utf8_lossy(&uniplex.second_wire)
-    );
     assert_eq!((owned.run, owned.close), (None, CloseKind::ShutdownWrite));
-    assert_eq!(
-        (uniplex.run, uniplex.close),
-        (None, CloseKind::ShutdownWrite)
-    );
 }
 
-/// Asserts that a connection whose first response is `response` is not reused, under both
-/// sessions, and that the owned one closes admission and then shuts down its write side.
+/// Asserts that a connection whose first response is `response` is not reused, and that
+/// the session closes admission and then shuts down its write side.
 fn assert_not_reused(response: &'static [u8]) {
     let request = || scripted_request(false);
-    let uniplex = uniplex_reuse_outcome(request, response, false, None);
-    assert!(!uniplex.reused, "Uniplex does not reuse the connection");
     let owned = owned_reuse_outcome(request, response, false, None);
     assert_eq!(owned.first.body, b"ok");
     assert!(owned.first.eom);
     assert_eq!(owned.log, ["capacity_released(1)", "admission_closed"]);
     assert!(!owned.reused);
     assert_eq!((owned.run, owned.close), (None, CloseKind::ShutdownWrite));
-    assert_eq!(
-        (uniplex.run, uniplex.close),
-        (None, CloseKind::ShutdownWrite)
-    );
 }
 
 #[test]
@@ -4842,28 +4435,16 @@ fn cancel_mid_response_closes_the_connection() {
 }
 
 #[test]
-fn unfinished_upload_at_response_end_follows_uniplex() {
+fn unfinished_upload_at_response_end_finishes_the_upload() {
     // The origin responds after the first body bytes. The rest of the body follows once the
     // response has been read.
     let request = || scripted_request(true);
     let tail = || Some(Arc::new(tokio::sync::Notify::new()));
-    let uniplex = uniplex_reuse_outcome(request, OK_RESPONSE, false, tail());
-    assert!(
-        uniplex.reused,
-        "Uniplex finishes the upload and reuses the connection"
-    );
     let owned = owned_reuse_outcome(request, OK_RESPONSE, false, tail());
-    assert_eq!(owned.first, uniplex.first);
-    assert_eq!(
-        owned.reused, uniplex.reused,
-        "the reuse decision equals Uniplex's"
+    assert!(
+        owned.reused,
+        "the upload finishes and the connection is reused"
     );
-    assert_eq!(
-        String::from_utf8_lossy(&owned.wire),
-        String::from_utf8_lossy(&uniplex.wire),
-        "both requests, the first one's late tail included"
-    );
-    assert_eq!((owned.run, owned.close), (uniplex.run, uniplex.close));
     if owned.reused {
         assert_eq!(owned.log, ["capacity_released(1)", "capacity_available"]);
     }
@@ -4913,60 +4494,53 @@ fn close_when_idle_finishes_after_the_in_flight_exchange() {
 }
 
 #[test]
-fn reuse_decisions_match_uniplex() {
-    // (name, first response, whether the origin then sends EOF)
-    let corpus: [(&str, &'static [u8], bool); 8] = [
-        ("keep-alive", OK_RESPONSE, false),
+fn reuse_decisions_follow_the_response() {
+    // (name, first response, whether the origin then sends EOF, whether it is reused)
+    let corpus: [(&str, &'static [u8], bool, bool); 8] = [
+        ("keep-alive", OK_RESPONSE, false, true),
         (
             "explicit keep-alive",
             b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
             false,
+            true,
         ),
-        ("close", CLOSE_RESPONSE, false),
+        ("close", CLOSE_RESPONSE, false, false),
         (
             "HTTP/1.0",
             b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            false,
             false,
         ),
         (
             "HTTP/1.0 keep-alive",
             b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok",
             false,
+            true,
         ),
-        ("no length", b"HTTP/1.1 200 OK\r\n\r\nok", true),
+        ("no length", b"HTTP/1.1 200 OK\r\n\r\nok", true, false),
         (
             "chunked",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
             false,
+            true,
         ),
         (
             "1xx then 200",
             b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
             false,
+            true,
         ),
     ];
-    for (name, response, eof) in corpus {
+    for (name, response, eof, reused) in corpus {
         let request = || scripted_request(false);
-        let uniplex = uniplex_reuse_outcome(request, response, eof, None);
         let owned = owned_reuse_outcome(request, response, eof, None);
-        assert_eq!(owned.first, uniplex.first, "{name}");
         assert_eq!(owned.first.body, b"ok", "{name}");
-        assert_eq!(owned.reused, uniplex.reused, "{name}: the reuse decision");
+        assert_eq!(owned.reused, reused, "{name}: the reuse decision");
         assert_eq!(
             owned.reused,
             owned.log.iter().any(|event| event == "capacity_available"),
             "{name}: {:?}",
             owned.log
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&owned.wire),
-            String::from_utf8_lossy(&uniplex.wire),
-            "{name}"
-        );
-        assert_eq!(
-            (owned.run, owned.close),
-            (uniplex.run, uniplex.close),
-            "{name}"
         );
     }
 }
@@ -4996,65 +4570,13 @@ fn trailered_content_length_request_leaves_the_connection_reusable() {
         String::from_utf8_lossy(&owned.wire[..owned.wire.len() - owned.second_wire.len()]),
         String::from_utf8_lossy(&first)
     );
-    // Uniplex fails this request at EOF
-    // (`trailers_on_a_content_length_request_end_it_without_them`), so the second request is
-    // compared with Uniplex's after an untrailered first request.
-    let uniplex = uniplex_reuse_outcome(|| scripted_request(false), OK_RESPONSE, false, None);
-    assert_eq!(
-        String::from_utf8_lossy(&owned.second_wire),
-        String::from_utf8_lossy(&uniplex.second_wire)
-    );
     assert_eq!((owned.run, owned.close), (None, CloseKind::ShutdownWrite));
 }
 
 #[test]
-fn unread_response_holds_the_slot_unlike_uniplex() {
-    // Uniplex releases a keep-alive connection's capacity once the response's EOM is parsed, so
-    // a second request can go out while the first response is unread.
-    let uniplex_available = run_on_host(|context| {
-        Box::pin(async move {
-            let gate = Arc::new(tokio::sync::Notify::new());
-            let (transport, _state) = ScriptedTransport::new([ReadAction::WaitData(
-                Arc::clone(&gate),
-                OK_RESPONSE.to_vec(),
-            )]);
-            let (session, handle) = UniplexSession::new(
-                context,
-                TransportDirection::Upstream,
-                transport,
-                None,
-                upstream_config(),
-            )
-            .unwrap();
-            let (run, available) = futures::join!(session.run(), async {
-                let response = handle
-                    .send_request(
-                        RequestSource::held(Some(get_head()), Vec::new()),
-                        CancellationToken::never(),
-                    )
-                    .await
-                    .unwrap();
-                gate.notify_one();
-                response
-                    .source
-                    .ingress_completion()
-                    .unwrap()
-                    .wait()
-                    .await
-                    .unwrap();
-                let available = handle.outgoing_transaction_activity().available();
-                drop(response);
-                yield_until(|| handle.is_idle()).await;
-                assert!(handle.close_when_idle().unwrap());
-                available
-            });
-            run.unwrap();
-            available
-        })
-    });
-    assert_eq!(uniplex_available, 1);
-    // The owned driver returns the slot once the response is read: its connection carries one
-    // exchange at a time.
+fn unread_response_holds_the_slot() {
+    // The driver returns the slot once the response is read: its connection carries one
+    // exchange at a time, so an unread response holds the slot.
     run_on_host(|context| {
         Box::pin(async move {
             let gate = Arc::new(tokio::sync::Notify::new());
@@ -5276,8 +4798,7 @@ enum EofPoint {
 
 impl EofPoint {
     /// The request's head, and a source of its body whose last event waits for `tail` in
-    /// `MidUpload`; with `head_in_source`, the source yields the head instead (a
-    /// `UniplexSession` client reads it from there).
+    /// `MidUpload`; with `head_in_source`, the source yields the head instead.
     fn request(
         self,
         head_in_source: bool,
@@ -5415,48 +4936,8 @@ fn owned_eof_outcome(point: EofPoint) -> Option<EofOutcome> {
     })
 }
 
-/// A `UniplexSession` HTTP/1.1 client's outcome for `point`.
-fn uniplex_eof_outcome(point: EofPoint) -> EofOutcome {
-    run_on_host(move |context| {
-        Box::pin(async move {
-            let gate = Arc::new(tokio::sync::Notify::new());
-            let tail = Arc::new(tokio::sync::Notify::new());
-            let (transport, state) = ScriptedTransport::new(point.reads(&gate));
-            let (session, handle) = UniplexSession::new(
-                context,
-                TransportDirection::Upstream,
-                transport,
-                None,
-                upstream_config(),
-            )
-            .unwrap();
-            let (_head, source) = point.request(true, &tail);
-            let (run, read) = futures::join!(session.run(), async {
-                match handle
-                    .send_request(source, CancellationToken::never())
-                    .await
-                {
-                    Ok(mut response) => {
-                        release_eof_once_written(&state, point.written(), &gate).await;
-                        read_response(&mut response.source).await
-                    }
-                    Err(error) => ReadResponse {
-                        error: Some(error.code()),
-                        ..ReadResponse::default()
-                    },
-                }
-            });
-            EofOutcome {
-                run: run.err().map(|error| error.code()),
-                read,
-                wire: state.borrow().writes.concat(),
-            }
-        })
-    })
-}
-
 #[test]
-fn eof_before_a_response_fails_the_request_as_uniplex() {
+fn eof_before_a_response_fails_the_request() {
     for point in [
         EofPoint::AfterHead,
         EofPoint::AfterBody,
@@ -5465,26 +4946,14 @@ fn eof_before_a_response_fails_the_request_as_uniplex() {
         let owned = owned_eof_outcome(point).unwrap_or_else(|| {
             panic!("{point:?}: the owned session had not finished {EOF_TURNS} turns after EOF")
         });
-        let uniplex = uniplex_eof_outcome(point);
         assert_eq!(
             owned.read.error,
             Some(HttpErrorCode::TRANSPORT_EOF),
             "{point:?}: the request fails with TRANSPORT_EOF"
         );
-        assert_eq!(
-            (owned.run, &owned.read),
-            (uniplex.run, &uniplex.read),
-            "{point:?}: the run and the response match Uniplex"
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&owned.wire),
-            String::from_utf8_lossy(&uniplex.wire),
-            "{point:?}"
-        );
     }
     // Before commitment, EOF closes admission, so the submission fails and the session does not
-    // write. `UniplexSession` differs here (it writes the request after the EOF, with
-    // `Connection: close`), so this case is checked on its own, not compared.
+    // write, so it writes no bytes to the origin.
     let owned = owned_eof_outcome(EofPoint::BeforeCommit).expect("the owned session finishes");
     assert_eq!(
         owned,
@@ -6233,11 +5702,11 @@ struct ResponseEndOutcome {
     read: ReadResponse,
 }
 
-/// Runs a GET whose response ends as `end` through an owned upstream session, or a
-/// `UniplexSession` client, with `deliver_ingress_before_abort` set to `deliver`. The reader
+/// Runs a GET whose response ends as `end` through an owned upstream session, with
+/// `deliver_ingress_before_abort` set to `deliver`. The reader
 /// starts `SETTLE_TURNS` turns after the origin's bytes are released, so the session has taken
 /// the bytes and their end by then.
-fn response_end_outcome(end: ResponseEnd, owned: bool, deliver: bool) -> ResponseEndOutcome {
+fn response_end_outcome(end: ResponseEnd, deliver: bool) -> ResponseEndOutcome {
     run_on_host(move |context| {
         Box::pin(async move {
             let gate = Arc::new(tokio::sync::Notify::new());
@@ -6252,7 +5721,7 @@ fn response_end_outcome(end: ResponseEnd, owned: bool, deliver: bool) -> Respons
                     read_response(&mut source).await
                 }
             };
-            let (run, read) = if owned {
+            let (run, read) = {
                 let mut options = upstream_options(context, transport);
                 options.io = config;
                 let (session, handle) = OwnedH1UpstreamSession::new(options).unwrap();
@@ -6265,25 +5734,6 @@ fn response_end_outcome(end: ResponseEnd, owned: bool, deliver: bool) -> Respons
                     let (_stream, source, _control) = submission.await.unwrap().into_source_parts();
                     read_late(source).await
                 })
-            } else {
-                let (session, handle) = UniplexSession::new(
-                    context,
-                    TransportDirection::Upstream,
-                    transport,
-                    None,
-                    config,
-                )
-                .unwrap();
-                futures::join!(session.run(), async {
-                    let response = handle
-                        .send_request(
-                            RequestSource::held(Some(get_head()), Vec::new()),
-                            CancellationToken::never(),
-                        )
-                        .await
-                        .unwrap();
-                    read_late(response.source).await
-                })
             };
             ResponseEndOutcome {
                 run: run.err().map(|error| error.code()),
@@ -6294,32 +5744,34 @@ fn response_end_outcome(end: ResponseEnd, owned: bool, deliver: bool) -> Respons
 }
 
 #[test]
-fn received_response_events_precede_an_ingress_abort_as_uniplex() {
+fn received_response_events_precede_an_ingress_abort() {
     for end in ResponseEnd::ALL {
-        let uniplex = response_end_outcome(end, false, true);
-        let owned = response_end_outcome(end, true, true);
+        let owned = response_end_outcome(end, true);
         assert_eq!(
             owned.read,
             end.delivered(),
             "{end:?}: deliver_ingress_before_abort delivers the head and bytes before the error"
         );
-        assert_eq!(
-            owned, uniplex,
-            "{end:?}: the owned session matches Uniplex with deliver_ingress_before_abort on"
-        );
-        let uniplex = response_end_outcome(end, false, false);
-        let owned = response_end_outcome(end, true, false);
-        assert_eq!(
-            owned, uniplex,
-            "{end:?}: the owned session matches Uniplex with deliver_ingress_before_abort off"
-        );
+        let discarded = response_end_outcome(end, false);
+        if owned.read.error.is_some() {
+            assert!(
+                discarded.read.body.is_empty() && discarded.read.error == owned.read.error,
+                "{end:?}: by default the abort discards the queued response: {:?}",
+                discarded.read
+            );
+        } else {
+            assert_eq!(
+                discarded.read, owned.read,
+                "{end:?}: a complete response is kept"
+            );
+        }
     }
 }
 
 #[test]
 fn an_ingress_abort_discards_the_received_response_by_default() {
     // By default, the error reaches the late reader first, carrying the queued head.
-    let owned = response_end_outcome(ResponseEnd::LengthBodyEof, true, false);
+    let owned = response_end_outcome(ResponseEnd::LengthBodyEof, false);
     assert_eq!(
         owned.read,
         ReadResponse {
@@ -6418,7 +5870,7 @@ fn a_connection_reset_mid_body_yields_the_received_bytes_first() {
 /// cancel tests, once its response's head and `first` are queued.
 #[derive(Clone, Copy, Debug)]
 enum OwnedCancel {
-    /// `OwnedH1UpstreamRequest::cancel`, with the error `UniplexStreamAbort` selects.
+    /// `OwnedH1UpstreamRequest::cancel`, with the error a stream abort selects.
     Request,
     /// The request's cancellation token.
     Token,
@@ -6477,55 +5929,10 @@ fn owned_cancel_outcome(cancel: OwnedCancel, deliver: bool) -> ResponseEndOutcom
     })
 }
 
-/// As `owned_cancel_outcome` for a `UniplexSession` client whose caller aborts the stream
-/// with `UniplexStreamAbort`.
-fn uniplex_stream_abort_outcome(deliver: bool) -> ResponseEndOutcome {
-    use crate::experimental::UniplexResponseAbortExt;
-
-    run_on_host(move |context| {
-        Box::pin(async move {
-            let gate = Arc::new(tokio::sync::Notify::new());
-            let (transport, _state) = ScriptedTransport::new(unfinished_response(&gate));
-            let mut config = upstream_config();
-            config.deliver_ingress_before_abort = deliver;
-            let (session, handle) = UniplexSession::new(
-                context,
-                TransportDirection::Upstream,
-                transport,
-                None,
-                config,
-            )
-            .unwrap();
-            let (run, read) = futures::join!(session.run(), async {
-                let mut response = handle
-                    .send_request(
-                        RequestSource::held(Some(get_head()), Vec::new()),
-                        CancellationToken::never(),
-                    )
-                    .await
-                    .unwrap();
-                gate.notify_one();
-                settle().await;
-                response
-                    .take_stream_abort()
-                    .expect("a live stream's abort")
-                    .abort();
-                settle().await;
-                read_response(&mut response.source).await
-            });
-            ResponseEndOutcome {
-                run: run.err().map(|error| error.code()),
-                read,
-            }
-        })
-    })
-}
-
 #[test]
-fn a_request_cancel_discards_the_received_response_as_a_uniplex_stream_abort() {
+fn a_request_cancel_discards_the_received_response() {
     for deliver in [true, false] {
         let owned = owned_cancel_outcome(OwnedCancel::Request, deliver);
-        let uniplex = uniplex_stream_abort_outcome(deliver);
         assert_eq!(
             owned.read,
             ReadResponse {
@@ -6534,12 +5941,7 @@ fn a_request_cancel_discards_the_received_response_as_a_uniplex_stream_abort() {
             },
             "deliver {deliver}: the consumer's cancel discards the queued head and bytes"
         );
-        assert_eq!(
-            owned.read, uniplex.read,
-            "deliver {deliver}: the owned reader gets what a Uniplex stream abort leaves"
-        );
-        // The runs differ. A Uniplex stream abort leaves the session to finish, while a
-        // cancel of an unfinished owned exchange closes its connection.
+        // A cancel of an unfinished exchange closes its connection.
         assert_eq!(owned.run, Some(HttpErrorCode::CANCEL));
     }
 }
@@ -6617,32 +6019,18 @@ fn caller_chunked_bodiless_post() -> (HttpHeaderEvent, Vec<HttpBodyEvent>) {
 }
 
 /// Sends `request`, then a `GET /` when the connection admits one, through an owned upstream
-/// session and a `UniplexSession` client that share `unframed_config(unframed)`; asserts that
-/// they read, write, reuse and close alike, and returns the owned session's first request's
-/// bytes and whether it reused the connection.
+/// session configured by `unframed_config(unframed)`, and returns the first request's bytes
+/// and whether the session reused the connection.
 fn unframed_outcome(name: &str, request: RequestFn, unframed: bool) -> (Vec<u8>, bool) {
     let config = unframed_config(unframed);
-    let uniplex = uniplex_reuse_outcome_with(config, request, OK_RESPONSE, false, None);
     let owned = owned_reuse_outcome_with(config, request, OK_RESPONSE, false, None);
-    assert_eq!(owned.first, uniplex.first, "{name}");
     assert_eq!(owned.first.body, b"ok", "{name}");
-    assert_eq!(
-        String::from_utf8_lossy(&owned.wire),
-        String::from_utf8_lossy(&uniplex.wire),
-        "{name}: every byte both connections wrote"
-    );
-    assert_eq!(owned.reused, uniplex.reused, "{name}: the reuse decision");
-    assert_eq!(
-        (owned.run, owned.close),
-        (uniplex.run, uniplex.close),
-        "{name}"
-    );
     let first = owned.wire[..owned.wire.len() - owned.second_wire.len()].to_vec();
     (first, owned.reused)
 }
 
 #[test]
-fn bodiless_requests_go_out_unframed_as_uniplex_when_enabled() {
+fn bodiless_requests_go_out_unframed_when_enabled() {
     // (name, request, its bytes with unframed bodiless requests on, whether the connection is
     // then reused)
     let cases: [(&str, RequestFn, &[u8], bool); 6] = [
@@ -6697,7 +6085,7 @@ fn bodiless_requests_go_out_unframed_as_uniplex_when_enabled() {
 }
 
 #[test]
-fn bodiless_posts_are_framed_as_uniplex_by_default() {
+fn bodiless_posts_are_framed_by_default() {
     // (name, request, its bytes with unframed bodiless requests off, whether the connection is
     // then reused)
     let cases: [(&str, RequestFn, &[u8], bool); 2] = [
@@ -7432,7 +6820,7 @@ fn owned_h1_upstream_pause_timeout_waits_for_a_held_write() {
     });
 }
 
-/// The stream read timeout's update policy matches `UniplexSession`'s HTTP/1.1 policy. A
+/// The stream read timeout's update policy. A
 /// request with a body replaces a consumer update made before its end is serialized when
 /// the driver arms the session timeout there, so swapping the two arms fails here. A
 /// bodiless request is already armed at its commit, so the consumer's later update wins.
@@ -8059,7 +7447,7 @@ mod idle_peer_close {
     /// alone would wake the session's parked read.
     /// The session runs in the same task: `futures::join!` polls it right after the steps.
     fn idle_reuse(steps: &'static [IdlePeer]) -> IdleReuse {
-        crate::uniplex_tests::run_on_hosted_worker(move |context| {
+        crate::http1_tests::run_on_hosted_worker(move |context| {
             Box::pin(async move {
                 use std::io::Read;
                 use std::io::Write;
@@ -8505,7 +7893,7 @@ fn a_cancellation_racing_a_refusal_follows_it() {
                 HttpSourceHolder::empty(),
                 token.token(),
             );
-            crate::experimental::after_next_refusal_cause_sample(move || {
+            crate::owned::after_next_refusal_cause_sample(move || {
                 token.request_cancellation();
             });
             let (_run, progress) = futures::join!(session.run(), async {
@@ -8621,8 +8009,7 @@ impl crate::driver::SessionWriteQueue for RequestFenceQueue {
 }
 
 /// Reads and closes through a [`ScriptedTransport`]; writes wait for a [`RequestFence`],
-/// directly or, when `queued`, through a [`RequestFenceQueue`]. `UniplexSession` does not use a
-/// write queue, so it writes directly either way.
+/// directly or, when `queued`, through a [`RequestFenceQueue`].
 struct RequestFenceTransport {
     inner: Rc<ScriptedTransport>,
     state: Rc<RefCell<TransportState>>,
@@ -8685,21 +8072,6 @@ impl SessionTransport for RequestFenceTransport {
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.inner.close_with_reset(context)
     }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
-    }
 }
 
 fn written_text(state: &TransportState) -> String {
@@ -8720,13 +8092,12 @@ struct ReadErrorDuringWrite {
     unread: usize,
 }
 
-/// Sends `request` through an owned upstream session (`owned`) or a `UniplexSession` client,
+/// Sends `request` through an owned upstream session,
 /// with `maximum_write_size`, holding every write at a fence. Once the first write starts, the
 /// connection's read fails; the fence opens after the session has had turns to act on the
 /// failure, and the first write completes as `first`. Response bytes follow the failed read in
 /// the script, for a session that would read again.
 fn read_error_during_request_write(
-    owned: bool,
     queued: bool,
     first: FirstWrite,
     maximum_write_size: usize,
@@ -8764,7 +8135,7 @@ fn read_error_during_request_write(
                 held
             };
             let (head, body) = request();
-            let (run, response, (held_close, held_written)) = if owned {
+            let (run, response, (held_close, held_written)) = {
                 let mut options = upstream_options(context.clone(), transport);
                 options.io = config;
                 let (session, handle) = OwnedH1UpstreamSession::new(options).unwrap();
@@ -8786,31 +8157,6 @@ fn read_error_during_request_write(
                     },
                     script
                 )
-            } else {
-                let (session, handle) = UniplexSession::new(
-                    context.clone(),
-                    TransportDirection::Upstream,
-                    transport,
-                    None,
-                    config,
-                )
-                .unwrap();
-                futures::join!(
-                    session.run(),
-                    async {
-                        match handle
-                            .send_request(
-                                RequestSource::held(Some(head), body),
-                                CancellationToken::never(),
-                            )
-                            .await
-                        {
-                            Ok(mut response) => read_response(&mut response.source).await.error,
-                            Err(error) => Some(error.code()),
-                        }
-                    },
-                    script
-                )
             };
             let state = state.borrow();
             ReadErrorDuringWrite {
@@ -8826,21 +8172,19 @@ fn read_error_during_request_write(
     })
 }
 
-/// A read that fails while a request's write is outstanding fails the connection as
-/// `UniplexSession` does (`reset_after_draining_writes`). The response fails and the session
+/// A read that fails while a request's write is outstanding fails the connection.
+/// The response fails and the session
 /// stops reading. The transport resets only once the already serialized request bytes are
 /// written. Here the head is longer than one write, so part of it waits behind the outstanding
 /// write. The read error stays the run's error even if that write then fails too.
 #[test]
-fn a_read_error_during_a_request_write_writes_the_serialized_request_as_uniplex() {
+fn a_read_error_during_a_request_write_writes_the_serialized_request() {
     let head = "GET / HTTP/1.1\r\nHost: origin\r\nConnection: keep-alive\r\n\r\n";
     for queued in [false, true] {
         for first in [FirstWrite::Full, FirstWrite::Fail] {
             let case = format!("queued {queued}, first write {first:?}");
             let request = || (get_head(), Vec::<HttpBodyEvent>::new());
-            let owned = read_error_during_request_write(true, queued, first, 24, request);
-            let uniplex = read_error_during_request_write(false, queued, first, 24, request);
-            assert_eq!(owned, uniplex, "{case}");
+            let owned = read_error_during_request_write(queued, first, 24, request);
             assert_eq!(
                 owned,
                 ReadErrorDuringWrite {
@@ -8861,8 +8205,8 @@ fn a_read_error_during_a_request_write_writes_the_serialized_request_as_uniplex(
     }
 }
 
-/// As `a_read_error_during_a_request_write_writes_the_serialized_request_as_uniplex`, with a
-/// request body. Both sessions serialize the ready body with its head before the read fails,
+/// As `a_read_error_during_a_request_write_writes_the_serialized_request`, with a
+/// request body. The driver serializes the ready body with its head before the read fails,
 /// then finish writing those bytes before resetting the transport.
 #[test]
 fn a_read_error_during_a_request_write_writes_the_serialized_body() {
@@ -8870,22 +8214,9 @@ fn a_read_error_during_a_request_write_writes_the_serialized_body() {
     for queued in [false, true] {
         let case = format!("queued {queued}");
         let request = || scripted_request(false);
-        let owned = read_error_during_request_write(
-            true,
-            queued,
-            FirstWrite::Full,
-            maximum_write_size,
-            request,
-        );
-        let uniplex = read_error_during_request_write(
-            false,
-            queued,
-            FirstWrite::Full,
-            maximum_write_size,
-            request,
-        );
+        let owned =
+            read_error_during_request_write(queued, FirstWrite::Full, maximum_write_size, request);
         let head_and_body = "POST /upload HTTP/1.1\r\nHost: origin\r\nConnection: keep-alive\r\nContent-Length: 11\r\n\r\nhello world";
-        assert_eq!(owned, uniplex, "{case}");
         assert_eq!(
             owned,
             ReadErrorDuringWrite {
@@ -8916,8 +8247,7 @@ enum ReadFailure {
 
 /// A failed read the driver has received before it commits a queued request closes admission
 /// first, as a peer EOF does. The request fails unprocessed, the session does not write,
-/// and the connection resets, as `UniplexSession` fails a request whose head it has not
-/// serialized when it processes a read error.
+/// and the connection resets.
 #[test]
 fn a_read_error_received_before_commit_refuses_the_request_unprocessed() {
     for failure in [
@@ -9188,21 +8518,6 @@ impl SessionTransport for PoisonedReads {
 
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.inner.close_with_reset(context)
-    }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
     }
 }
 
@@ -9831,21 +9146,6 @@ impl SessionTransport for PushedReadTransport {
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.reads.resets.fetch_add(1, Ordering::SeqCst);
         self.inner.close_with_reset(context)
-    }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
     }
 }
 
@@ -11962,21 +11262,6 @@ mod pull_through {
                 hook();
             }
             reset
-        }
-
-        fn byte_event_capability(
-            &self,
-            context: &WorkerContext,
-        ) -> Result<ByteEventCapability, HttpError> {
-            self.inner.byte_event_capability(context)
-        }
-
-        fn register_byte_event(
-            &self,
-            context: &WorkerContext,
-            registration: HttpByteEventRegistration,
-        ) -> Result<(), ByteEventRegistrationError> {
-            self.inner.register_byte_event(context, registration)
         }
     }
 

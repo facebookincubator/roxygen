@@ -28,71 +28,47 @@ use std::thread::ThreadId;
 use std::time::Duration;
 
 use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::connection::ConnectionContext;
-use roxygen_core::connection::OriginSecurity;
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::connection::TransportSecurity;
-use roxygen_core::connection::UpstreamOrigin;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpBodyEvent;
 use roxygen_core::events::HttpHeaderEvent;
 use roxygen_core::fixed_source::HttpFixedSource;
-use roxygen_core::handler::HandlerSessionContext;
-use roxygen_core::handler::HttpHandler;
-use roxygen_core::handler::LocalHandlerFuture;
 use roxygen_core::http::CodecProtocol;
 use roxygen_core::http::HttpMethod;
 use roxygen_core::message::HttpMessage;
-use roxygen_core::message::SocketAddress;
 use roxygen_core::source::HttpSource;
 use roxygen_core::source::LocalSourceFuture;
-use roxygen_core::source_filter::HttpSourceFilterHooks;
 use roxygen_core::source_holder::HttpSourceHolder;
-use roxygen_core::url::Url;
-use roxygen_core::url::UrlMode;
 use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::managed::RuntimeConfig;
 use roxygen_runtime::managed::RuntimeOwner;
-use roxygen_runtime::worker::SubmitError;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerState;
-use roxygen_server::scoped_server::ScopedHttpServer;
-use roxygen_server::server::ServerConfig;
 use roxygen_session::driver::RunSummary;
-use roxygen_session::http2::stats::Http2SessionStats;
-use roxygen_session::session::LifecycleEvent;
-use roxygen_session::session::LifecycleObserver;
 use roxygen_transport::byte_stream::ByteStreamLimits;
-use roxygen_transport::byte_stream::PeerIdentity;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
-use roxygen_transport::established::adopt_local_with_completion;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::io::DuplexStream;
 use tokio::io::ReadBuf;
 use tokio::sync::oneshot;
 
-use crate::RequestSpec;
-use crate::classic_client::ClassicHttpClient;
 use crate::connector::ClientAttachOptions;
-use crate::connector::ClientSession;
 use crate::connector::SessionRequestCancellation;
 use crate::connector::completion_waiters_for_test;
 use crate::connector::head_wait_probe;
 use crate::connector::session_completion_for_test;
 use crate::connector::wait_session_completion;
+use crate::owned::OwnedClientSession;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn limits() -> ByteStreamLimits {
     ByteStreamLimits::new(64 * 1024, 64 * 1024, 8).expect("bounded transport")
-}
-
-fn endpoint(address: std::net::SocketAddr) -> TransportEndpoint {
-    TransportEndpoint::Socket(SocketAddress::new(address.ip().to_string(), address.port()))
 }
 
 fn wait<Work: Future>(future: Work) -> Work::Output {
@@ -127,155 +103,6 @@ where
     result
 }
 
-struct EchoHandler;
-
-impl HttpHandler for EchoHandler {
-    fn handle_request(
-        &self,
-        _context: HandlerSessionContext,
-        mut request: HttpSourceHolder,
-    ) -> LocalHandlerFuture {
-        Box::pin(async move {
-            let headers = request.read_header_event().await?;
-            let mut body = BufQueue::new(256 * 1024);
-            if !headers.eom() {
-                loop {
-                    let event = request.read_body_event(1024).await?;
-                    if let Some(data) = event.as_body() {
-                        body.append(&mut data.clone_shared())
-                            .expect("bounded upload");
-                    }
-                    if event.eom() {
-                        break;
-                    }
-                }
-            }
-            Ok(HttpSourceHolder::new(Box::new(
-                HttpFixedSource::make_fixed_response(200, Some(body)).expect("valid response"),
-            )))
-        })
-    }
-}
-
-struct OrderedCallbacks(Rc<RefCell<Vec<&'static str>>>);
-
-impl LifecycleObserver for OrderedCallbacks {
-    fn on_event(&self, event: LifecycleEvent) {
-        match event {
-            LifecycleEvent::TransactionAttached => self.0.borrow_mut().push("attached"),
-            LifecycleEvent::TransactionDetached { .. } => self.0.borrow_mut().push("detached"),
-            _ => {}
-        }
-    }
-}
-
-impl Http2SessionStats for OrderedCallbacks {
-    fn record_transaction_opened(&self) {
-        self.0.borrow_mut().push("opened");
-    }
-
-    fn record_transaction_closed(&self) {
-        self.0.borrow_mut().push("closed");
-    }
-}
-
-fn start_server(protocol: CodecProtocol) -> ScopedHttpServer {
-    ScopedHttpServer::start(
-        ServerConfig {
-            plaintext_protocol: protocol,
-            shutdown_on_signals: Vec::new(),
-            ..ServerConfig::default()
-        },
-        Arc::new(|_| Rc::new(EchoHandler)),
-        None,
-    )
-    .expect("native peer starts")
-}
-
-#[test]
-fn client_attachment() {
-    fn transferable<Value: Send + Sync>() {}
-    transferable::<ConnectionContext>();
-    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
-        let server = start_server(protocol);
-        let address = server.address().expect("peer address");
-        let identity = PeerIdentity::new(b"connector-identity");
-        run_on_worker(move |context| async move {
-            let stream = tokio::net::TcpStream::connect(address)
-                .await
-                .expect("application connector");
-            let local = endpoint(stream.local_addr().expect("local address"));
-            let peer = endpoint(address);
-            let transport = adopt_local(
-                &context,
-                EstablishedIo::new(stream, local.clone(), peer.clone(), Some(identity.clone())),
-                ByteStreamLimits::new(4096, 4096, 8).expect("bounded transport"),
-            )
-            .expect("I/O adopted");
-            let callbacks = Rc::new(RefCell::new(Vec::new()));
-            let mut options = ClientAttachOptions::new(protocol, TransportSecurity::Plaintext);
-            options.upstream_origin = Some(UpstreamOrigin::new(
-                "logical-origin.example:443",
-                OriginSecurity::Https,
-            ));
-            options.session.lifecycle_observer =
-                Some(Rc::new(OrderedCallbacks(Rc::clone(&callbacks))));
-            options.session.session_stats = Some(Rc::new(OrderedCallbacks(Rc::clone(&callbacks))));
-            let session = ClientSession::attach_transport(&context, transport, options)
-                .expect("client attached");
-            let metadata = Arc::clone(session.connection_context());
-            assert_eq!(metadata.local_endpoint(), &local);
-            assert_eq!(metadata.peer_endpoint(), &peer);
-            assert_eq!(metadata.security(), TransportSecurity::Plaintext);
-            assert_eq!(
-                metadata.peer_identity(),
-                Some(b"connector-identity".as_slice())
-            );
-            assert_eq!(
-                metadata.peer_identity().map(<[u8]>::as_ptr),
-                Some(identity.as_bytes().as_ptr()),
-                "the connection context shares the transport's identity bytes"
-            );
-            assert_eq!(
-                metadata
-                    .upstream_origin()
-                    .expect("explicit origin")
-                    .security(),
-                OriginSecurity::Https
-            );
-            let payload = vec![0x71; 128 * 1024];
-            let url = Url::parse(
-                "http://header-authority.example/upload",
-                false,
-                UrlMode::StrictCompat,
-            );
-            let mut response =
-                ClassicHttpClient::request(&session, None, RequestSpec::post(url, &payload))
-                    .await
-                    .expect("exchange succeeds");
-            assert_eq!(response.headers.status_code().expect("status"), 200);
-            assert_eq!(
-                response
-                    .body
-                    .coalesce(payload.len())
-                    .expect("bounded response"),
-                payload.as_slice()
-            );
-            assert_eq!(
-                session.connection_context(),
-                &metadata,
-                "request authority cannot rewrite connection context"
-            );
-            session.close_when_idle().expect("graceful drain");
-            session.wait_closed().await.expect("session tasks finish");
-            assert_eq!(
-                *callbacks.borrow(),
-                ["attached", "opened", "closed", "detached"]
-            );
-        });
-    }
-}
-
 struct Gate {
     started: Option<oneshot::Sender<()>>,
     release: oneshot::Receiver<()>,
@@ -305,12 +132,6 @@ impl CloseTrace {
             let _ = events.pop_front();
         }
         events.push_back(event);
-    }
-}
-
-impl LifecycleObserver for CloseTrace {
-    fn on_event(&self, event: LifecycleEvent) {
-        self.record(format!("lifecycle={event:?}"));
     }
 }
 
@@ -466,7 +287,7 @@ fn client_attachment_rejects_protocol_and_precancellation() {
                 cancellation.request_cancellation();
                 options.cancellation = cancellation.token();
             }
-            let error = ClientSession::attach_transport(&context, transport, options)
+            let error = OwnedClientSession::attach(&context, transport, options)
                 .err()
                 .expect("attachment rejected");
             assert_eq!(
@@ -505,8 +326,7 @@ fn client_attachment_cancellation_closes_admission_before_driver_poll() {
         let mut options =
             ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
         options.cancellation = cancellation.token();
-        let session =
-            ClientSession::attach_transport(&context, transport, options).expect("attached");
+        let session = OwnedClientSession::attach(&context, transport, options).expect("attached");
         cancellation.request_cancellation();
         assert!(session.reserve_request().is_err());
         assert!(!session.supports_more_transactions());
@@ -631,13 +451,10 @@ fn check_header_cancellation(cancel_from_header_poll: bool) {
                 )
                 .expect("adopted fixture");
                 let cancellation = Rc::new(CancellationSource::new());
-                let events = Rc::new(RefCell::new(Vec::new()));
                 let mut options =
                     ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
                 options.cancellation = cancellation.token();
-                options.session.lifecycle_observer =
-                    Some(Rc::new(OrderedCallbacks(Rc::clone(&events))));
-                let session = ClientSession::attach_transport(&context, transport, options)
+                let session = OwnedClientSession::attach(&context, transport, options)
                     .expect("attached session");
                 let cancel: Rc<dyn Fn()> = if attachment_cancellation {
                     let cancellation = Rc::clone(&cancellation);
@@ -653,11 +470,24 @@ fn check_header_cancellation(cancel_from_header_poll: bool) {
                     Box::new(move || cancel()) as Box<dyn FnOnce()>
                 });
                 let (source, release, probe) = held_request_headers(on_ready);
-                let mut request = if reserved {
+                let mut request: std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = Result<
+                                    crate::owned::OwnedClientResponse,
+                                    roxygen_core::error::HttpError,
+                                >,
+                            >,
+                    >,
+                > = if reserved {
                     let reservation = session.reserve_request().expect("request reserved");
-                    session.send_reserved_request(source, reservation, CancellationToken::never())
+                    Box::pin(session.send_reserved_request(
+                        source,
+                        reservation,
+                        CancellationToken::never(),
+                    ))
                 } else {
-                    session.send_request(source, CancellationToken::never())
+                    Box::pin(session.send_request(source, CancellationToken::never()))
                 };
                 let wake = Arc::new(RequestWake::default());
                 let waker = Waker::from(Arc::clone(&wake));
@@ -668,7 +498,6 @@ fn check_header_cancellation(cancel_from_header_poll: bool) {
                         .is_pending()
                 );
                 assert_eq!(probe.polls.get(), 1);
-                assert_eq!(*events.borrow(), ["attached"]);
                 if cancel_from_header_poll {
                     release
                         .send(())
@@ -692,10 +521,12 @@ fn check_header_cancellation(cancel_from_header_poll: bool) {
                     1,
                     "source disposed before request completes"
                 );
-                assert_eq!(
-                    *events.borrow(),
-                    ["attached", "detached"],
-                    "reservation released"
+                // Capacity reads as zero for any closed admission, so it cannot
+                // show that cancellation released the reservation. The driver's
+                // own request tracking can.
+                assert!(
+                    !session.has_outstanding_requests(),
+                    "cancellation released the reservation"
                 );
                 assert_eq!(
                     session
@@ -772,7 +603,7 @@ fn reserved_request_cancellation_after_response_eom_stops_upload_and_reuses_h2()
             limits(),
         )
         .expect("adopted fixture");
-        let session = ClientSession::attach_transport(
+        let session = OwnedClientSession::attach(
             &context,
             transport,
             ClientAttachOptions::new(CodecProtocol::Http2, TransportSecurity::Plaintext),
@@ -793,17 +624,22 @@ fn reserved_request_cancellation_after_response_eom_stops_upload_and_reuses_h2()
             }));
             let cancellation = CancellationSource::new();
             let reservation = session.reserve_request().unwrap();
-            let mut response = session
+            let response = session
                 .send_reserved_request(request, reservation, cancellation.token())
                 .await
                 .unwrap();
-            assert!(response.source.read_header_event().await.unwrap().eom());
+            let mut response_source = response.source.into_source_owner().into_source_holder();
+            assert!(response_source.read_header_event().await.unwrap().eom());
             assert!(
                 state.polls.get() > 0,
                 "upload is pending after full response"
             );
             assert_eq!(state.stops.get(), 0, "response EOM must not cancel upload");
-            let mut completion = response.completion.wait();
+            let mut completion = response
+                .request
+                .completion()
+                .expect("exchange completion")
+                .wait();
             poll_fn(|context| {
                 assert!(completion.as_mut().poll(context).is_pending());
                 Poll::Ready(())
@@ -824,14 +660,21 @@ fn reserved_request_cancellation_after_response_eom_stops_upload_and_reuses_h2()
             let request = HttpSourceHolder::new(Box::new(
                 HttpFixedSource::make_get_request(b"/later", None).unwrap(),
             ));
-            let mut response = session
+            let response = session
                 .send_reserved_request(request, reservation, CancellationToken::never())
                 .await
                 .unwrap();
-            let headers = response.source.read_header_event().await.unwrap();
+            let mut response_source = response.source.into_source_owner().into_source_holder();
+            let headers = response_source.read_header_event().await.unwrap();
             assert_eq!(headers.headers().response_status(), Some(204));
             assert!(headers.eom());
-            response.completion.wait().await.unwrap();
+            response
+                .request
+                .completion()
+                .expect("exchange completion")
+                .wait()
+                .await
+                .unwrap();
             session.cancel();
             let _ = session.wait_closed().await;
         };
@@ -876,7 +719,7 @@ fn client_attachment_preserves_reserved_drain_policy() {
             limits(),
         )
         .expect("adopted fixture");
-        let session = ClientSession::attach_transport(
+        let session = OwnedClientSession::attach(
             &context,
             transport,
             ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext),
@@ -885,8 +728,11 @@ fn client_attachment_preserves_reserved_drain_policy() {
         let reservation = session.reserve_request().expect("request reserved");
         session.initiate_drain().expect("graceful drain");
         let (source, release, probe) = held_request_headers(None);
-        let mut request =
-            session.send_reserved_request(source, reservation, CancellationToken::never());
+        let mut request = Box::pin(session.send_reserved_request(
+            source,
+            reservation,
+            CancellationToken::never(),
+        ));
         assert!(
             request
                 .as_mut()
@@ -910,109 +756,6 @@ fn client_attachment_preserves_reserved_drain_policy() {
             .await
             .expect("reservation and session joined");
     });
-}
-
-#[test]
-fn client_attachment_preserves_reserved_request_during_quiescence() {
-    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
-        let server = start_server(protocol);
-        let address = server.address().expect("peer address");
-        let mut owner = RuntimeOwner::start(RuntimeConfig {
-            workers: 1,
-            command_capacity: 1,
-        })
-        .expect("owner starts");
-        let runtime = owner.handle();
-        let worker = runtime.worker(0).expect("worker exists");
-        let quiesce_handle = runtime.clone();
-        let initialized = worker
-            .call_local(move |context| async move {
-                let io = tokio::net::TcpStream::connect(address)
-                    .await
-                    .expect("connected I/O");
-                let transport = adopt_local(
-                    &context,
-                    EstablishedIo::new(io, TransportEndpoint::Unknown, endpoint(address), None),
-                    limits(),
-                )
-                .expect("adopted fixture");
-                let session = ClientSession::attach_transport(
-                    &context,
-                    transport,
-                    ClientAttachOptions::new(protocol, TransportSecurity::Plaintext),
-                )
-                .expect("attached session");
-                let reservation = session
-                    .reserve_request()
-                    .expect("request reserved before drain");
-                drop(quiesce_handle.quiesce(TIMEOUT));
-                assert!(!context.handle().is_accepting());
-                assert_eq!(context.handle().state(), WorkerState::Open);
-                assert!(session.reserve_request().is_err(), "new requests rejected");
-                let (source, release, probe) = held_request_headers(None);
-                let mut request =
-                    session.send_reserved_request(source, reservation, CancellationToken::never());
-                assert!(
-                    request
-                        .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                        .is_pending()
-                );
-                release
-                    .send(())
-                    .expect("finish reserved request preparation");
-                let mut response = request
-                    .await
-                    .expect("reserved request admitted during grace");
-                let mut headers = response
-                    .source
-                    .read_header_event()
-                    .await
-                    .expect("response headers");
-                assert_eq!(
-                    headers
-                        .headers_mut()
-                        .status_code()
-                        .expect("response status"),
-                    200
-                );
-                let mut body = BufQueue::new(64);
-                if !headers.eom() {
-                    loop {
-                        let event = response
-                            .source
-                            .read_body_event(64)
-                            .await
-                            .expect("response body");
-                        if let Some(data) = event.as_body() {
-                            body.append(&mut data.clone_shared())
-                                .expect("bounded response");
-                        }
-                        if event.eom() {
-                            break;
-                        }
-                    }
-                }
-                assert_eq!(
-                    body.coalesce(64).expect("response bytes").as_ref(),
-                    b"request-body"
-                );
-                session
-                    .wait_closed()
-                    .await
-                    .expect("reserved request and session joined");
-                assert_eq!(
-                    probe.stops.get(),
-                    0,
-                    "grace does not cancel reserved source"
-                );
-                assert_eq!(probe.drops.get(), 1);
-            })
-            .expect("initializer admitted");
-        wait(initialized).expect("reserved request finishes during grace");
-        wait(runtime.quiesce(TIMEOUT)).expect("all scopes joined");
-        assert_eq!(owner.join().expect("physical join").workers_forced, 0);
-    }
 }
 
 #[test]
@@ -1051,7 +794,7 @@ fn client_attachment_rejects_quiescing_open_worker() {
                 .expect("I/O adopted before admission closes");
                 drop(quiescing.quiesce(TIMEOUT));
                 assert_eq!(context.handle().state(), WorkerState::Open);
-                let error = ClientSession::attach_transport(
+                let error = OwnedClientSession::attach(
                     &context,
                     transport,
                     ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext),
@@ -1076,1033 +819,7 @@ fn client_attachment_handle_stays_local() {
     }
     impl<Value: ?Sized> AmbiguousIfSend<()> for Value {}
     impl<Value: ?Sized + Send> AmbiguousIfSend<Invalid> for Value {}
-    let _ = <ClientSession as AmbiguousIfSend<_>>::marker;
-}
-
-#[test]
-fn client_attachment_quiescence_joins_pending_close_after_initializer() {
-    let server = start_server(CodecProtocol::Http11);
-    let address = server.address().expect("peer address");
-    let mut owner = RuntimeOwner::start(RuntimeConfig {
-        workers: 1,
-        command_capacity: 1,
-    })
-    .expect("owner starts");
-    let runtime = owner.handle();
-    let worker = runtime.worker(0).expect("worker exists");
-    let drops = Arc::new(AtomicUsize::new(0));
-    let owner_drops = Arc::clone(&drops);
-    let trace = CloseTrace::default();
-    let owner_trace = trace.clone();
-    let (flush_started, flush_started_rx) = oneshot::channel();
-    let (flush_release, flush_release_rx) = oneshot::channel();
-    let (shutdown_started, shutdown_started_rx) = oneshot::channel();
-    let (shutdown_release, shutdown_release_rx) = oneshot::channel();
-    let quiesce_handle = runtime.clone();
-    let initialized = worker
-        .call_local(move |context| async move {
-            let io = tokio::net::TcpStream::connect(address)
-                .await
-                .expect("connected I/O");
-            let gate_enabled = Rc::new(Cell::new(false));
-            let transport = adopt_local(
-                &context,
-                EstablishedIo::new(
-                    ProbeIo {
-                        io,
-                        owner: std::thread::current().id(),
-                        drops: owner_drops,
-                        gate_enabled: Rc::clone(&gate_enabled),
-                        flush: Some(Gate {
-                            started: Some(flush_started),
-                            release: flush_release_rx,
-                        }),
-                        shutdown: Some(Gate {
-                            started: Some(shutdown_started),
-                            release: shutdown_release_rx,
-                        }),
-                        trace: Some(owner_trace.clone()),
-                    },
-                    TransportEndpoint::Unknown,
-                    endpoint(address),
-                    None,
-                ),
-                limits(),
-            )
-            .expect("adopted I/O");
-            let mut options =
-                ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
-            options.session.lifecycle_observer = Some(Rc::new(owner_trace.clone()));
-            let session = ClientSession::attach_transport(&context, transport, options)
-                .expect("attached session");
-            let url = Url::parse("http://peer.example/", false, UrlMode::StrictCompat);
-            let _response =
-                ClassicHttpClient::request(&session, None, RequestSpec::post(url, b"bytes"))
-                    .await
-                    .expect("exchange");
-            owner_trace.record(format!(
-                "response received: finished={}, draining={}, active_transactions={}",
-                session.is_finished(),
-                session.is_draining(),
-                session.active_transactions()
-            ));
-            gate_enabled.set(true);
-            owner_trace.record("flush gate enabled".to_owned());
-            context.handle().submit(|_| {}).expect("fill command queue");
-            assert_eq!(
-                context.handle().submit(|_| {}),
-                Err(SubmitError::Overloaded)
-            );
-            owner_trace.record("quiesce requested".to_owned());
-            drop(quiesce_handle.quiesce(TIMEOUT));
-            assert!(
-                session.reserve_request().is_err(),
-                "quiesce closes new request admission synchronously"
-            );
-            drop(session.wait_closed());
-            drop(session);
-            owner_trace
-                .record("initializer completion observation and session handle dropped".to_owned());
-        })
-        .expect("initializer admitted");
-    wait(async {
-        initialized.await.unwrap_or_else(|error| {
-            panic!("initializer finishes: {error:?}; last_64_events={trace:?}")
-        });
-        trace.record("initializer joined".to_owned());
-        flush_started_rx.await.unwrap_or_else(|error| {
-            panic!(
-                "close flush starts: {error:?}; worker_state={:?}; drops={}; last_64_events={trace:?}",
-                worker.state(),
-                drops.load(Ordering::SeqCst)
-            )
-        });
-        let mut quiesced = Box::pin(runtime.quiesce(TIMEOUT));
-        assert!(
-            quiesced
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending(),
-            "quiescence stays pending before flush release; last_64_events={trace:?}"
-        );
-        assert_eq!(worker.state(), WorkerState::Open);
-        assert_eq!(drops.load(Ordering::SeqCst), 0);
-        assert_eq!(worker.submit(|_| {}), Err(SubmitError::Closed));
-        trace.record("release flush".to_owned());
-        flush_release
-            .send(())
-            .unwrap_or_else(|error| panic!("allow flush: {error:?}; last_64_events={trace:?}"));
-        shutdown_started_rx.await.unwrap_or_else(|error| {
-            panic!(
-                "shutdown starts: {error:?}; worker_state={:?}; drops={}; last_64_events={trace:?}",
-                worker.state(),
-                drops.load(Ordering::SeqCst)
-            )
-        });
-        assert!(
-            quiesced
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending(),
-            "quiescence stays pending before shutdown release; last_64_events={trace:?}"
-        );
-        trace.record("release shutdown".to_owned());
-        shutdown_release
-            .send(())
-            .unwrap_or_else(|error| panic!("allow shutdown: {error:?}; last_64_events={trace:?}"));
-        quiesced.await.unwrap_or_else(|error| {
-            panic!("session and transport scopes finish: {error:?}; last_64_events={trace:?}")
-        });
-    });
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
-    let report = owner.join().expect("physical owner join");
-    assert_eq!(report.workers_joined, 1);
-    assert_eq!(report.workers_forced, 0);
-}
-
-struct ReadFailureControl {
-    fail: Cell<bool>,
-    waker: RefCell<Option<Waker>>,
-    observed: RefCell<Option<oneshot::Sender<()>>>,
-}
-
-impl ReadFailureControl {
-    fn fail(&self) {
-        self.fail.set(true);
-        if let Some(waker) = self.waker.borrow_mut().take() {
-            waker.wake();
-        }
-    }
-}
-
-struct ReadFailureIo {
-    io: tokio::net::TcpStream,
-    failure: Rc<ReadFailureControl>,
-}
-
-impl AsyncRead for ReadFailureIo {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.failure.fail.get() {
-            if let Some(observed) = self.failure.observed.borrow_mut().take() {
-                observed.send(()).expect("native read error observed");
-            }
-            return Poll::Ready(Err(io::Error::other("read failed after repeated grace")));
-        }
-        let result = Pin::new(&mut self.io).poll_read(context, buffer);
-        if result.is_pending() {
-            self.failure.waker.replace(Some(context.waker().clone()));
-        }
-        result
-    }
-}
-
-impl AsyncWrite for ReadFailureIo {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(context, buffer)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(context)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(context)
-    }
-}
-
-enum PendingCloseRelease {
-    Flush {
-        flush: oneshot::Sender<()>,
-        shutdown_started: oneshot::Receiver<()>,
-        shutdown: oneshot::Sender<()>,
-    },
-    Shutdown(oneshot::Sender<()>),
-}
-
-impl PendingCloseRelease {
-    fn is_closed(&self) -> bool {
-        match self {
-            Self::Flush {
-                flush, shutdown, ..
-            } => flush.is_closed() && shutdown.is_closed(),
-            Self::Shutdown(shutdown) => shutdown.is_closed(),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum AfterRepeatedGrace {
-    Complete,
-    CancelLocal,
-    CancelAttachment,
-    FailRead,
-}
-
-fn check_repeated_grace(repeat_at_shutdown: bool, after_grace: AfterRepeatedGrace) {
-    let server = start_server(CodecProtocol::Http11);
-    let address = server.address().expect("peer address");
-    let mut owner = RuntimeOwner::start(RuntimeConfig {
-        workers: 1,
-        command_capacity: 1,
-    })
-    .expect("owner starts");
-    let runtime = owner.handle();
-    let worker = runtime.worker(0).expect("worker exists");
-    let quiesce_handle = runtime.clone();
-    let drops = Arc::new(AtomicUsize::new(0));
-    let worker_drops = Arc::clone(&drops);
-    let trace = CloseTrace::default();
-    let owner_trace = trace.clone();
-    let initialized = worker
-        .call_local(move |context| async move {
-            let io = tokio::net::TcpStream::connect(address)
-                .await
-                .expect("connected I/O");
-            let (read_failed, read_failed_rx) = oneshot::channel();
-            let read_failure = Rc::new(ReadFailureControl {
-                fail: Cell::new(false),
-                waker: RefCell::new(None),
-                observed: RefCell::new(Some(read_failed)),
-            });
-            let gate_enabled = Rc::new(Cell::new(false));
-            let (flush_started, flush_started_rx) = oneshot::channel();
-            let (flush_release, flush_release_rx) = oneshot::channel();
-            let (shutdown_started, shutdown_started_rx) = oneshot::channel();
-            let (shutdown_release, shutdown_release_rx) = oneshot::channel();
-            let transport = adopt_local(
-                &context,
-                EstablishedIo::new(
-                    ProbeIo {
-                        io: ReadFailureIo {
-                            io,
-                            failure: Rc::clone(&read_failure),
-                        },
-                        owner: std::thread::current().id(),
-                        drops: Arc::clone(&worker_drops),
-                        gate_enabled: Rc::clone(&gate_enabled),
-                        flush: Some(Gate {
-                            started: Some(flush_started),
-                            release: flush_release_rx,
-                        }),
-                        shutdown: Some(Gate {
-                            started: Some(shutdown_started),
-                            release: shutdown_release_rx,
-                        }),
-                        trace: Some(owner_trace.clone()),
-                    },
-                    TransportEndpoint::Unknown,
-                    endpoint(address),
-                    None,
-                ),
-                limits(),
-            )
-            .expect("adopted I/O");
-            let cancellation = CancellationSource::new();
-            let mut options =
-                ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
-            options.cancellation = cancellation.token();
-            options.session.lifecycle_observer = Some(Rc::new(owner_trace.clone()));
-            let session = ClientSession::attach_transport(&context, transport, options)
-                .expect("attached session");
-            let body = BufQueue::from_bytes(bytes::Bytes::from_static(b"request-body"), 12)
-                .expect("bounded request body");
-            let request = HttpFixedSource::make_fixed_request("/", HttpMethod::Post, Some(body))
-                .expect("valid request");
-            let mut response = session
-                .send_request(
-                    HttpSourceHolder::new(Box::new(request)),
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("request admitted");
-            let mut headers = response
-                .source
-                .read_header_event()
-                .await
-                .expect("response headers");
-            assert_eq!(headers.headers_mut().status_code().expect("status"), 200);
-            assert!(!headers.eom(), "retain the unconsumed response body");
-            gate_enabled.set(true);
-            session.initiate_drain().expect("first graceful drain");
-            flush_started_rx
-                .await
-                .expect("graceful close entered flush");
-            let release = if repeat_at_shutdown {
-                flush_release.send(()).expect("finish close flush");
-                shutdown_started_rx
-                    .await
-                    .expect("graceful close entered shutdown");
-                PendingCloseRelease::Shutdown(shutdown_release)
-            } else {
-                PendingCloseRelease::Flush {
-                    flush: flush_release,
-                    shutdown_started: shutdown_started_rx,
-                    shutdown: shutdown_release,
-                }
-            };
-            assert_eq!(
-                session.active_transactions(),
-                1,
-                "body still owns its stream"
-            );
-            assert!(
-                !session.is_finished(),
-                "the native driver must still be joining"
-            );
-            let mut completed = session.wait_closed();
-            assert!(
-                completed
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            assert!(!session.initiate_drain().expect("repeated graceful drain"));
-            let rejected = session
-                .close_when_idle()
-                .expect_err("native command surface is closing");
-            assert_eq!(rejected.code(), HttpErrorCode::DROPPED);
-            let supervisor_turn = context
-                .register_scope(async {})
-                .expect("reserve ordered owner barrier");
-            context.handle().submit(|_| {}).expect("fill command queue");
-            assert_eq!(
-                context.handle().submit(|_| {}),
-                Err(SubmitError::Overloaded)
-            );
-            drop(quiesce_handle.quiesce(TIMEOUT));
-            assert!(
-                session.reserve_request().is_err(),
-                "new admission is closed"
-            );
-            supervisor_turn
-                .activate()
-                .expect("activate reserved barrier")
-                .await;
-            owner_trace
-                .record("supervisor observed repeated grace while close was pending".to_owned());
-            assert_eq!(
-                worker_drops.load(Ordering::SeqCst),
-                0,
-                "repeat grace must not reset the pending close; last_64_events={owner_trace:?}"
-            );
-            assert!(
-                !release.is_closed(),
-                "close gates still belong to the transport"
-            );
-            assert!(
-                !session.is_finished(),
-                "held response still blocks native completion"
-            );
-            match after_grace {
-                AfterRepeatedGrace::Complete => {
-                    let mut body = BufQueue::new(64);
-                    loop {
-                        let event = response
-                            .source
-                            .read_body_event(64)
-                            .await
-                            .expect("response body");
-                        if let Some(data) = event.as_body() {
-                            body.append(&mut data.clone_shared())
-                                .expect("bounded response");
-                        }
-                        if event.eom() {
-                            break;
-                        }
-                    }
-                    assert_eq!(
-                        body.coalesce(64).expect("echo bytes").as_ref(),
-                        b"request-body"
-                    );
-                    drop(response);
-                    let summary = completed
-                        .await
-                        .expect("native driver joins without repeat-drain error");
-                    assert!(!summary.reset, "graceful close never reset the session");
-                    drop(session);
-                    release
-                }
-                AfterRepeatedGrace::CancelLocal
-                | AfterRepeatedGrace::CancelAttachment
-                | AfterRepeatedGrace::FailRead => {
-                    let expected = match after_grace {
-                        AfterRepeatedGrace::CancelLocal => {
-                            session.cancel();
-                            HttpErrorCode::CORO_CANCELLED
-                        }
-                        AfterRepeatedGrace::CancelAttachment => {
-                            cancellation.request_cancellation();
-                            HttpErrorCode::CORO_CANCELLED
-                        }
-                        AfterRepeatedGrace::FailRead => {
-                            read_failure.fail();
-                            read_failed_rx
-                                .await
-                                .expect("native read returned its error");
-                            HttpErrorCode::TRANSPORT_READ_ERROR
-                        }
-                        AfterRepeatedGrace::Complete => unreachable!("success handled separately"),
-                    };
-                    drop(response);
-                    let error = completed
-                        .await
-                        .expect_err("terminal native failure remains observable");
-                    assert_eq!(
-                        error.code(),
-                        expected,
-                        "original terminal failure: {error:?}"
-                    );
-                    if matches!(after_grace, AfterRepeatedGrace::FailRead) {
-                        assert!(
-                            error
-                                .to_string()
-                                .contains("read failed after repeated grace")
-                        );
-                    }
-                    drop(session);
-                    release
-                }
-            }
-        })
-        .expect("initializer admitted");
-    wait(async {
-        let release = initialized
-            .await
-            .expect("initializer and native session finish");
-        let (release, terminal_release) = if matches!(after_grace, AfterRepeatedGrace::Complete) {
-            (Some(release), None)
-        } else {
-            (None, Some(release))
-        };
-        let mut quiesced = Box::pin(runtime.quiesce(TIMEOUT));
-        if let Some(release) = release {
-            assert!(
-                quiesced
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending(),
-                "only the transport close remains; last_64_events={trace:?}"
-            );
-            assert_eq!(drops.load(Ordering::SeqCst), 0);
-            assert_eq!(worker.state(), WorkerState::Open);
-            assert_eq!(worker.submit(|_| {}), Err(SubmitError::Closed));
-            let shutdown = match release {
-                PendingCloseRelease::Flush {
-                    flush,
-                    shutdown_started,
-                    shutdown,
-                } => {
-                    flush.send(()).expect("release close flush");
-                    shutdown_started.await.expect("close enters shutdown");
-                    assert!(
-                        quiesced
-                            .as_mut()
-                            .poll(&mut Context::from_waker(Waker::noop()))
-                            .is_pending(),
-                        "shutdown is still held after flush completes; last_64_events={trace:?}"
-                    );
-                    assert_eq!(drops.load(Ordering::SeqCst), 0);
-                    shutdown
-                }
-                PendingCloseRelease::Shutdown(shutdown) => shutdown,
-            };
-            shutdown.send(()).expect("release close shutdown");
-        }
-        quiesced
-            .await
-            .expect("all session and transport scopes join");
-        if let Some(release) = terminal_release {
-            assert!(
-                release.is_closed(),
-                "terminal cleanup retires both gate receivers without releasing their senders"
-            );
-            assert_eq!(
-                drops.load(Ordering::SeqCst),
-                1,
-                "runtime quiescence joins terminal I/O disposal"
-            );
-        }
-    });
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
-    let report = owner.join().expect("physical owner join");
-    assert_eq!(report.workers_joined, 1);
-    assert_eq!(report.workers_forced, 0);
-}
-
-#[test]
-fn client_attachment_repeated_grace_keeps_pending_close() {
-    for repeat_at_shutdown in [false, true] {
-        check_repeated_grace(repeat_at_shutdown, AfterRepeatedGrace::Complete);
-    }
-}
-
-#[test]
-fn client_attachment_repeated_grace_preserves_explicit_cancellation() {
-    for cancellation in [
-        AfterRepeatedGrace::CancelLocal,
-        AfterRepeatedGrace::CancelAttachment,
-    ] {
-        check_repeated_grace(false, cancellation);
-    }
-}
-
-#[test]
-fn client_attachment_repeated_grace_preserves_native_error() {
-    check_repeated_grace(false, AfterRepeatedGrace::FailRead);
-}
-
-struct PanicOnDrain;
-
-impl LifecycleObserver for PanicOnDrain {
-    fn on_event(&self, event: LifecycleEvent) {
-        assert!(
-            !matches!(event, LifecycleEvent::DrainStarted(_)),
-            "genuine drain callback failure"
-        );
-    }
-}
-
-#[test]
-fn client_attachment_graceful_drain_failure_remains_observable() {
-    let mut owner = RuntimeOwner::start(RuntimeConfig {
-        workers: 1,
-        command_capacity: 1,
-    })
-    .expect("owner starts");
-    let runtime = owner.handle();
-    let worker = runtime.worker(0).expect("worker exists");
-    let quiesce_handle = runtime.clone();
-    let initialized = worker
-        .call_local(move |context| async move {
-            let (io, _peer) = tokio::io::duplex(64);
-            let drops = Arc::new(AtomicUsize::new(0));
-            let transport = adopt_local(
-                &context,
-                EstablishedIo::new(
-                    ProbeIo {
-                        io,
-                        owner: std::thread::current().id(),
-                        drops: Arc::clone(&drops),
-                        gate_enabled: Rc::new(Cell::new(false)),
-                        flush: None,
-                        shutdown: None,
-                        trace: None,
-                    },
-                    TransportEndpoint::Unknown,
-                    TransportEndpoint::Unknown,
-                    None,
-                ),
-                limits(),
-            )
-            .expect("adopted fixture");
-            let mut options =
-                ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
-            options.session.lifecycle_observer = Some(Rc::new(PanicOnDrain));
-            let session = ClientSession::attach_transport(&context, transport, options)
-                .expect("attached session");
-            drop(quiesce_handle.quiesce(TIMEOUT));
-            let error = session
-                .wait_closed()
-                .await
-                .expect_err("drain callback failure survives");
-            assert_eq!(error.code(), HttpErrorCode::INTERNAL_ERROR);
-            assert!(
-                error
-                    .to_string()
-                    .contains("session drain callback panicked")
-            );
-            assert_eq!(
-                drops.load(Ordering::SeqCst),
-                1,
-                "genuine drain failure resets I/O"
-            );
-        })
-        .expect("initializer admitted");
-    wait(initialized).expect("failed session is still joined");
-    wait(runtime.quiesce(TIMEOUT)).expect("all scopes joined");
-    assert_eq!(owner.join().expect("physical owner join").workers_forced, 0);
-}
-
-struct CancelOnNativeDestroy {
-    owner: ThreadId,
-    cancel: RefCell<Option<Box<dyn FnOnce()>>>,
-    calls: Cell<usize>,
-    drops: Arc<AtomicUsize>,
-    trace: CloseTrace,
-}
-
-impl LifecycleObserver for CancelOnNativeDestroy {
-    fn on_event(&self, event: LifecycleEvent) {
-        assert_eq!(std::thread::current().id(), self.owner);
-        self.trace.on_event(event);
-        if matches!(event, LifecycleEvent::Destroy) {
-            assert_eq!(self.calls.replace(1), 0, "native destruction occurs once");
-            assert_eq!(
-                self.drops.load(Ordering::SeqCst),
-                0,
-                "native destruction precedes the gated transport close"
-            );
-            let cancel = self.cancel.borrow_mut().take().expect("one cancellation");
-            cancel();
-            self.trace
-                .record("cancellation requested during native destruction".to_owned());
-        }
-    }
-}
-
-#[test]
-fn client_attachment_cancelled_native_completion_resets_pending_close() {
-    for attachment_cancellation in [false, true] {
-        let server = start_server(CodecProtocol::Http11);
-        let address = server.address().expect("peer address");
-        let mut owner = RuntimeOwner::start(RuntimeConfig {
-            workers: 1,
-            command_capacity: 1,
-        })
-        .expect("owner starts");
-        let runtime = owner.handle();
-        let worker = runtime.worker(0).expect("worker exists");
-        let drops = Arc::new(AtomicUsize::new(0));
-        let worker_drops = Arc::clone(&drops);
-        let trace = CloseTrace::default();
-        let owner_trace = trace.clone();
-        let initialized = worker
-            .call_local(move |context| async move {
-                let io = tokio::net::TcpStream::connect(address)
-                    .await
-                    .expect("connected I/O");
-                let gate_enabled = Rc::new(Cell::new(false));
-                let (flush_started, flush_started_rx) = oneshot::channel();
-                let (flush_release, flush_release_rx) = oneshot::channel();
-                let (shutdown_started, shutdown_started_rx) = oneshot::channel();
-                let (shutdown_release, shutdown_release_rx) = oneshot::channel();
-                let transport = adopt_local(
-                    &context,
-                    EstablishedIo::new(
-                        ProbeIo {
-                            io,
-                            owner: std::thread::current().id(),
-                            drops: Arc::clone(&worker_drops),
-                            gate_enabled: Rc::clone(&gate_enabled),
-                            flush: Some(Gate {
-                                started: Some(flush_started),
-                                release: flush_release_rx,
-                            }),
-                            shutdown: Some(Gate {
-                                started: Some(shutdown_started),
-                                release: shutdown_release_rx,
-                            }),
-                            trace: Some(owner_trace.clone()),
-                        },
-                        TransportEndpoint::Unknown,
-                        endpoint(address),
-                        None,
-                    ),
-                    limits(),
-                )
-                .expect("adopted I/O");
-                let cancellation = Rc::new(CancellationSource::new());
-                let retained_session = Rc::new(RefCell::new(None::<ClientSession>));
-                let cancel: Box<dyn FnOnce()> = if attachment_cancellation {
-                    let cancellation = Rc::clone(&cancellation);
-                    Box::new(move || {
-                        cancellation.request_cancellation();
-                    })
-                } else {
-                    let retained_session = Rc::downgrade(&retained_session);
-                    Box::new(move || {
-                        retained_session
-                            .upgrade()
-                            .expect("initializer retains local session")
-                            .borrow()
-                            .as_ref()
-                            .expect("attached local session")
-                            .cancel();
-                    })
-                };
-                let observer = Rc::new(CancelOnNativeDestroy {
-                    owner: std::thread::current().id(),
-                    cancel: RefCell::new(Some(cancel)),
-                    calls: Cell::new(0),
-                    drops: Arc::clone(&worker_drops),
-                    trace: owner_trace.clone(),
-                });
-                let mut options =
-                    ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
-                options.cancellation = cancellation.token();
-                options.session.lifecycle_observer = Some(observer.clone());
-                let session = ClientSession::attach_transport(&context, transport, options)
-                    .expect("attached session");
-                assert!(retained_session.replace(Some(session.clone())).is_none());
-                let request_body =
-                    BufQueue::from_bytes(bytes::Bytes::from_static(b"request-body"), 12)
-                        .expect("bounded request body");
-                let request =
-                    HttpFixedSource::make_fixed_request("/", HttpMethod::Post, Some(request_body))
-                        .expect("valid request");
-                let mut response = session
-                    .send_request(
-                        HttpSourceHolder::new(Box::new(request)),
-                        CancellationToken::never(),
-                    )
-                    .await
-                    .expect("request admitted");
-                let mut headers = response
-                    .source
-                    .read_header_event()
-                    .await
-                    .expect("response headers");
-                assert_eq!(headers.headers_mut().status_code().expect("status"), 200);
-                assert!(
-                    !headers.eom(),
-                    "retain response consumption until close starts"
-                );
-                gate_enabled.set(true);
-                session.initiate_drain().expect("graceful drain");
-                flush_started_rx
-                    .await
-                    .expect("actual close flush is pending");
-                assert_eq!(session.active_transactions(), 1);
-                assert!(!session.is_finished());
-                assert_eq!(
-                    observer.calls.get(),
-                    0,
-                    "native destruction is still blocked"
-                );
-                let mut completed = session.wait_closed();
-                assert!(
-                    completed
-                        .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                        .is_pending()
-                );
-                assert!(!session.initiate_drain().expect("repeated graceful drain"));
-                assert_eq!(
-                    session
-                        .close_when_idle()
-                        .expect_err("native writer is already closing")
-                        .code(),
-                    HttpErrorCode::DROPPED
-                );
-                context.handle().submit(|_| {}).expect("fill command queue");
-                assert_eq!(
-                    context.handle().submit(|_| {}),
-                    Err(SubmitError::Overloaded)
-                );
-                let mut body = BufQueue::new(64);
-                loop {
-                    let event = response
-                        .source
-                        .read_body_event(64)
-                        .await
-                        .expect("successful response body");
-                    if let Some(data) = event.as_body() {
-                        body.append(&mut data.clone_shared())
-                            .expect("bounded response");
-                    }
-                    if event.eom() {
-                        break;
-                    }
-                }
-                assert_eq!(
-                    body.coalesce(64).expect("echo bytes").as_ref(),
-                    b"request-body"
-                );
-                drop(response);
-                let error = completed
-                    .await
-                    .expect_err("cancellation wins native-completion arbitration");
-                assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
-                assert_eq!(
-                    error.message(),
-                    if attachment_cancellation {
-                        b"attached session cancelled".as_slice()
-                    } else {
-                        b"client session cancelled".as_slice()
-                    }
-                );
-                assert_eq!(observer.calls.get(), 1);
-                assert!(session.is_finished());
-                let repeated = session
-                    .wait_closed()
-                    .await
-                    .expect_err("native completion receipt stays terminal");
-                assert_eq!(repeated.code(), error.code());
-                assert_eq!(repeated.message(), error.message());
-                drop(retained_session.borrow_mut().take());
-                drop(session);
-                PendingCloseRelease::Flush {
-                    flush: flush_release,
-                    shutdown_started: shutdown_started_rx,
-                    shutdown: shutdown_release,
-                }
-            })
-            .expect("initializer admitted");
-        wait(async {
-            let release = initialized
-                .await
-                .expect("initializer observes cancelled native completion");
-            runtime.quiesce(TIMEOUT).await.unwrap_or_else(|error| {
-                panic!("all cleanup scopes join: {error:?}; trace={trace:?}")
-            });
-            assert!(
-                release.is_closed(),
-                "reset retires both receivers while their unreleased senders remain live"
-            );
-            assert_eq!(
-                drops.load(Ordering::SeqCst),
-                1,
-                "one owner-local I/O disposal"
-            );
-        });
-        let report = owner.join().expect("physical owner join");
-        assert_eq!(report.workers_joined, 1);
-        assert_eq!(report.workers_forced, 0);
-    }
-}
-
-#[test]
-fn client_attachment_io_control_cancels_after_wait_closed() {
-    for hold_shutdown in [false, true] {
-        let server = start_server(CodecProtocol::Http11);
-        let address = server.address().expect("peer address");
-        let mut owner = RuntimeOwner::start(RuntimeConfig {
-            workers: 1,
-            command_capacity: 1,
-        })
-        .expect("owner starts");
-        let runtime = owner.handle();
-        let worker = runtime.worker(0).expect("worker exists");
-        let drops = Arc::new(AtomicUsize::new(0));
-        let worker_drops = Arc::clone(&drops);
-        let trace = CloseTrace::default();
-        let owner_trace = trace.clone();
-        let initialized = worker
-            .call_local(move |context| async move {
-                let io = tokio::net::TcpStream::connect(address)
-                    .await
-                    .expect("connected I/O");
-                let gate_enabled = Rc::new(Cell::new(false));
-                let (flush_started, flush_started_rx) = oneshot::channel();
-                let (flush_release, flush_release_rx) = oneshot::channel();
-                let (shutdown_started, shutdown_started_rx) = oneshot::channel();
-                let (shutdown_release, shutdown_release_rx) = oneshot::channel();
-                let (transport, control) = adopt_local_with_completion(
-                    &context,
-                    EstablishedIo::new(
-                        ProbeIo {
-                            io,
-                            owner: std::thread::current().id(),
-                            drops: Arc::clone(&worker_drops),
-                            gate_enabled: Rc::clone(&gate_enabled),
-                            flush: Some(Gate {
-                                started: Some(flush_started),
-                                release: flush_release_rx,
-                            }),
-                            shutdown: Some(Gate {
-                                started: Some(shutdown_started),
-                                release: shutdown_release_rx,
-                            }),
-                            trace: Some(owner_trace.clone()),
-                        },
-                        TransportEndpoint::Unknown,
-                        endpoint(address),
-                        None,
-                    ),
-                    limits(),
-                )
-                .expect("completion-aware adopted I/O");
-                let mut options =
-                    ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
-                options.session.lifecycle_observer = Some(Rc::new(owner_trace));
-                let session = ClientSession::attach_transport(&context, transport, options)
-                    .expect("attached session");
-                let request_body =
-                    BufQueue::from_bytes(bytes::Bytes::from_static(b"request-body"), 12)
-                        .expect("request body");
-                let request =
-                    HttpFixedSource::make_fixed_request("/", HttpMethod::Post, Some(request_body))
-                        .expect("request");
-                let mut response = session
-                    .send_request(
-                        HttpSourceHolder::new(Box::new(request)),
-                        CancellationToken::never(),
-                    )
-                    .await
-                    .expect("request admitted");
-                let mut header = response
-                    .source
-                    .read_header_event()
-                    .await
-                    .expect("response headers");
-                assert_eq!(
-                    header.headers_mut().status_code().expect("response status"),
-                    200
-                );
-                assert!(!header.eom());
-                gate_enabled.set(true);
-                session.initiate_drain().expect("start graceful drain");
-                flush_started_rx.await.expect("actual close flush pending");
-                let release = if hold_shutdown {
-                    flush_release.send(()).expect("allow flush only");
-                    shutdown_started_rx
-                        .await
-                        .expect("actual close shutdown pending");
-                    PendingCloseRelease::Shutdown(shutdown_release)
-                } else {
-                    PendingCloseRelease::Flush {
-                        flush: flush_release,
-                        shutdown_started: shutdown_started_rx,
-                        shutdown: shutdown_release,
-                    }
-                };
-                let mut body = BufQueue::new(64);
-                loop {
-                    let event = response
-                        .source
-                        .read_body_event(64)
-                        .await
-                        .expect("response body");
-                    if let Some(data) = event.as_body() {
-                        body.append(&mut data.clone_shared())
-                            .expect("bounded response");
-                    }
-                    if event.eom() {
-                        break;
-                    }
-                }
-                assert_eq!(body.coalesce(64).expect("echo").as_ref(), b"request-body");
-                drop(response);
-                session
-                    .wait_closed()
-                    .await
-                    .expect("native session succeeds before transport cancellation");
-                session
-                    .wait_closed()
-                    .await
-                    .expect("native success stays sticky");
-                assert!(session.is_finished());
-                assert_eq!(worker_drops.load(Ordering::SeqCst), 0);
-                assert!(!release.is_closed());
-                assert!(
-                    Box::pin(control.completion().wait_retired())
-                        .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                        .is_pending()
-                );
-                drop(session);
-                (control, release)
-            })
-            .expect("initializer admitted");
-        wait(async {
-            let (control, release) = initialized
-                .await
-                .expect("native owner has returned and dropped");
-            let receipt = control.completion();
-            assert!(
-                Box::pin(receipt.wait_retired())
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            let mut quiesced = Box::pin(runtime.quiesce(TIMEOUT));
-            assert!(
-                quiesced
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            assert_eq!(worker.submit(|_| {}), Err(SubmitError::Closed));
-            assert_eq!(drops.load(Ordering::SeqCst), 0, "trace={trace:?}");
-            control.cancel();
-            control.cancel();
-            receipt
-                .wait_retired()
-                .await
-                .expect("transport and close scope retire");
-            receipt
-                .wait_retired()
-                .await
-                .expect("sticky physical retirement");
-            assert!(
-                release.is_closed(),
-                "unreleased gate receivers are destroyed; trace={trace:?}"
-            );
-            assert_eq!(drops.load(Ordering::SeqCst), 1, "trace={trace:?}");
-            quiesced.await.expect("cleanup within grace");
-        });
-        let report = owner.join().expect("physical join");
-        assert_eq!(report.workers_joined, 1);
-        assert_eq!(report.workers_forced, 0);
-    }
+    let _ = <OwnedClientSession as AmbiguousIfSend<_>>::marker;
 }
 
 #[derive(Default)]
@@ -2203,7 +920,7 @@ fn idle_client_read_offers_the_default_read_allocation() {
                 ByteStreamLimits::new(1 << 20, 64 * 1024, 8).expect("bounded transport"),
             )
             .expect("I/O adopted");
-            let session = ClientSession::attach_transport(
+            let session = OwnedClientSession::attach(
                 &context,
                 transport,
                 ClientAttachOptions::new(protocol, TransportSecurity::Plaintext),
@@ -2220,21 +937,21 @@ fn idle_client_read_offers_the_default_read_allocation() {
             if protocol == CodecProtocol::Http11 {
                 let request = HttpFixedSource::make_fixed_request("/", HttpMethod::Get, None)
                     .expect("request");
-                let mut response = session
+                let response = session
                     .send_request(
                         HttpSourceHolder::new(Box::new(request)),
                         CancellationToken::never(),
                     )
                     .await
                     .expect("request admitted");
+                let mut response_source = response.source.into_source_owner().into_source_holder();
                 peer.until(|reads| reads.outbound.ends_with(b"\r\n\r\n"))
                     .await;
                 let mut burst = b"HTTP/1.1 200 OK\r\nContent-Length: 70000\r\n\r\n".to_vec();
                 burst.resize(burst.len() + 70_000, b'x');
                 peer.take_offers();
                 peer.deliver(&burst);
-                let mut header = response
-                    .source
+                let mut header = response_source
                     .read_header_event()
                     .await
                     .expect("response headers");
@@ -2244,8 +961,7 @@ fn idle_client_read_offers_the_default_read_allocation() {
                 );
                 let mut body = 0;
                 while !header.eom() {
-                    let event = response
-                        .source
+                    let event = response_source
                         .read_body_event(128 * 1024)
                         .await
                         .expect("response body");
@@ -2406,7 +1122,7 @@ fn probe_source(mode: HeadMode) -> (HttpSourceHolder, Rc<HeadProbe>) {
 }
 
 struct Attached {
-    session: ClientSession,
+    session: OwnedClientSession,
     attachment: Arc<CancellationSource>,
     events: Rc<RefCell<Vec<&'static str>>>,
     _peer: DuplexStream,
@@ -2431,9 +1147,8 @@ impl Attached {
         let mut options =
             ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
         options.cancellation = attachment.token();
-        options.session.lifecycle_observer = Some(Rc::new(OrderedCallbacks(Rc::clone(&events))));
         let session =
-            ClientSession::attach_transport(context, transport, options).expect("attached session");
+            OwnedClientSession::attach(context, transport, options).expect("attached session");
         Self {
             session,
             attachment,
@@ -2446,15 +1161,19 @@ impl Attached {
         &self,
         source: HttpSourceHolder,
         reserved: bool,
-    ) -> Pin<Box<dyn Future<Output = Result<roxygen_session::uniplex::UniplexResponse, HttpError>>>>
-    {
+    ) -> Pin<Box<dyn Future<Output = Result<crate::owned::OwnedClientResponse, HttpError>>>> {
         if reserved {
             let reservation = self.session.reserve_request().expect("request reserved");
-            self.session
-                .send_reserved_request(source, reservation, CancellationToken::never())
+            Box::pin(self.session.send_reserved_request(
+                source,
+                reservation,
+                CancellationToken::never(),
+            ))
         } else {
-            self.session
-                .send_request(source, CancellationToken::never())
+            Box::pin(
+                self.session
+                    .send_request(source, CancellationToken::never()),
+            )
         }
     }
 
@@ -2525,20 +1244,22 @@ fn request_head_read_fails_cancelled_before_polling_the_source() {
     let attachment = CancellationSource::new();
     for cancel_local in [false, true] {
         let (mut source, probe) = probe_source(HeadMode::Ready);
-        let mut read = filter(&local, &attachment).read_header_event(source.read_header_event());
+        let read = crate::connector::SessionHeadRead::new(
+            filter(&local, &attachment),
+            source.read_header_event(),
+        );
         if cancel_local {
             local.request_cancellation();
         } else {
             attachment.request_cancellation();
         }
-        assert_filter_cancelled(futures::executor::block_on(read.as_mut()));
+        assert_filter_cancelled(futures::executor::block_on(std::pin::pin!(read)));
         assert_eq!(probe.polls.get(), 0);
         assert_eq!(
             probe.future_drops.get(),
             1,
             "the unpolled source drops before return"
         );
-        drop(read);
     }
 }
 
@@ -2567,7 +1288,7 @@ fn cancelled_request_head_retires_the_source_before_the_reservation() {
                     assert_session_cancelled(&error);
                     assert_eq!(
                         *attached.events.borrow(),
-                        ["attached", "source-stopped", "source-dropped", "detached"]
+                        ["source-stopped", "source-dropped"]
                     );
                     attached.finish_cancelled().await;
                 }
@@ -2616,7 +1337,7 @@ fn pending_request_head_wakes_for_cancellation_or_headers() {
                         .is_pending()
                 );
                 assert_eq!(probe.polls.get(), 1);
-                assert_eq!(head_wait_probe::snapshot().live, 2);
+                assert_eq!(head_wait_probe::snapshot().live, 3);
                 attached.cancel(attachment);
                 assert!(
                     wake.0.load(Ordering::SeqCst) > 0,
@@ -2627,7 +1348,7 @@ fn pending_request_head_wakes_for_cancellation_or_headers() {
                 assert_eq!(probe.polls.get(), 1, "the source is not repolled");
                 assert_eq!(
                     probe.live_waits_at_future_drop.get(),
-                    Some(2),
+                    Some(3),
                     "the source future drops before the waits"
                 );
                 assert_eq!(head_wait_probe::snapshot().live, 0);
@@ -2648,9 +1369,10 @@ fn pending_request_head_wakes_for_cancellation_or_headers() {
             probe.release();
             assert!(wake.0.load(Ordering::SeqCst) > 0);
             let response = request.await.expect("released headers start the request");
+            let response_source = response.source.into_source_owner().into_source_holder();
             assert_eq!(probe.polls.get(), 2);
             assert_eq!(head_wait_probe::snapshot().live, 0);
-            drop(response);
+            drop(response_source);
             attached.finish_cancelled().await;
         }
     });
@@ -2688,7 +1410,10 @@ fn cross_thread_cancellation_racing_the_first_head_poll_wins() {
     for iteration in 0..1_000_usize {
         let local = Arc::new(CancellationSource::new());
         let attachment = Arc::new(CancellationSource::new());
-        let read = filter(&local, &attachment).read_header_event(Box::pin(std::future::pending()));
+        let read = crate::connector::SessionHeadRead::new(
+            filter(&local, &attachment),
+            Box::pin(std::future::pending()),
+        );
         let remote = if iteration % 2 == 0 {
             Arc::clone(&local)
         } else {
@@ -2723,9 +1448,10 @@ fn request_head_source_error_is_returned_unchanged() {
     let local = CancellationSource::new();
     let attachment = CancellationSource::new();
     let (mut source, _probe) = probe_source(HeadMode::Failing);
-    let error = futures::executor::block_on(
-        filter(&local, &attachment).read_header_event(source.read_header_event()),
-    )
+    let error = futures::executor::block_on(crate::connector::SessionHeadRead::new(
+        filter(&local, &attachment),
+        source.read_header_event(),
+    ))
     .err()
     .expect("the source failure is returned");
     assert_eq!(error.code(), HttpErrorCode::TRANSPORT_READ_ERROR);
@@ -2763,7 +1489,10 @@ fn cancellation_from_the_source_destructor_wins_over_ready_headers() {
         cancel.request_cancellation();
     }));
     assert_filter_cancelled(futures::executor::block_on(
-        filter(&local, &attachment).read_header_event(source.read_header_event()),
+        crate::connector::SessionHeadRead::new(
+            filter(&local, &attachment),
+            source.read_header_event(),
+        ),
     ));
 }
 
@@ -2783,15 +1512,13 @@ fn abandoned_pending_head_read_releases_registrations_and_reservation() {
                         .poll(&mut Context::from_waker(&waker))
                         .is_pending()
                 );
-                assert_eq!(head_wait_probe::snapshot().live, 2);
-                assert_eq!(*attached.events.borrow(), ["attached"]);
+                assert_eq!(head_wait_probe::snapshot().live, 3);
                 drop(request);
                 assert_eq!(probe.future_drops.get(), 1);
                 assert_eq!(probe.source_drops.get(), 1, "the source drops once");
                 assert_eq!(head_wait_probe::snapshot().live, 0);
-                assert_eq!(
-                    *attached.events.borrow(),
-                    ["attached", "detached"],
+                assert!(
+                    attached.session.reserve_request().is_ok(),
                     "the reservation was released"
                 );
                 let wakes = wake.0.load(Ordering::SeqCst);
@@ -2919,32 +1646,6 @@ fn published_result_wins_over_a_later_scope_drop() {
 }
 
 #[test]
-fn dropping_every_session_clone_with_a_live_wait_closed_still_drains() {
-    run_on_worker(|context| async move {
-        let Attached {
-            session,
-            attachment: _attachment,
-            events: _events,
-            _peer,
-        } = Attached::new(&context);
-        let clone = session.clone();
-        let mut closed = session.wait_closed();
-        assert!(
-            closed
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        drop(session);
-        drop(clone);
-        tokio::time::timeout(Duration::from_secs(5), closed)
-            .await
-            .expect("dropping the last session handle drains the session")
-            .expect("the idle session closes cleanly");
-    });
-}
-
-#[test]
 fn ready_request_head_builds_no_cancellation_waits() {
     run_on_worker(|context| async move {
         for reserved in [false, true] {
@@ -2955,9 +1656,10 @@ fn ready_request_head_builds_no_cancellation_waits() {
                 .send(source, reserved)
                 .await
                 .expect("ready headers start the request");
+            let response_source = response.source.into_source_owner().into_source_holder();
             assert_eq!(head_wait_probe::snapshot().built, before.built);
             assert_eq!(probe.polls.get(), 1);
-            drop(response);
+            drop(response_source);
             attached.finish_cancelled().await;
 
             let attached = Attached::new(&context);
@@ -2975,11 +1677,12 @@ fn ready_request_head_builds_no_cancellation_waits() {
                 1,
                 "the source is polled once in that poll"
             );
-            assert_eq!(head_wait_probe::snapshot().built, before.built + 2);
+            assert_eq!(head_wait_probe::snapshot().built, before.built + 3);
             probe.release();
             let response = request.await.expect("released headers start the request");
-            assert_eq!(head_wait_probe::snapshot().built, before.built + 2);
-            drop(response);
+            let response_source = response.source.into_source_owner().into_source_holder();
+            assert_eq!(head_wait_probe::snapshot().built, before.built + 3);
+            drop(response_source);
             attached.finish_cancelled().await;
         }
     });
@@ -2988,9 +1691,10 @@ fn ready_request_head_builds_no_cancellation_waits() {
     let attachment = CancellationSource::new();
     let (mut source, _probe) = probe_source(HeadMode::Ready);
     let before = head_wait_probe::snapshot();
-    futures::executor::block_on(
-        filter(&local, &attachment).read_header_event(source.read_header_event()),
-    )
+    futures::executor::block_on(crate::connector::SessionHeadRead::new(
+        filter(&local, &attachment),
+        source.read_header_event(),
+    ))
     .expect("ready headers");
     assert_eq!(head_wait_probe::snapshot(), before);
 }
@@ -3027,7 +1731,6 @@ fn dropped_wait_closed_future_leaves_no_live_waiter() {
         );
         drop(dropped);
         let live = attached.session.wait_closed();
-        assert_eq!(attached.session.completion_waiters_for_test(), 1);
         attached.session.close_when_idle().unwrap();
         live.await.expect("the idle session closes cleanly");
     });
@@ -3075,5 +1778,472 @@ fn panicking_wait_closed_waker_does_not_skip_the_others() {
     );
     for pending in [first, second] {
         assert_eq!(futures::executor::block_on(pending).unwrap(), summary());
+    }
+}
+
+struct ReadFailureControl {
+    fail: Cell<bool>,
+    waker: RefCell<Option<Waker>>,
+    observed: RefCell<Option<oneshot::Sender<()>>>,
+}
+
+impl ReadFailureControl {
+    fn fail(&self) {
+        self.fail.set(true);
+        if let Some(waker) = self.waker.borrow_mut().take() {
+            waker.wake();
+        }
+    }
+}
+
+struct ReadFailureIo {
+    io: DuplexStream,
+    failure: Rc<ReadFailureControl>,
+}
+
+impl AsyncRead for ReadFailureIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.failure.fail.get() {
+            if let Some(observed) = self.failure.observed.borrow_mut().take() {
+                let _ = observed.send(());
+            }
+            return Poll::Ready(Err(io::Error::other("read failed after repeated grace")));
+        }
+        let result = Pin::new(&mut self.io).poll_read(context, buffer);
+        if result.is_pending() {
+            self.failure.waker.replace(Some(context.waker().clone()));
+        }
+        result
+    }
+}
+
+impl AsyncWrite for ReadFailureIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(context, buffer)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(context)
+    }
+}
+
+struct CloseGates {
+    flush_started: oneshot::Sender<()>,
+    flush_release: oneshot::Receiver<()>,
+    shutdown_started: oneshot::Sender<()>,
+    shutdown_release: oneshot::Receiver<()>,
+}
+
+struct GatedSession {
+    session: OwnedClientSession,
+    peer: DuplexStream,
+    gate_enabled: Rc<Cell<bool>>,
+    read_failure: Rc<ReadFailureControl>,
+    read_failed: oneshot::Receiver<()>,
+}
+
+/// Attaches an HTTP/1.1 session to gated I/O whose peer the test scripts.
+fn gated_session(
+    context: &WorkerContext,
+    gates: CloseGates,
+    drops: Arc<AtomicUsize>,
+    cancellation: CancellationToken,
+) -> GatedSession {
+    let (io, peer) = tokio::io::duplex(64 * 1024);
+    let (read_failed, read_failed_rx) = oneshot::channel();
+    let read_failure = Rc::new(ReadFailureControl {
+        fail: Cell::new(false),
+        waker: RefCell::new(None),
+        observed: RefCell::new(Some(read_failed)),
+    });
+    let gate_enabled = Rc::new(Cell::new(false));
+    let transport = adopt_local(
+        context,
+        EstablishedIo::new(
+            ProbeIo {
+                io: ReadFailureIo {
+                    io,
+                    failure: Rc::clone(&read_failure),
+                },
+                owner: std::thread::current().id(),
+                drops,
+                gate_enabled: Rc::clone(&gate_enabled),
+                flush: Some(Gate {
+                    started: Some(gates.flush_started),
+                    release: gates.flush_release,
+                }),
+                shutdown: Some(Gate {
+                    started: Some(gates.shutdown_started),
+                    release: gates.shutdown_release,
+                }),
+                trace: Some(CloseTrace::default()),
+            },
+            TransportEndpoint::Unknown,
+            TransportEndpoint::Unknown,
+            None,
+        ),
+        limits(),
+    )
+    .expect("adopted I/O");
+    let mut options = ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
+    options.cancellation = cancellation;
+    GatedSession {
+        session: OwnedClientSession::attach(context, transport, options).expect("attached session"),
+        peer,
+        gate_enabled,
+        read_failure,
+        read_failed: read_failed_rx,
+    }
+}
+
+/// Sends one POST and answers it from the scripted peer, returning the
+/// response source with its head read.
+async fn gated_exchange(gated: &mut GatedSession, response: &[u8]) -> HttpSourceHolder {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    let body = BufQueue::from_bytes(bytes::Bytes::from_static(b"request-body"), 12)
+        .expect("bounded request body");
+    let request = HttpFixedSource::make_fixed_request("/", HttpMethod::Post, Some(body))
+        .expect("valid request");
+    let mut submission = gated.session.send_request(
+        HttpSourceHolder::new(Box::new(request)),
+        CancellationToken::never(),
+    );
+    let response = response.to_vec();
+    let peer = &mut gated.peer;
+    let (submitted, ()) = tokio::join!(
+        async {
+            // The submission commits once the driver writes the request.
+            poll_fn(|context| Pin::new(&mut submission).poll(context)).await
+        },
+        async {
+            let mut seen = Vec::new();
+            let mut buffer = [0; 1024];
+            while !seen
+                .windows(b"request-body".len())
+                .any(|window| window == b"request-body")
+            {
+                let read = peer.read(&mut buffer).await.expect("the request");
+                assert!(read > 0, "the client keeps the connection open");
+                seen.extend_from_slice(&buffer[..read]);
+            }
+            peer.write_all(&response).await.expect("the response");
+        },
+    );
+    let mut source = submitted
+        .expect("request admitted")
+        .source
+        .into_source_owner()
+        .into_source_holder();
+    let mut headers = source.read_header_event().await.expect("response headers");
+    assert_eq!(headers.headers_mut().status_code().expect("status"), 200);
+    assert!(!headers.eom(), "the response body is not in the head");
+    source
+}
+
+async fn finish_body(source: &mut HttpSourceHolder) {
+    let mut body = Vec::new();
+    loop {
+        let event = source.read_body_event(64).await.expect("response body");
+        if let Some(data) = event.as_body() {
+            body.extend_from_slice(&data.coalesce(data.chain_length()).expect("body bytes"));
+        }
+        if event.eom() {
+            break;
+        }
+    }
+    assert_eq!(body, b"request-body");
+}
+
+const GATED_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nrequest-body";
+
+/// A standalone attached session whose transport close is still gated after
+/// its initializer finishes. Runtime quiescence joins that pending close
+/// across both its flush and its shutdown, and the I/O is destroyed on its
+/// owner worker only once the shutdown is released.
+#[test]
+fn client_attachment_quiescence_joins_pending_close_after_initializer() {
+    let mut owner = RuntimeOwner::start(RuntimeConfig {
+        workers: 1,
+        command_capacity: 2,
+    })
+    .expect("owner starts");
+    let runtime = owner.handle();
+    let worker = runtime.worker(0).expect("worker exists");
+    let drops = Arc::new(AtomicUsize::new(0));
+    let worker_drops = Arc::clone(&drops);
+    let (flush_started, flush_started_rx) = oneshot::channel();
+    let (flush_release, flush_release_rx) = oneshot::channel();
+    let (shutdown_started, shutdown_started_rx) = oneshot::channel();
+    let (shutdown_release, shutdown_release_rx) = oneshot::channel();
+    let initialized = worker
+        .call_local(move |context| async move {
+            let mut gated = gated_session(
+                &context,
+                CloseGates {
+                    flush_started,
+                    flush_release: flush_release_rx,
+                    shutdown_started,
+                    shutdown_release: shutdown_release_rx,
+                },
+                worker_drops,
+                CancellationToken::never(),
+            );
+            let mut source = gated_exchange(&mut gated, GATED_RESPONSE).await;
+            finish_body(&mut source).await;
+            drop(source);
+            gated.gate_enabled.set(true);
+            gated.session.initiate_drain().expect("graceful drain");
+            let summary = gated
+                .session
+                .wait_closed()
+                .await
+                .expect("the driver joins before the transport close is released");
+            assert!(!summary.reset, "graceful close never reset the session");
+        })
+        .expect("initializer admitted");
+    wait(async {
+        initialized.await.expect("initializer finishes");
+        flush_started_rx.await.expect("close entered flush");
+        let mut quiesced = Box::pin(runtime.quiesce(TIMEOUT));
+        assert!(
+            quiesced
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+            "only the transport close remains"
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(worker.state(), WorkerState::Open);
+        assert_eq!(
+            worker.submit(|_| {}),
+            Err(roxygen_runtime::worker::SubmitError::Closed)
+        );
+        flush_release.send(()).expect("release close flush");
+        shutdown_started_rx.await.expect("close enters shutdown");
+        assert!(
+            quiesced
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+            "shutdown is still held after flush completes"
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        shutdown_release.send(()).expect("release close shutdown");
+        quiesced
+            .await
+            .expect("all session and transport scopes join");
+    });
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    let report = owner.join().expect("physical owner join");
+    assert_eq!(report.workers_joined, 1);
+    assert_eq!(report.workers_forced, 0);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AfterRepeatedGrace {
+    CancelLocal,
+    CancelAttachment,
+    FailRead,
+}
+
+/// Repeats the graceful drain while the transport close sits at the flush
+/// gate and again at the shutdown gate. The repeats change nothing: the
+/// pending close is neither reset nor restarted, and the I/O drops once the
+/// shutdown is released.
+#[test]
+fn client_attachment_repeated_grace_keeps_pending_close() {
+    run_on_worker(|context| async move {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (flush_started, flush_started_rx) = oneshot::channel();
+        let (flush_release, flush_release_rx) = oneshot::channel();
+        let (shutdown_started, shutdown_started_rx) = oneshot::channel();
+        let (shutdown_release, shutdown_release_rx) = oneshot::channel();
+        let mut gated = gated_session(
+            &context,
+            CloseGates {
+                flush_started,
+                flush_release: flush_release_rx,
+                shutdown_started,
+                shutdown_release: shutdown_release_rx,
+            },
+            Arc::clone(&drops),
+            CancellationToken::never(),
+        );
+        let mut source = gated_exchange(&mut gated, GATED_RESPONSE).await;
+        finish_body(&mut source).await;
+        drop(source);
+        gated.gate_enabled.set(true);
+        assert!(
+            gated
+                .session
+                .initiate_drain()
+                .expect("first graceful drain")
+        );
+        flush_started_rx.await.expect("close entered flush");
+        for _ in 0..2 {
+            assert!(
+                !gated
+                    .session
+                    .initiate_drain()
+                    .expect("repeated graceful drain"),
+                "a repeat at the flush gate changes nothing"
+            );
+            assert!(!gated.session.close_when_idle().expect("repeated close"));
+        }
+        assert!(
+            gated.session.reserve_request().is_err(),
+            "admission is closed"
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "the close was not reset");
+        flush_release.send(()).expect("finish close flush");
+        shutdown_started_rx.await.expect("close entered shutdown");
+        assert!(
+            !gated
+                .session
+                .initiate_drain()
+                .expect("repeated graceful drain"),
+            "a repeat at the shutdown gate changes nothing"
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        shutdown_release.send(()).expect("finish close shutdown");
+        let summary = gated.session.wait_closed().await.expect("the driver joins");
+        assert!(!summary.reset, "graceful close never reset the session");
+        // The transport scope destroys the I/O on this worker.
+        for _ in 0..1000 {
+            if drops.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// A graceful drain repeated while a response is still held, then an
+/// explicit cancellation or a native read error. The terminal failure stays
+/// the session's outcome, and cleanup retires the close gates without their
+/// senders ever being released.
+#[test]
+fn client_attachment_repeated_grace_preserves_cancellation_and_read_error() {
+    for after_grace in [
+        AfterRepeatedGrace::CancelLocal,
+        AfterRepeatedGrace::CancelAttachment,
+        AfterRepeatedGrace::FailRead,
+    ] {
+        run_on_worker(move |context| async move {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let (flush_started, _flush_started_rx) = oneshot::channel();
+            let (flush_release, flush_release_rx) = oneshot::channel();
+            let (shutdown_started, _shutdown_started_rx) = oneshot::channel();
+            let (shutdown_release, shutdown_release_rx) = oneshot::channel();
+            let cancellation = CancellationSource::new();
+            let mut gated = gated_session(
+                &context,
+                CloseGates {
+                    flush_started,
+                    flush_release: flush_release_rx,
+                    shutdown_started,
+                    shutdown_release: shutdown_release_rx,
+                },
+                Arc::clone(&drops),
+                cancellation.token(),
+            );
+            // A read error needs a read outstanding, so its body stays
+            // incomplete; a cancellation holds the whole response.
+            let response: &[u8] = if matches!(after_grace, AfterRepeatedGrace::FailRead) {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n"
+            } else {
+                GATED_RESPONSE
+            };
+            let source = gated_exchange(&mut gated, response).await;
+            gated.gate_enabled.set(true);
+            gated
+                .session
+                .initiate_drain()
+                .expect("first graceful drain");
+            assert_eq!(
+                gated.session.admitted_transactions(),
+                1,
+                "{after_grace:?}: the held body still owns its stream"
+            );
+            let mut completed = gated.session.wait_closed();
+            assert!(
+                completed
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(
+                !gated
+                    .session
+                    .initiate_drain()
+                    .expect("repeated graceful drain"),
+                "{after_grace:?}"
+            );
+            assert!(
+                gated.session.reserve_request().is_err(),
+                "admission is closed"
+            );
+            assert!(!gated.session.is_finished(), "{after_grace:?}");
+            let expected = match after_grace {
+                AfterRepeatedGrace::CancelLocal => {
+                    gated.session.cancel();
+                    HttpErrorCode::CORO_CANCELLED
+                }
+                AfterRepeatedGrace::CancelAttachment => {
+                    cancellation.request_cancellation();
+                    HttpErrorCode::CORO_CANCELLED
+                }
+                AfterRepeatedGrace::FailRead => {
+                    gated.read_failure.fail();
+                    gated
+                        .read_failed
+                        .await
+                        .expect("the native read returned its error");
+                    HttpErrorCode::TRANSPORT_READ_ERROR
+                }
+            };
+            drop(source);
+            let error = completed
+                .await
+                .expect_err("the terminal failure remains observable");
+            assert_eq!(error.code(), expected, "{after_grace:?}: {error:?}");
+            if matches!(after_grace, AfterRepeatedGrace::FailRead) {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("read failed after repeated grace"),
+                    "{error:?}"
+                );
+            }
+            for _ in 0..1000 {
+                if drops.load(Ordering::SeqCst) == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                1,
+                "{after_grace:?}: terminal cleanup destroys the I/O"
+            );
+            assert!(
+                flush_release.is_closed() && shutdown_release.is_closed(),
+                "{after_grace:?}: cleanup retires both gate receivers"
+            );
+        });
     }
 }

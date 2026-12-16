@@ -17,7 +17,6 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::rc::Rc;
-use std::rc::Weak;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -28,15 +27,10 @@ use roxygen_codec::H2ErrorCode;
 use roxygen_codec::HttpCodec;
 use roxygen_codec::HttpCodecCallback;
 use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::byte_event::HttpByteEventRegistration;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpBodyEvent;
 use roxygen_core::events::HttpHeaderEvent;
-use roxygen_core::fixed_source::HttpFixedSource;
-use roxygen_core::handler::HandlerSessionContext;
-use roxygen_core::handler::HttpHandler;
-use roxygen_core::handler::LocalHandlerFuture;
 use roxygen_core::headers::HttpHeaders;
 use roxygen_core::http::HttpMethod;
 use roxygen_core::http::TransportDirection;
@@ -49,29 +43,23 @@ use roxygen_core::stream_source::HttpStreamSourceOwner;
 use roxygen_http1::Http1xCodec;
 use roxygen_http2::Http2Codec;
 use roxygen_http2::frame::FrameType;
-use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::wait::CancellableBaton;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_transport::byte_event::ByteEventWriteFlags;
-use roxygen_transport::byte_stream::ByteEventCapability;
-use roxygen_transport::byte_stream::ByteEventRegistrationError;
 use roxygen_transport::byte_stream::LocalTransportFuture;
 use roxygen_transport::byte_stream::TransportWriteError;
 use roxygen_transport::byte_stream::WriteInfo;
 
-use super::DriverState;
-use super::UniplexHandle;
-use super::UniplexSession;
 use crate::driver::SessionConfig;
 use crate::driver::SessionRead;
 use crate::driver::SessionTransport;
+use crate::http1_tests::run_on_worker;
 use crate::http2::Http2SessionConfig;
 use crate::owned_h2::OwnedH2Application;
 use crate::owned_h2::OwnedH2Exchange;
 use crate::owned_h2::OwnedH2Options;
 use crate::owned_h2::OwnedH2Session;
-use crate::uniplex_tests::run_on_worker;
 
 const QUEUE_LIMIT: usize = 1 << 20;
 const PROBE: &[u8] = b"x-probe";
@@ -262,21 +250,6 @@ impl SessionTransport for ScriptTransport {
     fn close_with_reset(&self, _context: &WorkerContext) -> Result<(), HttpError> {
         Ok(())
     }
-
-    fn byte_event_capability(
-        &self,
-        _context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        Ok(ByteEventCapability::Unsupported)
-    }
-
-    fn register_byte_event(
-        &self,
-        _context: &WorkerContext,
-        _registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        Err(ByteEventRegistrationError::Unsupported)
-    }
 }
 
 /// What a handler observed when its header read finished.
@@ -290,9 +263,18 @@ struct Seen {
     edited_in_place: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FailurePath {
+    BodyRead,
+    Cancel,
+}
+
 /// What a handler observed when a body read after its headers failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Failure {
+    /// How the error arrived: from the body read itself, or from the exchange's
+    /// cancellation when no body read had reported one.
+    path: FailurePath,
     /// The body read's error code.
     body_error: u16,
     /// The stream's terminal error: its code and its attached message's
@@ -305,123 +287,187 @@ struct Failure {
 
 #[derive(Default)]
 struct Probe {
-    session: RefCell<Weak<RefCell<DriverState>>>,
     seen: RefCell<Vec<(StreamId, Seen)>>,
     failures: RefCell<Vec<(StreamId, Failure)>>,
     finished: Cell<usize>,
-}
-
-/// Maps each fixture request target to its stream, records what its header
-/// read returned and whether it could edit the delivered headers in place,
-/// drains its body, records a failed body read, and responds with 200.
-struct ProbeHandler {
-    probe: Rc<Probe>,
     progress: Rc<tokio::sync::Notify>,
-    streams: &'static [(&'static [u8], u64)],
 }
 
-/// The stream of the request whose target `message` carries, or the first
-/// stream when no message identifies it.
-fn stream_for(streams: &[(&[u8], u64)], message: Option<&HttpMessage>) -> StreamId {
-    let url = message.and_then(HttpMessage::request_url);
-    let stream = streams
-        .iter()
-        .find(|(target, _)| url == Some(*target))
-        .map_or(streams[0].1, |(_, stream)| *stream);
-    StreamId::new(stream)
+struct IgnoreCodecEvents;
+
+impl HttpCodecCallback for IgnoreCodecEvents {
+    fn on_event(&mut self, _event: CodecEvent<'_>) {}
 }
 
-impl HttpHandler for ProbeHandler {
-    fn handle_request(
-        &self,
-        _context: HandlerSessionContext,
-        mut request: HttpSourceHolder,
-    ) -> LocalHandlerFuture {
+/// Records what each exchange received, drains its body, records a failed body
+/// read, and responds with 200.
+struct ProbeApp(Rc<Probe>);
+
+struct ProbeExchange {
+    stream: StreamId,
+    probe: Rc<Probe>,
+    upload: Option<roxygen_core::source::LocalSourceFuture<()>>,
+    /// Where the delivered head's probe header lived, for the cancel path.
+    probe_address: usize,
+    headed: bool,
+    finished: bool,
+}
+
+impl ProbeExchange {
+    fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.probe.finished.set(self.probe.finished.get() + 1);
+            self.probe.progress.notify_one();
+        }
+    }
+}
+
+impl crate::owned::OwnedApplication for ProbeApp {
+    type Exchange = ProbeExchange;
+    fn new_exchange(&self, stream: StreamId, _ingress: IngressCompletion) -> ProbeExchange {
+        ProbeExchange {
+            stream,
+            probe: Rc::clone(&self.0),
+            upload: None,
+            probe_address: 0,
+            headed: false,
+            finished: false,
+        }
+    }
+}
+
+impl crate::owned::OwnedExchange for ProbeExchange {
+    fn request(&mut self, mut head: Box<HttpMessage>, body: HttpStreamSourceOwner, eom: bool) {
+        self.headed = true;
+        let delivered = render(&head);
+        let edited = (!head.headers().get_single_or_empty(PROBE).is_empty())
+            .then(|| edits_in_place(&mut head));
+        let probe_address = probe_address(&head) as usize;
+        self.probe_address = probe_address;
+        self.probe.seen.borrow_mut().push((
+            self.stream,
+            Seen {
+                delivered,
+                edited_in_place: edited,
+            },
+        ));
+        self.probe.progress.notify_one();
+        if eom {
+            self.finish();
+            return;
+        }
         let probe = Rc::clone(&self.probe);
-        let progress = Rc::clone(&self.progress);
-        let streams = self.streams;
-        Box::pin(async move {
-            let mut header = request.read_header_event().await;
-            let (stream, seen) = match &mut header {
-                Ok(headers) => {
-                    let message = headers.headers_mut();
-                    let delivered = render(message);
-                    (
-                        stream_for(streams, Some(&*message)),
-                        Seen {
-                            delivered,
-                            edited_in_place: Some(edits_in_place(message)),
-                        },
-                    )
-                }
-                Err(error) => {
-                    let message = error.http_message();
-                    (
-                        stream_for(streams, message),
-                        Seen {
-                            delivered: format!(
-                                "error {} {}",
-                                error.code().as_u16(),
-                                message.map_or_else(|| "none".to_owned(), render)
-                            ),
-                            edited_in_place: None,
-                        },
-                    )
-                }
-            };
-            probe.seen.borrow_mut().push((stream, seen));
-            progress.notify_one();
-            if let Ok(headers) = &header
-                && !headers.eom()
-            {
-                let session = probe.session.borrow().upgrade().expect("the session lives");
-                loop {
-                    match request.read_body_event(u32::MAX).await {
-                        Ok(event) if event.eom() => break,
-                        Ok(_) => {}
-                        Err(error) => {
-                            let failure = failure(&session.borrow(), stream, &error, headers);
-                            probe.failures.borrow_mut().push((stream, failure));
-                            break;
-                        }
+        let stream = self.stream;
+        let mut body = body.into_source_holder();
+        self.upload = Some(Box::pin(async move {
+            loop {
+                match body.read_body_event(u32::MAX).await {
+                    Ok(event) if event.eom() => break,
+                    Ok(_) => {}
+                    Err(error) => {
+                        probe.failures.borrow_mut().push((
+                            stream,
+                            Failure {
+                                path: FailurePath::BodyRead,
+                                body_error: error.code().as_u16(),
+                                terminal: Some((
+                                    error.code().as_u16(),
+                                    error
+                                        .http_message()
+                                        .map_or_else(|| "none".to_owned(), render),
+                                )),
+                                shares_probe: error.http_message().map(|message| {
+                                    message.headers().get_single_or_empty(PROBE).as_ptr() as usize
+                                        == probe_address
+                                }),
+                            },
+                        ));
+                        break;
                     }
                 }
             }
             probe.finished.set(probe.finished.get() + 1);
-            progress.notify_one();
-            let response =
-                HttpFixedSource::make_fixed_response(200, None).expect("a fixed 200 response");
-            Ok(HttpSourceHolder::new(Box::new(response)))
-        })
+            probe.progress.notify_one();
+        }));
     }
-}
 
-/// Records a failed body read with the stream's terminal error, the error
-/// that the session's failure for the stream left behind.
-fn failure(
-    session: &DriverState,
-    stream: StreamId,
-    error: &HttpError,
-    headers: &HttpHeaderEvent,
-) -> Failure {
-    let terminal = session
-        .core()
-        .stream_if_present(stream)
-        .and_then(|state| state.terminal_error());
-    Failure {
-        body_error: error.code().as_u16(),
-        terminal: terminal.map(|terminal| {
-            (
-                terminal.code().as_u16(),
-                terminal
-                    .http_message()
-                    .map_or_else(|| "none".to_owned(), render),
-            )
-        }),
-        shares_probe: terminal
-            .and_then(HttpError::http_message)
-            .map(|message| probe_address(message) == probe_address(headers.headers())),
+    fn poll_headers(
+        &mut self,
+        context: &mut Context<'_>,
+    ) -> Poll<Result<HttpHeaderEvent, HttpError>> {
+        if let Some(upload) = &mut self.upload {
+            match upload.as_mut().poll(context) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => {
+                    self.upload.take();
+                    self.finished = true;
+                }
+            }
+        }
+        let mut message = HttpMessage::new();
+        message.set_status_code(200).unwrap();
+        message.set_http_version(1, 1);
+        Poll::Ready(Ok(HttpHeaderEvent::new(message, true).unwrap()))
     }
+
+    fn poll_body(
+        &mut self,
+        _context: &mut Context<'_>,
+        _maximum: u32,
+    ) -> Poll<Result<HttpBodyEvent, HttpError>> {
+        Poll::Ready(Ok(HttpBodyEvent::body(BufQueue::new(0), true)))
+    }
+
+    fn cancel(&mut self, error: &HttpError, _peer_reset: bool) {
+        // The body read may still be waiting for input the driver will not deliver.
+        drop(self.upload.take());
+        if self.headed
+            && self
+                .probe
+                .failures
+                .borrow()
+                .iter()
+                .all(|(stream, _)| *stream != self.stream)
+        {
+            self.probe.failures.borrow_mut().push((
+                self.stream,
+                Failure {
+                    path: FailurePath::Cancel,
+                    body_error: error.code().as_u16(),
+                    terminal: Some((
+                        error.code().as_u16(),
+                        error
+                            .http_message()
+                            .map_or_else(|| "none".to_owned(), render),
+                    )),
+                    shares_probe: error.http_message().map(|message| {
+                        message.headers().get_single_or_empty(PROBE).as_ptr() as usize
+                            == self.probe_address
+                    }),
+                },
+            ));
+        }
+        if !self.headed {
+            self.probe.seen.borrow_mut().push((
+                self.stream,
+                Seen {
+                    delivered: format!(
+                        "error {} {}",
+                        error.code().as_u16(),
+                        error
+                            .http_message()
+                            .map_or_else(|| "none".to_owned(), render)
+                    ),
+                    edited_in_place: None,
+                },
+            ));
+        }
+        self.finish();
+    }
+
+    fn response_complete(&mut self) {}
+    fn complete(self) {}
 }
 
 struct DownstreamOutcome {
@@ -434,16 +480,14 @@ struct DownstreamOutcome {
 /// Runs a downstream session over `reads`, each delivered once that many
 /// handlers have finished their header reads, then EOF once `handlers`
 /// handlers have finished.
-fn run_downstream(
-    reads: Vec<(usize, Vec<u8>)>,
-    http2: bool,
-    streams: &'static [(&'static [u8], u64)],
-    handlers: usize,
-) -> DownstreamOutcome {
+fn run_downstream(reads: Vec<(usize, Vec<u8>)>, http2: bool, handlers: usize) -> DownstreamOutcome {
     run_on_worker(move |context| {
         Box::pin(async move {
             let progress = Rc::new(tokio::sync::Notify::new());
-            let probe = Rc::new(Probe::default());
+            let probe = Rc::new(Probe {
+                progress: Rc::clone(&progress),
+                ..Probe::default()
+            });
             let transport = ScriptTransport::new(&progress);
             for (seen, bytes) in reads {
                 let probe = Rc::clone(&probe);
@@ -451,40 +495,43 @@ fn run_downstream(
             }
             let finished = Rc::clone(&probe);
             transport.push_read(move || finished.finished.get() >= handlers, None);
-            let handler = Rc::new(ProbeHandler {
-                probe: Rc::clone(&probe),
-                progress: Rc::clone(&progress),
-                streams,
-            });
             let erased: Rc<dyn SessionTransport> = transport.clone();
-            let (session, _handle) = if http2 {
-                UniplexSession::new_http2(
-                    context,
-                    TransportDirection::Downstream,
-                    erased,
-                    Some(handler),
-                    SessionConfig::default(),
-                    Http2SessionConfig::default(),
+            let io = SessionConfig {
+                drain_request_body_on_drop: true,
+                ..SessionConfig::default()
+            };
+            let result = if http2 {
+                let (session, _handle) = OwnedH2Session::new(
+                    ProbeApp(Rc::clone(&probe)),
+                    OwnedH2Options {
+                        context,
+                        transport: erased,
+                        io,
+                        http2: Http2SessionConfig::default(),
+                    },
                 )
+                .expect("a downstream session");
+                tokio::time::timeout(Duration::from_secs(5), session.run())
+                    .await
+                    .expect("the session finishes")
             } else {
-                UniplexSession::new(
-                    context,
-                    TransportDirection::Downstream,
-                    erased,
-                    Some(handler),
-                    SessionConfig::default(),
+                let (session, _handle) = crate::owned_h1::OwnedH1Session::new(
+                    ProbeApp(Rc::clone(&probe)),
+                    crate::owned_h1::OwnedH1Options {
+                        context,
+                        transport: erased,
+                        io,
+                        http1: crate::owned_h1::Http1DriverConfig::default(),
+                    },
                 )
-            }
-            .expect("a downstream session");
-            *probe.session.borrow_mut() = Rc::downgrade(&session.state);
-            let result = tokio::time::timeout(Duration::from_secs(5), session.run())
-                .await
-                .expect("the session finishes");
-            let seen = probe.seen.borrow().clone();
-            let failures = probe.failures.borrow().clone();
+                .expect("a downstream session");
+                tokio::time::timeout(Duration::from_secs(5), session.run())
+                    .await
+                    .expect("the session finishes")
+            };
             DownstreamOutcome {
-                seen,
-                failures,
+                seen: probe.seen.borrow().clone(),
+                failures: probe.failures.borrow().clone(),
                 run_error: result
                     .err()
                     .map(|error| (error.code().as_u16(), error.http_message().map(render))),
@@ -505,7 +552,6 @@ const SECOND: &[u8] = b"POST /second HTTP/1.1\r\nHost: example.test\r\nX-Probe: 
                         Content-Length: 5\r\n\r\nhello";
 const FORBIDDEN: &[u8] = b"TRACE /forbidden HTTP/1.1\r\nHost: example.test\r\n\
                            X-Probe: forbidden\r\nContent-Length: 5\r\n\r\nhello";
-const H1_STREAMS: &[(&[u8], u64)] = &[(b"/first", 1), (b"/second", 2), (b"/forbidden", 1)];
 
 /// The server's 200 response to the first request, with an `x-probe` header,
 /// over HTTP/2 when `http2` is set and HTTP/1.1 otherwise. Returns the head and
@@ -518,7 +564,7 @@ fn upstream_response_wire(http2: bool) -> (Vec<u8>, Vec<u8>) {
         );
     }
     let mut codec = Http2Codec::new(TransportDirection::Downstream);
-    let mut callback = super::NoopCodecCallback;
+    let mut callback = IgnoreCodecEvents;
     let mut head = BufQueue::new(QUEUE_LIMIT);
     codec
         .generate_configured_settings(&mut head, &mut callback)
@@ -558,7 +604,7 @@ fn upstream_response_wire(http2: bool) -> (Vec<u8>, Vec<u8>) {
 /// A standalone upstream codec's rendering of `wire`, the response to its GET
 /// of `/upstream`.
 fn standalone_response(http2: bool, wire: &[u8]) -> String {
-    let mut callback = super::NoopCodecCallback;
+    let mut callback = IgnoreCodecEvents;
     let mut output = BufQueue::new(QUEUE_LIMIT);
     let mut codec: Box<dyn HttpCodec> = if http2 {
         let mut codec = Http2Codec::new(TransportDirection::Upstream);
@@ -611,29 +657,105 @@ fn upstream_response(http2: bool) -> (Seen, String) {
             transport.push_read(move || gate.get(), Some(body));
             transport.push_read(|| true, None);
             let erased: Rc<dyn SessionTransport> = transport.clone();
-            let (session, handle) = if http2 {
-                UniplexSession::new_http2(
-                    context,
-                    TransportDirection::Upstream,
-                    erased,
-                    None,
-                    SessionConfig::default(),
-                    Http2SessionConfig::default(),
+            let mut message = HttpMessage::new();
+            message
+                .set_method(roxygen_core::http::HttpMethod::Get)
+                .unwrap();
+            message.set_url(b"/upstream", false).unwrap();
+            message.set_http_version(1, 1);
+            message
+                .headers_mut()
+                .set(roxygen_core::headers::HttpHeaderCode::Host, b"origin");
+            let head = HttpHeaderEvent::new(message, true).unwrap();
+            let io = SessionConfig {
+                read_timeout: Duration::ZERO,
+                stream_read_timeout: Duration::ZERO,
+                write_timeout: Duration::ZERO,
+                drain_request_body_on_drop: false,
+                ingress_buffer_limit: 1 << 20,
+                ..SessionConfig::default()
+            };
+            // The session runs in `run` below. HTTP/1.1 and HTTP/2 hand back the same source shape.
+            let (run, submission): (
+                std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = Result<crate::driver::RunSummary, HttpError>,
+                            >,
+                    >,
+                >,
+                std::pin::Pin<Box<dyn std::future::Future<Output = HttpSourceHolder>>>,
+            ) = if http2 {
+                let unlimited = crate::http2::rate_limit::RateLimitConfig::new(
+                    u64::MAX,
+                    Duration::from_millis(100),
+                    0,
+                );
+                let (session, handle) =
+                    crate::owned_h2::OwnedH2UpstreamSession::new(OwnedH2Options {
+                        context,
+                        transport: erased,
+                        io,
+                        http2: Http2SessionConfig {
+                            settings: vec![roxygen_codec::CodecSetting {
+                                identifier: roxygen_http2::settings::SettingsId::EnablePush
+                                    .as_u16(),
+                                value: 0,
+                            }],
+                            double_goaway_drain: false,
+                            goaway_timeout: Duration::ZERO,
+                            rate_limits: crate::http2::rate_limit::Http2RateLimitConfig {
+                                control_frames: unlimited,
+                                header_frames: unlimited,
+                                resets: unlimited,
+                                direct_errors: unlimited,
+                            },
+                            ..Http2SessionConfig::default()
+                        },
+                    })
+                    .expect("an upstream session");
+                let submission = handle.reserve_request().unwrap().submit(
+                    head,
+                    HttpSourceHolder::empty(),
+                    CancellationToken::never(),
+                );
+                (
+                    Box::pin(session.run()),
+                    Box::pin(async move {
+                        submission
+                            .await
+                            .expect("the request starts")
+                            .into_source_parts()
+                            .1
+                    }),
                 )
             } else {
-                UniplexSession::new(
-                    context,
-                    TransportDirection::Upstream,
-                    erased,
-                    None,
-                    SessionConfig::default(),
+                let (session, handle) =
+                    crate::owned_h1::OwnedH1UpstreamSession::new(crate::owned_h1::OwnedH1Options {
+                        context,
+                        transport: erased,
+                        io,
+                        http1: crate::owned_h1::Http1DriverConfig::default(),
+                    })
+                    .expect("an upstream session");
+                let submission = handle.reserve_request().unwrap().submit(
+                    head,
+                    HttpSourceHolder::empty(),
+                    CancellationToken::never(),
+                );
+                (
+                    Box::pin(session.run()),
+                    Box::pin(async move {
+                        submission
+                            .await
+                            .expect("the request starts")
+                            .into_source_parts()
+                            .1
+                    }),
                 )
-            }
-            .expect("an upstream session");
-            let source =
-                HttpFixedSource::make_get_request(b"/upstream", None).expect("a fixed GET request");
-            let mut source = send(&handle, source).await.source;
+            };
             let consume = async move {
+                let mut source = submission.await;
                 let mut headers = source
                     .read_header_event()
                     .await
@@ -652,10 +774,8 @@ fn upstream_response(http2: bool) -> (Seen, String) {
                 }
                 seen
             };
-            let (result, seen) = tokio::join!(
-                tokio::time::timeout(Duration::from_secs(5), session.run()),
-                consume
-            );
+            let (result, seen) =
+                tokio::join!(tokio::time::timeout(Duration::from_secs(5), run), consume);
             result
                 .expect("the session finishes")
                 .expect("the exchange succeeds");
@@ -663,16 +783,6 @@ fn upstream_response(http2: bool) -> (Seen, String) {
         })
     });
     (seen, expected)
-}
-
-async fn send(handle: &UniplexHandle, source: HttpFixedSource) -> super::UniplexResponse {
-    handle
-        .send_request(
-            HttpSourceHolder::new(Box::new(source)),
-            CancellationSource::new().token(),
-        )
-        .await
-        .expect("the request starts")
 }
 
 #[test]
@@ -683,7 +793,7 @@ fn http1_sessions_keep_no_ingress_message_copy() {
         &mut Http1xCodec::new(TransportDirection::Downstream),
         &pipelined,
     );
-    let outcome = run_downstream(vec![(0, pipelined)], false, H1_STREAMS, 2);
+    let outcome = run_downstream(vec![(0, pipelined)], false, 2);
     assert_eq!(outcome.run_error, None);
     assert_eq!(
         outcome.seen,
@@ -716,7 +826,6 @@ fn http1_sessions_keep_no_ingress_message_copy() {
             (1, FORBIDDEN[head..].to_vec()),
         ],
         false,
-        H1_STREAMS,
         1,
     );
     assert_eq!(
@@ -749,7 +858,7 @@ fn http1_sessions_keep_no_ingress_message_copy() {
 /// the DATA of the requests that have a body.
 fn http2_wire(requests: &[(HttpMethod, &[u8], &[u8], Option<&[u8]>)]) -> (Vec<u8>, Vec<u8>) {
     let mut codec = Http2Codec::new(TransportDirection::Upstream);
-    let mut callback = super::NoopCodecCallback;
+    let mut callback = IgnoreCodecEvents;
     let mut output = BufQueue::new(QUEUE_LIMIT);
     codec
         .generate(&mut output, EgressFrame::ConnectionPreface, &mut callback)
@@ -800,8 +909,6 @@ fn http2_wire(requests: &[(HttpMethod, &[u8], &[u8], Option<&[u8]>)]) -> (Vec<u8
     (queue_bytes(&output), queue_bytes(&bodies))
 }
 
-const H2_STREAMS: &[(&[u8], u64)] = &[(b"/shared", 1), (b"/forbidden", 3)];
-
 #[test]
 fn http2_sessions_keep_no_ingress_message_copy() {
     let (headers, bodies) = http2_wire(&[
@@ -817,10 +924,9 @@ fn http2_sessions_keep_no_ingress_message_copy() {
         &mut Http2Codec::new(TransportDirection::Downstream),
         &headers,
     );
-    // The forbidden request's 400 aborts the source that holds the failure's
-    // attached message as unread headers, so the header read returns that
-    // message on its error.
-    let outcome = run_downstream(vec![(0, headers), (2, bodies)], true, H2_STREAMS, 2);
+    // The forbidden request's 400 fails its header read with
+    // `HEADER_PARSE_ERROR`, and the error does not carry an attached message.
+    let outcome = run_downstream(vec![(0, headers), (2, bodies)], true, 2);
     assert_eq!(outcome.run_error, None);
     let mut seen = outcome.seen;
     seen.sort_by_key(|(stream, _)| *stream);
@@ -837,11 +943,7 @@ fn http2_sessions_keep_no_ingress_message_copy() {
             (
                 StreamId::new(3),
                 Seen {
-                    delivered: format!(
-                        "error {} {}",
-                        HttpErrorCode::HEADER_PARSE_ERROR.as_u16(),
-                        expected[1]
-                    ),
+                    delivered: format!("error {} none", HttpErrorCode::HEADER_PARSE_ERROR.as_u16()),
                     edited_in_place: None,
                 },
             ),
@@ -867,7 +969,7 @@ fn http2_upstream_sessions_keep_no_ingress_message_copy() {
 #[test]
 fn http2_trailers_without_end_stream_fail_after_the_head() {
     let mut codec = Http2Codec::new(TransportDirection::Upstream);
-    let mut callback = super::NoopCodecCallback;
+    let mut callback = IgnoreCodecEvents;
     let mut output = BufQueue::new(QUEUE_LIMIT);
     codec
         .generate(&mut output, EgressFrame::ConnectionPreface, &mut callback)
@@ -931,12 +1033,7 @@ fn http2_trailers_without_end_stream_fail_after_the_head() {
         &mut Http2Codec::new(TransportDirection::Downstream),
         &headers_wire,
     );
-    let outcome = run_downstream(
-        vec![(0, headers_wire), (1, late)],
-        true,
-        &[(b"/state", 1)],
-        1,
-    );
+    let outcome = run_downstream(vec![(0, headers_wire), (1, late)], true, 1);
     assert_eq!(outcome.run_error, None);
     assert_eq!(
         outcome.seen,
@@ -954,6 +1051,7 @@ fn http2_trailers_without_end_stream_fail_after_the_head() {
         [(
             StreamId::new(1),
             Failure {
+                path: FailurePath::BodyRead,
                 body_error: protocol,
                 terminal: Some((
                     protocol,
@@ -966,8 +1064,6 @@ fn http2_trailers_without_end_stream_fail_after_the_head() {
         )]
     );
 }
-
-const LATE_STREAMS: &[(&[u8], u64)] = &[(b"/late", 1)];
 
 /// A POST of "body" on stream 1: the client preface, SETTINGS and HEADERS, then
 /// DATA with END_STREAM.
@@ -1004,6 +1100,8 @@ fn stream_closed_reset() -> Vec<u8> {
 struct OwnedProbe {
     heads: RefCell<Vec<String>>,
     cancels: RefCell<Vec<(u16, String)>>,
+    /// Whether the exchange still held its unread body when it was cancelled.
+    body_unread_at_cancel: std::cell::Cell<bool>,
     progress: Rc<tokio::sync::Notify>,
 }
 
@@ -1056,6 +1154,7 @@ impl OwnedH2Exchange for HoldingExchange {
                 .http_message()
                 .map_or_else(|| "none".to_owned(), render),
         ));
+        self.probe.body_unread_at_cancel.set(self.body.is_some());
         drop(self.body.take());
         self.probe.progress.notify_one();
     }
@@ -1068,6 +1167,7 @@ impl OwnedH2Exchange for HoldingExchange {
 struct OwnedOutcome {
     heads: Vec<String>,
     cancels: Vec<(u16, String)>,
+    body_unread_at_cancel: bool,
     run_error: Option<u16>,
     written: Vec<u8>,
 }
@@ -1106,6 +1206,7 @@ fn run_owned(head: Vec<u8>, late: Vec<u8>) -> OwnedOutcome {
             OwnedOutcome {
                 heads,
                 cancels,
+                body_unread_at_cancel: probe.body_unread_at_cancel.get(),
                 run_error: result.err().map(|error| error.code().as_u16()),
                 written: transport.written(),
             }
@@ -1113,26 +1214,24 @@ fn run_owned(head: Vec<u8>, late: Vec<u8>) -> OwnedOutcome {
     })
 }
 
-/// DATA after the request's END_STREAM, once the handler has read the request
-/// head, gets RST_STREAM(STREAM_CLOSED) on both drivers, and the stream's error
-/// does not carry a message: the handler has taken the head from the source, and
-/// the drivers do not keep a copy of it.
+/// DATA after the request's END_STREAM gets RST_STREAM(STREAM_CLOSED), and the
+/// stream's error does not carry a message in either of the two states the
+/// exchange can be in. An exchange that consumes its upload takes the error
+/// from its body read, and one that holds the body unread and never responds
+/// takes it from its cancellation; the driver keeps no copy of the head for
+/// either.
 #[test]
 fn http2_data_after_end_stream_fails_without_the_read_head() {
     let (head, body) = late_body_wire();
-    let late = [body, late_data()].concat();
     let expected = decode(&mut Http2Codec::new(TransportDirection::Downstream), &head);
+    let late = [body, late_data()].concat();
     let invalid = HttpErrorCode::INVALID_STATE_TRANSITION.as_u16();
 
-    let outcome = run_downstream(
-        vec![(0, head.clone()), (1, late.clone())],
-        true,
-        LATE_STREAMS,
-        1,
-    );
-    assert_eq!(outcome.run_error, None);
+    // The exchange reads its upload, so the late DATA fails that read.
+    let consumed = run_downstream(vec![(0, head.clone()), (1, late.clone())], true, 1);
+    assert_eq!(consumed.run_error, None);
     assert_eq!(
-        outcome.seen,
+        consumed.seen,
         [(
             StreamId::new(1),
             Seen {
@@ -1142,38 +1241,35 @@ fn http2_data_after_end_stream_fails_without_the_read_head() {
         )]
     );
     assert_eq!(
-        outcome.failures,
+        consumed.failures,
         [(
             StreamId::new(1),
             Failure {
+                path: FailurePath::BodyRead,
                 body_error: invalid,
                 terminal: Some((invalid, "none".to_owned())),
                 shares_probe: None,
             },
         )]
     );
-    assert!(contains(&outcome.written, &stream_closed_reset()));
+    assert!(contains(&consumed.written, &stream_closed_reset()));
 
-    let owned = run_owned(head, late);
-    assert_eq!(owned.run_error, None);
-    assert_eq!(owned.heads, [expected[0].clone()]);
-    assert_eq!(owned.cancels, [(invalid, "none".to_owned())]);
-    assert!(contains(&owned.written, &stream_closed_reset()));
+    // The exchange holds its body unread and never responds, so the same
+    // DATA reaches it as a cancellation instead.
+    let held = run_owned(head, late);
+    assert!(held.body_unread_at_cancel, "the body stayed unread");
+    assert_eq!(held.run_error, None);
+    assert_eq!(held.heads, [expected[0].clone()]);
+    assert_eq!(held.cancels, [(invalid, "none".to_owned())]);
+    assert!(contains(&held.written, &stream_closed_reset()));
 }
 
-/// The same DATA, arriving with the request before the handler reads its head,
-/// fails the header read, and the source attaches the head that it still
-/// holds to that error.
+/// The same DATA, arriving with the request, cancels the exchange without a
+/// message: the driver does not keep a copy of the head to attach.
 #[test]
-fn http2_data_after_end_stream_fails_with_an_unread_head() {
+fn http2_data_after_end_stream_cancels_without_a_message() {
     let (head, body) = late_body_wire();
-    let expected = decode(&mut Http2Codec::new(TransportDirection::Downstream), &head);
-    let outcome = run_downstream(
-        vec![(0, [head, body, late_data()].concat())],
-        true,
-        LATE_STREAMS,
-        1,
-    );
+    let outcome = run_downstream(vec![(0, [head, body, late_data()].concat())], true, 1);
     assert_eq!(outcome.run_error, None);
     assert_eq!(
         outcome.seen,
@@ -1181,9 +1277,8 @@ fn http2_data_after_end_stream_fails_with_an_unread_head() {
             StreamId::new(1),
             Seen {
                 delivered: format!(
-                    "error {} {}",
-                    HttpErrorCode::INVALID_STATE_TRANSITION.as_u16(),
-                    expected[0]
+                    "error {} none",
+                    HttpErrorCode::INVALID_STATE_TRANSITION.as_u16()
                 ),
                 edited_in_place: None,
             },

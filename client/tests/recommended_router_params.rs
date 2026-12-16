@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! One `HttpSessionPool` with the parameters recommended for a router that is
+//! One `OwnedHttpSessionPool` with the parameters recommended for a router that is
 //! compared with reqwest, against a raw HTTP/1.1 engine. The parameters are
 //! most-recently-used reuse, hyper-util's interval sweep, no session timers,
 //! ingress delivered before an abort, unframed bodiless requests and
@@ -50,13 +50,12 @@ use roxygen_runtime::tokio_host::HostedWorkerOptions;
 use roxygen_runtime::tokio_host::ManagedWorker;
 use roxygen_runtime::worker::WorkerCall;
 use roxygen_runtime::worker::WorkerContext;
-use roxygen_session::experimental::UniplexResponseProgressExt;
-use roxygen_session::uniplex::UniplexResponse;
+use roxygen_session::owned::OwnedRequestProgressExt;
 
 use crate::connector::ConnectionParams;
 use crate::connector::SessionParams;
-use crate::pool::GetSessionResult;
-use crate::pool::HttpSessionPool;
+use crate::owned::OwnedGetSessionResult;
+use crate::owned::OwnedHttpSessionPool;
 use crate::pool::IdleSweep;
 use crate::pool::PoolParams;
 use crate::pool::SessionReuseOrder;
@@ -84,13 +83,6 @@ struct Engine {
     /// Set once the engine read a `POST /hold` request.
     hold_seen: Arc<AtomicBool>,
     /// Lets the engine close (FIN) a connection after its `POST /then-close` reply.
-    #[cfg_attr(
-        fbcode_build,
-        expect(
-            dead_code,
-            reason = "the stale-connection test needs Cargo-only session test hooks"
-        )
-    )]
     close: Sender<()>,
 }
 
@@ -196,8 +188,8 @@ fn serve(mut stream: TcpStream, hold_seen: &AtomicBool, closes: &Mutex<Receiver<
 
 /// `PoolParams` and `SessionParams` exactly as recommended for the router, with
 /// a short idle timeout.
-fn recommended_pool(context: WorkerContext, address: SocketAddr) -> HttpSessionPool {
-    HttpSessionPool::new(
+fn recommended_pool(context: WorkerContext, address: SocketAddr) -> OwnedHttpSessionPool {
+    OwnedHttpSessionPool::new(
         context,
         SocketAddress::new(address.ip().to_string(), address.port()),
         PoolParams {
@@ -222,6 +214,7 @@ fn recommended_pool(context: WorkerContext, address: SocketAddr) -> HttpSessionP
             ..SessionParams::default()
         },
     )
+    .expect("pool parameters are supported")
 }
 
 /// What the client received of one response: its status, each body event's
@@ -237,18 +230,18 @@ enum Received {
 /// router sends its probes) when `body` is `None`. Returns the request's sequence
 /// number on its connection, whether it was started, and what the client read.
 async fn post(
-    pool: &HttpSessionPool,
+    pool: &OwnedHttpSessionPool,
     path: &[u8],
     body: Option<&[u8]>,
 ) -> (u64, bool, Vec<Received>) {
-    let GetSessionResult {
+    let OwnedGetSessionResult {
         reservation,
         session,
     } = pool
         .get_session_with_reservation(CancellationToken::never())
         .await
         .expect("acquisition succeeds");
-    let mut response = match body {
+    let response = match body {
         Some(body) => {
             let body = roxygen_core::buf_queue::BufQueue::copy_from_slice(body, body.len())
                 .expect("bounded body");
@@ -268,20 +261,21 @@ async fn post(
             message.set_method(HttpMethod::Post).expect("valid method");
             message.set_url(path, false).expect("valid target");
             message.set_http_version(1, 1);
-            session
-                .send_reserved_request_with_headers(
+            reservation
+                .submit(
                     HttpHeaderEvent::new(message, true).expect("valid head"),
                     HttpSourceHolder::empty(),
-                    reservation,
                     CancellationToken::never(),
                 )
+                .await
                 .expect("request is committed")
         }
     };
-    let received = read(&mut response).await;
+    let mut response_source = response.source.into_source_owner().into_source_holder();
+    let received = read(&mut response_source).await;
     (
-        response.sequence_number,
-        response.request_started(),
+        response.sequence,
+        !response.request.request_unprocessed(),
         received,
     )
 }
@@ -296,9 +290,9 @@ async fn served_by(engine: &Engine) -> Vec<Vec<Seen>> {
     }
 }
 
-async fn read(response: &mut UniplexResponse) -> Vec<Received> {
+async fn read(response_source: &mut HttpSourceHolder) -> Vec<Received> {
     let mut reads = Vec::new();
-    let head = match response.source.read_header_event().await {
+    let head = match response_source.read_header_event().await {
         Ok(head) => head,
         Err(error) => return vec![Received::Error(error.code())],
     };
@@ -307,7 +301,7 @@ async fn read(response: &mut UniplexResponse) -> Vec<Received> {
     ));
     let mut eom = head.eom();
     while !eom {
-        match response.source.read_body_event(u32::MAX).await {
+        match response_source.read_body_event(u32::MAX).await {
             Ok(event) => {
                 if let Some(body) = event.as_body()
                     && !body.is_empty()
@@ -457,7 +451,7 @@ fn the_recommended_router_pool_closes_a_connection_cancelled_before_its_head_wit
         Box::pin(async move {
             let engine = engine(1);
             let pool = recommended_pool(context, engine.address);
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session,
             } = pool
@@ -477,10 +471,11 @@ fn the_recommended_router_pool_closes_a_connection_cancelled_before_its_head_wit
                 )
                 .await
                 .expect("request is committed");
+            let response_source = response.source.into_source_owner().into_source_holder();
             while !engine.hold_seen.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            drop(response);
+            drop(response_source);
             let _ = session.wait_closed().await;
             let served = served_by(&engine).await;
             let _ = pool.drain_and_join().await;
@@ -499,9 +494,8 @@ fn the_recommended_router_pool_closes_a_connection_cancelled_before_its_head_wit
     }
 }
 
-/// The result of a request committed on a reused connection that the engine
-/// closed before the session wrote the request.
-#[cfg(not(fbcode_build))]
+/// The result of a request submitted on a reused connection that the engine
+/// closed before the driver committed the request.
 #[derive(Debug, PartialEq)]
 struct StaleAttempt {
     sequence_number: u64,
@@ -510,60 +504,61 @@ struct StaleAttempt {
 }
 
 /// A stale reused connection with the recommended parameters. After one
-/// exchange the engine closes its side (FIN) while the next request's session
-/// writer is held (the session's `test-hooks` feature), as when that FIN and the
-/// commit fall in one turn. The request fails unstarted on a reused connection,
-/// which is the router's (and hyper-util's) retry signal, and the retry succeeds
-/// on a fresh connection.
-#[cfg(not(fbcode_build))]
+/// exchange the caller holds a reservation while the engine closes its side
+/// (FIN) and the driver reads that FIN, then submits, so the submission
+/// itself fails unprocessed on a reused connection, which is the router's
+/// (and hyper-util's) retry signal. The retry succeeds on a fresh connection.
+/// The read-before-write tests cover the FIN and the commit falling in one
+/// worker turn.
 #[test]
 fn the_recommended_router_pool_signals_a_retry_for_a_request_on_a_stale_reused_connection() {
-    use std::rc::Rc;
-
     for (attempts, served) in on_workers(|context| {
         Box::pin(async move {
             let engine = engine(2);
             let pool = recommended_pool(context, engine.address);
             let first = post(&pool, b"/then-close", Some(b"first")).await;
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session,
             } = pool
                 .get_session_with_reservation(CancellationToken::never())
                 .await
                 .expect("acquisition succeeds");
-            let release = Rc::new(tokio::sync::Notify::new());
-            session.hold_writer_for_test(Rc::clone(&release));
+            engine
+                .close
+                .send(())
+                .expect("the engine waits for the FIN request");
+            // The driver reads the FIN and closes the idle connection while
+            // the reservation is still held.
+            let _ = tokio::time::timeout(Duration::from_secs(5), session.wait_closed())
+                .await
+                .expect("the driver closes the connection on the FIN");
             let body = roxygen_core::buf_queue::BufQueue::copy_from_slice(b"hello", 5)
                 .expect("bounded body");
             let request =
                 HttpFixedSource::make_fixed_request(b"/generate", HttpMethod::Post, Some(body))
                     .expect("test request is valid");
-            let mut response = session
-                .send_reserved_request(
-                    HttpSourceHolder::new(Box::new(request)),
-                    reservation,
-                    CancellationToken::never(),
-                )
+            let mut submission = reservation.submit_source(
+                HttpSourceHolder::new(Box::new(request)),
+                CancellationToken::never(),
+            );
+            let received = match tokio::time::timeout(Duration::from_secs(2), &mut submission)
                 .await
-                .expect("request is committed");
-            engine
-                .close
-                .send(())
-                .expect("the engine waits for the FIN request");
-            // Loopback delivers the FIN immediately, and the session reads it
-            // during this sleep.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            release.notify_one();
-            let received = tokio::time::timeout(Duration::from_secs(2), read(&mut response))
-                .await
-                .expect("the request fails promptly");
+                .expect("the request fails promptly")
+            {
+                Ok(response) => {
+                    let mut source = response.source.into_source_owner().into_source_holder();
+                    read(&mut source).await
+                }
+                Err(error) => vec![Received::Error(error.code())],
+            };
             let stale = StaleAttempt {
-                sequence_number: response.sequence_number,
-                started: response.request_started(),
+                sequence_number: submission
+                    .sequence_number()
+                    .expect("the driver fixes a sequence number on refusal"),
+                started: !submission.request_unprocessed(),
                 received,
             };
-            drop(response);
             // The router's loop: unstarted on a reused connection -> retry.
             assert!(stale.sequence_number != 0 && !stale.started, "{stale:?}");
             let retry = post(&pool, b"/generate", Some(b"hello")).await;

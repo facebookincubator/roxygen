@@ -13,7 +13,6 @@ use roxygen_codec::EgressFrame;
 use roxygen_codec::HttpCodec;
 use roxygen_codec::HttpCodecCallback;
 use roxygen_http1::Http1xCodec;
-use roxygen_transport::byte_stream::ByteEventRegistrationError;
 
 enum TunnelRead {
     Data(Vec<u8>),
@@ -184,21 +183,6 @@ impl SessionTransport for TunnelWire {
             waker.wake();
         }
         Ok(())
-    }
-
-    fn byte_event_capability(
-        &self,
-        _context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        Ok(ByteEventCapability::Unsupported)
-    }
-
-    fn register_byte_event(
-        &self,
-        _context: &WorkerContext,
-        _registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        Err(ByteEventRegistrationError::Unsupported)
     }
 }
 

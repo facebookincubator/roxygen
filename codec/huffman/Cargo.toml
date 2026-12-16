@@ -2,7 +2,7 @@
 
 [package]
 name = "ferroxygen_huffman"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "The Huffman code of HPACK and QPACK, shared by Roxygen's HTTP/2 and HTTP/3 codecs"

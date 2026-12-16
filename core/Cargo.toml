@@ -2,7 +2,7 @@
 
 [package]
 name = "ferroxygen_core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "HTTP messages, body buffers and handler traits shared by the Roxygen crates"
@@ -24,8 +24,8 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 name = "roxygen_core"
 
 [dependencies]
-ferroxygen_bufqueue = { version = "0.1.0", path = "../bufqueue" }
-ferroxygen_runtime = { version = "0.1.0", path = "../runtime" }
+ferroxygen_bufqueue = { version = "0.2.0", path = "../bufqueue" }
+ferroxygen_runtime = { version = "0.2.0", path = "../runtime" }
 thiserror = "2.0.21"
 
 [dev-dependencies]

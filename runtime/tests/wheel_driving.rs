@@ -746,9 +746,10 @@ fn a_host_sleep_outliving_its_wheel_resolves_at_its_deadline() {
 
 /// On a worker, a Tokio host sleep due by its first poll is ready at that poll
 /// exactly when a fresh Tokio sleep would be, so a biased `select!` against
-/// ready work picks it in the same cases. This matters because
-/// `UniplexSession` makes its flow, buffer and GOAWAY sleeps anew at each
-/// arbitration. Tokio rounds a deadline up to its next millisecond tick, so
+/// ready work picks it in the same cases. This matters because a baton's
+/// timeout arms a deadline that has already passed as a fresh host sleep, so
+/// the wait times out in that poll exactly when that sleep is ready. Tokio
+/// rounds a deadline up to its next millisecond tick, so
 /// half a tick before the rounded deadline neither sleep is ready. Due host
 /// sleeps do not schedule on the wheel.
 #[test]

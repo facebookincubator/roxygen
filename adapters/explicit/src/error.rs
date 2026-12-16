@@ -10,7 +10,7 @@
 use std::error::Error as _;
 use std::io;
 
-use roxygen_connect::experimental::connect_rejection;
+use roxygen_connect::stream::connect_rejection;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_runtime::worker::CleanupRegistrationError;

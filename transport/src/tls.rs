@@ -3156,6 +3156,21 @@ impl TlsTransport {
     pub fn retirement(&self) -> Option<TransportRetirement> {
         self.stream.retirement()
     }
+
+    pub fn byte_event_capability(
+        &self,
+        context: &WorkerContext,
+    ) -> Result<ByteEventCapability, HttpError> {
+        self.stream.byte_event_capability(context)
+    }
+
+    pub fn register_byte_event(
+        &self,
+        context: &WorkerContext,
+        registration: HttpByteEventRegistration,
+    ) -> Result<(), ByteEventRegistrationError> {
+        self.stream.register_byte_event(context, registration)
+    }
 }
 
 /// Whether a ClientHello's ALPN offer includes none of `server_protocols`, by
@@ -3243,21 +3258,6 @@ impl ByteStreamTransport for TlsTransport {
 
     fn peer_identity(&self, context: &WorkerContext) -> Result<Option<PeerIdentity>, HttpError> {
         self.stream.peer_identity(context)
-    }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.stream.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.stream.register_byte_event(context, registration)
     }
 
     fn write_queue(

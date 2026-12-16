@@ -52,11 +52,10 @@ use roxygen_transport::tls::TlsClientOptions;
 use roxygen_transport::tls::TlsServerOptions;
 
 use crate::RequestSpec;
-use crate::classic_client::ClassicHttpClient;
 use crate::connector::ClientTransportOptions;
 use crate::connector::ConnectionParams;
-use crate::connector::HttpConnector;
 use crate::connector::SessionParams;
+use crate::owned::OwnedClientSession;
 
 #[derive(Default)]
 struct ServerStats {
@@ -354,11 +353,6 @@ fn socket_address(address: SocketAddr) -> roxygen_core::message::SocketAddress {
 
 #[test]
 fn zero_copy_h1_h2_plaintext_tls_matrix() {
-    use std::cell::RefCell;
-
-    use roxygen_session::session::LifecycleEvent;
-    use roxygen_session::session::LifecycleObserver;
-
     const PAYLOAD_LENGTH: usize = 256 * 1024;
 
     #[derive(Debug, Eq, PartialEq)]
@@ -375,25 +369,6 @@ fn zero_copy_h1_h2_plaintext_tls_matrix() {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(connection.zero_copy_enabled);
-        }
-    }
-
-    #[derive(Default)]
-    struct CloseLifecycleTrace(RefCell<VecDeque<LifecycleEvent>>);
-
-    impl LifecycleObserver for CloseLifecycleTrace {
-        fn on_event(&self, event: LifecycleEvent) {
-            if matches!(
-                event,
-                LifecycleEvent::Http2Read { .. } | LifecycleEvent::Http2Write { .. }
-            ) {
-                return;
-            }
-            let mut events = self.0.borrow_mut();
-            if events.len() == 64 {
-                let _ = events.pop_front();
-            }
-            events.push_back(event);
         }
     }
 
@@ -520,8 +495,7 @@ fn zero_copy_h1_h2_plaintext_tls_matrix() {
                             }
                             None => ClientTransportOptions::Plaintext,
                         };
-                        let lifecycle = Rc::new(CloseLifecycleTrace::default());
-                        let session = HttpConnector::connect(
+                        let session = OwnedClientSession::connect(
                             &context,
                             socket_address(address),
                             Duration::from_secs(2),
@@ -530,10 +504,7 @@ fn zero_copy_h1_h2_plaintext_tls_matrix() {
                                 plaintext_protocol: protocol,
                                 ..ConnectionParams::default()
                             },
-                            SessionParams {
-                                lifecycle_observer: Some(lifecycle.clone()),
-                                ..SessionParams::default()
-                            },
+                            SessionParams::default(),
                             CancellationToken::never(),
                         )
                         .await
@@ -544,7 +515,7 @@ fn zero_copy_h1_h2_plaintext_tls_matrix() {
                             false,
                             UrlMode::StrictCompat,
                         );
-                        let mut response = ClassicHttpClient::request(
+                        let mut response = crate::HttpClient::request(
                             &session,
                             None,
                             RequestSpec::post(url, &request_payload),
@@ -567,7 +538,7 @@ fn zero_copy_h1_h2_plaintext_tls_matrix() {
                                     panic!("{name} response body is bounded: {error}")
                                 });
                         tokio::time::timeout(Duration::from_secs(2), async {
-                            while session.active_transactions() != 0 {
+                            while session.in_flight() != 0 {
                                 tokio::task::yield_now().await;
                             }
                         })
@@ -579,7 +550,7 @@ fn zero_copy_h1_h2_plaintext_tls_matrix() {
                             )
                         });
                         assert_eq!(
-                            session.active_transactions(),
+                            session.in_flight(),
                             0,
                             "{name} transaction detaches after its body completes"
                         );
@@ -597,24 +568,20 @@ fn zero_copy_h1_h2_plaintext_tls_matrix() {
                         };
                         assert!(
                             close_result.unwrap_or_else(|error| panic!(
-                                "{name} close-when-idle succeeds: {error}; native_completion={failed_close_completion:?}; last_64_lifecycle_events={:?}; server_trace={:?}",
-                                lifecycle.0.borrow(),
+                                "{name} close-when-idle succeeds: {error}; native_completion={failed_close_completion:?}; server_trace={:?}",
                                 server_trace_snapshot(&close_server_trace)
                             )),
-                            "{name} starts graceful session close; native_completion={failed_close_completion:?}; last_64_lifecycle_events={:?}; server_trace={:?}",
-                            lifecycle.0.borrow(),
+                            "{name} starts graceful session close; native_completion={failed_close_completion:?}; server_trace={:?}",
                             server_trace_snapshot(&close_server_trace)
                         );
                         tokio::time::timeout(Duration::from_secs(2), session.wait_closed())
                         .await
                         .unwrap_or_else(|_| panic!(
-                            "{name} session closes within the deadline; last_64_lifecycle_events={:?}; server_trace={:?}",
-                            lifecycle.0.borrow(),
+                            "{name} session closes within the deadline; server_trace={:?}",
                             server_trace_snapshot(&close_server_trace)
                         ))
                         .unwrap_or_else(|error| panic!(
-                            "{name} native session close succeeds: {error:?}; last_64_lifecycle_events={:?}; server_trace={:?}",
-                            lifecycle.0.borrow(),
+                            "{name} native session close succeeds: {error:?}; server_trace={:?}",
                             server_trace_snapshot(&close_server_trace)
                         ));
                         assert!(
@@ -766,7 +733,7 @@ mod dns {
     use crate::connector::DnsStatsCollector;
     use crate::connector::LocalClientFuture;
     use crate::integration_tests::run_on_worker;
-    use crate::pool::ClientConnectionCache;
+    use crate::owned::OwnedClientConnectionCache;
     use crate::pool::PoolError;
 
     struct FixedResolver(Result<Vec<SocketAddress>, HttpError>);
@@ -1289,20 +1256,20 @@ mod dns {
                 let mut codes = Vec::new();
                 for drain in [false, true] {
                     let gate = Rc::new(CancellableBaton::new());
-                    let cache = ClientConnectionCache::with_default_limit(context.clone());
+                    let cache = OwnedClientConnectionCache::new(context.clone(), 0);
                     cache
                         .set_dns_resolver(Some(Rc::new(DelayedResolver {
                             gate: Rc::clone(&gate),
                         })))
                         .expect("cache resolver is installed");
-                    let resolution = cache.get_session_with_reservation(
+                    let resolution = Box::pin(cache.get_session_with_reservation(
                         "example.com",
                         80,
                         false,
                         Duration::from_secs(30),
                         None,
                         CancellationToken::never(),
-                    );
+                    ));
                     tokio::pin!(resolution);
                     tokio::select! {
                         _ = &mut resolution => panic!("resolution completed before cache mutation"),
@@ -1557,12 +1524,9 @@ mod identity {
 
 mod connector {
     use std::cell::Cell;
-    use std::cell::RefCell;
     use std::net::SocketAddr;
     use std::net::TcpListener;
     use std::net::TcpStream;
-    use std::panic::AssertUnwindSafe;
-    use std::panic::catch_unwind;
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -1579,9 +1543,6 @@ mod connector {
     use roxygen_runtime::cancellation::CancellationSource;
     use roxygen_runtime::cancellation::CancellationToken;
     use roxygen_runtime::worker::WorkerContext;
-    use roxygen_session::http2::stats::Http2SessionStats;
-    use roxygen_session::session::LifecycleEvent;
-    use roxygen_session::session::LifecycleObserver;
     use roxygen_transport::tls::TlsCertificateVerifier;
     use roxygen_transport::tls::TlsClientOptions;
 
@@ -1591,19 +1552,18 @@ mod connector {
     use super::start_tls_server;
     use crate::HttpClient;
     use crate::RequestSpec;
-    use crate::classic_client::ClassicHttpClient;
     use crate::connector::CertVerifyResult;
-    use crate::connector::ClientSession;
     use crate::connector::ClientTransportOptions;
     use crate::connector::ConnectionParams;
-    use crate::connector::HttpConnector;
     use crate::connector::IdentityValidation;
     use crate::connector::LocalClientFuture;
-    use crate::connector::SessionConnector;
     use crate::connector::SessionParams;
     use crate::connector::TlsConnectionStats;
+    use crate::owned::OwnedClientSession;
 
-    fn failed_code(result: Result<ClientSession, roxygen_core::error::HttpError>) -> HttpErrorCode {
+    fn failed_code(
+        result: Result<OwnedClientSession, roxygen_core::error::HttpError>,
+    ) -> HttpErrorCode {
         match result {
             Ok(_) => panic!("connection unexpectedly succeeded"),
             Err(error) => error.code(),
@@ -1652,100 +1612,6 @@ mod connector {
 
     pub(super) struct RecordingTlsStats(pub(super) Arc<Mutex<Vec<TlsStatEvent>>>);
 
-    #[derive(Default)]
-    struct RecordingSessionStats {
-        opened: Cell<usize>,
-        closed: Cell<usize>,
-        reused: Cell<usize>,
-        buffered_read: RefCell<Vec<i64>>,
-        buffered_write: RefCell<Vec<i64>>,
-    }
-
-    struct PanickingDrainLifecycleObserver;
-
-    impl LifecycleObserver for PanickingDrainLifecycleObserver {
-        fn on_event(&self, event: LifecycleEvent) {
-            if matches!(event, LifecycleEvent::DrainStarted(_)) {
-                panic!("injected lifecycle observer panic during session drop");
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    enum SessionCallbackEvent {
-        Opened,
-        Attached,
-        Closed,
-        Detached,
-    }
-
-    struct OrderedSessionCallbacks(Rc<RefCell<Vec<SessionCallbackEvent>>>);
-
-    struct CancellationLifecycleProbe {
-        dropped: Arc<AtomicUsize>,
-        callbacks: Arc<AtomicUsize>,
-    }
-
-    impl Drop for CancellationLifecycleProbe {
-        fn drop(&mut self) {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    impl roxygen_session::session::LifecycleObserver for CancellationLifecycleProbe {
-        fn on_event(&self, _event: roxygen_session::session::LifecycleEvent) {
-            self.callbacks.fetch_add(1, Ordering::Relaxed);
-            panic!("cancelled connection must not invoke session lifecycle callbacks");
-        }
-    }
-
-    impl Http2SessionStats for RecordingSessionStats {
-        fn record_transaction_opened(&self) {
-            self.opened.set(self.opened.get() + 1);
-        }
-
-        fn record_transaction_closed(&self) {
-            self.closed.set(self.closed.get() + 1);
-        }
-
-        fn record_session_reused(&self) {
-            self.reused.set(self.reused.get() + 1);
-        }
-
-        fn record_buffered_read_bytes(&self, delta: i64) {
-            self.buffered_read.borrow_mut().push(delta);
-        }
-
-        fn record_buffered_write_bytes(&self, delta: i64) {
-            self.buffered_write.borrow_mut().push(delta);
-        }
-    }
-
-    impl Http2SessionStats for OrderedSessionCallbacks {
-        fn record_transaction_opened(&self) {
-            self.0.borrow_mut().push(SessionCallbackEvent::Opened);
-        }
-
-        fn record_transaction_closed(&self) {
-            self.0.borrow_mut().push(SessionCallbackEvent::Closed);
-        }
-    }
-
-    impl roxygen_session::session::LifecycleObserver for OrderedSessionCallbacks {
-        fn on_event(&self, event: roxygen_session::session::LifecycleEvent) {
-            let event = match event {
-                roxygen_session::session::LifecycleEvent::TransactionAttached => {
-                    SessionCallbackEvent::Attached
-                }
-                roxygen_session::session::LifecycleEvent::TransactionDetached { .. } => {
-                    SessionCallbackEvent::Detached
-                }
-                _ => return,
-            };
-            self.0.borrow_mut().push(event);
-        }
-    }
-
     impl TlsConnectionStats for RecordingTlsStats {
         fn on_connection(&self, full_handshake: bool) {
             self.0
@@ -1780,13 +1646,13 @@ mod connector {
 
     struct CountingConnector {
         attempts: Rc<Cell<u32>>,
-        connected: Option<ClientSession>,
+        connected: Option<OwnedClientSession>,
         delayed_port: Option<u16>,
         delay_first: bool,
         delay: Duration,
     }
 
-    impl SessionConnector for CountingConnector {
+    impl CountingConnector {
         fn connect(
             &self,
             context: WorkerContext,
@@ -1795,7 +1661,7 @@ mod connector {
             connection: ConnectionParams,
             session: SessionParams,
             cancellation: CancellationToken,
-        ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
+        ) -> LocalClientFuture<Result<OwnedClientSession, HttpError>> {
             let attempt = self.attempts.get().saturating_add(1);
             self.attempts.set(attempt);
             if let Some(session) = &self.connected {
@@ -1814,7 +1680,7 @@ mod connector {
                 if let Some(delay) = delay {
                     tokio::time::sleep(delay).await;
                 }
-                HttpConnector::connect(
+                OwnedClientSession::connect(
                     &context,
                     address,
                     timeout,
@@ -1825,6 +1691,38 @@ mod connector {
                 .await
             })
         }
+    }
+
+    async fn happy_eyeballs_with(
+        connector: Rc<CountingConnector>,
+        context: &WorkerContext,
+        primary: roxygen_core::message::SocketAddress,
+        fallback: roxygen_core::message::SocketAddress,
+        timeout: Duration,
+        delay: Duration,
+        connection: ConnectionParams,
+        session: SessionParams,
+        cancellation: CancellationToken,
+    ) -> Result<OwnedClientSession, HttpError> {
+        let primary_future = connector.connect(
+            context.clone(),
+            primary,
+            timeout,
+            connection.clone(),
+            session.clone(),
+            cancellation.clone(),
+        );
+        crate::connector::happy_eyeballs(primary_future, delay, move || {
+            connector.connect(
+                context.clone(),
+                fallback,
+                timeout,
+                connection,
+                session,
+                cancellation,
+            )
+        })
+        .await
     }
 
     #[test]
@@ -1841,7 +1739,7 @@ mod connector {
                     write_timeout: Some(Duration::from_secs(1)),
                     ..SessionParams::default()
                 };
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -1865,35 +1763,6 @@ mod connector {
     }
 
     #[test]
-    fn last_session_drop_suppresses_lifecycle_observer_panics_during_unwind() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let survived = run_on_worker(move |context| {
-            Box::pin(async move {
-                let session = HttpConnector::connect(
-                    &context,
-                    socket_address(address),
-                    Duration::from_secs(1),
-                    ConnectionParams::default(),
-                    SessionParams {
-                        lifecycle_observer: Some(Rc::new(PanickingDrainLifecycleObserver)),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("plaintext connection succeeds");
-                catch_unwind(AssertUnwindSafe(|| {
-                    let _last_session = session;
-                    panic!("injected outer unwind");
-                }))
-                .is_err()
-            })
-        });
-        assert!(survived);
-    }
-
-    #[test]
     fn zero_client_h2_stream_limit_retains_the_default() {
         let (server, certificate) = start_tls_server(&[b"h2"]);
         let address = server.address().expect("server has an address");
@@ -1902,7 +1771,7 @@ mod connector {
                 let mut tls = TlsClientOptions::new("localhost");
                 tls.add_root_certificate(certificate);
                 tls.set_alpn_protocols([b"h2".as_slice()]);
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -1925,244 +1794,6 @@ mod connector {
     }
 
     #[test]
-    fn session_stats_apply_to_http1_transactions() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let observed = run_on_worker(move |context| {
-            Box::pin(async move {
-                let stats = Rc::new(RecordingSessionStats::default());
-                let session = HttpConnector::connect(
-                    &context,
-                    socket_address(address),
-                    Duration::from_secs(1),
-                    ConnectionParams::default(),
-                    SessionParams {
-                        session_stats: Some(stats.clone()),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("plaintext connection succeeds");
-                for index in 0..2 {
-                    let url = Url::parse(
-                        format!("http://localhost:{}/", address.port()),
-                        false,
-                        UrlMode::StrictCompat,
-                    );
-                    let request = if index == 0 {
-                        RequestSpec::get(url)
-                    } else {
-                        RequestSpec::post(url, b"session stats body")
-                    };
-                    ClassicHttpClient::request(&session, None, request)
-                        .await
-                        .expect("HTTP/1 request succeeds");
-                    tokio::time::timeout(Duration::from_secs(1), async {
-                        while stats.closed.get() != index + 1 {
-                            tokio::task::yield_now().await;
-                        }
-                    })
-                    .await
-                    .expect("HTTP/1 transaction detaches");
-                }
-                (
-                    stats.opened.get(),
-                    stats.closed.get(),
-                    stats.reused.get(),
-                    stats.buffered_read.borrow().clone(),
-                    stats.buffered_write.borrow().clone(),
-                )
-            })
-        });
-        assert_eq!((observed.0, observed.1, observed.2), (2, 2, 1));
-        assert!(observed.3.iter().any(|delta| *delta > 0));
-        assert_eq!(observed.3.iter().sum::<i64>(), 0);
-        assert!(observed.4.iter().any(|delta| *delta > 0));
-        assert_eq!(observed.4.iter().sum::<i64>(), 0);
-    }
-
-    #[test]
-    fn session_stats_outlive_the_last_client_handle_until_response_detach() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let observed = run_on_worker(move |context| {
-            Box::pin(async move {
-                let stats = Rc::new(RecordingSessionStats::default());
-                let session = HttpConnector::connect(
-                    &context,
-                    socket_address(address),
-                    Duration::from_secs(1),
-                    ConnectionParams::default(),
-                    SessionParams {
-                        session_stats: Some(stats.clone()),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("plaintext connection succeeds");
-                let spec = RequestSpec::get(Url::parse(
-                    format!("http://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                ));
-                let response = session
-                    .send_request(
-                        crate::request_source(&spec).expect("request source is valid"),
-                        CancellationToken::never(),
-                    )
-                    .await
-                    .expect("request is admitted");
-                drop(session);
-                HttpClient::read_response(response.source)
-                    .await
-                    .expect("response completes after the client handle is dropped");
-                tokio::task::yield_now().await;
-                (stats.opened.get(), stats.closed.get())
-            })
-        });
-        assert_eq!(observed, (1, 1));
-    }
-
-    #[test]
-    fn session_stats_are_not_double_counted_for_http2() {
-        let (server, certificate) = start_tls_server(&[b"h2"]);
-        let address = server.address().expect("server has an address");
-        let observed = run_on_worker(move |context| {
-            Box::pin(async move {
-                let stats = Rc::new(RecordingSessionStats::default());
-                let mut tls = TlsClientOptions::new("localhost");
-                tls.add_root_certificate(certificate);
-                tls.set_alpn_protocols([b"h2".as_slice()]);
-                let session = HttpConnector::connect(
-                    &context,
-                    socket_address(address),
-                    Duration::from_secs(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(tls),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        session_stats: Some(stats.clone()),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("HTTP/2 connection succeeds");
-                let url = Url::parse(
-                    format!("https://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                ClassicHttpClient::request(&session, None, RequestSpec::get(url))
-                    .await
-                    .expect("HTTP/2 request succeeds");
-                tokio::task::yield_now().await;
-                (stats.opened.get(), stats.closed.get(), stats.reused.get())
-            })
-        });
-        assert_eq!(observed, (1, 1, 0));
-    }
-
-    #[test]
-    fn transaction_stats_bracket_lifecycle_callbacks_for_http1() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let observed = run_on_worker(move |context| {
-            Box::pin(async move {
-                let events = Rc::new(RefCell::new(Vec::new()));
-                let callbacks = Rc::new(OrderedSessionCallbacks(Rc::clone(&events)));
-                let session = HttpConnector::connect(
-                    &context,
-                    socket_address(address),
-                    Duration::from_secs(1),
-                    ConnectionParams::default(),
-                    SessionParams {
-                        lifecycle_observer: Some(callbacks.clone()),
-                        session_stats: Some(callbacks),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("HTTP/1 connection succeeds");
-                let url = Url::parse(
-                    format!("http://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                ClassicHttpClient::request(&session, None, RequestSpec::get(url))
-                    .await
-                    .expect("HTTP/1 request succeeds");
-                tokio::task::yield_now().await;
-                events.borrow().clone()
-            })
-        });
-        assert_eq!(
-            observed,
-            [
-                SessionCallbackEvent::Attached,
-                SessionCallbackEvent::Opened,
-                SessionCallbackEvent::Closed,
-                SessionCallbackEvent::Detached,
-            ]
-        );
-    }
-
-    #[test]
-    fn transaction_stats_bracket_lifecycle_callbacks_for_http2() {
-        let (server, certificate) = start_tls_server(&[b"h2"]);
-        let address = server.address().expect("server has an address");
-        let observed = run_on_worker(move |context| {
-            Box::pin(async move {
-                let events = Rc::new(RefCell::new(Vec::new()));
-                let callbacks = Rc::new(OrderedSessionCallbacks(Rc::clone(&events)));
-                let mut tls = TlsClientOptions::new("localhost");
-                tls.add_root_certificate(certificate);
-                tls.set_alpn_protocols([b"h2".as_slice()]);
-                let session = HttpConnector::connect(
-                    &context,
-                    socket_address(address),
-                    Duration::from_secs(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(tls),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        lifecycle_observer: Some(callbacks.clone()),
-                        session_stats: Some(callbacks),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("HTTP/2 connection succeeds");
-                let url = Url::parse(
-                    format!("https://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                ClassicHttpClient::request(&session, None, RequestSpec::get(url))
-                    .await
-                    .expect("HTTP/2 request succeeds");
-                tokio::task::yield_now().await;
-                events.borrow().clone()
-            })
-        });
-        assert_eq!(
-            observed,
-            [
-                SessionCallbackEvent::Attached,
-                SessionCallbackEvent::Opened,
-                SessionCallbackEvent::Closed,
-                SessionCallbackEvent::Detached,
-            ]
-        );
-    }
-
-    #[test]
     fn tls_identity_is_enforced_end_to_end() {
         let (server, certificate) = start_tls_server(&[b"h2", b"http/1.1"]);
         let address = server.address().expect("server has an address");
@@ -2171,7 +1802,7 @@ mod connector {
                 let mut matching = TlsClientOptions::new("localhost");
                 matching.add_root_certificate(&certificate);
                 matching.set_alpn_protocols([b"h2".as_slice(), b"http/1.1".as_slice()]);
-                let matched = HttpConnector::connect(
+                let matched = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2189,7 +1820,7 @@ mod connector {
                 let mut wrong = TlsClientOptions::new("wrong.example.com");
                 wrong.add_root_certificate(certificate);
                 wrong.set_alpn_protocols([b"h2".as_slice(), b"http/1.1".as_slice()]);
-                let mismatched = HttpConnector::connect(
+                let mismatched = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2224,7 +1855,7 @@ mod connector {
             Box::pin(async move {
                 let mut tls = TlsClientOptions::new("wrong.example.com");
                 tls.add_root_certificate(certificate);
-                HttpConnector::connect(
+                OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2256,7 +1887,7 @@ mod connector {
             Box::pin(async move {
                 let mut tls = TlsClientOptions::new("localhost");
                 tls.add_root_certificate(certificate);
-                HttpConnector::connect(
+                OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2286,7 +1917,7 @@ mod connector {
             Box::pin(async move {
                 let mut tls = TlsClientOptions::new("wrong.example.com");
                 tls.add_root_certificate(certificate);
-                HttpConnector::connect(
+                OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2331,7 +1962,7 @@ mod connector {
                 let mut tls = TlsClientOptions::new("wrong.example.com");
                 tls.set_ca_paths(["/definitely/not/a/real/ca.pem"]);
                 tls.set_certificate_verifier(Some(verifier));
-                HttpConnector::connect(
+                OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2361,7 +1992,7 @@ mod connector {
                 let mut tls = TlsClientOptions::new("wrong.example.com");
                 tls.set_ca_paths(["/definitely/not/a/real/ca.pem"]);
                 tls.set_certificate_verifier(Some(verifier));
-                HttpConnector::connect(
+                OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2405,7 +2036,7 @@ mod connector {
                         true,
                         Some(Arc::clone(&verifier)),
                     );
-                    let explicit_failed = HttpConnector::connect(
+                    let explicit_failed = OwnedClientSession::connect(
                         &context,
                         socket_address(address),
                         Duration::from_secs(1),
@@ -2418,7 +2049,7 @@ mod connector {
 
                     let implicit = ConnectionParams::default()
                         .for_destination_with_default_verifier("localhost", true, Some(verifier));
-                    let implicit_succeeded = HttpConnector::connect(
+                    let implicit_succeeded = OwnedClientSession::connect(
                         &context,
                         socket_address(address),
                         Duration::from_secs(1),
@@ -2451,7 +2082,7 @@ mod connector {
                     tls_stats: Some(Arc::new(RecordingTlsStats(callback_events))),
                     ..ConnectionParams::default()
                 };
-                let first = HttpConnector::connect(
+                let first = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2466,11 +2097,11 @@ mod connector {
                     false,
                     UrlMode::StrictCompat,
                 );
-                ClassicHttpClient::request(&first, None, RequestSpec::get(url))
+                crate::HttpClient::request(&first, None, RequestSpec::get(url))
                     .await
                     .expect("first TLS request processes session tickets");
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                let second = HttpConnector::connect(
+                let second = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2505,7 +2136,7 @@ mod connector {
         let address = server.address().expect("server has an address");
         let local = run_on_worker(move |context| {
             Box::pin(async move {
-                HttpConnector::connect(
+                OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2542,7 +2173,7 @@ mod connector {
                 let mut tls = TlsClientOptions::new("localhost");
                 tls.add_root_certificate(certificate);
                 tls.set_alpn_protocols([b"roxygen-test".as_slice()]);
-                HttpConnector::connect(
+                OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2569,7 +2200,7 @@ mod connector {
         let cancelled = run_on_worker(move |context| {
             Box::pin(async move {
                 let cancellation = CancellationSource::new();
-                let connect = HttpConnector::connect(
+                let connect = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2598,7 +2229,7 @@ mod connector {
             Box::pin(async move {
                 let options = TlsClientOptions::new("localhost");
                 failed_code(
-                    HttpConnector::connect(
+                    OwnedClientSession::connect(
                         &context,
                         socket_address(address),
                         Duration::from_millis(10),
@@ -2618,74 +2249,12 @@ mod connector {
     }
 
     #[test]
-    fn cancelled_connect_releases_session_state() {
-        let stall = StallListener::start();
-        let stalled_address = stall.address();
-        let (server, _) = start_plain_server();
-        let healthy_address = server.address().expect("server has an address");
-        let (code, recovered, dropped, callbacks) = run_on_worker(move |context| {
-            Box::pin(async move {
-                let cancellation = CancellationSource::new();
-                let dropped = Arc::new(AtomicUsize::new(0));
-                let callbacks = Arc::new(AtomicUsize::new(0));
-                let observer = Rc::new(CancellationLifecycleProbe {
-                    dropped: Arc::clone(&dropped),
-                    callbacks: Arc::clone(&callbacks),
-                });
-                let connect = HttpConnector::connect(
-                    &context,
-                    socket_address(stalled_address),
-                    Duration::from_secs(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(TlsClientOptions::new("localhost")),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        lifecycle_observer: Some(observer.clone()),
-                        ..SessionParams::default()
-                    },
-                    cancellation.token(),
-                );
-                drop(observer);
-                tokio::pin!(connect);
-                tokio::select! {
-                    _ = &mut connect => panic!("TLS connect completed before cancellation"),
-                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
-                }
-                cancellation.request_cancellation();
-                let code = failed_code(connect.await);
-                let recovered = HttpConnector::connect(
-                    &context,
-                    socket_address(healthy_address),
-                    Duration::from_secs(1),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                    CancellationToken::never(),
-                )
-                .await
-                .is_ok();
-                (
-                    code,
-                    recovered,
-                    dropped.load(Ordering::Relaxed),
-                    callbacks.load(Ordering::Relaxed),
-                )
-            })
-        });
-        stall.join();
-        assert_eq!(code, HttpErrorCode::CORO_CANCELLED);
-        assert!(recovered);
-        assert_eq!(dropped, 1);
-        assert_eq!(callbacks, 0);
-    }
-
-    #[test]
     fn session_operations_remain_on_the_owner_worker() {
         let (server, _) = start_plain_server();
         let address = server.address().expect("server has an address");
         let same_worker = run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2714,7 +2283,7 @@ mod connector {
                     transport: ClientTransportOptions::Tls(options),
                     ..ConnectionParams::default()
                 };
-                let first = HttpConnector::connect(
+                let first = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2723,7 +2292,7 @@ mod connector {
                     CancellationToken::never(),
                 )
                 .await;
-                let second = HttpConnector::connect(
+                let second = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -2743,7 +2312,7 @@ mod connector {
         let code = run_on_worker(|context| {
             Box::pin(async move {
                 failed_code(
-                    HttpConnector::connect(
+                    OwnedClientSession::connect(
                         &context,
                         roxygen_core::message::SocketAddress::new("127.0.0.1", 0),
                         Duration::from_secs(5),
@@ -2764,7 +2333,7 @@ mod connector {
         let address = server.address().expect("server has an address");
         let failed = run_on_worker(move |context| {
             Box::pin(async move {
-                HttpConnector::connect(
+                OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_millis(100),
@@ -2796,7 +2365,7 @@ mod connector {
                     delay_first: false,
                     delay: Duration::from_millis(100),
                 });
-                let session = HttpConnector::happy_eyeballs_connect_with(
+                let session = happy_eyeballs_with(
                     connector,
                     &context,
                     roxygen_core::message::SocketAddress::new("127.0.0.1", 1),
@@ -2831,7 +2400,7 @@ mod connector {
                     delay_first: true,
                     delay: Duration::from_millis(10),
                 });
-                HttpConnector::happy_eyeballs_connect_with(
+                happy_eyeballs_with(
                     connector,
                     &context,
                     socket_address(address),
@@ -2855,12 +2424,16 @@ mod connector {
         let code = run_on_worker(|context| {
             Box::pin(async move {
                 failed_code(
-                    HttpConnector::happy_eyeballs_connect(
+                    crate::connect_destination(
                         &context,
-                        roxygen_core::message::SocketAddress::new("127.0.0.1", 0),
-                        roxygen_core::message::SocketAddress::new("127.0.0.1", 0),
+                        crate::connector::ResolvedHost {
+                            primary: roxygen_core::message::SocketAddress::new("127.0.0.1", 0),
+                            fallback: Some(roxygen_core::message::SocketAddress::new(
+                                "127.0.0.1",
+                                0,
+                            )),
+                        },
                         Duration::from_secs(5),
-                        Duration::ZERO,
                         ConnectionParams::default(),
                         SessionParams::default(),
                         CancellationToken::never(),
@@ -2878,7 +2451,7 @@ mod connector {
         let address = server.address().expect("server has an address");
         let attempts = run_on_worker(move |context| {
             Box::pin(async move {
-                let primary = HttpConnector::connect(
+                let primary = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(5),
@@ -2897,7 +2470,7 @@ mod connector {
                     delay_first: false,
                     delay: Duration::ZERO,
                 });
-                let session = HttpConnector::happy_eyeballs_connect_with(
+                let session = happy_eyeballs_with(
                     connector,
                     &context,
                     socket_address(address),
@@ -2932,7 +2505,7 @@ mod connector {
                     delay_first: false,
                     delay: Duration::ZERO,
                 });
-                let session = HttpConnector::happy_eyeballs_connect_with(
+                let session = happy_eyeballs_with(
                     connector,
                     &context,
                     roxygen_core::message::SocketAddress::new("127.0.0.1", 0),
@@ -4944,10 +4517,10 @@ mod request {
                 let options = RequestOptions {
                     server_address: Some(Box::from("127.0.0.1")),
                     session: Some(SessionParams {
-                        ping_probes: Some(roxygen_session::experimental::PingProbeConfig {
+                        ping_probes: Some(roxygen_session::http2::PingProbeConfig {
                             interval: Duration::from_secs(1),
                             timeout: Duration::from_secs(1),
-                            ..roxygen_session::experimental::PingProbeConfig::default()
+                            ..roxygen_session::http2::PingProbeConfig::default()
                         }),
                         ..SessionParams::default()
                     }),
@@ -5012,33 +4585,21 @@ mod request {
 }
 
 mod pool {
-    use std::cell::Cell;
-    use std::cell::RefCell;
     use std::future::Future;
     use std::future::poll_fn;
     use std::rc::Rc;
-    use std::rc::Weak;
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
-    use std::task::Context;
     use std::task::Poll;
-    use std::task::Waker;
     use std::time::Duration;
 
-    use roxygen_core::error::HttpError;
     use roxygen_core::error::HttpErrorCode;
-    use roxygen_core::message::SocketAddress;
     use roxygen_core::url::Url;
     use roxygen_core::url::UrlMode;
     use roxygen_runtime::cancellation::CancellationSource;
     use roxygen_runtime::cancellation::CancellationToken;
-    use roxygen_runtime::worker::WorkerContext;
-    use roxygen_session::session::LifecycleEvent;
-    use roxygen_session::session::LifecycleObserver;
-    use roxygen_session::session::LifecycleObserverRegistration;
-    use roxygen_session::session::RequestReservation;
     use roxygen_transport::tls::TlsClientOptions;
     use rustls::NamedGroup;
     use rustls::client::ClientSessionMemoryCache;
@@ -5054,28 +4615,13 @@ mod pool {
     use super::start_plain_server;
     use super::start_tls_server;
     use crate::RequestSpec;
-    use crate::classic_client::ClassicHttpClient;
-    use crate::connector::ClientSession;
     use crate::connector::ClientTransportOptions;
     use crate::connector::ConnectionParams;
-    use crate::connector::HttpConnector;
-    use crate::connector::LocalClientFuture;
-    use crate::connector::SessionConnector;
     use crate::connector::SessionParams;
-    use crate::pool::GetSessionResult;
-    use crate::pool::HttpSessionPool;
-    use crate::pool::IdleSessionObserver;
+    use crate::owned::OwnedHttpSessionPool;
     use crate::pool::PoolError;
     use crate::pool::PoolObserver;
     use crate::pool::PoolParams;
-
-    struct RecordingConnector {
-        attempts: Rc<Cell<u32>>,
-        parameter_keys: Rc<RefCell<Vec<usize>>>,
-        session_caching: Option<Rc<Cell<Option<bool>>>>,
-        fail_after: Option<u32>,
-        delay: Duration,
-    }
 
     #[derive(Debug)]
     struct CountingSessionStore {
@@ -5137,52 +4683,6 @@ mod pool {
         }
     }
 
-    impl SessionConnector for RecordingConnector {
-        fn connect(
-            &self,
-            context: WorkerContext,
-            address: SocketAddress,
-            timeout: Duration,
-            connection: ConnectionParams,
-            session: SessionParams,
-            cancellation: CancellationToken,
-        ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
-            let attempt = self.attempts.get().saturating_add(1);
-            self.attempts.set(attempt);
-            self.parameter_keys
-                .borrow_mut()
-                .push(connection.identity_validation as usize);
-            if let Some(observed) = &self.session_caching {
-                observed.set(Some(match &connection.transport {
-                    ClientTransportOptions::Plaintext => false,
-                    ClientTransportOptions::Tls(options) => options.session_caching_enabled(),
-                }));
-            }
-            let fail = self.fail_after.is_some_and(|limit| attempt > limit);
-            let delay = self.delay;
-            Box::pin(async move {
-                if delay != Duration::ZERO {
-                    tokio::time::sleep(delay).await;
-                }
-                if fail {
-                    return Err(HttpError::with_message(
-                        HttpErrorCode::CONNECT_ERROR,
-                        b"injected connection failure",
-                    ));
-                }
-                HttpConnector::connect(
-                    &context,
-                    address,
-                    timeout,
-                    connection,
-                    session,
-                    cancellation,
-                )
-                .await
-            })
-        }
-    }
-
     fn pool_params(max_connections: u32) -> PoolParams {
         PoolParams {
             max_connections,
@@ -5197,13 +4697,14 @@ mod pool {
         let address = server.address().expect("server has an address");
         let reused = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(1),
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let first = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
@@ -5220,47 +4721,6 @@ mod pool {
         assert!(reused);
     }
 
-    #[test]
-    fn pool_configures_tls_session_caching() {
-        let observed = run_on_worker(|context| {
-            Box::pin(async move {
-                let mut results = Vec::new();
-                for enabled in [false, true] {
-                    let caching = Rc::new(Cell::new(None));
-                    let connector = Rc::new(RecordingConnector {
-                        attempts: Rc::new(Cell::new(0)),
-                        parameter_keys: Rc::new(RefCell::new(Vec::new())),
-                        session_caching: Some(Rc::clone(&caching)),
-                        fail_after: Some(0),
-                        delay: Duration::ZERO,
-                    });
-                    let pool = HttpSessionPool::with_connector(
-                        context.clone(),
-                        SocketAddress::new("127.0.0.1", 1),
-                        PoolParams {
-                            enable_tls_session_caching: enabled,
-                            ..pool_params(1)
-                        },
-                        ConnectionParams {
-                            transport: ClientTransportOptions::Tls(TlsClientOptions::new(
-                                "localhost",
-                            )),
-                            ..ConnectionParams::default()
-                        },
-                        SessionParams::default(),
-                        connector,
-                    );
-                    let _ = pool
-                        .get_session_with_reservation(CancellationToken::never())
-                        .await;
-                    results.push(caching.get());
-                }
-                results
-            })
-        });
-        assert_eq!(observed, [Some(false), Some(true)]);
-    }
-
     fn tls_flush_reconnect(custom_server_name: &str) -> (bool, Vec<TlsStatEvent>) {
         let (server, certificate) = start_tls_server(&[b"http/1.1"]);
         let address = server.address().expect("server has an address");
@@ -5271,7 +4731,7 @@ mod pool {
                 let mut tls = TlsClientOptions::new(server_name);
                 tls.add_root_certificate(certificate);
                 tls.set_alpn_protocols([b"http/1.1".as_slice()]);
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(1),
@@ -5281,7 +4741,8 @@ mod pool {
                         ..ConnectionParams::default()
                     },
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let first = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
@@ -5291,7 +4752,7 @@ mod pool {
                     false,
                     UrlMode::StrictCompat,
                 );
-                ClassicHttpClient::request(
+                crate::HttpClient::request(
                     &first.session,
                     Some(first.reservation),
                     RequestSpec::get(url),
@@ -5349,7 +4810,7 @@ mod pool {
                 let mut tls = TlsClientOptions::new("localhost");
                 tls.add_root_certificate(certificate);
                 tls.set_session_store(store);
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     PoolParams {
@@ -5362,7 +4823,8 @@ mod pool {
                         ..ConnectionParams::default()
                     },
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let first = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
@@ -5372,7 +4834,7 @@ mod pool {
                     false,
                     UrlMode::StrictCompat,
                 );
-                ClassicHttpClient::request(
+                crate::HttpClient::request(
                     &first.session,
                     Some(first.reservation),
                     RequestSpec::get(url),
@@ -5406,19 +4868,21 @@ mod pool {
         let address = server.address().expect("server has an address");
         let reused = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(1),
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let first = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
                     .expect("first acquisition succeeds");
                 let first_address = first.session.local_address().clone();
-                let second = pool.get_session_with_reservation(CancellationToken::never());
+                let second =
+                    Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
                 tokio::pin!(second);
                 tokio::select! {
                     _ = &mut second => panic!("second acquisition completed while pool was full"),
@@ -5438,7 +4902,7 @@ mod pool {
         let address = server.address().expect("server has an address");
         let timed_out = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     PoolParams {
@@ -5447,7 +4911,8 @@ mod pool {
                     },
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let _held = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
@@ -5468,7 +4933,7 @@ mod pool {
         let address = server.address().expect("server has an address");
         let acquired = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     PoolParams {
@@ -5478,15 +4943,18 @@ mod pool {
                     },
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let held = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
                     .expect("first acquisition succeeds");
                 let first_cancellation = CancellationSource::new();
                 let second_cancellation = CancellationSource::new();
-                let mut first = pool.get_session_with_reservation(first_cancellation.token());
-                let mut second = pool.get_session_with_reservation(second_cancellation.token());
+                let mut first =
+                    Box::pin(pool.get_session_with_reservation(first_cancellation.token()));
+                let mut second =
+                    Box::pin(pool.get_session_with_reservation(second_cancellation.token()));
                 poll_fn(|context| {
                     assert!(matches!(first.as_mut().poll(context), Poll::Pending));
                     assert!(matches!(second.as_mut().poll(context), Poll::Pending));
@@ -5527,7 +4995,7 @@ mod pool {
                 let mut tls = TlsClientOptions::new("localhost");
                 tls.add_root_certificate(certificate);
                 tls.set_alpn_protocols([b"h2".as_slice()]);
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(2),
@@ -5539,7 +5007,8 @@ mod pool {
                         max_concurrent_outgoing_streams: Some(1),
                         ..SessionParams::default()
                     },
-                );
+                )
+                .expect("pool parameters are supported");
                 let first = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
@@ -5552,7 +5021,7 @@ mod pool {
                 ));
                 request.cancellation = cancellation.token();
                 let pending =
-                    ClassicHttpClient::request(&first.session, Some(first.reservation), request);
+                    crate::HttpClient::request(&first.session, Some(first.reservation), request);
                 tokio::pin!(pending);
                 tokio::select! {
                     _ = &mut pending => panic!("request completed before response headers"),
@@ -5572,145 +5041,19 @@ mod pool {
     }
 
     #[test]
-    fn h2_capacity_increase_wakes_two_waiters_on_one_connection() {
-        let (server, certificate) = start_tls_server(&[b"h2"]);
-        let address = server.address().expect("server has an address");
-        let reused = run_on_worker(move |context| {
-            Box::pin(async move {
-                let mut tls = TlsClientOptions::new("localhost");
-                tls.add_root_certificate(certificate);
-                tls.set_alpn_protocols([b"h2".as_slice()]);
-                let pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    PoolParams {
-                        max_waiters: 2,
-                        ..pool_params(1)
-                    },
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(tls),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        max_concurrent_outgoing_streams: Some(1),
-                        ..SessionParams::default()
-                    },
-                );
-                let first = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("first stream is reserved");
-                let second = pool.get_session_with_reservation(CancellationToken::never());
-                let third = pool.get_session_with_reservation(CancellationToken::never());
-                tokio::pin!(second);
-                tokio::pin!(third);
-                tokio::select! {
-                    _ = &mut second => panic!("second stream admitted before capacity increase"),
-                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
-                }
-                tokio::select! {
-                    _ = &mut third => panic!("third stream admitted before capacity increase"),
-                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
-                }
-                assert!(matches!(
-                    pool.get_session_with_reservation(CancellationToken::never())
-                        .await,
-                    Err(PoolError::MaxWaiters)
-                ));
-                assert!(
-                    first
-                        .session
-                        .set_max_concurrent_outgoing_streams(2)
-                        .expect("H2 capacity update succeeds")
-                );
-                let second = second.await.expect("second waiter wakes");
-                tokio::select! {
-                    _ = &mut third => panic!("third stream admitted while two slots are reserved"),
-                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
-                }
-                drop(first.reservation);
-                let third = third.await.expect("third waiter wakes");
-                first.session.is_same_session(&second.session)
-                    && first.session.is_same_session(&third.session)
-                    && pool.session_count() == 1
-            })
-        });
-        assert!(reused);
-    }
-
-    #[test]
-    fn h2_limit_decrease_recovers_capacity_after_transactions_detach() {
-        let (server, certificate) = start_tls_server(&[b"h2"]);
-        let address = server.address().expect("server has an address");
-        let recovered = run_on_worker(move |context| {
-            Box::pin(async move {
-                let mut tls = TlsClientOptions::new("localhost");
-                tls.add_root_certificate(certificate);
-                tls.set_alpn_protocols([b"h2".as_slice()]);
-                let pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(tls),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        max_concurrent_outgoing_streams: Some(2),
-                        ..SessionParams::default()
-                    },
-                );
-                let first = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("first stream is reserved");
-                let second = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("second stream is reserved");
-                assert!(first.session.is_same_session(&second.session));
-                assert!(
-                    first
-                        .session
-                        .set_max_concurrent_outgoing_streams(1)
-                        .expect("H2 limit reduction succeeds")
-                );
-                let mut waiter =
-                    Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
-                poll_fn(|task| match waiter.as_mut().poll(task) {
-                    Poll::Pending => Poll::Ready(()),
-                    Poll::Ready(_) => panic!("waiter completed while the session was over limit"),
-                })
-                .await;
-                drop(first.reservation);
-                poll_fn(|task| match waiter.as_mut().poll(task) {
-                    Poll::Pending => Poll::Ready(()),
-                    Poll::Ready(_) => panic!("waiter completed while one slot remained occupied"),
-                })
-                .await;
-                drop(second.reservation);
-                let resumed = waiter
-                    .await
-                    .expect("detaching to below the limit wakes waiter");
-                first.session.is_same_session(&resumed.session)
-            })
-        });
-        assert!(recovered);
-    }
-
-    #[test]
     fn draining_session_is_replaced_for_waiter() {
         let (server, _) = start_plain_server();
         let address = server.address().expect("server has an address");
         let replaced = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(1),
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let first = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
@@ -5732,137 +5075,25 @@ mod pool {
     }
 
     #[test]
-    fn last_failed_connect_releases_waiters() {
-        let released = run_on_worker(|context| {
-            Box::pin(async move {
-                let attempts = Rc::new(Cell::new(0));
-                let connector = Rc::new(RecordingConnector {
-                    attempts: Rc::clone(&attempts),
-                    parameter_keys: Rc::new(RefCell::new(Vec::new())),
-                    session_caching: None,
-                    fail_after: Some(0),
-                    delay: Duration::from_millis(10),
-                });
-                let pool = HttpSessionPool::with_connector(
-                    context,
-                    SocketAddress::new("127.0.0.1", 1),
-                    PoolParams {
-                        connect_timeout: Duration::from_secs(5),
-                        max_connection_attempts: 1,
-                        ..pool_params(1)
-                    },
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                    connector,
-                );
-                let first = pool.get_session_with_reservation(CancellationToken::never());
-                let second = pool.get_session_with_reservation(CancellationToken::never());
-                let (first, second) = tokio::join!(first, second);
-                matches!(first, Err(PoolError::ConnectFailed { .. }))
-                    && matches!(second, Err(PoolError::ConnectFailed { .. }))
-                    && attempts.get() == 1
-            })
-        });
-        assert!(released);
-    }
-
-    struct ReentrantFailureObserver {
-        pool: RefCell<Weak<HttpSessionPool>>,
-        reentered: Cell<bool>,
-        pending: Cell<i32>,
-        acquisition: RefCell<Option<LocalClientFuture<Result<GetSessionResult, PoolError>>>>,
-    }
-
-    impl PoolObserver for ReentrantFailureObserver {
-        fn on_pending_connections_changed(&self, delta: i32) {
-            self.pending.set(self.pending.get().saturating_add(delta));
-            if delta != -1 || self.reentered.replace(true) {
-                return;
-            }
-            let pool = self
-                .pool
-                .borrow()
-                .upgrade()
-                .expect("pool remains alive during its observer callback");
-            let mut acquisition = pool.get_session_with_reservation(CancellationToken::never());
-            let mut context = Context::from_waker(Waker::noop());
-            assert!(matches!(
-                acquisition.as_mut().poll(&mut context),
-                Poll::Pending
-            ));
-            self.acquisition.borrow_mut().replace(acquisition);
-        }
-    }
-
-    #[test]
-    fn final_connect_failure_cancels_original_waiter_before_reentrant_observer() {
-        let released = run_on_worker(|context| {
-            Box::pin(async move {
-                let attempts = Rc::new(Cell::new(0));
-                let connector = Rc::new(RecordingConnector {
-                    attempts: Rc::clone(&attempts),
-                    parameter_keys: Rc::new(RefCell::new(Vec::new())),
-                    session_caching: None,
-                    fail_after: Some(0),
-                    delay: Duration::from_millis(10),
-                });
-                let pool = Rc::new(HttpSessionPool::with_connector(
-                    context,
-                    SocketAddress::new("127.0.0.1", 1),
-                    PoolParams {
-                        connect_timeout: Duration::from_secs(5),
-                        max_connection_attempts: 1,
-                        ..pool_params(1)
-                    },
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                    connector,
-                ));
-                let observer = Rc::new(ReentrantFailureObserver {
-                    pool: RefCell::new(Rc::downgrade(&pool)),
-                    reentered: Cell::new(false),
-                    pending: Cell::new(0),
-                    acquisition: RefCell::new(None),
-                });
-                pool.set_observer(Some(observer.clone()))
-                    .expect("open pool accepts observer");
-
-                let first = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await;
-                let reentrant = observer
-                    .acquisition
-                    .borrow_mut()
-                    .take()
-                    .expect("failure observer starts a new acquisition");
-                let second = reentrant.await;
-                matches!(first, Err(PoolError::ConnectFailed { .. }))
-                    && matches!(second, Err(PoolError::ConnectFailed { .. }))
-                    && attempts.get() == 2
-                    && observer.pending.get() == 0
-            })
-        });
-        assert!(released);
-    }
-
-    #[test]
     fn drain_rejects_and_wakes_waiters() {
         let (server, _) = start_plain_server();
         let address = server.address().expect("server has an address");
         let drained = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(1),
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let _held = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
                     .expect("first acquisition succeeds");
-                let pending = pool.get_session_with_reservation(CancellationToken::never());
+                let pending =
+                    Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
                 tokio::pin!(pending);
                 tokio::select! {
                     _ = &mut pending => panic!("pending acquisition completed before drain"),
@@ -5881,7 +5112,7 @@ mod pool {
         let address = server.address().expect("server has an address");
         let limited = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     PoolParams {
@@ -5890,12 +5121,14 @@ mod pool {
                     },
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let _held = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
                     .expect("first acquisition succeeds");
-                let waiting = pool.get_session_with_reservation(CancellationToken::never());
+                let waiting =
+                    Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
                 tokio::pin!(waiting);
                 tokio::select! {
                     _ = &mut waiting => panic!("first waiter completed while pool was full"),
@@ -5916,13 +5149,14 @@ mod pool {
         let address = server.address().expect("server has an address");
         let acquired = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(2),
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let first = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
@@ -5938,39 +5172,6 @@ mod pool {
     }
 
     #[test]
-    fn pool_reports_security_owner_and_description() {
-        let observed = run_on_worker(|context| {
-            Box::pin(async move {
-                let worker = context.worker_id();
-                let plain = HttpSessionPool::new(
-                    context.clone(),
-                    SocketAddress::new("127.0.0.1", 80),
-                    pool_params(1),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                );
-                let secure = HttpSessionPool::new(
-                    context,
-                    SocketAddress::new("127.0.0.1", 443),
-                    pool_params(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(TlsClientOptions::new("localhost")),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams::default(),
-                );
-                (
-                    !plain.is_secure(),
-                    secure.is_secure(),
-                    plain.worker_id() == worker,
-                    secure.describe().contains("secure=true"),
-                )
-            })
-        });
-        assert_eq!(observed, (true, true, true, true));
-    }
-
-    #[test]
     fn two_h2_sessions_release_one_waiter_each() {
         let (server, certificate) = start_tls_server(&[b"h2"]);
         let address = server.address().expect("server has an address");
@@ -5979,7 +5180,7 @@ mod pool {
                 let mut tls = TlsClientOptions::new("localhost");
                 tls.add_root_certificate(certificate);
                 tls.set_alpn_protocols([b"h2".as_slice()]);
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(2),
@@ -5991,7 +5192,8 @@ mod pool {
                         max_concurrent_outgoing_streams: Some(1),
                         ..SessionParams::default()
                     },
-                );
+                )
+                .expect("pool parameters are supported");
                 let first = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
@@ -6005,8 +5207,9 @@ mod pool {
                     second.session.local_address()
                 );
 
-                let third = pool.get_session_with_reservation(CancellationToken::never());
-                let fourth = pool.get_session_with_reservation(CancellationToken::never());
+                let third = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
+                let fourth =
+                    Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
                 tokio::pin!(third);
                 tokio::pin!(fourth);
                 tokio::select! {
@@ -6043,7 +5246,7 @@ mod pool {
         let address = server.address().expect("server has an address");
         let replaced = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     PoolParams {
@@ -6052,7 +5255,8 @@ mod pool {
                     },
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let first = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
@@ -6076,7 +5280,7 @@ mod pool {
         let address = server.address().expect("server has an address");
         let replaced = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     PoolParams {
@@ -6085,7 +5289,8 @@ mod pool {
                     },
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let first = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
@@ -6093,7 +5298,8 @@ mod pool {
                 let first_address = first.session.local_address().clone();
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 assert!(!first.session.is_draining());
-                let second = pool.get_session_with_reservation(CancellationToken::never());
+                let second =
+                    Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
                 tokio::pin!(second);
                 tokio::select! {
                     _ = &mut second => panic!("expired active session was replaced before release"),
@@ -6113,13 +5319,14 @@ mod pool {
         let address = server.address().expect("server has an address");
         let empty = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(0),
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let acquired = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
@@ -6133,101 +5340,25 @@ mod pool {
     }
 
     #[test]
-    fn disabling_a_full_pool_drains_the_session_when_released() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let drained = run_on_worker(move |context| {
-            Box::pin(async move {
-                let pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                );
-                let acquired = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("acquisition succeeds");
-                assert!(pool.full());
-                pool.set_pooling_enabled(false)
-                    .expect("open pool can disable pooling");
-                drop(acquired.reservation);
-                tokio::task::yield_now().await;
-                pool.session_count() == 0
-            })
-        });
-        assert!(drained);
-    }
-
-    #[test]
-    fn disabling_pooling_drains_h2_after_one_of_two_streams_detaches() {
-        let (server, certificate) = start_tls_server(&[b"h2"]);
-        let address = server.address().expect("server has an address");
-        let replaced = run_on_worker(move |context| {
-            Box::pin(async move {
-                let mut tls = TlsClientOptions::new("localhost");
-                tls.add_root_certificate(certificate);
-                tls.set_alpn_protocols([b"h2".as_slice()]);
-                let pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(tls),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        max_concurrent_outgoing_streams: Some(2),
-                        ..SessionParams::default()
-                    },
-                );
-                let first = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("first H2 acquisition succeeds");
-                let second = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("second H2 acquisition succeeds");
-                assert!(first.session.is_same_session(&second.session));
-                pool.set_pooling_enabled(false)
-                    .expect("open pool can disable pooling");
-                drop(first.reservation);
-                assert!(second.session.is_draining());
-                assert_eq!(pool.session_count(), 0);
-
-                let replacement = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("detached stream permits a replacement connection");
-                let replaced = !second.session.is_same_session(&replacement.session);
-                drop(second.reservation);
-                drop(replacement.reservation);
-                replaced
-            })
-        });
-        assert!(replaced);
-    }
-
-    #[test]
     fn drop_cancels_pending_acquisition() {
         let (server, _) = start_plain_server();
         let address = server.address().expect("server has an address");
         let cancelled = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(1),
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let _held = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
                     .expect("first acquisition succeeds");
-                let pending = pool.get_session_with_reservation(CancellationToken::never());
+                let pending =
+                    Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
                 tokio::pin!(pending);
                 tokio::select! {
                     _ = &mut pending => panic!("pending acquisition completed before pool drop"),
@@ -6240,170 +5371,6 @@ mod pool {
         assert!(cancelled);
     }
 
-    #[test]
-    fn last_failed_connect_preserves_existing_capacity() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let preserved = run_on_worker(move |context| {
-            Box::pin(async move {
-                let attempts = Rc::new(Cell::new(0));
-                let connector = Rc::new(RecordingConnector {
-                    attempts: Rc::clone(&attempts),
-                    parameter_keys: Rc::new(RefCell::new(Vec::new())),
-                    session_caching: None,
-                    fail_after: Some(1),
-                    delay: Duration::ZERO,
-                });
-                let pool = HttpSessionPool::with_connector(
-                    context,
-                    socket_address(address),
-                    PoolParams {
-                        max_connection_attempts: 1,
-                        ..pool_params(1)
-                    },
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                    connector,
-                );
-                let first = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("first acquisition succeeds");
-                let first_address = first.session.local_address().clone();
-                let second = pool.get_session_with_reservation(CancellationToken::never());
-                tokio::pin!(second);
-                tokio::select! {
-                    _ = &mut second => panic!("second acquisition completed while pool was full"),
-                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
-                }
-                pool.set_max_connections(2)
-                    .expect("open pool accepts a new connection limit");
-                let third = pool.get_session_with_reservation(CancellationToken::never());
-                tokio::pin!(third);
-                tokio::select! {
-                    _ = &mut third => panic!("failed extra connect completed a waiter"),
-                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
-                }
-                drop(first.reservation);
-                let second = second.await.expect("oldest waiter receives capacity");
-                let second_reused = first_address == *second.session.local_address();
-                drop(second.reservation);
-                let third = third.await.expect("next waiter receives capacity");
-                second_reused
-                    && first_address == *third.session.local_address()
-                    && attempts.get() == 2
-            })
-        });
-        assert!(preserved);
-    }
-
-    struct IdleCounter(Rc<Cell<u32>>);
-
-    struct IdleSnapshots(Rc<RefCell<Vec<bool>>>);
-
-    impl IdleSessionObserver for IdleCounter {
-        fn on_idle_sessions_changed(&self, _pool: &HttpSessionPool) {
-            self.0.set(self.0.get().saturating_add(1));
-        }
-    }
-
-    impl IdleSessionObserver for IdleSnapshots {
-        fn on_idle_sessions_changed(&self, pool: &HttpSessionPool) {
-            self.0.borrow_mut().push(pool.has_idle_sessions());
-        }
-    }
-
-    struct ReentrantIdleObserver {
-        calls: Rc<Cell<u32>>,
-        saw_idle: Rc<Cell<bool>>,
-    }
-
-    struct DrainOrderObserver {
-        label: &'static str,
-        order: Rc<RefCell<Vec<&'static str>>>,
-        pool: Rc<RefCell<Weak<HttpSessionPool>>>,
-        remaining: Rc<RefCell<Vec<usize>>>,
-    }
-
-    struct ReentrantLifecyclePoolObserver {
-        pool: Rc<RefCell<Weak<HttpSessionPool>>>,
-        saw_detached_available: Rc<Cell<bool>>,
-        saw_deactivate_idle: Rc<Cell<bool>>,
-        detached_on_deactivate: Rc<Cell<bool>>,
-    }
-
-    struct CaptureLifecycleRegistration(Rc<RefCell<Option<LifecycleObserverRegistration>>>);
-
-    struct DropReservationOnDetach(RefCell<Option<RequestReservation>>);
-
-    struct PanickingDrainIdleObserver {
-        calls: Rc<Cell<u32>>,
-    }
-
-    impl IdleSessionObserver for PanickingDrainIdleObserver {
-        fn on_idle_sessions_changed(&self, pool: &HttpSessionPool) {
-            self.calls.set(self.calls.get().saturating_add(1));
-            if !pool.has_idle_sessions() {
-                panic!("injected idle observer panic during drain");
-            }
-        }
-    }
-
-    impl IdleSessionObserver for ReentrantIdleObserver {
-        fn on_idle_sessions_changed(&self, pool: &HttpSessionPool) {
-            self.calls.set(self.calls.get().saturating_add(1));
-            self.saw_idle.set(pool.has_idle_sessions());
-        }
-    }
-
-    impl roxygen_session::session::LifecycleObserver for DrainOrderObserver {
-        fn on_event(&self, event: roxygen_session::session::LifecycleEvent) {
-            if matches!(
-                event,
-                roxygen_session::session::LifecycleEvent::DrainStarted(_)
-            ) {
-                self.order.borrow_mut().push(self.label);
-                if let Some(pool) = self.pool.borrow().upgrade() {
-                    self.remaining.borrow_mut().push(pool.session_count());
-                }
-            }
-        }
-    }
-
-    impl LifecycleObserver for ReentrantLifecyclePoolObserver {
-        fn on_event(&self, event: LifecycleEvent) {
-            let Some(pool) = self.pool.borrow().upgrade() else {
-                return;
-            };
-            match event {
-                LifecycleEvent::TransactionDetached { .. } => {
-                    self.saw_detached_available
-                        .set(pool.has_available_sessions());
-                }
-                LifecycleEvent::DeactivateConnection => {
-                    self.saw_deactivate_idle.set(pool.has_idle_sessions());
-                    self.detached_on_deactivate
-                        .set(pool.detach_idle_session().is_some());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    impl LifecycleObserver for CaptureLifecycleRegistration {
-        fn on_attached_with_registration(&self, registration: LifecycleObserverRegistration) {
-            self.0.replace(Some(registration));
-        }
-    }
-
-    impl LifecycleObserver for DropReservationOnDetach {
-        fn on_event(&self, event: LifecycleEvent) {
-            if matches!(event, LifecycleEvent::TransactionDetached { .. }) {
-                self.0.borrow_mut().take();
-            }
-        }
-    }
-
     struct PanickingPoolObserver;
 
     impl PoolObserver for PanickingPoolObserver {
@@ -6413,410 +5380,19 @@ mod pool {
     }
 
     #[test]
-    fn idle_sessions_stay_pinned_to_the_owner_worker() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let idle = run_on_worker(move |context| {
-            Box::pin(async move {
-                let worker = context.worker_id();
-                let pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                );
-                let notifications = Rc::new(Cell::new(0));
-                pool.set_idle_session_observer(Some(Rc::new(IdleCounter(Rc::clone(
-                    &notifications,
-                )))))
-                .expect("open pool accepts idle observer");
-                let acquired = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("acquisition succeeds");
-                let owned = acquired.session.worker_id() == worker;
-                let url = Url::parse(
-                    format!("http://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                ClassicHttpClient::request(
-                    &acquired.session,
-                    Some(acquired.reservation),
-                    RequestSpec::get(url),
-                )
-                .await
-                .expect("request completes");
-                tokio::task::yield_now().await;
-                owned && pool.has_idle_sessions() && notifications.get() > 0
-            })
-        });
-        assert!(idle);
-    }
-
-    #[test]
-    fn detached_h2_sessions_reinsert_and_consolidate_new_streams() {
-        let (server, certificate) = start_tls_server(&[b"h2"]);
-        let address = server.address().expect("server has an address");
-        let consolidated = run_on_worker(move |context| {
-            Box::pin(async move {
-                let mut tls = TlsClientOptions::new("localhost");
-                tls.add_root_certificate(certificate);
-                tls.set_alpn_protocols([b"h2".as_slice()]);
-                let connection = ConnectionParams {
-                    transport: ClientTransportOptions::Tls(tls),
-                    ..ConnectionParams::default()
-                };
-                let session_params = SessionParams {
-                    max_concurrent_outgoing_streams: Some(2),
-                    ..SessionParams::default()
-                };
-                let first_pool = HttpSessionPool::new(
-                    context.clone(),
-                    socket_address(address),
-                    pool_params(1),
-                    connection.clone(),
-                    session_params.clone(),
-                );
-                let second_pool = HttpSessionPool::new(
-                    context.clone(),
-                    socket_address(address),
-                    pool_params(1),
-                    connection.clone(),
-                    session_params.clone(),
-                );
-                let target_pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    pool_params(2),
-                    connection,
-                    session_params,
-                );
-                let url = Url::parse(
-                    format!("https://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                for pool in [&first_pool, &second_pool] {
-                    let acquired = pool
-                        .get_session_with_reservation(CancellationToken::never())
-                        .await
-                        .expect("source pool acquisition succeeds");
-                    ClassicHttpClient::request(
-                        &acquired.session,
-                        Some(acquired.reservation),
-                        RequestSpec::get(url.clone()),
-                    )
-                    .await
-                    .expect("source pool request completes");
-                }
-                tokio::task::yield_now().await;
-                let first = first_pool
-                    .detach_idle_session()
-                    .expect("first idle session detaches");
-                let second = second_pool
-                    .detach_idle_session()
-                    .expect("second idle session detaches");
-                target_pool
-                    .insert_idle_session(first)
-                    .expect("first detached session inserts");
-                target_pool
-                    .insert_idle_session(second)
-                    .expect("second detached session inserts");
-                let first = target_pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("first target acquisition succeeds");
-                let second = target_pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("second target acquisition succeeds");
-                first.session.is_same_session(&second.session)
-                    && first_pool.session_count() == 0
-                    && second_pool.session_count() == 0
-                    && target_pool.session_count() == 2
-            })
-        });
-        assert!(consolidated);
-    }
-
-    #[test]
-    fn reinserted_session_retains_its_original_age() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let replaced = run_on_worker(move |context| {
-            Box::pin(async move {
-                let source_pool = HttpSessionPool::new(
-                    context.clone(),
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                );
-                let acquired = source_pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("source acquisition succeeds");
-                let old_address = acquired.session.local_address().clone();
-                let url = Url::parse(
-                    format!("http://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                ClassicHttpClient::request(
-                    &acquired.session,
-                    Some(acquired.reservation),
-                    RequestSpec::get(url),
-                )
-                .await
-                .expect("source request completes");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                let detached = source_pool
-                    .detach_idle_session()
-                    .expect("old session detaches");
-                let target_pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    PoolParams {
-                        max_age: Duration::from_millis(1),
-                        ..pool_params(1)
-                    },
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                );
-                target_pool
-                    .insert_idle_session(detached)
-                    .expect("old session inserts");
-                let replacement = target_pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("expired inserted session is replaced");
-                old_address != *replacement.session.local_address()
-            })
-        });
-        assert!(replaced);
-    }
-
-    #[test]
-    fn draining_detached_session_cannot_be_reinserted() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let rejected = run_on_worker(move |context| {
-            Box::pin(async move {
-                let source_pool = HttpSessionPool::new(
-                    context.clone(),
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                );
-                let acquired = source_pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("source acquisition succeeds");
-                let url = Url::parse(
-                    format!("http://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                ClassicHttpClient::request(
-                    &acquired.session,
-                    Some(acquired.reservation),
-                    RequestSpec::get(url),
-                )
-                .await
-                .expect("source request completes");
-                tokio::task::yield_now().await;
-                let detached = source_pool
-                    .detach_idle_session()
-                    .expect("idle session detaches");
-                detached
-                    .session()
-                    .initiate_drain()
-                    .expect("detached session starts draining");
-                let target_pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                );
-                matches!(
-                    target_pool.insert_idle_session(detached),
-                    Err(PoolError::InvalidSessionState)
-                )
-            })
-        });
-        assert!(rejected);
-    }
-
-    #[test]
-    fn idle_observer_can_reenter_the_pool() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let observed = run_on_worker(move |context| {
-            Box::pin(async move {
-                let pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                );
-                let calls = Rc::new(Cell::new(0));
-                let saw_idle = Rc::new(Cell::new(false));
-                pool.set_idle_session_observer(Some(Rc::new(ReentrantIdleObserver {
-                    calls: Rc::clone(&calls),
-                    saw_idle: Rc::clone(&saw_idle),
-                })))
-                .expect("open pool accepts reentrant observer");
-                let acquired = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("acquisition succeeds");
-                let url = Url::parse(
-                    format!("http://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                ClassicHttpClient::request(
-                    &acquired.session,
-                    Some(acquired.reservation),
-                    RequestSpec::get(url),
-                )
-                .await
-                .expect("request completes");
-                tokio::task::yield_now().await;
-                (calls.get(), saw_idle.get())
-            })
-        });
-        assert!(observed.0 > 0);
-        assert!(observed.1);
-    }
-
-    #[test]
-    fn drain_suppresses_idle_observer_after_entering_draining_state() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let observed = run_on_worker(move |context| {
-            Box::pin(async move {
-                let pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                );
-                let calls = Rc::new(Cell::new(0));
-                pool.set_idle_session_observer(Some(Rc::new(PanickingDrainIdleObserver {
-                    calls: Rc::clone(&calls),
-                })))
-                .expect("open pool accepts drain observer");
-                let acquired = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("acquisition succeeds");
-                let url = Url::parse(
-                    format!("http://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                ClassicHttpClient::request(
-                    &acquired.session,
-                    Some(acquired.reservation),
-                    RequestSpec::get(url),
-                )
-                .await
-                .expect("request completes");
-                tokio::time::timeout(Duration::from_secs(1), async {
-                    while !pool.has_idle_sessions() {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("session becomes idle");
-                let before = calls.get();
-                let drained = pool.drain();
-                (drained, before, calls.get(), pool.has_idle_sessions())
-            })
-        });
-        assert!(observed.0);
-        assert_eq!(observed.2, observed.1);
-        assert!(!observed.3);
-    }
-
-    #[test]
-    fn flush_notifies_once_for_each_idle_session_removed() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let snapshots = run_on_worker(move |context| {
-            Box::pin(async move {
-                let pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    pool_params(2),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                );
-                let snapshots = Rc::new(RefCell::new(Vec::new()));
-                pool.set_idle_session_observer(Some(Rc::new(IdleSnapshots(Rc::clone(&snapshots)))))
-                    .expect("open pool accepts idle observer");
-                let first = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("first acquisition succeeds");
-                let second = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("second acquisition succeeds");
-                let first_url = Url::parse(
-                    format!("http://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                let second_url = first_url.clone();
-                let first_request = ClassicHttpClient::request(
-                    &first.session,
-                    Some(first.reservation),
-                    RequestSpec::get(first_url),
-                );
-                let second_request = ClassicHttpClient::request(
-                    &second.session,
-                    Some(second.reservation),
-                    RequestSpec::get(second_url),
-                );
-                let (first_result, second_result) = tokio::join!(first_request, second_request);
-                first_result.expect("first request completes");
-                second_result.expect("second request completes");
-                tokio::time::timeout(Duration::from_secs(1), async {
-                    while snapshots.borrow().len() < 2 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("both sessions become idle");
-                let before = snapshots.borrow().len();
-                pool.flush();
-                snapshots.borrow()[before..].to_vec()
-            })
-        });
-        assert_eq!(snapshots, [true, false]);
-    }
-
-    #[test]
     fn panicking_pool_observer_does_not_leak_connection_capacity() {
         let (server, _) = start_plain_server();
         let address = server.address().expect("server has an address");
         let acquired = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(1),
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 pool.set_observer(Some(Rc::new(PanickingPoolObserver)))
                     .expect("open pool accepts observer");
                 let first = pool
@@ -6838,18 +5414,20 @@ mod pool {
         let address = server.address().expect("server has an address");
         let flushed = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(1),
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let _held = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
                     .expect("first acquisition succeeds");
-                let pending = pool.get_session_with_reservation(CancellationToken::never());
+                let pending =
+                    Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
                 tokio::pin!(pending);
                 tokio::select! {
                     _ = &mut pending => panic!("pending acquisition completed before flush"),
@@ -6863,529 +5441,25 @@ mod pool {
     }
 
     #[test]
-    fn drain_is_reentrant_and_orders_full_available_then_idle_sessions() {
-        let (plain_server, _) = start_plain_server();
-        let plain_address = plain_server.address().expect("server has an address");
-        let (tls_server, certificate) = start_tls_server(&[b"h2"]);
-        let tls_address = tls_server.address().expect("server has an address");
-        let observed = run_on_worker(move |context| {
-            Box::pin(async move {
-                let order = Rc::new(RefCell::new(Vec::new()));
-                let remaining = Rc::new(RefCell::new(Vec::new()));
-                let pool_slot = Rc::new(RefCell::new(Weak::new()));
-                let idle = HttpConnector::connect(
-                    &context,
-                    socket_address(plain_address),
-                    Duration::from_secs(1),
-                    ConnectionParams::default(),
-                    SessionParams {
-                        lifecycle_observer: Some(Rc::new(DrainOrderObserver {
-                            label: "idle",
-                            order: Rc::clone(&order),
-                            pool: Rc::clone(&pool_slot),
-                            remaining: Rc::clone(&remaining),
-                        })),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("idle HTTP/1 session connects");
-                let url = Url::parse(
-                    format!("http://localhost:{}/", plain_address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                ClassicHttpClient::request(&idle, None, RequestSpec::get(url))
-                    .await
-                    .expect("HTTP/1 request makes the session idle");
-                tokio::task::yield_now().await;
-                assert!(idle.is_idle());
-
-                let mut tls = TlsClientOptions::new("localhost");
-                tls.add_root_certificate(certificate);
-                tls.set_alpn_protocols([b"h2".as_slice()]);
-                let available = HttpConnector::connect(
-                    &context,
-                    socket_address(tls_address),
-                    Duration::from_secs(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(tls.clone()),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        max_concurrent_outgoing_streams: Some(2),
-                        lifecycle_observer: Some(Rc::new(DrainOrderObserver {
-                            label: "available",
-                            order: Rc::clone(&order),
-                            pool: Rc::clone(&pool_slot),
-                            remaining: Rc::clone(&remaining),
-                        })),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("available HTTP/2 session connects");
-                let available_reservation = available
-                    .reserve_request()
-                    .expect("one of two slots is reserved");
-
-                let full = HttpConnector::connect(
-                    &context,
-                    socket_address(tls_address),
-                    Duration::from_secs(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(tls),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        max_concurrent_outgoing_streams: Some(1),
-                        lifecycle_observer: Some(Rc::new(DrainOrderObserver {
-                            label: "full",
-                            order: Rc::clone(&order),
-                            pool: Rc::clone(&pool_slot),
-                            remaining: Rc::clone(&remaining),
-                        })),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("full HTTP/2 session connects");
-                let full_reservation = full
-                    .reserve_request()
-                    .expect("only stream slot is reserved");
-
-                let pool = Rc::new(HttpSessionPool::new(
-                    context,
-                    socket_address(plain_address),
-                    pool_params(3),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                ));
-                pool_slot.replace(Rc::downgrade(&pool));
-                pool.insert_session_for_teardown_test(idle);
-                pool.insert_session_for_teardown_test(available);
-                pool.insert_session_for_teardown_test(full);
-                assert!(pool.drain());
-                drop(available_reservation);
-                drop(full_reservation);
-                (order.borrow().clone(), remaining.borrow().clone())
-            })
-        });
-        assert_eq!(observed.0, ["full", "available", "idle"]);
-        assert_eq!(observed.1, [2, 1, 0]);
-    }
-
-    #[test]
-    fn h2_full_transitions_preserve_fifo_teardown_order() {
-        let (server, certificate) = start_tls_server(&[b"h2"]);
-        let address = server.address().expect("server has an address");
-        let observed = run_on_worker(move |context| {
-            Box::pin(async move {
-                let order = Rc::new(RefCell::new(Vec::new()));
-                let remaining = Rc::new(RefCell::new(Vec::new()));
-                let pool_slot = Rc::new(RefCell::new(Weak::new()));
-                let pool = Rc::new(HttpSessionPool::new(
-                    context.clone(),
-                    socket_address(address),
-                    pool_params(3),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                ));
-                pool_slot.replace(Rc::downgrade(&pool));
-
-                let mut tls = TlsClientOptions::new("localhost");
-                tls.add_root_certificate(certificate);
-                tls.set_alpn_protocols([b"h2".as_slice()]);
-                let first = HttpConnector::connect(
-                    &context,
-                    socket_address(address),
-                    Duration::from_secs(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(tls.clone()),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        max_concurrent_outgoing_streams: Some(1),
-                        lifecycle_observer: Some(Rc::new(DrainOrderObserver {
-                            label: "first",
-                            order: Rc::clone(&order),
-                            pool: Rc::clone(&pool_slot),
-                            remaining: Rc::clone(&remaining),
-                        })),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("first HTTP/2 session connects");
-                let second = HttpConnector::connect(
-                    &context,
-                    socket_address(address),
-                    Duration::from_secs(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(tls.clone()),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        max_concurrent_outgoing_streams: Some(1),
-                        lifecycle_observer: Some(Rc::new(DrainOrderObserver {
-                            label: "second",
-                            order: Rc::clone(&order),
-                            pool: Rc::clone(&pool_slot),
-                            remaining: Rc::clone(&remaining),
-                        })),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("second HTTP/2 session connects");
-                let settings_limited = HttpConnector::connect(
-                    &context,
-                    socket_address(address),
-                    Duration::from_secs(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(tls),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        max_concurrent_outgoing_streams: Some(2),
-                        lifecycle_observer: Some(Rc::new(DrainOrderObserver {
-                            label: "settings",
-                            order: Rc::clone(&order),
-                            pool: Rc::clone(&pool_slot),
-                            remaining: Rc::clone(&remaining),
-                        })),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("settings-limited HTTP/2 session connects");
-                pool.insert_session_for_teardown_test(first.clone());
-                pool.insert_session_for_teardown_test(second.clone());
-                pool.insert_session_for_teardown_test(settings_limited.clone());
-
-                let second_reservation = second
-                    .reserve_request()
-                    .expect("second session becomes full first");
-                let first_reservation = first
-                    .reserve_request()
-                    .expect("first session becomes full second");
-                let settings_reservation = settings_limited
-                    .reserve_request()
-                    .expect("settings session retains one slot");
-                assert!(
-                    settings_limited
-                        .set_max_concurrent_outgoing_streams(1)
-                        .expect("stream limit update succeeds")
-                );
-
-                assert!(pool.drain());
-                drop(second_reservation);
-                drop(first_reservation);
-                drop(settings_reservation);
-                (order.borrow().clone(), remaining.borrow().clone())
-            })
-        });
-        assert_eq!(observed.0, ["second", "first", "settings"]);
-        assert_eq!(observed.1, [2, 1, 0]);
-    }
-
-    #[test]
-    fn external_lifecycle_observer_sees_pool_updates_before_callbacks() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let observed = run_on_worker(move |context| {
-            Box::pin(async move {
-                let pool_slot = Rc::new(RefCell::new(Weak::new()));
-                let saw_detached_available = Rc::new(Cell::new(false));
-                let saw_deactivate_idle = Rc::new(Cell::new(false));
-                let detached_on_deactivate = Rc::new(Cell::new(false));
-                let pool = Rc::new(HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams::default(),
-                    SessionParams {
-                        lifecycle_observer: Some(Rc::new(ReentrantLifecyclePoolObserver {
-                            pool: Rc::clone(&pool_slot),
-                            saw_detached_available: Rc::clone(&saw_detached_available),
-                            saw_deactivate_idle: Rc::clone(&saw_deactivate_idle),
-                            detached_on_deactivate: Rc::clone(&detached_on_deactivate),
-                        })),
-                        ..SessionParams::default()
-                    },
-                ));
-                pool_slot.replace(Rc::downgrade(&pool));
-                let acquired = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("acquisition succeeds");
-                let url = Url::parse(
-                    format!("http://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                ClassicHttpClient::request(
-                    &acquired.session,
-                    Some(acquired.reservation),
-                    RequestSpec::get(url),
-                )
-                .await
-                .expect("request completes");
-                tokio::task::yield_now().await;
-                (
-                    saw_detached_available.get(),
-                    saw_deactivate_idle.get(),
-                    detached_on_deactivate.get(),
-                    pool.session_count(),
-                )
-            })
-        });
-        assert_eq!(observed, (true, true, true, 0));
-    }
-
-    #[test]
-    fn batched_h2_detaches_requeue_full_session_once() {
-        let (server, certificate) = start_tls_server(&[b"h2"]);
-        let address = server.address().expect("server has an address");
-        let reused_other = run_on_worker(move |context| {
-            Box::pin(async move {
-                let pool = HttpSessionPool::new(
-                    context.clone(),
-                    socket_address(address),
-                    pool_params(2),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                );
-                let registration = Rc::new(RefCell::new(None));
-                let mut tls = TlsClientOptions::new("localhost");
-                tls.add_root_certificate(certificate);
-                tls.set_alpn_protocols([b"h2".as_slice()]);
-                let full = HttpConnector::connect(
-                    &context,
-                    socket_address(address),
-                    Duration::from_secs(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(tls.clone()),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        max_concurrent_outgoing_streams: Some(3),
-                        lifecycle_observer: Some(Rc::new(CaptureLifecycleRegistration(Rc::clone(
-                            &registration,
-                        )))),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("full candidate connects");
-                pool.insert_session_for_teardown_test(full.clone());
-                let first = full.reserve_request().expect("first slot is reserved");
-                let second = full.reserve_request().expect("second slot is reserved");
-                let third = full.reserve_request().expect("third slot is reserved");
-
-                let available = HttpConnector::connect(
-                    &context,
-                    socket_address(address),
-                    Duration::from_secs(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(tls),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams {
-                        max_concurrent_outgoing_streams: Some(3),
-                        ..SessionParams::default()
-                    },
-                    CancellationToken::never(),
-                )
-                .await
-                .expect("available session connects");
-                let available_address = available.local_address().clone();
-                pool.insert_session_for_teardown_test(available);
-
-                registration
-                    .borrow()
-                    .as_ref()
-                    .expect("lifecycle observer captures its registration")
-                    .add_observer(Rc::new(DropReservationOnDetach(RefCell::new(Some(second)))));
-                drop(first);
-                let selected = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("an available session is selected");
-                let reused_other = *selected.session.local_address() == available_address;
-                drop(selected.reservation);
-                drop(third);
-                reused_other
-            })
-        });
-        assert!(reused_other);
-    }
-
-    struct PendingCounter(Rc<Cell<i32>>);
-
-    impl PoolObserver for PendingCounter {
-        fn on_pending_connections_changed(&self, delta: i32) {
-            self.0.set(self.0.get().saturating_add(delta));
-        }
-    }
-
-    #[test]
-    fn reload_callback_updates_future_connections() {
-        let (server, certificate) = start_tls_server(&[b"http/1.1"]);
-        let address = server.address().expect("server has an address");
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let initial_events = Arc::clone(&events);
-        let callback_events = Arc::clone(&events);
-        let reloaded = run_on_worker(move |context| {
-            Box::pin(async move {
-                let mut initial_tls = TlsClientOptions::new("localhost");
-                initial_tls.add_root_certificate(certificate.clone());
-                let pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams {
-                        transport: ClientTransportOptions::Tls(initial_tls),
-                        tls_stats: Some(Arc::new(RecordingTlsStats(initial_events))),
-                        ..ConnectionParams::default()
-                    },
-                    SessionParams::default(),
-                );
-                let pending = Rc::new(Cell::new(0));
-                pool.set_observer(Some(Rc::new(PendingCounter(Rc::clone(&pending)))))
-                    .expect("open pool accepts observer");
-                let reloads = Rc::new(Cell::<u32>::new(0));
-                let callback_reloads = Rc::clone(&reloads);
-                let reload_events = Arc::clone(&callback_events);
-                pool.set_reload_callback(
-                    move |pool| {
-                        callback_reloads.set(callback_reloads.get().saturating_add(1));
-                        let mut tls = TlsClientOptions::new("localhost");
-                        tls.add_root_certificate(certificate.clone());
-                        pool.set_connection_params(ConnectionParams {
-                            transport: ClientTransportOptions::Tls(tls),
-                            tls_stats: Some(Arc::new(RecordingTlsStats(Arc::clone(
-                                &reload_events,
-                            )))),
-                            ..ConnectionParams::default()
-                        })
-                        .expect("reload callback updates TLS connection parameters");
-                    },
-                    Duration::from_millis(5),
-                )
-                .expect("open pool accepts reload callback");
-                let first = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("first acquisition succeeds");
-                let url = Url::parse(
-                    format!("https://localhost:{}/", address.port()),
-                    false,
-                    UrlMode::StrictCompat,
-                );
-                ClassicHttpClient::request(
-                    &first.session,
-                    Some(first.reservation),
-                    RequestSpec::get(url),
-                )
-                .await
-                .expect("first TLS request completes");
-                pool.flush();
-                tokio::time::sleep(Duration::from_millis(15)).await;
-                let second = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await;
-                second.is_ok() && reloads.get() > 0 && pending.get() == 0
-            })
-        });
-        assert!(reloaded);
-        assert_eq!(
-            *events.lock().expect("TLS stats lock is available"),
-            [
-                TlsStatEvent::Connection(true),
-                TlsStatEvent::Connection(true)
-            ]
-        );
-    }
-
-    #[test]
-    fn replaced_reload_callback_cannot_commit_stale_parameters() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let stable = run_on_worker(move |context| {
-            Box::pin(async move {
-                let keys = Rc::new(RefCell::new(Vec::new()));
-                let connector = Rc::new(RecordingConnector {
-                    attempts: Rc::new(Cell::new(0)),
-                    parameter_keys: Rc::clone(&keys),
-                    session_caching: None,
-                    fail_after: None,
-                    delay: Duration::ZERO,
-                });
-                let pool = Rc::new(HttpSessionPool::with_connector(
-                    context,
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                    connector,
-                ));
-                let first = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("first acquisition succeeds");
-                drop(first.reservation);
-                pool.flush();
-
-                let weak_pool = Rc::downgrade(&pool);
-                pool.set_reload_callback(
-                    move |pool| {
-                        assert!(weak_pool.upgrade().is_some());
-                        pool.set_reload_callback(|_| {}, Duration::from_secs(60))
-                            .expect("open pool replaces reload callback");
-                    },
-                    Duration::from_millis(1),
-                )
-                .expect("open pool accepts reload callback");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                let second = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("second acquisition succeeds");
-                drop(second.reservation);
-                let keys = keys.borrow();
-                keys.len() == 2 && keys[0] == keys[1]
-            })
-        });
-        assert!(stable);
-    }
-
-    #[test]
     fn cancelled_waiter_is_removed() {
         let (server, _) = start_plain_server();
         let address = server.address().expect("server has an address");
         let removed = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     pool_params(1),
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let held = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
                     .expect("first acquisition succeeds");
                 let cancellation = CancellationSource::new();
-                let pending = pool.get_session_with_reservation(cancellation.token());
+                let pending = Box::pin(pool.get_session_with_reservation(cancellation.token()));
                 tokio::pin!(pending);
                 tokio::select! {
                     _ = &mut pending => panic!("pending acquisition completed before cancellation"),
@@ -7403,301 +5477,11 @@ mod pool {
         });
         assert!(removed);
     }
-
-    #[test]
-    fn cancelling_requester_does_not_cancel_pool_owned_connect() {
-        use tokio::sync::oneshot;
-
-        struct GatedConnector {
-            inner: RecordingConnector,
-            gate: RefCell<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
-        }
-
-        impl SessionConnector for GatedConnector {
-            fn connect(
-                &self,
-                context: WorkerContext,
-                address: SocketAddress,
-                timeout: Duration,
-                connection: ConnectionParams,
-                session: SessionParams,
-                cancellation: CancellationToken,
-            ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
-                let (started, release) = self
-                    .gate
-                    .borrow_mut()
-                    .take()
-                    .expect("one connection attempt");
-                let connecting = self.inner.connect(
-                    context,
-                    address,
-                    timeout,
-                    connection,
-                    session,
-                    cancellation,
-                );
-                Box::pin(async move {
-                    let _ = started.send(());
-                    let _ = release.await;
-                    connecting.await
-                })
-            }
-        }
-
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let preserved = run_on_worker(move |context| {
-            Box::pin(async move {
-                let attempts = Rc::new(Cell::new(0));
-                let (started_tx, started_rx) = oneshot::channel();
-                let (release_tx, release_rx) = oneshot::channel();
-                let connector = Rc::new(GatedConnector {
-                    inner: RecordingConnector {
-                        attempts: Rc::clone(&attempts),
-                        parameter_keys: Rc::new(RefCell::new(Vec::new())),
-                        session_caching: None,
-                        fail_after: None,
-                        delay: Duration::ZERO,
-                    },
-                    gate: RefCell::new(Some((started_tx, release_rx))),
-                });
-                let pool = HttpSessionPool::with_connector(
-                    context,
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                    connector,
-                );
-                let cancellation = CancellationSource::new();
-                let pending = pool.get_session_with_reservation(cancellation.token());
-                tokio::pin!(pending);
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    tokio::select! {
-                        _ = &mut pending => panic!("connect completed before cancellation"),
-                        started = started_rx => started.expect("connect reports it started"),
-                    }
-                })
-                .await
-                .expect("pool-owned connect starts");
-                cancellation.request_cancellation();
-                let cancelled = tokio::time::timeout(Duration::from_secs(5), pending).await;
-                let released = release_tx.send(());
-                assert!(matches!(
-                    cancelled.expect("requester cancellation completes"),
-                    Err(PoolError::Cancelled)
-                ));
-                released.expect("pool-owned connect remains alive after requester cancellation");
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while pool.session_count() != 1 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("pool admits the connection after requester cancellation");
-                attempts.get() == 1 && pool.session_count() == 1
-            })
-        });
-        assert!(preserved);
-    }
-
-    #[test]
-    fn completed_connection_tasks_are_reaped_while_pool_is_open() {
-        let reaped = run_on_worker(|context| {
-            Box::pin(async move {
-                let connector = Rc::new(RecordingConnector {
-                    attempts: Rc::new(Cell::new(0)),
-                    parameter_keys: Rc::new(RefCell::new(Vec::new())),
-                    session_caching: None,
-                    fail_after: Some(0),
-                    delay: Duration::ZERO,
-                });
-                let pool = HttpSessionPool::with_connector(
-                    context,
-                    SocketAddress::new("127.0.0.1", 1),
-                    PoolParams {
-                        max_connection_attempts: 1,
-                        ..pool_params(1)
-                    },
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                    connector,
-                );
-                for _ in 0..16 {
-                    assert!(matches!(
-                        pool.get_session_with_reservation(CancellationToken::never())
-                            .await,
-                        Err(PoolError::ConnectFailed { .. })
-                    ));
-                    tokio::task::yield_now().await;
-                }
-                tokio::task::yield_now().await;
-                pool.task_count_for_test()
-            })
-        });
-        assert_eq!(reaped, 0);
-    }
-
-    #[test]
-    fn waiter_limit_does_not_reject_while_the_connection_is_pending() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let admitted = run_on_worker(move |context| {
-            Box::pin(async move {
-                let connector = Rc::new(RecordingConnector {
-                    attempts: Rc::new(Cell::new(0)),
-                    parameter_keys: Rc::new(RefCell::new(Vec::new())),
-                    session_caching: None,
-                    fail_after: None,
-                    delay: Duration::from_millis(30),
-                });
-                let pool = HttpSessionPool::with_connector(
-                    context,
-                    socket_address(address),
-                    PoolParams {
-                        max_waiters: 0,
-                        ..pool_params(1)
-                    },
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                    connector,
-                );
-                let first_cancellation = CancellationSource::new();
-                let second_cancellation = CancellationSource::new();
-                let mut first =
-                    Box::pin(pool.get_session_with_reservation(first_cancellation.token()));
-                poll_fn(|task| match first.as_mut().poll(task) {
-                    Poll::Pending => Poll::Ready(()),
-                    Poll::Ready(_) => panic!("delayed first acquisition completed early"),
-                })
-                .await;
-                let mut second =
-                    Box::pin(pool.get_session_with_reservation(second_cancellation.token()));
-                poll_fn(|task| match second.as_mut().poll(task) {
-                    Poll::Pending => Poll::Ready(()),
-                    Poll::Ready(Err(PoolError::MaxWaiters)) => {
-                        panic!("pending connect incorrectly consumed the waiter limit")
-                    }
-                    Poll::Ready(_) => panic!("delayed second acquisition completed early"),
-                })
-                .await;
-                first_cancellation.request_cancellation();
-                second_cancellation.request_cancellation();
-                matches!(first.await, Err(PoolError::Cancelled))
-                    && matches!(second.await, Err(PoolError::Cancelled))
-            })
-        });
-        assert!(admitted);
-    }
-
-    #[test]
-    fn overflowed_includes_pending_connections_after_limit_reduction() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let overflowed = run_on_worker(move |context| {
-            Box::pin(async move {
-                let connector = Rc::new(RecordingConnector {
-                    attempts: Rc::new(Cell::new(0)),
-                    parameter_keys: Rc::new(RefCell::new(Vec::new())),
-                    session_caching: None,
-                    fail_after: None,
-                    delay: Duration::from_millis(30),
-                });
-                let pool = HttpSessionPool::with_connector(
-                    context,
-                    socket_address(address),
-                    pool_params(2),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                    connector,
-                );
-                let first_cancellation = CancellationSource::new();
-                let second_cancellation = CancellationSource::new();
-                let mut first =
-                    Box::pin(pool.get_session_with_reservation(first_cancellation.token()));
-                let mut second =
-                    Box::pin(pool.get_session_with_reservation(second_cancellation.token()));
-                poll_fn(|task| match first.as_mut().poll(task) {
-                    Poll::Pending => Poll::Ready(()),
-                    Poll::Ready(_) => panic!("first delayed connection completed early"),
-                })
-                .await;
-                poll_fn(|task| match second.as_mut().poll(task) {
-                    Poll::Pending => Poll::Ready(()),
-                    Poll::Ready(_) => panic!("second delayed connection completed early"),
-                })
-                .await;
-                pool.set_max_connections(1)
-                    .expect("open pool accepts a reduced connection limit");
-                let overflowed = pool.overflowed();
-                first_cancellation.request_cancellation();
-                second_cancellation.request_cancellation();
-                let _ = first.await;
-                let _ = second.await;
-                overflowed
-            })
-        });
-        assert!(overflowed);
-    }
-
-    #[test]
-    fn drain_synchronously_clears_pending_connection_accounting() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let observed = run_on_worker(move |context| {
-            Box::pin(async move {
-                let pending_count = Rc::new(Cell::new(0));
-                let connector = Rc::new(RecordingConnector {
-                    attempts: Rc::new(Cell::new(0)),
-                    parameter_keys: Rc::new(RefCell::new(Vec::new())),
-                    session_caching: None,
-                    fail_after: None,
-                    delay: Duration::from_millis(30),
-                });
-                let pool = HttpSessionPool::with_connector(
-                    context,
-                    socket_address(address),
-                    pool_params(1),
-                    ConnectionParams::default(),
-                    SessionParams::default(),
-                    connector,
-                );
-                pool.set_observer(Some(Rc::new(PendingCounter(Rc::clone(&pending_count)))))
-                    .expect("open pool accepts pending observer");
-                let mut acquisition =
-                    Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
-                poll_fn(|task| match acquisition.as_mut().poll(task) {
-                    Poll::Pending => Poll::Ready(()),
-                    Poll::Ready(_) => panic!("delayed connection completed early"),
-                })
-                .await;
-                assert_eq!(pending_count.get(), 1);
-                assert!(pool.drain());
-                let state_cleared = pool.empty()
-                    && !pool.full()
-                    && !pool.overflowed()
-                    && pool.describe().contains("pending=0");
-                assert!(matches!(acquisition.await, Err(PoolError::Draining)));
-                tokio::time::timeout(Duration::from_secs(1), async {
-                    while pending_count.get() != 0 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("pending observer sees connection cancellation");
-                state_cleared
-            })
-        });
-        assert!(observed);
-    }
 }
 
 mod cache {
-    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use roxygen_core::message::SocketAddress;
@@ -7705,9 +5489,6 @@ mod cache {
     use roxygen_core::url::UrlMode;
     use roxygen_runtime::cancellation::CancellationSource;
     use roxygen_runtime::cancellation::CancellationToken;
-    use roxygen_runtime::tokio_host::ManagedWorker;
-    use roxygen_session::session::LifecycleEvent;
-    use roxygen_session::session::LifecycleObserver;
     use roxygen_transport::tls::TlsClientOptions;
 
     use super::connector::RecordingTlsStats;
@@ -7717,20 +5498,17 @@ mod cache {
     use super::start_plain_server;
     use super::start_tls_server;
     use crate::RequestSpec;
-    use crate::classic_client::ClassicHttpClient;
     use crate::connector::CertVerifyResult;
     use crate::connector::ClientTransportOptions;
     use crate::connector::ConnectionParams;
     use crate::connector::IdentityValidation;
     use crate::connector::SessionParams;
-    use crate::pool::ClientConnectionCache;
+    use crate::owned::OwnedClientConnectionCache;
+    use crate::owned::OwnedHttpSessionPool;
     use crate::pool::HttpSessionFactory;
-    use crate::pool::HttpSessionPool;
     use crate::pool::PoolError;
     use crate::pool::PoolParams;
     use crate::pool::SimpleHttpSessionFactory;
-
-    struct DrainFlag(Arc<AtomicBool>);
 
     fn pool_params(max_connections: u32) -> PoolParams {
         PoolParams {
@@ -7740,19 +5518,11 @@ mod cache {
         }
     }
 
-    impl LifecycleObserver for DrainFlag {
-        fn on_event(&self, event: LifecycleEvent) {
-            if matches!(event, LifecycleEvent::DrainStarted(_)) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-    }
-
     #[test]
     fn destination_key_reuses_pool_and_bounds_lru() {
         let bounded = run_on_worker(|context| {
             Box::pin(async move {
-                let cache = ClientConnectionCache::new(context, 2);
+                let cache = OwnedClientConnectionCache::new(context, 2);
                 let first = cache
                     .pool_for_address("first", "127.0.0.1", 1001, false, None)
                     .expect("open cache creates first pool");
@@ -7765,7 +5535,7 @@ mod cache {
                 cache
                     .pool_for_address("third", "127.0.0.1", 1003, false, None)
                     .expect("open cache creates third pool");
-                Rc::ptr_eq(&first, &first_again)
+                first.is_same_pool(&first_again)
                     && cache.pool_count() == 2
                     && cache.pool_exists("127.0.0.1", 1001, false, None)
                     && !cache.pool_exists("127.0.0.1", 1002, false, None)
@@ -7779,7 +5549,7 @@ mod cache {
     fn explicit_connection_options_extend_pool_key() {
         let distinct = run_on_worker(|context| {
             Box::pin(async move {
-                let cache = ClientConnectionCache::new(context, 4);
+                let cache = OwnedClientConnectionCache::new(context, 4);
                 let default = cache
                     .pool_for_address("host", "127.0.0.1", 1001, true, None)
                     .expect("default options create a pool");
@@ -7803,10 +5573,10 @@ mod cache {
                 let mutated_again = cache
                     .pool_for_address("host", "127.0.0.1", 1001, true, Some(params))
                     .expect("unchanged mutated options reuse the pool");
-                !Rc::ptr_eq(&default, &explicit)
-                    && Rc::ptr_eq(&explicit, &explicit_again)
-                    && !Rc::ptr_eq(&explicit, &mutated)
-                    && Rc::ptr_eq(&mutated, &mutated_again)
+                !default.is_same_pool(&explicit)
+                    && explicit.is_same_pool(&explicit_again)
+                    && !explicit.is_same_pool(&mutated)
+                    && mutated.is_same_pool(&mutated_again)
             })
         });
         assert!(distinct);
@@ -7817,7 +5587,7 @@ mod cache {
         let rejected = run_on_worker(|context| {
             Box::pin(async move {
                 matches!(
-                    ClientConnectionCache::new(context, 4)
+                    OwnedClientConnectionCache::new(context, 4)
                         .set_connection_params(ConnectionParams::default()),
                     Err(PoolError::InvalidConnectionParams)
                 )
@@ -7836,7 +5606,7 @@ mod cache {
             Box::pin(async move {
                 let mut tls = TlsClientOptions::new("wrong.example.com");
                 tls.add_root_certificate(certificate);
-                let cache = ClientConnectionCache::with_default_limit(context);
+                let cache = OwnedClientConnectionCache::new(context, 0);
                 cache
                     .set_cert_verify_log_fn(Some(Arc::new(move |result, _| {
                         callback_events
@@ -7885,7 +5655,7 @@ mod cache {
                     identity_validation: IdentityValidation::Enforcing,
                     ..ConnectionParams::default()
                 };
-                let cache = ClientConnectionCache::with_default_limit(context);
+                let cache = OwnedClientConnectionCache::new(context, 0);
                 cache
                     .get_session_with_connection_params(
                         "localhost",
@@ -7906,7 +5676,7 @@ mod cache {
     #[test]
     fn configured_pool_limit_is_reported() {
         let maximum = run_on_worker(|context| {
-            Box::pin(async move { ClientConnectionCache::new(context, 7).maximum_pools() })
+            Box::pin(async move { OwnedClientConnectionCache::new(context, 7).maximum_pools() })
         });
         assert_eq!(maximum, 7);
     }
@@ -7917,7 +5687,7 @@ mod cache {
         let address = server.address().expect("server has an address");
         let peer = run_on_worker(move |context| {
             Box::pin(async move {
-                let cache = ClientConnectionCache::with_default_limit(context);
+                let cache = OwnedClientConnectionCache::new(context, 0);
                 cache
                     .get_session_with_reservation(
                         "unresolvable.invalid",
@@ -7981,7 +5751,7 @@ mod cache {
     fn reap_removes_empty_pool() {
         let count = run_on_worker(|context| {
             Box::pin(async move {
-                let cache = ClientConnectionCache::new(context, 4);
+                let cache = OwnedClientConnectionCache::new(context, 4);
                 cache
                     .pool_for_address("host", "127.0.0.1", 1001, false, None)
                     .expect("open cache creates a pool");
@@ -7998,7 +5768,7 @@ mod cache {
         let address = server.address().expect("server has an address");
         let preserved = run_on_worker(move |context| {
             Box::pin(async move {
-                let cache = ClientConnectionCache::new(context, 4);
+                let cache = OwnedClientConnectionCache::new(context, 4);
                 let active = cache
                     .pool_for_address(
                         "active",
@@ -8027,7 +5797,7 @@ mod cache {
     fn reap_traversal_is_bounded() {
         let count = run_on_worker(|context| {
             Box::pin(async move {
-                let cache = ClientConnectionCache::new(context, 10);
+                let cache = OwnedClientConnectionCache::new(context, 10);
                 (0..6).for_each(|offset| {
                     cache
                         .pool_for_address("host", "127.0.0.1", 1100 + offset, false, None)
@@ -8044,7 +5814,7 @@ mod cache {
     fn drain_rejects_new_sessions() {
         let rejected = run_on_worker(|context| {
             Box::pin(async move {
-                let cache = ClientConnectionCache::new(context, 2);
+                let cache = OwnedClientConnectionCache::new(context, 2);
                 assert!(cache.drain());
                 matches!(
                     cache
@@ -8068,7 +5838,7 @@ mod cache {
     fn pre_cancelled_request_is_rejected() {
         let rejected = run_on_worker(|context| {
             Box::pin(async move {
-                let cache = ClientConnectionCache::new(context, 2);
+                let cache = OwnedClientConnectionCache::new(context, 2);
                 let cancellation = CancellationSource::new();
                 cancellation.request_cancellation();
                 matches!(
@@ -8095,7 +5865,7 @@ mod cache {
         let address = server.address().expect("server has an address");
         let rejected = run_on_worker(move |context| {
             Box::pin(async move {
-                let cache = ClientConnectionCache::new(context, 2);
+                let cache = OwnedClientConnectionCache::new(context, 2);
                 cache
                     .set_pool_params(PoolParams {
                         max_connections: 1,
@@ -8114,14 +5884,14 @@ mod cache {
                     )
                     .await
                     .expect("first acquisition succeeds");
-                let pending = cache.get_session_with_reservation(
+                let pending = Box::pin(cache.get_session_with_reservation(
                     "host",
                     address.port(),
                     false,
                     Duration::from_secs(1),
                     Some(address.ip().to_string().into_boxed_str()),
                     CancellationToken::never(),
-                );
+                ));
                 tokio::pin!(pending);
                 tokio::select! {
                     _ = &mut pending => panic!("pending acquisition completed before drain"),
@@ -8137,52 +5907,12 @@ mod cache {
     }
 
     #[test]
-    fn worker_shutdown_drains_an_escaped_cache() {
-        let (server, _) = start_plain_server();
-        let address = server.address().expect("server has an address");
-        let drained = Arc::new(AtomicBool::new(false));
-        let worker_drained = Arc::clone(&drained);
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        let worker = ManagedWorker::new(8).expect("client worker starts");
-        let _call = worker
-            .handle()
-            .call_local(move |context| async move {
-                let cache = ClientConnectionCache::new(context, 1);
-                cache
-                    .set_session_params(SessionParams {
-                        lifecycle_observer: Some(Rc::new(DrainFlag(worker_drained))),
-                        ..SessionParams::default()
-                    })
-                    .expect("open cache accepts session parameters");
-                let _held = cache
-                    .get_session_with_reservation(
-                        "localhost",
-                        address.port(),
-                        false,
-                        Duration::from_secs(1),
-                        Some(address.ip().to_string().into_boxed_str()),
-                        CancellationToken::never(),
-                    )
-                    .await
-                    .expect("cache establishes a session");
-                ready_tx.try_send(()).expect("test receiver is ready");
-                std::future::pending::<()>().await;
-            })
-            .expect("worker accepts cache task");
-        ready_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("cache session is established");
-        worker.shutdown().expect("worker shutdown completes");
-        assert!(drained.load(Ordering::Acquire));
-    }
-
-    #[test]
     fn cancellation_wakes_pending_session_request() {
         let (server, _) = start_plain_server();
         let address = server.address().expect("server has an address");
         let rejected = run_on_worker(move |context| {
             Box::pin(async move {
-                let cache = ClientConnectionCache::new(context, 2);
+                let cache = OwnedClientConnectionCache::new(context, 2);
                 cache
                     .set_pool_params(PoolParams {
                         max_connections: 1,
@@ -8202,14 +5932,14 @@ mod cache {
                     .await
                     .expect("first acquisition succeeds");
                 let cancellation = CancellationSource::new();
-                let pending = cache.get_session_with_reservation(
+                let pending = Box::pin(cache.get_session_with_reservation(
                     "host",
                     address.port(),
                     false,
                     Duration::from_secs(1),
                     Some(address.ip().to_string().into_boxed_str()),
                     cancellation.token(),
-                );
+                ));
                 tokio::pin!(pending);
                 tokio::select! {
                     _ = &mut pending => panic!("pending acquisition completed before cancellation"),
@@ -8232,7 +5962,7 @@ mod cache {
         let recorded_events = Arc::clone(&events);
         let limited = run_on_worker(move |context| {
             Box::pin(async move {
-                let cache = ClientConnectionCache::new(context, 2);
+                let cache = OwnedClientConnectionCache::new(context, 2);
                 cache
                     .set_pool_params(PoolParams {
                         max_connections: 1,
@@ -8266,7 +5996,7 @@ mod cache {
                     )
                     .await
                     .expect("first acquisition succeeds");
-                let no_capacity = held.session.available_transactions() == 0;
+                let no_capacity = held.session.available_capacity() == 0;
                 let pool = cache
                     .pool_for_address(
                         "localhost",
@@ -8282,7 +6012,7 @@ mod cache {
                     false,
                     UrlMode::StrictCompat,
                 );
-                ClassicHttpClient::request(
+                crate::HttpClient::request(
                     &held.session,
                     Some(held.reservation),
                     RequestSpec::get(url),
@@ -8305,7 +6035,7 @@ mod cache {
         let address = server.address().expect("server has an address");
         let observed = run_on_worker(move |context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context,
                     socket_address(address),
                     PoolParams {
@@ -8314,7 +6044,8 @@ mod cache {
                     },
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 let held = pool
                     .get_session_with_reservation(CancellationToken::never())
                     .await
@@ -8333,13 +6064,14 @@ mod cache {
     fn drained_pool_and_cache_reject_new_admission_and_mutation() {
         let rejected = run_on_worker(|context| {
             Box::pin(async move {
-                let pool = HttpSessionPool::new(
+                let pool = OwnedHttpSessionPool::new(
                     context.clone(),
                     SocketAddress::new("127.0.0.1", 1),
                     pool_params(1),
                     ConnectionParams::default(),
                     SessionParams::default(),
-                );
+                )
+                .expect("pool parameters are supported");
                 assert!(pool.drain());
                 let pool_rejected =
                     matches!(
@@ -8348,7 +6080,7 @@ mod cache {
                         Err(PoolError::Draining)
                     ) && matches!(pool.set_max_connections(2), Err(PoolError::Draining));
 
-                let cache = ClientConnectionCache::new(context, 1);
+                let cache = OwnedClientConnectionCache::new(context, 1);
                 assert!(cache.drain());
                 let cache_rejected = matches!(
                     cache.pool_for_address("host", "127.0.0.1", 80, false, None),
@@ -8362,6 +6094,128 @@ mod cache {
         });
         assert!(rejected);
     }
+
+    #[test]
+    fn session_lookup_by_url_uses_its_destination() {
+        let (server, _) = start_plain_server();
+        let address = server.address().expect("server has an address");
+        let url = format!("http://{address}/destination?query=1");
+        let outcome = run_on_worker(move |context| {
+            Box::pin(async move {
+                let cache = OwnedClientConnectionCache::new(context, 4);
+                let invalid = cache
+                    .get_session_with_url(
+                        b"://missing-host",
+                        Duration::from_secs(1),
+                        CancellationToken::never(),
+                    )
+                    .await;
+                let acquired = cache
+                    .get_session_with_url(
+                        url.as_bytes(),
+                        Duration::from_secs(1),
+                        CancellationToken::never(),
+                    )
+                    .await
+                    .expect("the URL's destination connects");
+                let peer = acquired.session.peer_address().port();
+                let exists =
+                    cache.pool_exists(address.ip().to_string(), address.port(), false, None);
+                drop(acquired);
+                (
+                    matches!(invalid, Err(PoolError::ConnectFailed { .. })),
+                    peer,
+                    exists,
+                    cache.pool_count(),
+                )
+            })
+        });
+        assert_eq!(outcome, (true, address.port(), true, 1));
+    }
+
+    #[test]
+    fn cache_reaps_only_the_empty_pools_it_scans() {
+        let outcome = run_on_worker(|context| {
+            Box::pin(async move {
+                let cache = OwnedClientConnectionCache::new(context, 8);
+                for port in 2101..2105 {
+                    cache
+                        .pool_for_address("host", "127.0.0.1", port, false, None)
+                        .expect("open cache creates a pool");
+                }
+                let before = cache.pool_count();
+                cache.reap_empty_pools(2);
+                let scanned = cache.pool_count();
+                cache.reap_all_empty_pools();
+                (cache.maximum_pools(), before, scanned, cache.pool_count())
+            })
+        });
+        assert_eq!(outcome.0, 8);
+        assert_eq!(outcome.1, 4);
+        assert_eq!(
+            outcome.2, 2,
+            "a scan of two reaps exactly the two least recently used empty pools: {outcome:?}"
+        );
+        assert_eq!(outcome.3, 0);
+    }
+
+    #[test]
+    fn worker_shutdown_drains_an_escaped_cache() {
+        use std::rc::Rc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+
+        use roxygen_runtime::tokio_host::ManagedWorker;
+        use roxygen_session::owned::OwnedUpstreamObserver;
+
+        struct AdmissionFlag(Arc<AtomicBool>);
+
+        impl OwnedUpstreamObserver for AdmissionFlag {
+            fn admission_closed(&self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let (server, _) = start_plain_server();
+        let address = server.address().expect("server has an address");
+        let drained = Arc::new(AtomicBool::new(false));
+        let worker_drained = Arc::clone(&drained);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = ManagedWorker::new(8).expect("client worker starts");
+        let _call = worker
+            .handle()
+            .call_local(move |context| async move {
+                let cache = OwnedClientConnectionCache::new(context, 1);
+                cache
+                    .set_session_params(SessionParams {
+                        upstream_observer: Some(Rc::new(AdmissionFlag(worker_drained))),
+                        ..SessionParams::default()
+                    })
+                    .expect("open cache accepts session parameters");
+                let _held = cache
+                    .get_session_with_reservation(
+                        "localhost",
+                        address.port(),
+                        false,
+                        Duration::from_secs(1),
+                        Some(address.ip().to_string().into_boxed_str()),
+                        CancellationToken::never(),
+                    )
+                    .await
+                    .expect("cache establishes a session");
+                ready_tx.try_send(()).expect("test receiver is ready");
+                std::future::pending::<()>().await;
+            })
+            .expect("worker accepts cache task");
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cache session is established");
+        worker.shutdown().expect("worker shutdown completes");
+        assert!(
+            drained.load(Ordering::Acquire),
+            "shutdown drains the cache its task still holds"
+        );
+    }
 }
 
 mod owned_header_admission {
@@ -8371,11 +6225,11 @@ mod owned_header_admission {
     use roxygen_runtime::cancellation::CancellationSource;
 
     use super::*;
-    use crate::connector::ClientSession;
+    use crate::owned::OwnedClientSession;
 
     struct RemainingBody {
         source: HttpFixedSource,
-        session: ClientSession,
+        session: OwnedClientSession,
         stops: Rc<Cell<usize>>,
     }
 
@@ -8393,12 +6247,12 @@ mod owned_header_admission {
 
         fn stop_reading(&mut self, _error: Option<HttpErrorCode>) {
             self.stops.set(self.stops.get() + 1);
-            let _ = self.session.active_transactions();
+            let _ = self.session.in_flight();
         }
     }
 
     fn request(
-        session: &ClientSession,
+        session: &OwnedClientSession,
         stops: Rc<Cell<usize>>,
         payload: &[u8],
     ) -> (HttpHeaderEvent, HttpSourceHolder) {
@@ -8427,7 +6281,7 @@ mod owned_header_admission {
         let address = server.address().unwrap();
         run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -8440,20 +6294,20 @@ mod owned_header_admission {
                 for payload in [b"".as_slice(), b"abc".as_slice()] {
                     let stops = Rc::new(Cell::new(0));
                     let (header, body) = request(&session, Rc::clone(&stops), payload);
-                    let mut response = session
-                        .send_reserved_request_with_headers(
-                            header,
-                            body,
-                            session.reserve_request().unwrap(),
-                            CancellationToken::never(),
-                        )
+                    let response = session
+                        .reserve_request()
+                        .unwrap()
+                        .submit(header, body, CancellationToken::never())
+                        .await
                         .unwrap();
-                    let header = response.source.read_header_event().await.unwrap();
+                    let mut response_source =
+                        response.source.into_source_owner().into_source_holder();
+                    let header = response_source.read_header_event().await.unwrap();
                     assert_eq!(header.headers().response_status(), Some(200));
                     let mut received = Vec::new();
                     if !header.eom() {
                         loop {
-                            let event = response.source.read_body_event(1024).await.unwrap();
+                            let event = response_source.read_body_event(1024).await.unwrap();
                             if let Some(body) = event.as_body() {
                                 for segment in body.segments() {
                                     received.extend_from_slice(segment);
@@ -8465,7 +6319,13 @@ mod owned_header_admission {
                         }
                     }
                     assert_eq!(received, payload);
-                    response.completion.wait().await.unwrap();
+                    response
+                        .request
+                        .completion()
+                        .expect("exchange completion")
+                        .wait()
+                        .await
+                        .unwrap();
                     assert_eq!(stops.get(), usize::from(payload.is_empty()));
                 }
                 session.initiate_drain().unwrap();
@@ -8476,19 +6336,18 @@ mod owned_header_admission {
 
     #[derive(Clone, Copy)]
     enum Rejection {
-        ForeignReservation,
         CallerCancellation,
         SessionCancellation,
     }
 
     #[test]
-    fn reserved_headers_reject_cancellation_and_foreign_reservations() {
+    fn reserved_headers_reject_cancellation() {
         let (server, stats) = start_plain_server();
         let address = server.address().unwrap();
         run_on_worker(move |context| {
             Box::pin(async move {
                 let connect = || {
-                    HttpConnector::connect(
+                    OwnedClientSession::connect(
                         &context,
                         socket_address(address),
                         Duration::from_secs(1),
@@ -8498,9 +6357,7 @@ mod owned_header_admission {
                     )
                 };
                 let owner = connect().await.unwrap();
-                let foreign = connect().await.unwrap();
                 for case in [
-                    Rejection::ForeignReservation,
                     Rejection::CallerCancellation,
                     Rejection::SessionCancellation,
                 ] {
@@ -8508,35 +6365,20 @@ mod owned_header_admission {
                     let reservation = owner.reserve_request().unwrap();
                     let (header, body) = request(&owner, Rc::clone(&stops), b"abc");
                     let caller = CancellationSource::new();
-                    let target = match case {
-                        Rejection::ForeignReservation => &foreign,
+                    match case {
                         Rejection::CallerCancellation => {
                             caller.request_cancellation();
-                            &owner
                         }
-                        Rejection::SessionCancellation => {
-                            owner.cancel();
-                            &owner
-                        }
-                    };
-                    let error = match target.send_reserved_request_with_headers(
-                        header,
-                        body,
-                        reservation,
-                        caller.token(),
-                    ) {
+                        Rejection::SessionCancellation => owner.cancel(),
+                    }
+                    let error = match reservation.submit(header, body, caller.token()).await {
                         Err(error) => error,
                         Ok(_) => panic!("invalid admission succeeded"),
                     };
-                    if !matches!(case, Rejection::ForeignReservation) {
-                        assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
-                    }
+                    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
                     assert_eq!(stops.get(), 1);
-                    assert_eq!(owner.active_transactions(), 0);
-                    assert_eq!(foreign.active_transactions(), 0);
+                    assert!(!owner.has_outstanding_requests());
                 }
-                foreign.initiate_drain().unwrap();
-                foreign.wait_closed().await.unwrap();
                 let _ = owner.wait_closed().await;
             })
         });

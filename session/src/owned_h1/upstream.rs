@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Experimental owned HTTP/1.1 upstream session.
+//! Owned HTTP/1.1 upstream session.
 //!
 //! This is the poll-driven HTTP/1.1 counterpart of
 //! [`crate::owned_h2::OwnedH2UpstreamSession`], with the same admission contract: reserve a slot,
@@ -52,8 +52,8 @@
 //! isn't length-framed. The upload may send before the head arrives. Its end shuts the
 //! transport's write side down once its bytes are written, while the download flows on; the
 //! peer's EOF ends only the download. A tunnel reader that stops without an error that resets
-//! an upgraded stream discards what the peer still sends while the upload finishes, as in
-//! `UniplexSession`. A resetting error stop resets the connection while the upload is still
+//! an upgraded stream discards what the peer still sends while the upload finishes.
+//! A resetting error stop resets the connection while the upload is still
 //! open, even after that EOF, and a cancel resets it too. A final head that rejects the
 //! upgrade stops an upload that did not send a byte behind a head that does not frame a body,
 //! so its framed response can leave the connection reusable when every head kept the
@@ -72,7 +72,7 @@
 //! `read_timeout` bounds each transport read and drains on expiry, and bounds the pause behind
 //! an unread response body at its limit, whose expiry fails the connection with `READ_TIMEOUT`
 //! once the request bytes already serialized are written. `stream_read_timeout` bounds each
-//! response read once the request's end of message is serialized, as in `UniplexSession`: an
+//! response read once the request's end of message is serialized: an
 //! ordinary response source times its own waits, and a pull-through body, whose inline reads
 //! do not carry a source timeout, times its waiting read itself. `write_timeout` is the
 //! transport's. Zero timeouts do not create timers. A connection timer expiry while a
@@ -90,7 +90,7 @@
 //! A cancel from any callback the driver runs, including a request body's resume future and a
 //! waker run while a response event is published, takes effect at the end of that phase, before
 //! the driver reads more of the request, parses the next response event, writes or closes
-//! normally. As in `UniplexSession`, a failed read fails the connection only after every byte
+//! normally. A failed read fails the connection only after every byte
 //! read before it is parsed, flow control included, and resets the transport only once the
 //! request bytes already serialized are written.
 //!
@@ -100,11 +100,12 @@
 //! - `drain_request_body_on_drop` must be false.
 //! - `wait_for_http1_response_on_drain` must be false: its drains do not wait for a response.
 //! - `unframed_bodiless_http1_requests` is supported: a request whose head ends it and that has
-//!   no framing header is sent without body framing, as through `UniplexSession`.
+//!   no framing header is sent without body framing: no `Transfer-Encoding`, no
+//!   `Content-Length` and no last chunk, with keep-alive kept.
 //! - `deliver_ingress_before_abort` is supported: a response that fails keeps its received head
 //!   and body events for its reader, ahead of the error. If the request's consumer cancelled it
-//!   (a cancel, a dropped submission or the cancellation token), the events are discarded, as
-//!   `UniplexStreamAbort` does.
+//!   (a cancel, a dropped submission or the cancellation token), the events are discarded
+//!   instead.
 //!
 //! # Panic containment
 //!
@@ -152,13 +153,13 @@ use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::cancellation::CancellationWakeRegistration;
 
 use super::*;
-use crate::experimental::OwnedRequestProgressExt;
+use crate::driver::source_complete_reset_code;
+use crate::owned::OwnedRequestProgressExt;
 use crate::owned::OwnedResponseObserver;
 use crate::owned::OwnedSubmissionRetirement;
 use crate::owned::OwnedUpstreamObserver;
 use crate::owned::UpstreamCompletionState;
 use crate::owned::upstream_completion;
-use crate::session::source_complete_reset_code;
 
 /// Connection state shared by the handle, reservations, submissions and the driver.
 struct Shared {
@@ -1923,7 +1924,7 @@ impl Submission {
     fn refuse(&mut self, error: HttpError) {
         let selected = self.status.selected_error();
         #[cfg(test)]
-        crate::experimental::refusal_cause_sampled();
+        crate::owned::refusal_cause_sampled();
         let error = selected.unwrap_or_else(|| {
             self.status.unprocessed.set(true);
             self.status
@@ -2278,7 +2279,7 @@ impl Exchange {
     }
 
     /// Fails the response with `error` and stops the upload. A cancel the request's consumer
-    /// selected discards the response's queued events, as `UniplexStreamAbort` does.
+    /// selected discards the response's queued events.
     fn cancel(&mut self, error: &HttpError) {
         let retirement = self
             .transfer
@@ -3030,7 +3031,6 @@ impl UpstreamDriver {
             || io.wait_for_http1_response_on_drain
             || io.abort_exchanges_on_eof
             || io.exact_method_tokens
-            || transport.byte_event_capability(&context)? != ByteEventCapability::Unsupported
         {
             return Err(failure(
                 HttpErrorCode::INVALID_STATE_TRANSITION,
@@ -4052,7 +4052,7 @@ impl UpstreamDriver {
             .headers
             .as_mut()
             .expect("queued submission owns headers");
-        // As in `UniplexSession`, only HTTP/2 rejects a body on a method that forbids one.
+        // Only HTTP/2 rejects a body on a method that forbids one.
         if !headers.headers().is_request() {
             return Err(failure(
                 HttpErrorCode::HEADER_PARSE_ERROR,
@@ -4147,8 +4147,8 @@ impl UpstreamDriver {
         // Parsing resumes once the unread body is below the limit it paused at.
         producer.set_resume_threshold(Some(self.config.ingress_buffer_limit));
         if pull_through.is_none() {
-            // Untimed until the request's end of message is serialized, with
-            // `UniplexSession`'s HTTP/1.1 update policy. A pull-through body times its own
+            // Untimed until the request's end of message is serialized. A pull-through
+            // body times its own
             // waiting read, because its inline reads do not carry a source timeout.
             producer.defer_read_timeout(if headers.eom() {
                 DeferredReadTimeout::CancelOnUpdate(self.config.stream_read_timeout)
@@ -4305,8 +4305,8 @@ impl UpstreamDriver {
                 .codec
                 .on_ingress_eof(&mut callback, &mut self.egress);
             egress_results.extend(result.egress_results);
-            // The codec does not report an EOF before a response begins, so the request fails
-            // here, as it does in `UniplexSession`.
+            // The codec does not report an EOF before a response begins, so the request
+            // fails here.
             if callback.failure.is_none()
                 && callback
                     .exchange
@@ -4376,7 +4376,7 @@ impl UpstreamDriver {
             // does not frame a body is stopped there, so the framed response
             // leaves the wire reusable. Bytes already sent, or framing the
             // response did not account for, consume the connection, and that
-            // upload runs on as `UniplexSession` leaves it.
+            // upload runs on.
             if exchange.reuse_after_rejection && exchange.request_body_length == 0 {
                 exchange.rejected_cleanly = true;
                 self.codec.get_mut().end_rejected_upstream_upgrade(
@@ -4420,8 +4420,8 @@ impl UpstreamDriver {
             exchange.consumed = true;
             let completed = exchange.signals.completed.take();
             // A tunnel's stop is judged while its upload is still open,
-            // even after the peer's EOF ended the download, as
-            // `UniplexSession` judges a stream that hasn't ended both ways. Every
+            // even after the peer's EOF ended the download, because the stream has not
+            // ended both ways. Every
             // other stop matters only before the response ends: a completed
             // clean rejection keeps its framed wire.
             if !exchange.response_complete || (exchange.tunnel && !exchange.request_complete) {
@@ -4432,8 +4432,8 @@ impl UpstreamDriver {
                 // A tunnel does not have a stream to reset, so a reader that
                 // stopped without an error that resets an upgraded stream
                 // discards what the peer still sends while the upload
-                // finishes, as `UniplexSession` leaves an abandoned tunnel
-                // unreset. A reader that abandons a clean rejection gets the
+                // finishes, which leaves an abandoned tunnel unreset. A reader that
+                // abandons a clean rejection gets the
                 // framed body discarded through its end instead, because the
                 // slot can only return once the wire is between messages.
                 // That drain runs only while the end can still return the
@@ -4980,7 +4980,7 @@ impl UpstreamDriver {
         }
     }
 
-    /// Fails the connection for a failed read. As in `UniplexSession`, admission closes, the
+    /// Fails the connection for a failed read. Admission closes, the
     /// live exchange is cancelled immediately, reading stops, and the transport resets once the
     /// request bytes already serialized are written, even if a callback panics along the way.
     #[cold]

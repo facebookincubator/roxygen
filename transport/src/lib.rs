@@ -39,13 +39,16 @@
 //! Sessions use
 //! [`AsyncSocketByteEventObserver`](byte_event::AsyncSocketByteEventObserver)
 //! to report when a registered byte reaches a
-//! [`ByteEventType`](roxygen_core::byte_event::ByteEventType). `TransportWrite`
-//! fires when the session hands the byte to the transport, and `KernelWrite`
-//! when the write that carries it completes. `NicTx` and `CumulativeAck`
-//! require a transport whose
-//! [`byte_event_capability`](byte_stream::ByteStreamTransport::byte_event_capability)
-//! is `TransportEvents`, but every transport in this crate reports
-//! `Unsupported`.
+//! [`ByteEventType`](roxygen_core::byte_event::ByteEventType). The drivers
+//! handle registrations themselves, so a custom
+//! [`ByteStreamTransport`](byte_stream::ByteStreamTransport) does not
+//! implement byte-event methods. `TransportWrite` fires when the session hands the byte to the
+//! transport, and `KernelWrite` when the write that carries it completes.
+//! `NicTx` and `CumulativeAck` don't fire: the native
+//! [`OwnedByteStream`](byte_stream::OwnedByteStream) still carries a
+//! capability and registration of its own, but every transport this crate
+//! creates reports `Unsupported`, and the drivers don't use a transport's
+//! own byte events.
 //!
 //! # TLS certificate verification
 //!

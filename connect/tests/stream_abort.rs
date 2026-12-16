@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Tests for the tunnel abort in `roxygen_connect::experimental`.
+//! Tests for the tunnel abort in `roxygen_connect::stream`.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -15,7 +15,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
-use std::panic::panic_any;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -28,19 +27,16 @@ use std::task::Wake;
 use std::task::Waker;
 use std::time::Duration;
 
-use roxygen_client::connector::ClientSession;
 use roxygen_client::connector::ConnectionParams;
-use roxygen_client::connector::HttpConnector;
 use roxygen_client::connector::SessionParams;
 use roxygen_client::owned::OwnedClientSession;
 use roxygen_connect::async_transport::HttpConnectAsyncTransport;
-use roxygen_connect::experimental::ConnectAbortExt;
-use roxygen_connect::experimental::connect_rejection;
-use roxygen_connect::experimental::connect_unique_with_reset_on_cancel;
-use roxygen_connect::experimental::connect_with_reset_on_cancel;
 use roxygen_connect::session::ConnectSession;
 use roxygen_connect::session::LocalConnectFuture;
+use roxygen_connect::stream::ConnectAbortExt;
 use roxygen_connect::stream::HttpConnectStream;
+use roxygen_connect::stream::connect_rejection;
+use roxygen_connect::stream::connect_with_reset_on_cancel;
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
@@ -65,10 +61,6 @@ use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_server::acceptor::ServerSessionConfig;
-use roxygen_session::http2::stats::Http2SessionStats;
-use roxygen_session::session::LifecycleEvent;
-use roxygen_session::session::LifecycleObserver;
-use roxygen_session::shutdown::DrainTrigger;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
@@ -214,24 +206,13 @@ impl HttpHandler for TunnelHandler {
 
 type PeerResets = Arc<Mutex<Vec<(StreamId, HttpErrorCode)>>>;
 
-/// Records the RST_STREAM frames that the proxy session receives.
-struct PeerResetRecorder(PeerResets);
-
-impl LifecycleObserver for PeerResetRecorder {
-    fn on_event(&self, event: LifecycleEvent) {
-        if let LifecycleEvent::PeerReset { stream, code } = event {
-            self.0.lock().expect("resets").push((stream, code));
-        }
-    }
-}
-
-/// An h2c classic-session proxy on the test worker.
+/// An h2c owned proxy on the test worker.
 struct Proxy {
     listener: tokio::net::TcpListener,
     address: SocketAddr,
     slots: Rc<TunnelSlots>,
     resets: PeerResets,
-    connections: RefCell<Vec<crate::classic_proxy::ClassicConnection>>,
+    connections: RefCell<Vec<crate::proxy::ProxyConnection>>,
 }
 
 impl Proxy {
@@ -270,21 +251,21 @@ impl Proxy {
         let handler: HttpHandlerRef = Rc::new(TunnelHandler {
             slots: Rc::clone(&self.slots),
         });
-        let connection = crate::classic_proxy::serve_classic(
+        let connection = crate::proxy::serve_proxy(
             context,
             transport,
             CodecProtocol::Http2,
             handler,
             &session,
-            Rc::new(PeerResetRecorder(Arc::clone(&self.resets))),
+            Arc::clone(&self.resets),
         )
         .expect("proxy session");
         self.connections.borrow_mut().push(connection);
     }
 
-    async fn connect(&self, context: &WorkerContext, session: SessionParams) -> ClientSession {
+    async fn connect(&self, context: &WorkerContext, session: SessionParams) -> OwnedClientSession {
         let accept = self.accept(context);
-        let connect = HttpConnector::connect(
+        let connect = OwnedClientSession::connect(
             context,
             socket_address(self.address),
             Duration::ZERO,
@@ -377,73 +358,47 @@ impl Drop for Proxy {
 /// Records drains, peer resets, and detached streams of a client session.
 #[derive(Default)]
 struct ClientEvents {
-    drains: RefCell<Vec<DrainTrigger>>,
+    drains: RefCell<Vec<roxygen_session::owned::OwnedUpstreamDrain>>,
     peer_resets: RefCell<Vec<(StreamId, HttpErrorCode)>>,
     detached: RefCell<Vec<StreamId>>,
+    heads: std::cell::Cell<usize>,
 }
 
-impl LifecycleObserver for ClientEvents {
-    fn on_event(&self, event: LifecycleEvent) {
-        match event {
-            LifecycleEvent::DrainStarted(trigger) => self.drains.borrow_mut().push(trigger),
-            LifecycleEvent::PeerReset { stream, code } => {
-                self.peer_resets.borrow_mut().push((stream, code));
-            }
-            LifecycleEvent::TransactionDetached {
-                stream: Some(stream),
-            } => self.detached.borrow_mut().push(stream),
-            _ => {}
+impl roxygen_session::owned::OwnedUpstreamObserver for ClientEvents {
+    fn drain_started(&self, drain: roxygen_session::owned::OwnedUpstreamDrain) {
+        self.drains.borrow_mut().push(drain);
+    }
+    fn admission_closed(&self) {
+        if self.drains.borrow().is_empty() {
+            self.drains
+                .borrow_mut()
+                .push(roxygen_session::owned::OwnedUpstreamDrain::Local);
         }
     }
-}
-
-/// Panics on the drain that an HTTP/1.1 stream reset starts.
-struct PanicOnStreamReset;
-
-impl LifecycleObserver for PanicOnStreamReset {
-    fn on_event(&self, event: LifecycleEvent) {
-        if matches!(
-            event,
-            LifecycleEvent::DrainStarted(DrainTrigger::StreamReset)
-        ) {
-            panic!("lifecycle observer panic");
-        }
+    fn peer_reset(&self, stream: StreamId, code: HttpErrorCode) {
+        self.peer_resets.borrow_mut().push((stream, code));
     }
-}
-
-/// The panic of a caller that drops a connect future while it unwinds.
-struct CallerPanic;
-
-/// Counts tunnel bytes that a client session buffered for a response source.
-#[derive(Default)]
-struct BufferedReads(std::cell::Cell<i64>);
-
-impl Http2SessionStats for BufferedReads {
-    fn record_buffered_read_bytes(&self, delta: i64) {
-        if delta > 0 {
-            self.0.set(self.0.get() + delta);
-        }
+    fn ingress_message(&self, _stream: StreamId) {
+        self.heads.set(self.heads.get() + 1);
+    }
+    fn stream_retired(&self, stream: StreamId) {
+        // Retirement alone: capacity is released first, so counting both would let one
+        // stream satisfy a threshold for two.
+        self.detached.borrow_mut().push(stream);
     }
 }
 
 #[derive(Clone, Default)]
 struct Observed {
     events: Rc<ClientEvents>,
-    reads: Rc<BufferedReads>,
 }
 
 impl Observed {
     fn params(&self) -> SessionParams {
         SessionParams {
-            lifecycle_observer: Some(self.events.clone()),
-            session_stats: Some(self.reads.clone()),
+            upstream_observer: Some(self.events.clone()),
             ..SessionParams::default()
         }
-    }
-
-    async fn buffered(&self, bytes: i64) {
-        let reads = Rc::clone(&self.reads);
-        eventually("buffered tunnel bytes", move || reads.0.get() >= bytes).await;
     }
 
     async fn detached(&self, count: usize) {
@@ -452,10 +407,6 @@ impl Observed {
             events.detached.borrow().len() >= count
         })
         .await;
-    }
-
-    fn drains(&self) -> Vec<DrainTrigger> {
-        self.events.drains.borrow().clone()
     }
 
     async fn peer_reset(&self, stream: StreamId) {
@@ -579,14 +530,15 @@ fn io_kind<T: std::fmt::Debug>(result: Poll<io::Result<T>>) -> io::ErrorKind {
     error.kind()
 }
 
-/// Returns once the proxy has processed every frame that the client wrote
-/// before the call. A round trip on a new tunnel of the same session follows
-/// those frames on the connection. The caller keeps the returned tunnel until
-/// it is done.
+/// Returns once each side has processed every frame the other wrote before
+/// the call. A round trip on a new tunnel of the same session follows those
+/// frames on the connection in both directions, so reading its reply proves
+/// the client parsed the earlier DATA or END_STREAM, which the proxy's log
+/// cannot show. The caller keeps the returned tunnel until it is done.
 async fn barrier(
     context: &WorkerContext,
     proxy: &Proxy,
-    session: &ClientSession,
+    session: &OwnedClientSession,
 ) -> (HttpConnectAsyncTransport, ProxyTunnel) {
     let (mut transport, mut tunnel) = establish_adapter(context, proxy, session).await;
     transport.write_all(b"?").await.expect("barrier write");
@@ -605,12 +557,12 @@ async fn barrier(
 async fn h1_proxy(
     context: &WorkerContext,
     session: SessionParams,
-) -> (tokio::net::TcpStream, ClientSession) {
+) -> (tokio::net::TcpStream, OwnedClientSession) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("proxy listener");
     let address = listener.local_addr().expect("proxy address");
-    let connect = HttpConnector::connect(
+    let connect = OwnedClientSession::connect(
         context,
         socket_address(address),
         Duration::ZERO,
@@ -632,7 +584,7 @@ async fn read_connect_head(socket: &mut tokio::net::TcpStream) {
     assert!(head.starts_with(b"CONNECT example.com:443 HTTP/1.1\r\n"));
 }
 
-fn shared_connect(context: &WorkerContext, session: &ClientSession) -> ConnectFuture {
+fn shared_connect(context: &WorkerContext, session: &OwnedClientSession) -> ConnectFuture {
     HttpConnectStream::connect(
         context,
         session,
@@ -649,7 +601,7 @@ fn shared_connect(context: &WorkerContext, session: &ClientSession) -> ConnectFu
 async fn establish(
     context: &WorkerContext,
     proxy: &Proxy,
-    session: &ClientSession,
+    session: &OwnedClientSession,
 ) -> (HttpConnectStream, ProxyTunnel) {
     let mut connect = shared_connect(context, session);
     poll_until_parked(&mut connect).await;
@@ -661,7 +613,7 @@ async fn establish(
 async fn establish_adapter(
     context: &WorkerContext,
     proxy: &Proxy,
-    session: &ClientSession,
+    session: &OwnedClientSession,
 ) -> (HttpConnectAsyncTransport, ProxyTunnel) {
     let (stream, tunnel) = establish(context, proxy, session).await;
     (HttpConnectAsyncTransport::new(context, stream), tunnel)
@@ -702,27 +654,28 @@ fn h2_abort_after_upload_half_close_resets_streaming_response() {
             transport.shutdown().await.expect("upload half-close");
             assert_eq!(tunnel.read_to_end().await.expect("END_STREAM"), b"");
             tunnel.send(b"still streaming");
-            observed.buffered(9 + 15).await;
+            let first_fence = barrier(&context, &proxy, &session).await;
             transport.abort();
             proxy.resets_reach(1).await;
             assert_eq!(proxy.peer_resets(), [(STREAM_1, CANCEL)]);
             assert_cancelled_read(poll_read_with(&mut transport, &noop_waker()));
             observed.detached(1).await;
 
-            // The proxy's END_STREAM arrived unread while the upload is open.
+            // The proxy's END_STREAM arrived unread while the upload is open. The barrier
+            // above took stream 3, so this tunnel is stream 5.
             let (mut half_closed, tunnel) = establish_adapter(&context, &proxy, &session).await;
             tunnel.finish(b"unread");
-            observed.buffered(9 + 15 + 6).await;
+            let second_fence = barrier(&context, &proxy, &session).await;
             half_closed.abort();
             proxy.resets_reach(2).await;
             let fence = barrier(&context, &proxy, &session).await;
             assert_eq!(
                 proxy.peer_resets(),
-                [(STREAM_1, CANCEL), (STREAM_3, CANCEL)]
+                [(STREAM_1, CANCEL), (STREAM_5, CANCEL)]
             );
             assert_cancelled_read(poll_read_with(&mut half_closed, &noop_waker()));
             observed.detached(2).await;
-            drop((transport, half_closed, fence));
+            drop((transport, half_closed, fence, first_fence, second_fence));
             drop(session);
             proxy.shutdown().await;
         })
@@ -852,7 +805,7 @@ fn abort_keeps_sibling_tunnel_and_session_usable() {
             // response bytes wait unread.
             defer_write(&mut sibling).await;
             sibling_tunnel.send(b"early");
-            observed.buffered(5).await;
+            let fence = barrier(&context, &proxy, &session).await;
             aborted.abort();
             proxy.resets_reach(1).await;
             let queued = PROXY_WINDOW + EGRESS_BUFFER_SIZE as usize + 1;
@@ -876,13 +829,13 @@ fn abort_keeps_sibling_tunnel_and_session_usable() {
                 .await
                 .expect("sibling read");
             assert_eq!(&received, b"pong");
-            assert!(session.supports_more_transactions());
+            assert!(session.available_capacity() != 0);
             let (mut third, mut third_tunnel) = establish_adapter(&context, &proxy, &session).await;
             third.write_all(b"third").await.expect("third write");
             third.flush().await.expect("third flush");
             assert_eq!(third_tunnel.read_exact(5).await, b"third");
             assert_eq!(proxy.peer_resets(), [(STREAM_1, CANCEL)]);
-            drop((aborted, sibling, third));
+            drop((aborted, sibling, third, fence));
             drop(session);
             proxy.shutdown().await;
         })
@@ -939,7 +892,7 @@ fn abort_after_tunnel_completion_sends_no_frame() {
             transport.shutdown().await.expect("upload half-close");
             assert_eq!(tunnel.read_to_end().await.expect("END_STREAM"), b"");
             tunnel.finish(b"unread");
-            observed.buffered(6).await;
+            let first_fence = barrier(&context, &proxy, &session).await;
             transport.abort();
             assert_cancelled_read(poll_read_with(&mut transport, &noop_waker()));
             observed.detached(1).await;
@@ -950,16 +903,20 @@ fn abort_after_tunnel_completion_sends_no_frame() {
             assert_eq!(tunnel.read_to_end().await.expect("END_STREAM"), b"");
             let reader = Arc::new(WakeCounter::default());
             assert!(poll_read_with(&mut transport, &reader.waker()).is_pending());
+            let before = reader.wakes();
             tunnel.finish(b"tail");
-            observed.buffered(6 + 4).await;
+            // The parked reader's wake is the client parsing the DATA and its END_STREAM.
+            let woken = Arc::clone(&reader);
+            eventually("the parked reader's wake", move || woken.wakes() > before).await;
             transport.abort();
             assert_cancelled_read(poll_read_with(&mut transport, &reader.waker()));
             observed.detached(2).await;
 
-            // A proxy reset that a read has not reported yet keeps its code.
+            // A proxy reset that a read has not reported yet keeps its code. The barrier
+            // took stream 3, so this tunnel is stream 7.
             let (mut transport, tunnel) = establish_adapter(&context, &proxy, &session).await;
             tunnel.reset(HttpErrorCode::CONNECT_ERROR);
-            observed.peer_reset(STREAM_5).await;
+            observed.peer_reset(StreamId::new(7)).await;
             transport.abort();
             assert_read_error(
                 poll_read_with(&mut transport, &noop_waker()),
@@ -968,7 +925,7 @@ fn abort_after_tunnel_completion_sends_no_frame() {
             observed.detached(3).await;
             let fence = barrier(&context, &proxy, &session).await;
             assert_eq!(proxy.peer_resets(), [], "no frame for a complete tunnel");
-            drop((transport, fence));
+            drop((transport, fence, first_fence));
             drop(session);
             proxy.shutdown().await;
         })
@@ -1043,7 +1000,7 @@ fn connect_stream_abort_resets_an_established_tunnel() {
             let session = proxy.connect(&context, observed.params()).await;
             let (mut stream, mut tunnel) = establish(&context, &proxy, &session).await;
             tunnel.send(b"unread");
-            observed.buffered(6).await;
+            let first_fence = barrier(&context, &proxy, &session).await;
             stream.abort();
             assert!(!stream.can_read() && !stream.can_write());
             proxy.resets_reach(1).await;
@@ -1055,304 +1012,8 @@ fn connect_stream_abort_resets_an_established_tunnel() {
                 .expect_err("the proxy's request read sees the reset");
             assert_eq!(error.code(), HttpErrorCode::CANCEL, "{error:?}");
             observed.detached(1).await;
-            assert!(session.supports_more_transactions());
-            drop((stream, fence));
-            drop(session);
-            proxy.shutdown().await;
-        })
-    });
-}
-
-#[test]
-fn cancelled_setup_after_upgrade_resets_through_the_experimental_path() {
-    run_on_worker(|context| {
-        Box::pin(async move {
-            let proxy = Proxy::start().await;
-            let mut resets = 0;
-            for unique in [false, true] {
-                for cancel in [true, false] {
-                    let observed = Observed::default();
-                    let session = proxy.connect(&context, observed.params()).await;
-                    let token = CancellationSource::new();
-                    let reservation = session.reserve_request().expect("proxy reservation");
-                    let mut connect = if unique {
-                        connect_unique_with_reset_on_cancel(
-                            &context,
-                            session.clone(),
-                            reservation,
-                            AUTHORITY,
-                            CONNECT_TIMEOUT,
-                            headers(&[("Foo", "Bar")]),
-                            EGRESS_BUFFER_SIZE,
-                            token.token(),
-                        )
-                    } else {
-                        connect_with_reset_on_cancel(
-                            &context,
-                            &session,
-                            reservation,
-                            AUTHORITY,
-                            CONNECT_TIMEOUT,
-                            headers(&[("Foo", "Bar")]),
-                            EGRESS_BUFFER_SIZE,
-                            token.token(),
-                        )
-                    };
-                    poll_until_parked(&mut connect).await;
-                    let tunnel = proxy.tunnel().await;
-                    tunnel.accept();
-                    tunnel.send(b"x");
-                    // The session parsed the 200 and marked the stream upgraded.
-                    observed.buffered(1).await;
-                    if cancel {
-                        token.request_cancellation();
-                        let error = connect.await.err().expect("the cancellation fails it");
-                        assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
-                    } else {
-                        drop(connect);
-                    }
-                    resets += 1;
-                    proxy.resets_reach(resets).await;
-                    assert_eq!(
-                        proxy.peer_resets().last(),
-                        Some(&(STREAM_1, CANCEL)),
-                        "unique {unique}, cancel {cancel}"
-                    );
-                    let drained = observed.drains().contains(&DrainTrigger::Local);
-                    assert_eq!(drained, unique, "only a unique stream drains its session");
-                    drop(tunnel);
-                    drop(session);
-                }
-            }
-
-            // A setup cancelled or dropped before the proxy responds resets once.
-            for cancel in [true, false] {
-                let session = proxy.connect(&context, SessionParams::default()).await;
-                let token = CancellationSource::new();
-                let mut connect = connect_with_reset_on_cancel(
-                    &context,
-                    &session,
-                    session.reserve_request().expect("proxy reservation"),
-                    AUTHORITY,
-                    CONNECT_TIMEOUT,
-                    headers(&[("Foo", "Bar")]),
-                    EGRESS_BUFFER_SIZE,
-                    token.token(),
-                );
-                poll_until_parked(&mut connect).await;
-                let tunnel = proxy.tunnel().await;
-                if cancel {
-                    token.request_cancellation();
-                    let error = connect.await.err().expect("the cancellation fails it");
-                    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
-                } else {
-                    drop(connect);
-                }
-                let fence = barrier(&context, &proxy, &session).await;
-                assert_eq!(
-                    proxy.peer_resets()[resets..],
-                    [(STREAM_1, CANCEL)],
-                    "cancel {cancel}"
-                );
-                resets += 1;
-                drop((fence, tunnel));
-                drop(session);
-            }
-
-            // Once the final head is read, the opt-in leaves the default teardown.
-            let session = proxy.connect(&context, SessionParams::default()).await;
-            let mut connect = connect_with_reset_on_cancel(
-                &context,
-                &session,
-                session.reserve_request().expect("proxy reservation"),
-                AUTHORITY,
-                CONNECT_TIMEOUT,
-                headers(&[("Foo", "Bar")]),
-                EGRESS_BUFFER_SIZE,
-                CancellationToken::never(),
-            );
-            poll_until_parked(&mut connect).await;
-            let mut tunnel = proxy.tunnel().await;
-            tunnel.accept();
-            drop(connect.await.expect("CONNECT"));
-            assert_eq!(
-                tunnel
-                    .read_to_end()
-                    .await
-                    .expect("END_STREAM, not RST_STREAM"),
-                b""
-            );
-            let fence = barrier(&context, &proxy, &session).await;
-            assert_eq!(proxy.peer_resets().len(), resets);
-            drop(fence);
-            drop(session);
-
-            // A rejection keeps the default teardown with the opt-in.
-            let mut teardowns = Vec::new();
-            for opt_in in [false, true] {
-                let session = proxy.connect(&context, SessionParams::default()).await;
-                let reservation = session.reserve_request().expect("proxy reservation");
-                let mut connect = if opt_in {
-                    connect_with_reset_on_cancel(
-                        &context,
-                        &session,
-                        reservation,
-                        AUTHORITY,
-                        CONNECT_TIMEOUT,
-                        headers(&[("Foo", "Bar")]),
-                        EGRESS_BUFFER_SIZE,
-                        CancellationToken::never(),
-                    )
-                } else {
-                    HttpConnectStream::connect(
-                        &context,
-                        &session,
-                        reservation,
-                        AUTHORITY,
-                        CONNECT_TIMEOUT,
-                        headers(&[("Foo", "Bar")]),
-                        EGRESS_BUFFER_SIZE,
-                        CancellationToken::never(),
-                    )
-                };
-                poll_until_parked(&mut connect).await;
-                let mut tunnel = proxy.tunnel().await;
-                tunnel.reject();
-                let error = connect.await.err().expect("the 403 fails the connect");
-                assert_eq!(
-                    connect_rejection(&error).map(|rejected| rejected.status_code()),
-                    Some(403)
-                );
-                let request = tunnel.read_to_end().await.map_err(|error| error.code());
-                let fence = barrier(&context, &proxy, &session).await;
-                teardowns.push((request, proxy.peer_resets().len() - resets));
-                resets = proxy.peer_resets().len();
-                drop(fence);
-                drop(session);
-            }
-            assert_eq!(teardowns[0], teardowns[1], "default, then opt-in");
-            proxy.shutdown().await;
-
-            // HTTP/1.1: an opt-in connect dropped before the head resets the
-            // connection although a lifecycle observer panics inside the
-            // abort. The panic reaches the caller once the teardown finished,
-            // or is discarded when the caller drops the future while unwinding.
-            for unwinding in [false, true] {
-                let (mut socket, session) = h1_proxy(
-                    &context,
-                    SessionParams {
-                        lifecycle_observer: Some(Rc::new(PanicOnStreamReset)),
-                        ..SessionParams::default()
-                    },
-                )
-                .await;
-                let mut connect = connect_unique_with_reset_on_cancel(
-                    &context,
-                    session.clone(),
-                    session.reserve_request().expect("proxy reservation"),
-                    AUTHORITY,
-                    CONNECT_TIMEOUT,
-                    headers(&[("Foo", "Bar")]),
-                    EGRESS_BUFFER_SIZE,
-                    CancellationToken::never(),
-                );
-                poll_until_parked(&mut connect).await;
-                read_connect_head(&mut socket).await;
-                let dropped = catch_unwind(AssertUnwindSafe(move || {
-                    let _connect = connect;
-                    if unwinding {
-                        panic_any(CallerPanic);
-                    }
-                }));
-                let payload = dropped.expect_err("a panic reaches the caller");
-                if unwinding {
-                    assert!(payload.is::<CallerPanic>(), "the caller's panic survives");
-                } else {
-                    assert_eq!(
-                        payload.downcast_ref::<&str>(),
-                        Some(&"lifecycle observer panic")
-                    );
-                }
-                let mut rest = Vec::new();
-                let reset = tokio::time::timeout(WAIT_DEADLINE, socket.read_to_end(&mut rest))
-                    .await
-                    .expect("the client resets the proxy connection")
-                    .expect_err("a TCP reset, not a FIN");
-                assert_eq!(reset.kind(), io::ErrorKind::ConnectionReset, "{reset}");
-                let _ = tokio::time::timeout(WAIT_DEADLINE, session.wait_closed())
-                    .await
-                    .expect("the reset session closes");
-            }
-        })
-    });
-}
-
-#[test]
-fn default_teardown_paths_send_no_reset() {
-    run_on_worker(|context| {
-        Box::pin(async move {
-            let proxy = Proxy::start().await;
-            let observed = Observed::default();
-            let session = proxy.connect(&context, observed.params()).await;
-            let mut tunnels = Vec::new();
-
-            let (mut transport, tunnel) = establish_adapter(&context, &proxy, &session).await;
-            transport.close();
-            tunnels.push(tunnel);
-            let (mut transport, tunnel) = establish_adapter(&context, &proxy, &session).await;
-            transport.close_now();
-            tunnels.push(tunnel);
-            let (transport, tunnel) = establish_adapter(&context, &proxy, &session).await;
-            drop(transport);
-            tunnels.push(tunnel);
-            let (mut stream, tunnel) = establish(&context, &proxy, &session).await;
-            stream.shutdown_read();
-            stream.shutdown_write();
-            tunnels.push(tunnel);
-            let (stream, tunnel) = establish(&context, &proxy, &session).await;
-            drop(stream);
-            tunnels.push(tunnel);
-
-            // Default connect cancellation and drop after the session parsed the 200.
-            for cancel in [true, false] {
-                let token = CancellationSource::new();
-                let mut connect = HttpConnectStream::connect(
-                    &context,
-                    &session,
-                    session.reserve_request().expect("proxy reservation"),
-                    AUTHORITY,
-                    CONNECT_TIMEOUT,
-                    headers(&[("Foo", "Bar")]),
-                    EGRESS_BUFFER_SIZE,
-                    token.token(),
-                );
-                poll_until_parked(&mut connect).await;
-                let tunnel = proxy.tunnel().await;
-                tunnel.accept();
-                tunnel.send(b"x");
-                tunnels.push(tunnel);
-                let buffered = observed.reads.0.get() + 1;
-                observed.buffered(buffered).await;
-                if cancel {
-                    token.request_cancellation();
-                    assert!(connect.await.is_err());
-                } else {
-                    drop(connect);
-                }
-            }
-
-            for tunnel in &mut tunnels {
-                assert_eq!(
-                    tunnel
-                        .read_to_end()
-                        .await
-                        .expect("END_STREAM, not RST_STREAM"),
-                    b""
-                );
-            }
-            let fence = barrier(&context, &proxy, &session).await;
-            assert_eq!(proxy.peer_resets(), [], "no default teardown resets");
-            drop(fence);
+            assert!(session.available_capacity() != 0);
+            drop((stream, fence, first_fence));
             drop(session);
             proxy.shutdown().await;
         })
@@ -2106,6 +1767,220 @@ fn owned_submit_connect_rejects_another_sessions_reservation() {
             );
             drop((issuer, other));
             proxy.shutdown().await;
+        })
+    });
+}
+
+/// The reset-on-cancel teardown after the session parsed a 200 and marked
+/// the stream upgraded, before the proxy responds, after the stream is
+/// established, and at a 403. A shared session stays usable and a unique one
+/// drains; on HTTP/1.1 the opt-in resets the connection.
+#[test]
+fn cancelled_setup_after_upgrade_resets_on_the_owned_driver() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let proxy = Proxy::start().await;
+            let mut resets = 0;
+            // Fence tunnels stay alive so their teardown cannot land in a
+            // later iteration's wire record.
+            let mut fences = Vec::new();
+            for unique in [false, true] {
+                for cancel in [true, false] {
+                    let observed = Observed::default();
+                    let session = proxy.connect(&context, observed.params()).await;
+                    let token = CancellationSource::new();
+                    let reservation = session.reserve_request().expect("proxy reservation");
+                    let mut connect = if unique {
+                        roxygen_connect::stream::connect_unique_with_reset_on_cancel(
+                            &context,
+                            session.clone(),
+                            reservation,
+                            AUTHORITY,
+                            CONNECT_TIMEOUT,
+                            headers(&[("Foo", "Bar")]),
+                            EGRESS_BUFFER_SIZE,
+                            token.token(),
+                        )
+                    } else {
+                        connect_with_reset_on_cancel(
+                            &context,
+                            &session,
+                            reservation,
+                            AUTHORITY,
+                            CONNECT_TIMEOUT,
+                            headers(&[("Foo", "Bar")]),
+                            EGRESS_BUFFER_SIZE,
+                            token.token(),
+                        )
+                    };
+                    poll_until_parked(&mut connect).await;
+                    let tunnel = proxy.tunnel().await;
+                    // The commit is taken and the head read parks, so a later
+                    // cancellation cannot be superseded by the queued head.
+                    poll_until_parked(&mut connect).await;
+                    tunnel.accept();
+                    tunnel.send(b"x");
+                    let events = Rc::clone(&observed.events);
+                    eventually("the client to parse the 200", move || {
+                        events.heads.get() >= 1
+                    })
+                    .await;
+                    if cancel {
+                        token.request_cancellation();
+                        let error = connect.await.err().expect("the cancellation fails it");
+                        assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+                    } else {
+                        drop(connect);
+                    }
+                    resets += 1;
+                    proxy.resets_reach(resets).await;
+                    assert_eq!(
+                        proxy.peer_resets().last(),
+                        Some(&(STREAM_1, CANCEL)),
+                        "unique {unique}, cancel {cancel}"
+                    );
+                    let drained = !observed.events.drains.borrow().is_empty();
+                    assert_eq!(drained, unique, "only a unique stream drains its session");
+                    drop(tunnel);
+                    drop(session);
+                }
+            }
+
+            // A setup cancelled or dropped before the proxy responds resets once.
+            for cancel in [true, false] {
+                let session = proxy.connect(&context, SessionParams::default()).await;
+                let token = CancellationSource::new();
+                let mut connect = connect_with_reset_on_cancel(
+                    &context,
+                    &session,
+                    session.reserve_request().expect("proxy reservation"),
+                    AUTHORITY,
+                    CONNECT_TIMEOUT,
+                    headers(&[("Foo", "Bar")]),
+                    EGRESS_BUFFER_SIZE,
+                    token.token(),
+                );
+                poll_until_parked(&mut connect).await;
+                let tunnel = proxy.tunnel().await;
+                poll_until_parked(&mut connect).await;
+                if cancel {
+                    token.request_cancellation();
+                    let error = connect.await.err().expect("the cancellation fails it");
+                    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+                } else {
+                    drop(connect);
+                }
+                let fence = barrier(&context, &proxy, &session).await;
+                assert_eq!(
+                    proxy.peer_resets()[resets..],
+                    [(STREAM_1, CANCEL)],
+                    "cancel {cancel}"
+                );
+                resets += 1;
+                fences.push((fence, session.clone()));
+                drop(tunnel);
+                drop(session);
+            }
+
+            // Once the final head is read, the opt-in leaves the default
+            // teardown: dropping the established stream resets its still-open
+            // download with CANCEL, exactly once.
+            let session = proxy.connect(&context, SessionParams::default()).await;
+            let mut connect = connect_with_reset_on_cancel(
+                &context,
+                &session,
+                session.reserve_request().expect("proxy reservation"),
+                AUTHORITY,
+                CONNECT_TIMEOUT,
+                headers(&[("Foo", "Bar")]),
+                EGRESS_BUFFER_SIZE,
+                CancellationToken::never(),
+            );
+            poll_until_parked(&mut connect).await;
+            let mut tunnel = proxy.tunnel().await;
+            tunnel.accept();
+            drop(connect.await.expect("CONNECT"));
+            let read = tunnel.read_to_end().await;
+            assert!(read.is_err(), "the open download resets: {read:?}");
+            let fence = barrier(&context, &proxy, &session).await;
+            assert_eq!(proxy.peer_resets()[resets..], [(STREAM_1, CANCEL)]);
+            resets += 1;
+            fences.push((fence, session.clone()));
+            drop(session);
+
+            // A 403 keeps the default teardown with the opt-in.
+            let mut teardowns = Vec::new();
+            for opt_in in [false, true] {
+                let session = proxy.connect(&context, SessionParams::default()).await;
+                let reservation = session.reserve_request().expect("proxy reservation");
+                let mut connect = if opt_in {
+                    connect_with_reset_on_cancel(
+                        &context,
+                        &session,
+                        reservation,
+                        AUTHORITY,
+                        CONNECT_TIMEOUT,
+                        headers(&[("Foo", "Bar")]),
+                        EGRESS_BUFFER_SIZE,
+                        CancellationToken::never(),
+                    )
+                } else {
+                    HttpConnectStream::connect(
+                        &context,
+                        &session,
+                        reservation,
+                        AUTHORITY,
+                        CONNECT_TIMEOUT,
+                        headers(&[("Foo", "Bar")]),
+                        EGRESS_BUFFER_SIZE,
+                        CancellationToken::never(),
+                    )
+                };
+                poll_until_parked(&mut connect).await;
+                let mut tunnel = proxy.tunnel().await;
+                tunnel.reject();
+                let error = connect.await.err().expect("the 403 fails the connect");
+                assert_eq!(
+                    connect_rejection(&error).map(|rejected| rejected.status_code()),
+                    Some(403)
+                );
+                let request = tunnel.read_to_end().await.map_err(|error| error.code());
+                let fence = barrier(&context, &proxy, &session).await;
+                teardowns.push((request, proxy.peer_resets()[resets..].to_vec()));
+                resets = proxy.peer_resets().len();
+                fences.push((fence, session.clone()));
+                drop(session);
+            }
+            assert_eq!(teardowns[0], teardowns[1], "default, then opt-in");
+            drop(fences);
+            proxy.shutdown().await;
+
+            // HTTP/1.1: a unique reset-on-cancel connect dropped before the
+            // head resets the connection with a TCP reset, not a FIN.
+            let (mut socket, session) = h1_proxy(&context, SessionParams::default()).await;
+            let mut connect = roxygen_connect::stream::connect_unique_with_reset_on_cancel(
+                &context,
+                session.clone(),
+                session.reserve_request().expect("proxy reservation"),
+                AUTHORITY,
+                CONNECT_TIMEOUT,
+                headers(&[("Foo", "Bar")]),
+                EGRESS_BUFFER_SIZE,
+                CancellationToken::never(),
+            );
+            poll_until_parked(&mut connect).await;
+            read_connect_head(&mut socket).await;
+            poll_until_parked(&mut connect).await;
+            drop(connect);
+            let mut rest = Vec::new();
+            let reset = tokio::time::timeout(WAIT_DEADLINE, socket.read_to_end(&mut rest))
+                .await
+                .expect("the client resets the proxy connection")
+                .expect_err("a TCP reset, not a FIN");
+            assert_eq!(reset.kind(), io::ErrorKind::ConnectionReset, "{reset}");
+            let _ = tokio::time::timeout(WAIT_DEADLINE, session.wait_closed())
+                .await
+                .expect("the reset session closes");
         })
     });
 }

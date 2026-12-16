@@ -517,7 +517,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "ferroxygen_axum_tower_fixture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_bufqueue"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "thiserror",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_codec",
@@ -574,14 +574,14 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_codec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ferroxygen_core",
 ]
 
 [[package]]
 name = "ferroxygen_connect"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_client",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_connect_client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_client",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_bufqueue",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_curl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "addr",
  "base64 0.23.1",
@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_examples"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "ferroxygen_client",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_explicit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_client",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_h3"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_core",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_http1"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_http2"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_codec",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_http_adapter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_codec",
@@ -747,11 +747,11 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_huffman"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ferroxygen_hyper_adapter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_core",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_qpack"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_huffman",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures",
  "libc",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_codec",
@@ -828,23 +828,18 @@ dependencies = [
  "ferroxygen_http1",
  "ferroxygen_http2",
  "ferroxygen_runtime",
- "ferroxygen_server",
  "ferroxygen_transport",
  "foldhash",
  "futures",
  "libc",
  "parking_lot 0.13.0",
- "rcgen",
- "rustls",
- "smallvec",
  "thiserror",
  "tokio",
- "tokio-rustls",
 ]
 
 [[package]]
 name = "ferroxygen_tower_adapter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -876,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "ferroxygen_transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ferroxygen_core",

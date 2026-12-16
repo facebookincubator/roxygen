@@ -42,13 +42,12 @@ use roxygen_transport::established::adopt_local;
 use roxygen_transport::tls::TlsClientOptions;
 
 use crate::connector::ClientAttachOptions;
-use crate::connector::ClientSession;
 use crate::connector::ClientTransportOptions;
 use crate::connector::ConnectionParams;
 use crate::connector::SessionParams;
-use crate::pool::GetSessionResult;
-use crate::pool::HttpSessionPool;
-use crate::pool::PoolError;
+use crate::owned::OwnedClientSession;
+use crate::owned::OwnedGetSessionResult;
+use crate::owned::OwnedHttpSessionPool;
 use crate::pool::PoolParams;
 
 /// How the engine's connection ended after a request that got no response.
@@ -149,14 +148,14 @@ fn session_params(non_abortive_close: bool) -> SessionParams {
     }
 }
 
-/// Sends a GET through an `HttpSessionPool`, drops its response before the
+/// Sends a GET through an `OwnedHttpSessionPool`, drops its response before the
 /// engine responds (as a router does when its client cancels), drains the pool,
 /// and returns how the connection ended at the engine, on both executors.
 fn dropped_response_before_headers(non_abortive_close: bool) -> [EngineSaw; 2] {
     on_workers(move |context| {
         Box::pin(async move {
             let (address, head_seen, engine) = silent_engine();
-            let pool = HttpSessionPool::new(
+            let pool = OwnedHttpSessionPool::new(
                 context,
                 SocketAddress::new(address.ip().to_string(), address.port()),
                 PoolParams {
@@ -165,8 +164,9 @@ fn dropped_response_before_headers(non_abortive_close: bool) -> [EngineSaw; 2] {
                 },
                 ConnectionParams::default(),
                 session_params(non_abortive_close),
-            );
-            let GetSessionResult {
+            )
+            .expect("pool parameters are supported");
+            let OwnedGetSessionResult {
                 reservation,
                 session,
             } = pool
@@ -224,7 +224,7 @@ fn a_dropped_response_closes_the_engine_connection_with_fin_when_enabled() {
 fn non_abortive_close_refuses_a_tls_connection() {
     let [managed, hosted] = on_workers(|context| {
         Box::pin(async move {
-            let pool = HttpSessionPool::new(
+            let pool = OwnedHttpSessionPool::new(
                 context,
                 SocketAddress::new("127.0.0.1", 9),
                 PoolParams {
@@ -237,16 +237,7 @@ fn non_abortive_close_refuses_a_tls_connection() {
                 },
                 session_params(true),
             );
-            let error = pool
-                .get_session_with_reservation(CancellationToken::never())
-                .await
-                .err()
-                .expect("the TLS connection is refused");
-            let _ = pool.drain_and_join().await;
-            match error {
-                PoolError::ConnectFailed { source } => source.code(),
-                other => panic!("unexpected pool error: {other}"),
-            }
+            pool.err().expect("the TLS connection is refused").code()
         })
     });
     assert_eq!(managed, HttpErrorCode::INVALID_STATE_TRANSITION);
@@ -279,7 +270,7 @@ fn non_abortive_close_refuses_an_attached_tls_transport() {
             let mut options =
                 ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Tls);
             options.session = session_params(true);
-            ClientSession::attach_transport(&context, transport, options)
+            OwnedClientSession::attach(&context, transport, options)
                 .err()
                 .expect("the attachment is refused")
                 .code()

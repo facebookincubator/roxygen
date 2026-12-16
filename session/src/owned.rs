@@ -120,7 +120,6 @@ pub trait OwnedExchange: 'static {
     /// When a request body read times out before the final response head, the driver waits for
     /// a running handler and sends its final response if that is a 408. Any other final response
     /// becomes a bare 408. Without a running handler the driver sends a bare 408 immediately.
-    /// `UniplexSession` behaves the same way.
     fn handler_active(&self) -> bool {
         false
     }
@@ -517,8 +516,8 @@ pub(crate) fn upstream_completion<T: 'static>(
 /// and a restartable idle deadline. The default disables both, and a session with both disabled
 /// allocates no timer for them.
 ///
-/// Only the downstream drivers, `OwnedH1Session` and `OwnedH2Session`, apply them. The upstream
-/// owned sessions and `UniplexSession` ignore them. A deadline never fires before its instant.
+/// Only the downstream drivers, `OwnedH1Session` and `OwnedH2Session`, apply them. A
+/// deadline never fires before its instant.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct OwnedConnectionDeadlines {
@@ -808,6 +807,70 @@ impl<W: Wake + Send + Sync + 'static> DeadlineTimer<W> {
     }
 }
 
+/// Request progress of an owned upstream request.
+///
+/// Implemented for the owned HTTP/1.1 and HTTP/2 upstream submissions and
+/// request controls, such as `OwnedH1UpstreamSubmission` and
+/// `OwnedH1UpstreamRequest`. A submission and its response's request control
+/// read the same state, which stays readable after a failure.
+pub trait OwnedRequestProgressExt {
+    /// Whether the request failed unprocessed, meaning that resending it on
+    /// another connection cannot repeat it.
+    ///
+    /// A request is unprocessed when its connection rejected it before the
+    /// driver committed it, so it was never serialized. That happens once
+    /// the connection stops admitting requests: on the peer's EOF or GOAWAY, a
+    /// drain, a response that left the connection unusable, or the
+    /// connection's failure or cancel. On HTTP/2 a request is also unprocessed
+    /// when, before any response head arrived, the peer rejected its stream
+    /// with RST_STREAM(`REFUSED_STREAM`) or with a GOAWAY whose last-stream-id
+    /// is below the stream's ID, and that refusal was the stream's first
+    /// reset. RFC 9113 defines such a request as not processed. hyper-util's
+    /// `retry_canceled_requests` similarly resends a request that its
+    /// dispatcher never took.
+    ///
+    /// It stays false while the request is pending, once it succeeds, and
+    /// after any other failure of a committed request. It also stays false for
+    /// a failure that the request or its consumer caused (a request the driver
+    /// rejects, a cancel or a deadline), even when a refusal follows, because
+    /// resending would repeat or override it. An unprocessed request fails
+    /// with its refusal's error. A cancel, deadline or cancellation that
+    /// follows the refusal does not replace it.
+    fn request_unprocessed(&self) -> bool;
+
+    /// How many requests the connection committed before this one.
+    ///
+    /// The value is fixed when the driver commits the request or the
+    /// connection rejects it (see `request_unprocessed`). It is `None` before
+    /// either and after any other failure before commit. A committed request
+    /// keeps its value whatever follows. A nonzero value means the connection
+    /// was reused: hyper-util resends an unprocessed request on a newly
+    /// acquired connection only when its connection was reused.
+    fn sequence_number(&self) -> Option<u64>;
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_REFUSAL_CAUSE_SAMPLE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `hook` once, right after the next refusal on this thread (by a
+/// connection or an HTTP/2 peer) samples its request's selected cause. Tests
+/// use it to land another thread's cancellation in that window.
+#[cfg(test)]
+pub(crate) fn after_next_refusal_cause_sample(hook: impl FnOnce() + 'static) {
+    AFTER_REFUSAL_CAUSE_SAMPLE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(crate) fn refusal_cause_sampled() {
+    let hook = AFTER_REFUSAL_CAUSE_SAMPLE.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// `now` plus `timeout`, or `None` for a zero `timeout`. An unrepresentable instant becomes
 /// thirty years from `now`, as in `Host::deadline_after`.
 fn after(now: Instant, timeout: Duration) -> Option<Instant> {
@@ -822,8 +885,6 @@ fn after(now: Instant, timeout: Duration) -> Option<Instant> {
 pub(crate) enum PanicSite {
     /// A driver turn, outside any narrower boundary.
     DriverTurn,
-    /// A lifecycle observer.
-    LifecycleObserver,
     /// An upstream session's admission callbacks: its `OwnedUpstreamObserver` and the
     /// refusals of queued submissions.
     UpstreamObserver,
@@ -859,7 +920,7 @@ impl PanicSite {
             | Self::UploadBody
             | Self::ResponseObserver
             | Self::Submission => ContainedPanicScope::Exchange,
-            Self::LifecycleObserver | Self::UpstreamObserver => ContainedPanicScope::Connection,
+            Self::UpstreamObserver => ContainedPanicScope::Connection,
             Self::DriverTurn | Self::Transport | Self::Commit | Self::Teardown => {
                 ContainedPanicScope::Driver
             }
@@ -869,7 +930,6 @@ impl PanicSite {
     const fn name(self) -> &'static str {
         match self {
             Self::DriverTurn => "driver_turn",
-            Self::LifecycleObserver => "lifecycle_observer",
             Self::UpstreamObserver => "upstream_observer",
             Self::ExchangeRetirement => "exchange_retirement",
             Self::ByteEvent => "byte_event",

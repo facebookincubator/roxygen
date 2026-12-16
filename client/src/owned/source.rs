@@ -25,7 +25,7 @@ use roxygen_runtime::host::timer::Timeout;
 use roxygen_runtime::wait::CancellableBaton;
 use roxygen_runtime::wait::CancellableWait;
 use roxygen_runtime::wait::WaitStatus;
-use roxygen_session::experimental::OwnedRequestProgressExt;
+use roxygen_session::owned::OwnedRequestProgressExt;
 
 use super::OwnedClientReservation;
 use super::OwnedClientResponse;
@@ -40,7 +40,7 @@ use crate::connector::client_error;
 /// the caller's token, the session's cancel or its attachment's cancellation
 /// is requested, and a cancellation requested while the head is being read
 /// wins over a head that arrives in the same poll. A head read that fails
-/// retires the source before that check, as a `ClientSession`'s send does.
+/// retires the source before that check.
 /// The cancellation waits are built only when the head is not ready, so a
 /// source whose head is ready is submitted in the poll that read it, and that
 /// poll does not build a cancellation wait.
@@ -109,8 +109,8 @@ impl OwnedClientSourceSubmission {
         commit_timeout: Duration,
     ) -> Self {
         // A session cancelled before the send refuses it here, dropping the
-        // source and the reservation, as `ClientSession::send_reserved_request`
-        // does. The caller's token is checked by the head read, which polls
+        // source and the reservation. The caller's token is checked by the
+        // head read, which polls
         // the source once first.
         if let Err(error) = reservation.session_cancellation.check() {
             return Self::failed(error);

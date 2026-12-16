@@ -24,12 +24,12 @@ use roxygen_runtime::tokio_host::ManagedWorker;
 
 use crate::connector::ConnectionParams;
 use crate::connector::SessionParams;
-use crate::pool::GetSessionResult;
-use crate::pool::HttpSessionPool;
+use crate::owned::OwnedGetSessionResult;
+use crate::owned::OwnedHttpSessionPool;
 use crate::pool::PoolParams;
 
 /// The bytes an engine receives for a bodiless `POST /generate` sent through
-/// an `HttpSessionPool`, up to the response.
+/// an `OwnedHttpSessionPool`, up to the response.
 fn bodiless_post_on_the_wire(unframed: bool) -> Vec<u8> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("engine binds");
     let address = listener.local_addr().expect("engine address");
@@ -64,7 +64,7 @@ fn bodiless_post_on_the_wire(unframed: bool) -> Vec<u8> {
     let call = worker
         .handle()
         .call_local(move |context| async move {
-            let pool = HttpSessionPool::new(
+            let pool = OwnedHttpSessionPool::new(
                 context,
                 SocketAddress::new(address.ip().to_string(), address.port()),
                 PoolParams {
@@ -79,10 +79,11 @@ fn bodiless_post_on_the_wire(unframed: bool) -> Vec<u8> {
                     unframed_bodiless_http1_requests: unframed,
                     ..SessionParams::default()
                 },
-            );
-            let GetSessionResult {
+            )
+            .expect("pool parameters are supported");
+            let OwnedGetSessionResult {
                 reservation,
-                session,
+                session: _,
             } = pool
                 .get_session_with_reservation(CancellationToken::never())
                 .await
@@ -92,21 +93,17 @@ fn bodiless_post_on_the_wire(unframed: bool) -> Vec<u8> {
             message.set_url(b"/generate", false).expect("valid target");
             message.set_http_version(1, 1);
             let head = HttpHeaderEvent::new(message, true).expect("valid head");
-            let mut response = session
-                .send_reserved_request_with_headers(
-                    head,
-                    HttpSourceHolder::empty(),
-                    reservation,
-                    CancellationToken::never(),
-                )
+            let response = reservation
+                .submit(head, HttpSourceHolder::empty(), CancellationToken::never())
+                .await
                 .expect("request is committed");
-            let head = response
-                .source
+            let mut response_source = response.source.into_source_owner().into_source_holder();
+            let head = response_source
                 .read_header_event()
                 .await
                 .expect("response head");
             assert_eq!(head.headers().response_status(), Some(200));
-            drop(response);
+            drop(response_source);
             let _ = pool.drain_and_join().await;
         })
         .expect("client task is admitted");

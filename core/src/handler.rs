@@ -5,20 +5,14 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use std::cell::RefCell;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::rc::Weak;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 
-use roxygen_runtime::cancellation::CancellationSource;
-use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::keep_alive::KeepAliveError;
 use roxygen_runtime::keep_alive::KeepAliveOwner;
 use roxygen_runtime::keep_alive::KeepAlivePtr;
@@ -34,128 +28,6 @@ use crate::headers::HttpHeaderCode;
 use crate::message::HttpMessage;
 use crate::source_holder::HttpSourceHolder;
 
-/// Cumulative counts of accepted shared responses, in total and by status class.
-///
-/// Index 0 counts every response and indexes 1 to 5 count the 1xx to 5xx classes.
-/// Counters wrap on overflow, and a snapshot loads each one independently. The
-/// counters do not hold request or session state, so they can be shared with an
-/// exporter.
-#[derive(Default)]
-pub struct ResponseCounters {
-    values: [AtomicU64; 6],
-}
-
-impl ResponseCounters {
-    /// Returns the total followed by the five status-class counts, each loaded
-    /// independently.
-    pub fn snapshot(&self) -> [u64; 6] {
-        std::array::from_fn(|index| self.values[index].load(Ordering::Relaxed))
-    }
-
-    fn record(&self, status: u16) {
-        self.values[0].fetch_add(1, Ordering::Relaxed);
-        let class = usize::from(status / 100);
-        if (1..=5).contains(&class) {
-            self.values[class].fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-/// A shared response waiting to be counted once its session accepts it.
-/// The status is the shared response's, not a later wire-status override.
-pub struct HandlerResponseProposal {
-    counters: Arc<ResponseCounters>,
-    status: u16,
-}
-
-impl HandlerResponseProposal {
-    /// Records this proposal once, after the session has accepted its generation
-    /// and before fallible response setup. Dropping it does not record it.
-    pub fn accept(self) {
-        self.counters.record(self.status);
-    }
-}
-
-enum ProposalState {
-    Open(Option<HandlerResponseProposal>),
-    Sealed,
-}
-
-/// The owner-local cancellation owner for one handler invocation.
-///
-/// The session's task and control owners hold this value. Handler contexts hold
-/// only weak proposal handles, so retaining a context does not keep the
-/// cancellation source alive.
-pub struct HandlerInvocation {
-    cancellation: CancellationSource,
-    proposal: RefCell<ProposalState>,
-}
-
-impl Default for HandlerInvocation {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HandlerInvocation {
-    /// Creates one cancellation owner with an open, empty proposal slot.
-    pub fn new() -> Self {
-        Self {
-            cancellation: CancellationSource::new(),
-            proposal: RefCell::new(ProposalState::Open(None)),
-        }
-    }
-
-    /// Returns the invocation's cancellation token.
-    pub fn token(&self) -> CancellationToken {
-        self.cancellation.token()
-    }
-
-    /// Requests cancellation through the invocation's [`CancellationSource`].
-    pub fn request_cancellation(&self) -> bool {
-        self.cancellation.request_cancellation()
-    }
-
-    /// Returns a weak proposal handle for this invocation.
-    pub fn response_proposer(self: &Rc<Self>) -> HandlerResponseProposer {
-        HandlerResponseProposer(Rc::downgrade(self))
-    }
-
-    /// Closes proposal submission for good and returns the proposal, if any.
-    ///
-    /// The task must call this when it completes and when it is dropped unpolled or
-    /// aborted. A completion that should not be counted drops the returned proposal
-    /// without accepting it.
-    pub fn seal_response_proposal(&self) -> Option<HandlerResponseProposal> {
-        let state = std::mem::replace(&mut *self.proposal.borrow_mut(), ProposalState::Sealed);
-        match state {
-            ProposalState::Open(proposal) => proposal,
-            ProposalState::Sealed => None,
-        }
-    }
-}
-
-/// A non-owning handle to an invocation's one-shot shared-response proposal slot.
-#[derive(Clone)]
-pub struct HandlerResponseProposer(Weak<HandlerInvocation>);
-
-impl HandlerResponseProposer {
-    /// Submits a response for counting. Returns `false` without replacing the
-    /// proposal if the invocation has expired, is sealed, or already has one.
-    pub fn propose(&self, counters: Arc<ResponseCounters>, status: u16) -> bool {
-        let Some(invocation) = self.0.upgrade() else {
-            return false;
-        };
-        let mut state = invocation.proposal.borrow_mut();
-        if let ProposalState::Open(slot @ None) = &mut *state {
-            *slot = Some(HandlerResponseProposal { counters, status });
-            true
-        } else {
-            false
-        }
-    }
-}
-
 /// An owner-local handle that keeps the session alive for one handler call.
 #[derive(Clone)]
 pub struct HandlerSessionContext {
@@ -163,7 +35,6 @@ pub struct HandlerSessionContext {
     peer_identity: Option<Rc<[u8]>>,
     connection: Option<Arc<ConnectionContext>>,
     exchange: Option<ExchangeCompletion>,
-    response_proposer: Option<HandlerResponseProposer>,
     _not_send: PhantomData<Rc<()>>,
 }
 
@@ -183,7 +54,6 @@ impl HandlerSessionContext {
             peer_identity,
             connection: None,
             exchange: None,
-            response_proposer: None,
             _not_send: PhantomData,
         })
     }
@@ -238,32 +108,6 @@ impl HandlerSessionContext {
         }
         self.exchange = Some(completion);
         Ok(self)
-    }
-
-    /// Binds the invocation's proposal handle. Fails with `INVALID_STATE_TRANSITION`
-    /// if a different invocation, even an expired one, is already bound.
-    pub fn with_response_proposer(
-        mut self,
-        proposer: HandlerResponseProposer,
-    ) -> Result<Self, HttpError> {
-        if self
-            .response_proposer
-            .as_ref()
-            .is_some_and(|existing| !Weak::ptr_eq(&existing.0, &proposer.0))
-        {
-            return Err(HttpError::with_message(
-                HttpErrorCode::INVALID_STATE_TRANSITION,
-                b"handler context already belongs to another invocation",
-            ));
-        }
-        self.response_proposer = Some(proposer);
-        Ok(self)
-    }
-
-    /// Returns the proposal handle, which keeps neither the session nor the invocation
-    /// alive.
-    pub fn response_proposer(&self) -> Option<HandlerResponseProposer> {
-        self.response_proposer.clone()
     }
 
     /// Returns this exchange's cleanup observation, if attached.
@@ -398,12 +242,12 @@ pub trait HttpHandler: 'static {
     /// Answers a request synchronously with a whole response, or returns `None`
     /// to leave the request to [`Self::handle_request`].
     ///
-    /// Only the experimental owned HTTP/1.1 and HTTP/2 drivers and the server's
-    /// HTTP/3 listener call this, with the head of each request without a body,
+    /// The owned HTTP/1.1 and HTTP/2 drivers and the server's HTTP/3
+    /// listener call this, with the head of each request without a body,
     /// and they send the response it returns without a request source, a
     /// handler future or a response source. An error or a panic is answered as
-    /// the same failure of `handle_request` is. Other sessions call only
-    /// `handle_request`, so it must still answer every request, and answer it as
+    /// the same failure of `handle_request` is. That method must still answer
+    /// every request, and answer it as
     /// this method would. [`FixedResponse::new`] sets `Content-Length` as
     /// `HttpFixedSource::new` does, and [`FixedResponse::from_parts`] sends the
     /// head as it is.

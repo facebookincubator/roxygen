@@ -2,7 +2,7 @@
 
 [package]
 name = "ferroxygen_tower_adapter"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Serve Tower services on Roxygen, and use Roxygen as a Tower client"
@@ -25,13 +25,13 @@ name = "roxygen_tower_adapter"
 
 [dependencies]
 bytes = "1.12.2"
-ferroxygen_client = { version = "0.1.0", path = "../../client", default-features = false }
-ferroxygen_core = { version = "0.1.0", path = "../../core" }
-ferroxygen_http_adapter = { version = "0.1.0", path = "../http" }
-ferroxygen_hyper_adapter = { version = "0.1.0", path = "../hyper" }
-ferroxygen_runtime = { version = "0.1.0", path = "../../runtime" }
-ferroxygen_server = { version = "0.1.0", path = "../../server", default-features = false }
-ferroxygen_transport = { version = "0.1.0", path = "../../transport", default-features = false }
+ferroxygen_client = { version = "0.2.0", path = "../../client", default-features = false }
+ferroxygen_core = { version = "0.2.0", path = "../../core" }
+ferroxygen_http_adapter = { version = "0.2.0", path = "../http" }
+ferroxygen_hyper_adapter = { version = "0.2.0", path = "../hyper" }
+ferroxygen_runtime = { version = "0.2.0", path = "../../runtime" }
+ferroxygen_server = { version = "0.2.0", path = "../../server", default-features = false }
+ferroxygen_transport = { version = "0.2.0", path = "../../transport", default-features = false }
 futures = "0.3.34"
 http = "1.6.0"
 http-body = "1.1.0"

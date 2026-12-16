@@ -5,13 +5,19 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! `HttpConnectStream`, a CONNECT tunnel over a proxy session.
+//! `HttpConnectStream`, a CONNECT tunnel over a proxy session, with its
+//! response head and explicit stream abort.
+//!
+//! The retained head is the `HttpMessage` the codec delivered, unchanged. A
+//! common header name uses the case from the common-header table, and any
+//! other name keeps the case the codec gave it. Match names case-insensitively.
 
 use std::any::Any;
 use std::cell::Cell;
 use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::error::Error;
 use std::fmt::Write;
 use std::future::Future;
 use std::net::Ipv4Addr;
@@ -53,7 +59,7 @@ use roxygen_runtime::panic::discard_panic;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerId;
 
-use crate::experimental::ConnectRejected;
+use crate::async_transport::HttpConnectAsyncTransport;
 use crate::session::ConnectAbort;
 use crate::session::ConnectResponse;
 use crate::session::ConnectSession;
@@ -362,7 +368,7 @@ impl HttpConnectStream {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "connect's parameters plus the experimental reset_on_cancel"
+        reason = "connect's parameters plus reset_on_cancel"
     )]
     pub(crate) fn connect_inner<S: ConnectSession>(
         context: &WorkerContext,
@@ -446,7 +452,7 @@ impl HttpConnectStream {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "connect_unique's parameters plus the experimental reset_on_cancel"
+        reason = "connect_unique's parameters plus reset_on_cancel"
     )]
     pub(crate) fn connect_unique_inner<S: ConnectSession>(
         context: &WorkerContext,
@@ -740,8 +746,7 @@ impl HttpConnectStream {
     /// Resets the stream with `CANCEL`, even after egress EOM, and closes both
     /// directions. The session resets the stream first, so the egress abort
     /// and the ingress stop that follow do not send a second reset. A panic
-    /// from the session abort, such as a lifecycle observer's, is returned
-    /// after both directions are closed.
+    /// from the session abort is returned after both directions are closed.
     #[must_use]
     pub(crate) fn abort_with_reset(&mut self) -> Option<Box<dyn Any + Send>> {
         let panic = self
@@ -865,4 +870,185 @@ impl Future for HeadWait<'_> {
             }
         }
     }
+}
+
+/// Access to the final 2xx CONNECT response head that an established
+/// [`HttpConnectStream`] retains.
+pub trait ConnectResponseHeadExt {
+    /// The retained head, until it is taken.
+    fn connect_response(&self) -> Option<&HttpMessage>;
+
+    /// Takes the retained head. Later calls return `None`.
+    fn take_connect_response(&mut self) -> Option<HttpMessage>;
+}
+
+impl ConnectResponseHeadExt for HttpConnectStream {
+    fn connect_response(&self) -> Option<&HttpMessage> {
+        self.connect_response.as_deref()
+    }
+
+    fn take_connect_response(&mut self) -> Option<HttpMessage> {
+        self.connect_response.take().map(|head| *head)
+    }
+}
+
+/// The final non-2xx CONNECT response that failed a connect.
+///
+/// It is the cause of the `CONNECT_ERROR` `HttpError` and displays the same
+/// message.
+#[derive(Debug, thiserror::Error)]
+#[error("CONNECT to {authority} failed status={status}")]
+pub struct ConnectRejected {
+    authority: Box<str>,
+    status: u16,
+    response: Box<HttpMessage>,
+}
+
+impl ConnectRejected {
+    pub(crate) fn new(authority: Box<str>, status: u16, response: Box<HttpMessage>) -> Self {
+        Self {
+            authority,
+            status,
+            response,
+        }
+    }
+
+    /// The CONNECT authority.
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    /// The final response status.
+    pub fn status_code(&self) -> u16 {
+        self.status
+    }
+
+    /// The final response head. Its body was discarded.
+    pub fn response(&self) -> &HttpMessage {
+        &self.response
+    }
+}
+
+/// The rejection that failed a connect, if `error` is one.
+///
+/// Only a final non-2xx head yields one. A peer reset, `READ_TIMEOUT`,
+/// cancellation, session failure, or dial failure does not, even when its code
+/// is also `CONNECT_ERROR`.
+pub fn connect_rejection(error: &HttpError) -> Option<&ConnectRejected> {
+    error.source()?.downcast_ref()
+}
+
+/// Resets the stream of an established CONNECT tunnel.
+pub trait ConnectAbortExt {
+    /// Resets the tunnel's stream with `CANCEL` and closes both directions.
+    ///
+    /// The reset is sent even after the upload has half-closed, and while the
+    /// response is still streaming. Pending and later reads fail with
+    /// `CANCEL`, deferred and later writes fail, and waiting readers and
+    /// writers wake. On HTTP/1.1 it starts the proxy session's drain, which
+    /// ends the connection with a TCP reset, even after the upload has
+    /// half-closed.
+    ///
+    /// The abort does not send a frame once the proxy's END_STREAM has arrived
+    /// and the upload EOM was sent. It then discards the unread bytes. It also
+    /// does not send a frame when either side already reset the stream, or
+    /// when it is repeated. After a proxy reset, the transport's reads keep
+    /// reporting the proxy's error code.
+    ///
+    /// Call it from owner-local code. The session records the cancel and
+    /// resets the stream in its driver's next turn.
+    ///
+    /// # Panics
+    ///
+    /// If a waker that the abort runs panics, the panic resumes after both
+    /// directions are closed.
+    fn abort(&mut self);
+}
+
+impl ConnectAbortExt for HttpConnectStream {
+    fn abort(&mut self) {
+        if let Some(payload) = self.abort_with_reset() {
+            resume_unwind(payload);
+        }
+    }
+}
+
+impl ConnectAbortExt for HttpConnectAsyncTransport {
+    fn abort(&mut self) {
+        self.abort_with_reset();
+    }
+}
+
+/// Like [`HttpConnectStream::connect`], but resets the CONNECT stream with
+/// `CANCEL` if the connect ends before the final response head.
+///
+/// The reset happens if the connect future is cancelled, fails, or is
+/// dropped after the request is committed and before the final response head
+/// is read. This holds even if the session has already marked the stream
+/// upgraded.
+///
+/// The reset covers only the connect future. Once it returns the stream,
+/// dropping the stream takes the default teardown, which resets a stream
+/// whose download is still open. To discard an established stream that was
+/// never handed on, reset it with [`ConnectAbortExt::abort`].
+///
+/// # Panics
+///
+/// If a waker that the reset runs panics, the teardown still finishes, and the
+/// panic resumes from the drop that ran it. If that drop runs while the thread
+/// is already unwinding, the panic is discarded instead.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors HttpConnectStream::connect with the reset-on-cancel option"
+)]
+pub fn connect_with_reset_on_cancel<S: ConnectSession>(
+    context: &WorkerContext,
+    session: &S,
+    reservation: S::Reservation,
+    authority: &str,
+    timeout: Duration,
+    connect_headers: RequestHeaderMap,
+    egress_buffer_size: u32,
+    cancellation: CancellationToken,
+) -> LocalConnectFuture<Result<HttpConnectStream, HttpError>> {
+    HttpConnectStream::connect_inner(
+        context,
+        session,
+        reservation,
+        authority,
+        timeout,
+        connect_headers,
+        egress_buffer_size,
+        cancellation,
+        true,
+    )
+}
+
+/// Like [`HttpConnectStream::connect_unique`], with the reset-on-cancel
+/// teardown of [`connect_with_reset_on_cancel`]. The session still drains.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors HttpConnectStream::connect_unique with the reset-on-cancel option"
+)]
+pub fn connect_unique_with_reset_on_cancel<S: ConnectSession>(
+    context: &WorkerContext,
+    session: S,
+    reservation: S::Reservation,
+    authority: &str,
+    timeout: Duration,
+    connect_headers: RequestHeaderMap,
+    egress_buffer_size: u32,
+    cancellation: CancellationToken,
+) -> LocalConnectFuture<Result<HttpConnectStream, HttpError>> {
+    HttpConnectStream::connect_unique_inner(
+        context,
+        session,
+        reservation,
+        authority,
+        timeout,
+        connect_headers,
+        egress_buffer_size,
+        cancellation,
+        true,
+    )
 }

@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Experimental owned HTTP/2 upstream session.
+//! Owned HTTP/2 upstream session.
 //!
 //! This is the poll-driven HTTP/2 counterpart of
 //! [`crate::owned_h1::OwnedH1UpstreamSession`], with the same admission contract: reserve a slot,
@@ -48,8 +48,7 @@
 //! `Http2SessionConfig::settings`, or `stream_receive_window` when the settings lack one, and the
 //! driver returns credit with WINDOW_UPDATE as the reader consumes body bytes.
 //! [`OwnedH2UpstreamSession::new`] rejects a `stream_receive_window` that conflicts with the
-//! advertised window, SETTINGS that do not carry `ENABLE_PUSH=0`, and a transport with byte-event
-//! capability.
+//! advertised window and SETTINGS that do not carry `ENABLE_PUSH=0`.
 //!
 //! # Timeouts and shutdown
 //!
@@ -111,8 +110,8 @@ use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::cancellation::CancellationWakeRegistration;
 
 use super::*;
-use crate::experimental::OwnedRequestProgressExt;
-use crate::experimental::PingProbeConfig;
+use crate::http2::PingProbeConfig;
+use crate::owned::OwnedRequestProgressExt;
 pub use crate::owned::OwnedResponseObserver as OwnedH2ResponseObserver;
 use crate::owned::OwnedResponseObserver;
 use crate::owned::OwnedSubmissionRetirement;
@@ -1109,7 +1108,7 @@ impl RequestStatus {
         let selected = self.selected_error();
         #[cfg(test)]
         if refusal {
-            crate::experimental::refusal_cause_sampled();
+            crate::owned::refusal_cause_sampled();
         }
         if let Some(selected) = selected {
             return (selected, false);
@@ -1234,7 +1233,7 @@ impl Submission {
     fn refuse(&mut self, error: HttpError) {
         let selected = self.status.selected_error();
         #[cfg(test)]
-        crate::experimental::refusal_cause_sampled();
+        crate::owned::refusal_cause_sampled();
         let error = selected.unwrap_or_else(|| {
             self.status.unprocessed.set(true);
             self.status
@@ -1296,7 +1295,7 @@ fn admission_closed_egress_error(error: &HttpError) -> (HttpError, H2ErrorCode) 
 }
 
 pub(super) fn cancellation_wire_code(code: HttpErrorCode) -> H2ErrorCode {
-    let code = crate::session::source_complete_reset_code(code);
+    let code = crate::driver::source_complete_reset_code(code);
     let code = if code == HttpErrorCode::NO_ERROR {
         HttpErrorCode::CANCEL
     } else {
@@ -1589,8 +1588,7 @@ impl OwnedExchange for NoExchange {
 /// It supports `SessionConfig::deliver_ingress_before_abort`, which the downstream role
 /// rejects. A response whose stream or connection fails keeps its received head and body
 /// events for its reader, ahead of the error. A cancel by the request's consumer (a `cancel`
-/// call, a dropped submission or the cancellation token) discards them, as
-/// `UniplexStreamAbort` does.
+/// call, a dropped submission or the cancellation token) discards them instead.
 pub struct OwnedH2UpstreamSession(Option<Driver<UpstreamApplication, true>>);
 
 /// A session dropped unrun is abandoned as a run would be.
@@ -1610,7 +1608,7 @@ impl OwnedH2UpstreamSession {
     /// bounds each wait for response data, starting at the request's EOM. Returns an error for
     /// options the upstream driver does not support, such as
     /// `Http2SessionConfig::abort_streams_on_eof`, `exact_method_tokens`,
-    /// `verbatim_http2_header_values`, stats, or SETTINGS that leave push enabled.
+    /// `verbatim_http2_header_values`, or SETTINGS that leave push enabled.
     pub fn new(options: OwnedH2Options) -> Result<(Self, OwnedH2UpstreamHandle), HttpError> {
         let (session, handle) =
             Driver::<UpstreamApplication, true>::new(UpstreamApplication, options)?;
@@ -1862,8 +1860,7 @@ where
             source.deliver_ingress_before_abort();
         }
         let producer = source.producer();
-        // Untimed until the request's EOM is serialized, as in `UniplexSession`'s HTTP/2
-        // deferral.
+        // Untimed until the request's EOM is serialized.
         producer.defer_read_timeout(DeferredReadTimeout::DeferUpdates(
             self.connection.state.config.stream_read_timeout,
         ));
@@ -2097,7 +2094,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         if stream.reset || !stream.response_complete || !stream.wire_ingress_complete {
             return Err(error);
         }
-        self.cancel_owner(id, stream, &error, false);
+        self.cancel_owner(id, stream, &error, false, false);
         self.fence_reset(id, stream);
         Ok(())
     }
@@ -2112,7 +2109,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         wire: H2ErrorCode,
     ) {
         if !stream.response_complete || !stream.wire_ingress_complete {
-            self.reset_owner(id, stream, &error, false, Some(wire));
+            self.reset_owner(id, stream, &error, false, Some(wire), false);
         }
     }
 
@@ -2130,6 +2127,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             &error,
             false,
             Some(cancellation_wire_code(error.code())),
+            false,
         );
     }
 
@@ -2152,6 +2150,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
                 &error,
                 false,
                 Some(cancellation_wire_code(error.code())),
+                false,
             );
             return;
         }
@@ -2165,6 +2164,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             &error,
             false,
             Some(http_error_code_to_h2_error_code(error.code(), true)),
+            false,
         );
     }
 

@@ -26,9 +26,9 @@ Roxygen is under active development, and its APIs will change before 1.0.
   TLS uses [rustls](https://github.com/rustls/rustls).
 - **Pull-based streaming.** A connection pulls more of a body only when it can
   send it, so a slow peer pauses the producer instead of growing a buffer.
-- **One future per connection.** The server's owned drivers poll a
-  connection's codec, handlers and bodies from a single future, without a task
-  per request. See [Session drivers](#session-drivers).
+- **One future per connection.** The client and the server run the same owned
+  drivers, which poll a connection's codec, handlers and bodies from a single
+  future, without a task per request. See [Session drivers](#session-drivers).
 - **Few copies.** Bodies are queues of shared `bytes::Bytes` segments, so
   forwarding, splitting and trimming a body do not copy it. On Linux the TCP
   transport can send with `MSG_ZEROCOPY`.
@@ -61,8 +61,8 @@ A server that answers every request with a fixed body:
 
 ```toml
 [dependencies]
-ferroxygen_core = "0.1"
-ferroxygen_server = "0.1"
+ferroxygen_core = "0.2"
+ferroxygen_server = "0.2"
 tokio = { version = "1", features = ["rt", "signal"] }
 ```
 
@@ -147,9 +147,9 @@ you reserve a slot, submit a request head and body or a whole request
 source, and read the response from the `HttpResponseSource` that the
 submission returns. See [`examples/owned_client.rs`][owned-client].
 CONNECT tunnels, explicit sends, the curl client and the Tower client run on
-the owned drivers. `ClientSession`, on `UniplexSession`, remains available.
+the owned drivers.
 
-Current limits of the owned drivers:
+Current limits of the drivers:
 
 - The HTTP/1.1 drivers cancel byte events instead of firing them.
 - The server does not record session statistics or support general session
@@ -198,9 +198,9 @@ library: depend on `ferroxygen_server` and write `use roxygen_server::...`.
 | `ferroxygen_huffman` | The Huffman code of HPACK and QPACK, shared by the HTTP/2 and HTTP/3 codecs |
 | `ferroxygen_qpack` | QPACK field compression for HTTP/3, with the static table and literals only |
 | `ferroxygen_transport` | TCP and TLS byte streams, byte events, and adoption of connections you established |
-| `ferroxygen_session` | HTTP/1.1 and HTTP/2 connection state machines, including the owned server drivers |
+| `ferroxygen_session` | The owned HTTP/1.1 and HTTP/2 drivers, for servers and clients |
 | `ferroxygen_h3` | HTTP/3 framing, and on Linux an experimental owned HTTP/3 client and an HTTP/3 server session over mvfstr that hosts Roxygen's owned applications |
-| `ferroxygen_client` | Connector, connection pool, a simple request API and the owned client, which dials HTTP/3 on Linux with the `http3` feature |
+| `ferroxygen_client` | The owned client, its connection pool and a simple request API, which dials HTTP/3 on Linux with the `http3` feature |
 | `ferroxygen_server` | A multi-worker server with TLS, graceful drain and `100-continue`, and HTTP/3 on Linux with the `http3` feature |
 | `ferroxygen_connect` | HTTP CONNECT tunnels over a client session |
 | `ferroxygen_http_adapter` | Conversions to and from the `http` crate's types |
@@ -256,8 +256,9 @@ opens a session from a client endpoint of `ferroxygen_h3`.
 
 Current limits of HTTP/3:
 
-- The HTTP/3 client is experimental. The connection pool, the connector and
-  the simple request API do not dial HTTP/3.
+- The HTTP/3 client is experimental. The connection pool and the simple
+  request API do not dial HTTP/3; only `OwnedClientSession::connect_http3`
+  does.
 - QPACK does not use a dynamic table in either direction.
 - The server does not push, and it does not support extended CONNECT, HTTP
   datagrams or WebTransport.
@@ -285,7 +286,7 @@ features of every Roxygen crate you depend on and turn on `ring`:
 
 ```toml
 [dependencies]
-ferroxygen_server = { version = "0.1", default-features = false, features = ["ring"] }
+ferroxygen_server = { version = "0.2", default-features = false, features = ["ring"] }
 ```
 
 Roxygen uses aws-lc-rs whenever its feature is on, even if `ring` is on too,

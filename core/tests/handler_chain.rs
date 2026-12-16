@@ -11,7 +11,6 @@ mod handler_chain {
     use std::future::Future;
     use std::pin::Pin;
     use std::rc::Rc;
-    use std::sync::Arc;
     use std::task::Context;
     use std::task::Poll;
     use std::task::Waker;
@@ -23,10 +22,8 @@ mod handler_chain {
     use crate::events::HttpBodyEvent;
     use crate::events::HttpHeaderEvent;
     use crate::handler::HandlerFuture;
-    use crate::handler::HandlerInvocation;
     use crate::handler::HandlerSessionContext;
     use crate::handler::LocalHandlerFuture;
-    use crate::handler::ResponseCounters;
     use crate::handler_chain::HttpChainHandler;
     use crate::handler_chain::HttpChainHandlerHooks;
     use crate::handler_chain::HttpChainHandlerRef;
@@ -359,7 +356,6 @@ mod handler_chain {
     struct ForwardingHandler {
         name: &'static str,
         effects: Rc<RefCell<Vec<&'static str>>>,
-        counters: Option<Arc<ResponseCounters>>,
     }
 
     impl HttpChainHandlerHooks for ForwardingHandler {
@@ -371,11 +367,7 @@ mod handler_chain {
         ) -> LocalHandlerFuture {
             let name = self.name;
             let effects = Rc::clone(&self.effects);
-            let counters = self.counters.clone();
             Box::pin(async move {
-                if let Some(counters) = counters {
-                    assert!(context.response_proposer().unwrap().propose(counters, 201));
-                }
                 effects.borrow_mut().push(match name {
                     "front" => "front-enter",
                     "back" => "back-enter",
@@ -401,34 +393,19 @@ mod handler_chain {
     fn stored_successor_is_invoked_in_chain_order() {
         let mut owner = KeepAliveOwner::new(());
         let effects = Rc::new(RefCell::new(Vec::new()));
-        let counters = Arc::new(ResponseCounters::default());
-        let owner_invocation = Rc::new(HandlerInvocation::new());
-        let invocation_lifetime = Rc::downgrade(&owner_invocation);
-        let proposer = owner_invocation.response_proposer();
         let front = Rc::new(HttpChainHandler::new(ForwardingHandler {
             name: "front",
             effects: Rc::clone(&effects),
-            counters: None,
         }));
         let back = Rc::new(HttpChainHandler::new(ForwardingHandler {
             name: "back",
             effects: Rc::clone(&effects),
-            counters: Some(Arc::clone(&counters)),
         }));
         let mut chain = HttpHandlerChain::new();
         chain.insert_back(Some(Rc::clone(&front)));
         chain.insert_back(Some(Rc::clone(&back)));
         let chain_front = chain.get_front().unwrap();
-        let context = context(&owner)
-            .with_response_proposer(proposer.clone())
-            .unwrap();
-        let other = Rc::new(HandlerInvocation::new());
-        assert!(
-            context
-                .clone()
-                .with_response_proposer(other.response_proposer())
-                .is_err()
-        );
+        let context = context(&owner);
         let mut invocation = chain_front.handle_request(context, HttpSourceHolder::empty());
         let mut finalize = Box::pin(owner.finalize());
         assert!(poll_future(finalize.as_mut()).is_pending());
@@ -443,13 +420,6 @@ mod handler_chain {
             &["front-enter", "back-enter", "back-exit", "front-exit"]
         );
         assert!(poll_future(finalize.as_mut()).is_ready());
-        assert!(!proposer.propose(Arc::clone(&counters), 500));
-        owner_invocation.seal_response_proposal().unwrap().accept();
-        assert_eq!(counters.snapshot(), [1, 0, 1, 0, 0, 0]);
-        assert!(!proposer.propose(Arc::clone(&counters), 500));
-        drop(owner_invocation);
-        assert!(invocation_lifetime.upgrade().is_none());
-        assert!(!proposer.propose(Arc::clone(&counters), 500));
         drop(response);
         drop(invocation);
         drop(finalize);

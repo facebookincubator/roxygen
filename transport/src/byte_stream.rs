@@ -307,6 +307,10 @@ pub enum ByteEventRegistrationError {
     WrongWorker,
 }
 
+/// The byte stream a session runs over. The drivers handle byte-event
+/// registrations themselves, so the trait does not carry byte-event methods.
+/// Only the native [`OwnedByteStream`] carries a capability and registration
+/// of its own.
 pub trait ByteStreamTransport: 'static {
     fn read(
         &self,
@@ -358,17 +362,6 @@ pub trait ByteStreamTransport: 'static {
 
     fn peer_identity(&self, context: &WorkerContext) -> Result<Option<PeerIdentity>, HttpError>;
 
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError>;
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError>;
-
     /// Acquires the transport's native write queue, which writes at most
     /// `maximum_write_size` bytes per submission, or returns `None` when the
     /// transport has no queue. A zero `timeout` gets an untimed queue. A
@@ -404,7 +397,7 @@ pub trait ByteStreamTransport: 'static {
 
 /// A poll-based reader for an [`OwnedByteStream`] ([`ByteStreamTransport::reader`]).
 ///
-/// The owned uniplex drivers read through it instead of calling `read` for
+/// The owned drivers read through it instead of calling `read` for
 /// each read. It starts one read at a time, and its reads reuse one read
 /// operation. Each read has the same entry checks, clamps, buffer growth,
 /// results, and close and cancellation outcomes as `read`, except for timing.
@@ -791,7 +784,7 @@ enum QueuedReceipt {
 /// ([`ByteStreamTransport::write_queue`]).
 ///
 /// It is a bounded writer with ordered completion receipts, which the owned
-/// uniplex drivers use instead of one write future per write. The queue admits
+/// drivers use instead of one write future per write. The queue admits
 /// a submission only while a transport write is not outstanding, and holds at
 /// most `WRITE_QUEUE_RECEIPTS` unconsumed receipts. A submission is attempted
 /// at entry, with no waker. A write finished by that attempt is never
@@ -2325,6 +2318,70 @@ impl OwnedByteStream {
     fn check_identity(&self, context: &WorkerContext) -> Result<(), HttpError> {
         check_transport_identity(&self.worker, context)
     }
+
+    pub fn byte_event_capability(
+        &self,
+        context: &WorkerContext,
+    ) -> Result<ByteEventCapability, HttpError> {
+        self.check_context(context)?;
+        Ok(self.byte_event_capability)
+    }
+
+    pub fn register_byte_event(
+        &self,
+        context: &WorkerContext,
+        mut registration: HttpByteEventRegistration,
+    ) -> Result<(), ByteEventRegistrationError> {
+        self.assert_owner();
+        if self.check_identity(context).is_err() {
+            registration.cancel(
+                &HttpError::with_message(
+                    HttpErrorCode::INVALID_STATE_TRANSITION,
+                    b"byte event registered from a different worker context",
+                ),
+                None,
+            );
+            return Err(ByteEventRegistrationError::WrongWorker);
+        }
+        if self.worker.state() != WorkerState::Open {
+            registration.cancel(&dropped_error(), None);
+            return Err(ByteEventRegistrationError::Closed);
+        }
+        if self.byte_event_capability == ByteEventCapability::Unsupported {
+            registration.cancel(
+                &HttpError::with_message(
+                    HttpErrorCode::INVALID_STATE_TRANSITION,
+                    b"byte events are unsupported by this transport",
+                ),
+                None,
+            );
+            return Err(ByteEventRegistrationError::Unsupported);
+        }
+        let mut state = self.state.borrow_mut();
+        if state.close_state != CloseState::Open || state.write_shutdown {
+            registration.cancel(&dropped_error(), None);
+            return Err(ByteEventRegistrationError::Closed);
+        }
+        if state.registrations.len() >= self.limits.maximum_byte_event_registrations {
+            registration.cancel(
+                &HttpError::with_message(
+                    HttpErrorCode::ENHANCE_YOUR_CALM,
+                    b"byte event registration capacity exhausted",
+                ),
+                None,
+            );
+            return Err(ByteEventRegistrationError::CapacityExhausted);
+        }
+        let write_operation = state
+            .active_write
+            .as_ref()
+            .map(|operation| operation.operation);
+        state.registrations.push(PendingByteEventRegistration {
+            write_operation,
+            registration,
+        });
+        Ok(())
+    }
 }
 
 /// What a write needs from its transport: borrowed from an [`OwnedByteStream`], or from the
@@ -3052,70 +3109,6 @@ impl ByteStreamTransport for OwnedByteStream {
     fn peer_identity(&self, context: &WorkerContext) -> Result<Option<PeerIdentity>, HttpError> {
         self.check_context(context)?;
         Ok(self.peer_identity.clone())
-    }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.check_context(context)?;
-        Ok(self.byte_event_capability)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        mut registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.assert_owner();
-        if self.check_identity(context).is_err() {
-            registration.cancel(
-                &HttpError::with_message(
-                    HttpErrorCode::INVALID_STATE_TRANSITION,
-                    b"byte event registered from a different worker context",
-                ),
-                None,
-            );
-            return Err(ByteEventRegistrationError::WrongWorker);
-        }
-        if self.worker.state() != WorkerState::Open {
-            registration.cancel(&dropped_error(), None);
-            return Err(ByteEventRegistrationError::Closed);
-        }
-        if self.byte_event_capability == ByteEventCapability::Unsupported {
-            registration.cancel(
-                &HttpError::with_message(
-                    HttpErrorCode::INVALID_STATE_TRANSITION,
-                    b"byte events are unsupported by this transport",
-                ),
-                None,
-            );
-            return Err(ByteEventRegistrationError::Unsupported);
-        }
-        let mut state = self.state.borrow_mut();
-        if state.close_state != CloseState::Open || state.write_shutdown {
-            registration.cancel(&dropped_error(), None);
-            return Err(ByteEventRegistrationError::Closed);
-        }
-        if state.registrations.len() >= self.limits.maximum_byte_event_registrations {
-            registration.cancel(
-                &HttpError::with_message(
-                    HttpErrorCode::ENHANCE_YOUR_CALM,
-                    b"byte event registration capacity exhausted",
-                ),
-                None,
-            );
-            return Err(ByteEventRegistrationError::CapacityExhausted);
-        }
-        let write_operation = state
-            .active_write
-            .as_ref()
-            .map(|operation| operation.operation);
-        state.registrations.push(PendingByteEventRegistration {
-            write_operation,
-            registration,
-        });
-        Ok(())
     }
 
     fn write_queue(

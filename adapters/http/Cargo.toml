@@ -2,7 +2,7 @@
 
 [package]
 name = "ferroxygen_http_adapter"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Conversions between the http crate's types and Roxygen's"
@@ -24,7 +24,7 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 name = "roxygen_http_adapter"
 
 [dependencies]
-ferroxygen_core = { version = "0.1.0", path = "../../core" }
+ferroxygen_core = { version = "0.2.0", path = "../../core" }
 http = "1.6.0"
 thiserror = "2.0.21"
 

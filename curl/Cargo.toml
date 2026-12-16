@@ -2,7 +2,7 @@
 
 [package]
 name = "ferroxygen_curl"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A curl-like command-line client built on Roxygen"
@@ -29,10 +29,10 @@ base64 = { version = "0.23.1", features = ["alloc"] }
 brotli = "9.1.1"
 bytes = "1.12.2"
 cookie = { version = "0.18.3", features = ["percent-encode"] }
-ferroxygen_client = { version = "0.1.0", path = "../client", default-features = false }
-ferroxygen_core = { version = "0.1.0", path = "../core" }
-ferroxygen_runtime = { version = "0.1.0", path = "../runtime" }
-ferroxygen_transport = { version = "0.1.0", path = "../transport", default-features = false }
+ferroxygen_client = { version = "0.2.0", path = "../client", default-features = false }
+ferroxygen_core = { version = "0.2.0", path = "../core" }
+ferroxygen_runtime = { version = "0.2.0", path = "../runtime" }
+ferroxygen_transport = { version = "0.2.0", path = "../transport", default-features = false }
 flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
 futures = "0.3.34"
 hickory-resolver = { version = "0.26.3", features = ["system-config", "tokio"] }

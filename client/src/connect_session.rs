@@ -26,78 +26,12 @@ use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::cancellation::CancellationWakeRegistration;
 use roxygen_runtime::worker::WorkerId;
-use roxygen_session::experimental::UniplexResponseAbortExt;
-use roxygen_session::session::RequestReservation;
-use roxygen_session::uniplex::UniplexResponse;
 
-use crate::connector::ClientSession;
 use crate::connector::client_error;
 use crate::owned::OwnedClientReservation;
 use crate::owned::OwnedClientResponse;
 use crate::owned::OwnedClientSession;
 use crate::owned::OwnedClientSourceSubmission;
-
-fn classic_response(mut response: UniplexResponse) -> ConnectResponse {
-    let abort = response
-        .take_stream_abort()
-        .expect("a committed classic request carries its stream abort");
-    ConnectResponse::new(
-        response.stream,
-        response.source,
-        response.completion,
-        ConnectAbort::new(move || abort.abort()),
-    )
-}
-
-impl ConnectSession for ClientSession {
-    type Reservation = RequestReservation;
-
-    fn worker_id(&self) -> WorkerId {
-        ClientSession::worker_id(self)
-    }
-
-    fn local_address(&self) -> SocketAddress {
-        ClientSession::local_address(self).clone()
-    }
-
-    fn peer_address(&self) -> SocketAddress {
-        ClientSession::peer_address(self).clone()
-    }
-
-    fn local_endpoint(&self) -> TransportEndpoint {
-        self.connection_context().local_endpoint().clone()
-    }
-
-    fn peer_endpoint(&self) -> TransportEndpoint {
-        self.connection_context().peer_endpoint().clone()
-    }
-
-    fn reserve_request(&self) -> Result<RequestReservation, HttpError> {
-        ClientSession::reserve_request(self)
-    }
-
-    /// The returned future owns a session clone until it resolves, because
-    /// dropping the last `ClientSession` drains the session, and a draining
-    /// session rejects the uncommitted CONNECT.
-    fn submit_connect(
-        &self,
-        request: HttpSourceHolder,
-        reservation: RequestReservation,
-        cancellation: CancellationToken,
-    ) -> LocalConnectFuture<Result<ConnectResponse, HttpError>> {
-        let session = self.clone();
-        let send = self.send_reserved_request_inner(request, reservation, cancellation, None);
-        Box::pin(async move {
-            let response = send.await;
-            drop(session);
-            response.map(classic_response)
-        })
-    }
-
-    fn initiate_drain(&self) -> Result<bool, HttpError> {
-        ClientSession::initiate_drain(self)
-    }
-}
 
 /// A CONNECT submission whose caller's cancellation covers the head read and
 /// the commit, and does not cover what follows them.

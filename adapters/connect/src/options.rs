@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use roxygen_client::connector::SessionParams;
 use roxygen_client::pool::AttachedPoolParams;
-use roxygen_session::experimental::PingProbeConfig;
+use roxygen_session::http2::PingProbeConfig;
 use roxygen_session::owned::OwnedUpstreamObserver;
 
 use crate::error::ConnectError;
@@ -251,7 +251,7 @@ mod tests {
     use std::time::Duration;
 
     use roxygen_http2::hpack::HeaderName;
-    use roxygen_session::experimental::PingProbeConfig;
+    use roxygen_session::http2::PingProbeConfig;
     use roxygen_session::owned::OwnedUpstreamObserver;
 
     use super::ConnectOptions;
@@ -547,10 +547,6 @@ mod tests {
             .collect();
         assert_eq!(windows, [300_000]);
         assert!(params.upstream_observer.is_some());
-        assert!(
-            params.lifecycle_observer.is_none() && params.session_stats.is_none(),
-            "the owned driver takes the upstream observer alone"
-        );
         let strategy = params
             .header_indexing_strategy
             .expect("credential indexing strategy");

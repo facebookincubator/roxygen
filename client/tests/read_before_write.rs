@@ -6,7 +6,7 @@
  */
 
 //! Read-before-write arbitration of HTTP/1.1 client sessions, through an
-//! `HttpSessionPool` over loopback TCP on a `ManagedWorker` and a
+//! `OwnedHttpSessionPool` over loopback TCP on a `ManagedWorker` and a
 //! `HostedWorker`. After one or two exchanges on a pooled connection, the
 //! engine closes it (FIN), and a request is committed on it in the worker turn
 //! in which the FIN becomes readable, before the session's next poll. The
@@ -34,13 +34,13 @@ use roxygen_runtime::tokio_host::HostedWorkerOptions;
 use roxygen_runtime::tokio_host::ManagedWorker;
 use roxygen_runtime::worker::WorkerCall;
 use roxygen_runtime::worker::WorkerContext;
-use roxygen_session::experimental::UniplexResponseProgressExt;
-use roxygen_session::uniplex::UniplexResponse;
+use roxygen_session::owned::OwnedRequestProgressExt;
 
 use crate::connector::ConnectionParams;
 use crate::connector::SessionParams;
-use crate::pool::GetSessionResult;
-use crate::pool::HttpSessionPool;
+use crate::owned::OwnedClientResponse;
+use crate::owned::OwnedGetSessionResult;
+use crate::owned::OwnedHttpSessionPool;
 use crate::pool::PoolParams;
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
@@ -91,8 +91,8 @@ fn get() -> HttpSourceHolder {
     ))
 }
 
-async fn send(pool: &HttpSessionPool) -> UniplexResponse {
-    let GetSessionResult {
+async fn send(pool: &OwnedHttpSessionPool) -> OwnedClientResponse {
+    let OwnedGetSessionResult {
         reservation,
         session,
     } = pool
@@ -105,16 +105,14 @@ async fn send(pool: &HttpSessionPool) -> UniplexResponse {
         .expect("request is committed")
 }
 
-async fn read_to_end(response: &mut UniplexResponse) -> Result<(), HttpErrorCode> {
-    let head = response
-        .source
+async fn read_to_end(response_source: &mut HttpSourceHolder) -> Result<(), HttpErrorCode> {
+    let head = response_source
         .read_header_event()
         .await
         .map_err(|error| error.code())?;
     let mut eom = head.eom();
     while !eom {
-        eom = response
-            .source
+        eom = response_source
             .read_body_event(u32::MAX)
             .await
             .map_err(|error| error.code())?
@@ -174,7 +172,7 @@ fn fin_commit(
             });
             (received_after_fin, resent)
         });
-        let pool = HttpSessionPool::new(
+        let pool = OwnedHttpSessionPool::new(
             context,
             SocketAddress::new(address.ip().to_string(), address.port()),
             PoolParams {
@@ -188,10 +186,14 @@ fn fin_commit(
                 write_timeout: Some(Duration::ZERO),
                 ..SessionParams::default()
             },
-        );
+        )
+        .expect("pool parameters are supported");
         for _ in 0..prior_exchanges {
-            let mut response = send(&pool).await;
-            read_to_end(&mut response).await.expect("earlier response");
+            let response = send(&pool).await;
+            let mut response_source = response.source.into_source_owner().into_source_holder();
+            read_to_end(&mut response_source)
+                .await
+                .expect("earlier response");
         }
         for _ in 0..8 {
             tokio::task::yield_now().await;
@@ -199,20 +201,46 @@ fn fin_commit(
         let side = tokio::net::TcpStream::from_std(side_client).expect("side registered");
         close.send(()).expect("engine listens");
         closed_rx.recv().expect("engine sent its FIN");
+        // The channel can beat the FIN to this thread. Blocking here lets the
+        // FIN reach the socket while the driver still cannot run.
+        std::thread::sleep(Duration::from_millis(50));
         side.readable().await.expect("side byte readable");
-        let mut response = send(&pool).await;
-        let head_error = tokio::time::timeout(Duration::from_secs(5), read_to_end(&mut response))
+        // The owned driver reads before it writes, so the submission itself
+        // fails with the FIN and no byte of the request was written.
+        let OwnedGetSessionResult {
+            reservation,
+            session,
+        } = pool
+            .get_session_with_reservation(CancellationToken::never())
             .await
-            .expect("the response ends within the bound")
-            .err();
-        let (sequence_number, started) = (response.sequence_number, response.request_started());
-        drop(response);
+            .expect("acquisition succeeds");
+        drop(session);
+        let mut submission = reservation.submit_source(get(), CancellationToken::never());
+        let failed = (&mut submission).await;
+        // The submission itself carries the retry signals the driver fixed,
+        // whether it refused the request or committed it.
+        let sequence_number = submission
+            .sequence_number()
+            .expect("the driver fixes a sequence number on commit or refusal");
+        let started = !submission.request_unprocessed();
+        let head_error = match failed {
+            Ok(response) => {
+                let mut response_source = response.source.into_source_owner().into_source_holder();
+                tokio::time::timeout(Duration::from_secs(5), read_to_end(&mut response_source))
+                    .await
+                    .expect("the response ends within the bound")
+                    .err()
+            }
+            Err(error) => Some(error.code()),
+        };
         let resent = if started || head_error.is_none() {
             None
         } else {
-            let mut retry = send(&pool).await;
-            let delivered = read_to_end(&mut retry).await.is_ok();
-            Some((retry.sequence_number, delivered))
+            let retry = send(&pool).await;
+            let sequence = retry.sequence;
+            let mut retry_source = retry.source.into_source_owner().into_source_holder();
+            let delivered = read_to_end(&mut retry_source).await.is_ok();
+            Some((sequence, delivered))
         };
         let _ = pool.drain_and_join().await;
         drop(side);

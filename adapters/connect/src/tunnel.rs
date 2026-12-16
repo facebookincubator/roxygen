@@ -30,7 +30,7 @@ use std::time::Duration;
 use futures::task::AtomicWaker;
 use http::Response;
 use roxygen_connect::async_transport::HttpConnectAsyncTransport;
-use roxygen_connect::experimental::ConnectAbortExt;
+use roxygen_connect::stream::ConnectAbortExt;
 use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use tokio::io::AsyncRead;

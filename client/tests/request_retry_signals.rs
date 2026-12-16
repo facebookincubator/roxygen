@@ -5,22 +5,17 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! The signals a caller needs to retry a request that failed unstarted on a
-//! reused connection, as hyper-util's `retry_canceled_requests` does.
-//! `UniplexResponse::sequence_number` counts the requests the connection carried
-//! before, and `UniplexResponseProgressExt::request_started` reports whether any
-//! of the request was serialized.
+//! The signals a caller needs to retry a request that its connection refused
+//! before committing it, as hyper-util's `retry_canceled_requests` does. A
+//! submission's `sequence_number`, from `OwnedRequestProgressExt`, counts the
+//! requests the connection carried before, and its `request_unprocessed`
+//! reports that the driver never serialized the request.
 
 use std::io::Read;
 use std::io::Write;
-#[cfg(not(fbcode_build))]
 use std::net::Shutdown;
 use std::net::TcpListener;
-#[cfg(not(fbcode_build))]
 use std::net::TcpStream;
-#[cfg(not(fbcode_build))]
-use std::rc::Rc;
-#[cfg(not(fbcode_build))]
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -30,12 +25,12 @@ use roxygen_core::source::HttpSource;
 use roxygen_core::source_holder::HttpSourceHolder;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::tokio_host::ManagedWorker;
-use roxygen_session::experimental::UniplexResponseProgressExt;
+use roxygen_session::owned::OwnedRequestProgressExt;
 
 use crate::connector::ConnectionParams;
 use crate::connector::SessionParams;
-use crate::pool::GetSessionResult;
-use crate::pool::HttpSessionPool;
+use crate::owned::OwnedGetSessionResult;
+use crate::owned::OwnedHttpSessionPool;
 use crate::pool::PoolParams;
 
 #[test]
@@ -67,7 +62,7 @@ fn a_pooled_connection_reports_its_earlier_requests_and_each_request_s_start() {
     let call = worker
         .handle()
         .call_local(move |context| async move {
-            let pool = HttpSessionPool::new(
+            let pool = OwnedHttpSessionPool::new(
                 context,
                 SocketAddress::new(address.ip().to_string(), address.port()),
                 PoolParams {
@@ -81,10 +76,11 @@ fn a_pooled_connection_reports_its_earlier_requests_and_each_request_s_start() {
                     write_timeout: Some(Duration::ZERO),
                     ..SessionParams::default()
                 },
-            );
+            )
+            .expect("pool parameters are supported");
             let mut seen = Vec::new();
             for _ in 0..2 {
-                let GetSessionResult {
+                let OwnedGetSessionResult {
                     reservation,
                     session,
                 } = pool
@@ -93,7 +89,7 @@ fn a_pooled_connection_reports_its_earlier_requests_and_each_request_s_start() {
                     .expect("acquisition succeeds");
                 let request =
                     HttpFixedSource::make_get_request(b"/", None).expect("test request is valid");
-                let mut response = session
+                let response = session
                     .send_reserved_request(
                         HttpSourceHolder::new(Box::new(request)),
                         reservation,
@@ -101,15 +97,15 @@ fn a_pooled_connection_reports_its_earlier_requests_and_each_request_s_start() {
                     )
                     .await
                     .expect("request is sent");
-                let head = response
-                    .source
+                let mut response_source = response.source.into_source_owner().into_source_holder();
+                let head = response_source
                     .read_header_event()
                     .await
                     .expect("response head");
                 assert!(head.eom());
-                seen.push((response.sequence_number, response.request_started()));
-                drop(response);
-                while session.active_transactions() != 0 {
+                seen.push((response.sequence, !response.request.request_unprocessed()));
+                drop(response_source);
+                while session.in_flight() != 0 {
                     tokio::task::yield_now().await;
                 }
             }
@@ -135,7 +131,6 @@ fn a_pooled_connection_reports_its_earlier_requests_and_each_request_s_start() {
 }
 
 /// Reads one request head from `stream`, keeping any bytes after it in `input`.
-#[cfg(not(fbcode_build))]
 fn read_request_head(stream: &mut TcpStream, input: &mut Vec<u8>) {
     let mut buffer = [0; 1024];
     let end = loop {
@@ -150,24 +145,23 @@ fn read_request_head(stream: &mut TcpStream, input: &mut Vec<u8>) {
 }
 
 /// What `stale_reused_connection` recorded about the second request.
-#[cfg(not(fbcode_build))]
 #[derive(Debug, PartialEq)]
 struct StaleReuse {
-    sequence_number: u64,
-    started_before_the_eof: bool,
-    started_after: bool,
-    /// The head read's error, or `None` if the read is still pending at the bound.
-    head_error: Option<roxygen_core::error::HttpErrorCode>,
+    sequence_number: Option<u64>,
+    unprocessed: bool,
+    /// The submission's error.
+    error: Option<roxygen_core::error::HttpErrorCode>,
     /// What the engine received after its FIN.
     engine_received: Vec<u8>,
 }
 
 /// Reuses a pooled connection that carried one request for a second request,
-/// with session timers off. The second request's session writer is held (the
-/// session's `test-hooks` feature) while the engine closes its side (FIN), as
-/// when that FIN and the request's commit fall in one turn. This is the case
-/// that hyper-util's `retry_canceled_requests` handles.
-#[cfg(not(fbcode_build))]
+/// with session timers off. The caller holds a reservation on the connection
+/// while the engine closes its side (FIN) and the driver reads that FIN, then
+/// submits, so the driver refuses the request before committing it. The
+/// same-turn race, where the FIN and the commit fall in one worker turn, is
+/// covered by the read-before-write tests; this is the retry signal itself,
+/// the case that hyper-util's `retry_canceled_requests` handles.
 fn stale_reused_connection() -> StaleReuse {
     let listener = TcpListener::bind("127.0.0.1:0").expect("engine binds");
     let address = listener.local_addr().expect("engine address");
@@ -193,7 +187,7 @@ fn stale_reused_connection() -> StaleReuse {
     let call = worker
         .handle()
         .call_local(move |context| async move {
-            let pool = HttpSessionPool::new(
+            let pool = OwnedHttpSessionPool::new(
                 context,
                 SocketAddress::new(address.ip().to_string(), address.port()),
                 PoolParams {
@@ -207,106 +201,95 @@ fn stale_reused_connection() -> StaleReuse {
                     write_timeout: Some(Duration::ZERO),
                     ..SessionParams::default()
                 },
-            );
+            )
+            .expect("pool parameters are supported");
             let get = || {
                 HttpSourceHolder::new(Box::new(
                     HttpFixedSource::make_get_request(b"/", None).expect("test request is valid"),
                 ))
             };
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session,
             } = pool
                 .get_session_with_reservation(CancellationToken::never())
                 .await
                 .expect("first acquisition succeeds");
-            let mut first = session
+            let first = session
                 .send_reserved_request(get(), reservation, CancellationToken::never())
                 .await
                 .expect("first request is sent");
+            let mut first_source = first.source.into_source_owner().into_source_holder();
             assert!(
-                first
-                    .source
+                first_source
                     .read_header_event()
                     .await
                     .expect("first response head")
                     .eom()
             );
-            drop(first);
-            while session.active_transactions() != 0 {
+            drop(first_source);
+            drop(first.request);
+            while session.in_flight() != 0 {
                 tokio::task::yield_now().await;
             }
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session: reused,
             } = pool
                 .get_session_with_reservation(CancellationToken::never())
                 .await
                 .expect("second acquisition succeeds");
-            let release = Rc::new(tokio::sync::Notify::new());
-            reused.hold_writer_for_test(Rc::clone(&release));
-            let mut response = reused
-                .send_reserved_request(get(), reservation, CancellationToken::never())
-                .await
-                .expect("second request is committed");
-            let started_before_the_eof = response.request_started();
             close.send(()).expect("engine waits for the FIN request");
-            // Loopback delivers the FIN immediately, and the session reads it
-            // during this sleep.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            release.notify_one();
-            let head_error = tokio::time::timeout(
-                Duration::from_millis(300),
-                response.source.read_header_event(),
-            )
-            .await
-            .ok()
-            .map(|head| head.err().expect("no response head arrives").code());
+            // The driver reads the FIN and closes the idle connection while
+            // the reservation is still held.
+            let _ = tokio::time::timeout(Duration::from_secs(5), reused.wait_closed())
+                .await
+                .expect("the driver closes the connection on the FIN");
+            let mut submission = reservation.submit_source(get(), CancellationToken::never());
+            let error = tokio::time::timeout(Duration::from_secs(5), &mut submission)
+                .await
+                .expect("the submission resolves within the bound")
+                .err()
+                .map(|error| error.code());
             let outcome = (
-                response.sequence_number,
-                started_before_the_eof,
-                response.request_started(),
-                head_error,
+                submission.sequence_number(),
+                submission.request_unprocessed(),
+                error,
             );
-            drop(response);
             let _ = pool.drain_and_join().await;
             outcome
         })
         .expect("client task is admitted");
-    let (sequence_number, started_before_the_eof, started_after, head_error) =
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("test runtime")
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(10), call)
-                    .await
-                    .expect("bounded client task")
-            })
-            .expect("client task completes");
+    let (sequence_number, unprocessed, error) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime")
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), call)
+                .await
+                .expect("bounded client task")
+        })
+        .expect("client task completes");
     worker.shutdown().expect("client worker shuts down");
     StaleReuse {
         sequence_number,
-        started_before_the_eof,
-        started_after,
-        head_error,
+        unprocessed,
+        error,
         engine_received: engine.join().expect("engine finishes"),
     }
 }
 
-/// The request fails unstarted with `TRANSPORT_EOF` on the reused connection
-/// and is never written, which meets hyper-util's retry condition
-/// (`sequence_number != 0 && !request_started()`).
-#[cfg(not(fbcode_build))]
+/// The submission itself fails with `TRANSPORT_EOF` on the reused connection
+/// and the request is never written, which meets hyper-util's retry condition:
+/// a nonzero sequence number and a request that the driver left unprocessed.
 #[test]
-fn a_request_committed_on_a_stale_reused_connection_fails_unstarted() {
+fn a_request_on_a_stale_reused_connection_fails_unprocessed() {
     assert_eq!(
         stale_reused_connection(),
         StaleReuse {
-            sequence_number: 1,
-            started_before_the_eof: false,
-            started_after: false,
-            head_error: Some(roxygen_core::error::HttpErrorCode::TRANSPORT_EOF),
+            sequence_number: Some(1),
+            unprocessed: true,
+            error: Some(roxygen_core::error::HttpErrorCode::TRANSPORT_EOF),
             engine_received: Vec::new(),
         }
     );

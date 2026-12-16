@@ -388,21 +388,6 @@ impl SessionTransport for Wire {
         self.state.borrow_mut().close = Some(FixtureClose::Reset);
         Ok(())
     }
-
-    fn byte_event_capability(
-        &self,
-        _context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        Ok(ByteEventCapability::Unsupported)
-    }
-
-    fn register_byte_event(
-        &self,
-        _context: &WorkerContext,
-        _registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        Err(ByteEventRegistrationError::Unsupported)
-    }
 }
 
 /// One session on a [`Wire`], with its observer installed before it runs.

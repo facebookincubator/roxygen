@@ -14,7 +14,6 @@ use std::task::Poll;
 use std::time::Duration;
 
 use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::byte_event::HttpByteEventRegistration;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::headers::HttpHeaderCode;
@@ -24,8 +23,6 @@ use roxygen_core::rfc2616::is_request_body_allowed;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_transport::byte_event::ByteEventWriteFlags;
-use roxygen_transport::byte_stream::ByteEventCapability;
-use roxygen_transport::byte_stream::ByteEventRegistrationError;
 use roxygen_transport::byte_stream::ByteStreamTransport;
 use roxygen_transport::byte_stream::LocalTransportFuture;
 use roxygen_transport::byte_stream::OwnedReader;
@@ -51,14 +48,6 @@ pub(crate) fn capture_panic(first: &mut Option<PanicPayload>, callback: impl FnO
         } else {
             roxygen_runtime::panic::discard_panic(payload);
         }
-    }
-}
-
-pub(crate) fn retain_first_panic(first: &mut Option<PanicPayload>, next: Option<PanicPayload>) {
-    if first.is_none() {
-        *first = next;
-    } else if let Some(payload) = next {
-        roxygen_runtime::panic::discard_panic(payload);
     }
 }
 
@@ -238,7 +227,8 @@ fn session_read(result: Result<TransportRead, HttpError>) -> Result<SessionRead,
 ///
 /// Every `ByteStreamTransport`, including `OwnedByteStream`, implements this
 /// surface. The separate trait permits deterministic session tests without
-/// exposing the transport crate's private I/O adapter.
+/// exposing the transport crate's private I/O adapter. The drivers handle byte-event
+/// registrations themselves, so a transport's own byte events are not used.
 pub trait SessionTransport: 'static {
     /// Acquires an optional exclusive writer, which times its writes with
     /// `timeout`. Unsupported configurations retain the ordinary single-write
@@ -293,17 +283,6 @@ pub trait SessionTransport: 'static {
     fn peer_identity(&self, _context: &WorkerContext) -> Result<Option<PeerIdentity>, HttpError> {
         Ok(None)
     }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError>;
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError>;
 }
 
 impl<T: ByteStreamTransport> SessionTransport for T {
@@ -401,24 +380,9 @@ impl<T: ByteStreamTransport> SessionTransport for T {
     fn peer_identity(&self, context: &WorkerContext) -> Result<Option<PeerIdentity>, HttpError> {
         ByteStreamTransport::peer_identity(self, context)
     }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        ByteStreamTransport::byte_event_capability(self, context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        ByteStreamTransport::register_byte_event(self, context, registration)
-    }
 }
 
-/// Byte-stream and per-stream options for `UniplexSession` and the owned drivers.
+/// Byte-stream and per-stream options for the owned drivers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionConfig {
     /// Size limit of the ingress and egress buffers, and of an HTTP/1.1 stream's unread body.
@@ -445,23 +409,21 @@ pub struct SessionConfig {
     pub drain_request_body_on_drop: bool,
     /// Keep downstream HTTP/1 admission open during a local drain until the next
     /// response can carry `Connection: close`. The owned HTTP/1.1 downstream driver applies
-    /// it by the same rules, the owned HTTP/1.1 upstream driver rejects it, and owned HTTP/2
-    /// ignores it.
+    /// it, the owned HTTP/1.1 upstream driver rejects it, and owned HTTP/2 ignores it.
     pub wait_for_http1_response_on_drain: bool,
     /// Fail a downstream HTTP/1.1 connection, as a reset does, when the peer's EOF
     /// arrives while a transaction other than an established tunnel is open. Reads continue
     /// past a request that closes the connection so that the EOF is seen. The owned HTTP/1.1
-    /// downstream driver applies it by the same rules, the owned upstream drivers reject it,
-    /// and owned HTTP/2 ignores it. HTTP/2 sessions use
-    /// `Http2SessionConfig::abort_streams_on_eof`.
+    /// downstream driver applies it and the owned HTTP/1.1 upstream driver
+    /// rejects it. Owned HTTP/2 ignores it in both roles and checks
+    /// `Http2SessionConfig::abort_streams_on_eof` instead.
     pub abort_exchanges_on_eof: bool,
     /// Deliver queued ingress before an abort. Off by default. When a stream's ingress is
     /// aborted (a peer reset, a transport EOF or read error, a connection error), the head
     /// and body events its source already queued reach the reader, in order, before the
     /// error, instead of being discarded. hyper's body channel and h2 also deliver received
-    /// data before a later error. Applies in both directions. The owned HTTP/1.1 upstream
-    /// driver and the owned HTTP/2 driver's upstream role support it, and the other owned
-    /// drivers reject it.
+    /// data before a later error. The upstream drivers support it, for HTTP/1.1 and
+    /// HTTP/2 alike, and the downstream drivers reject it.
     pub deliver_ingress_before_abort: bool,
     /// Send bodiless upstream HTTP/1.1 requests without body framing. Off by default. A
     /// request whose head ends the message and carries neither `Content-Length` nor a
@@ -477,7 +439,7 @@ pub struct SessionConfig {
     /// written and the session closes immediately, as hyper drops its unflushed buffer and
     /// the I/O. Without it, that output drains to a peer that may have stopped reading.
     /// HTTP/2 sessions and the owned upstream drivers ignore it, and the owned HTTP/1.1
-    /// downstream driver applies it by the same rules.
+    /// downstream driver applies it.
     pub non_abortive_close: bool,
     /// Keep HTTP/2 request methods as exact, case-sensitive RFC tokens. Off by default.
     /// HTTP/1 always uses llhttp's recognized method table, independently of this option.
@@ -491,13 +453,13 @@ pub struct SessionConfig {
     /// `trailers`. Sent heads are encoded with their values as stored. An empty
     /// `content-length` is kept, and its stream's body is checked against zero, as h2
     /// treats it. HTTP/1.1 sessions ignore this option and trim optional whitespace, as
-    /// `httparse` does. The owned downstream HTTP/2 driver (`OwnedH2Session`) applies it as
-    /// a downstream session does, and the owned upstream HTTP/2 driver rejects it.
+    /// `httparse` does. The owned downstream HTTP/2 driver (`OwnedH2Session`) applies it,
+    /// and the owned upstream HTTP/2 driver rejects it.
     pub verbatim_http2_header_values: bool,
     /// Add a `Date` header to each response that lacks one
     /// (`Http1xCodec::set_add_date_header_to_response`,
     /// `Http2Codec::set_add_date_header_to_response`). On by default. Upstream sessions ignore
-    /// it, and the owned downstream drivers apply it as a downstream session does.
+    /// it, and the owned downstream drivers apply it.
     pub add_date_header_to_response: bool,
 }
 
@@ -598,4 +560,399 @@ pub(crate) fn request_has_forbidden_body(message: &mut roxygen_core::message::Ht
 
 pub(crate) fn invalid_transition(message: impl AsRef<[u8]>) -> HttpError {
     HttpError::with_message(HttpErrorCode::INVALID_STATE_TRANSITION, message)
+}
+
+/// The wire code for a source's `complete` error.
+pub(crate) fn source_complete_reset_code(code: HttpErrorCode) -> HttpErrorCode {
+    match code {
+        HttpErrorCode::NO_ERROR | HttpErrorCode::CANCEL | HttpErrorCode::FLOW_CONTROL_ERROR => code,
+        HttpErrorCode::CORO_CANCELLED | HttpErrorCode::READ_TIMEOUT => HttpErrorCode::CANCEL,
+        HttpErrorCode::INVALID_STATE_TRANSITION => HttpErrorCode::MESSAGE_ERROR,
+        HttpErrorCode::CONTENT_LENGTH_MISMATCH => HttpErrorCode::CONTENT_LENGTH_MISMATCH,
+        _ => HttpErrorCode::INTERNAL_ERROR,
+    }
+}
+
+#[cfg(test)]
+mod read_retirement_tests {
+    use std::future::Future;
+    use std::future::poll_fn;
+    use std::pin::Pin;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::task::Waker;
+
+    use roxygen_core::message::SocketAddress;
+    use roxygen_runtime::cancellation::CancellationSource;
+    use roxygen_transport::byte_stream::ByteStreamTransport;
+    use roxygen_transport::byte_stream::PeerIdentity;
+    use roxygen_transport::byte_stream::TransportRead;
+    use roxygen_transport::byte_stream::WriteInfo;
+
+    use super::*;
+
+    fn record_read_event(events: &Mutex<Vec<&'static str>>, event: &'static str) {
+        events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event);
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("blanket read cause")]
+    struct BlanketReadCause {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        panic_drop: bool,
+    }
+
+    impl Drop for BlanketReadCause {
+        fn drop(&mut self) {
+            record_read_event(&self.events, "cause_drop");
+            if self.panic_drop {
+                std::panic::panic_any(SecondaryReadPanic(Arc::clone(&self.events)));
+            }
+        }
+    }
+
+    struct SecondaryReadPanic(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Drop for SecondaryReadPanic {
+        fn drop(&mut self) {
+            record_read_event(&self.0, "secondary_payload_drop");
+        }
+    }
+
+    struct BlanketReadFuture {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        pending_first: bool,
+        panic_poll: bool,
+        panic_drop: bool,
+        panic_cause: bool,
+    }
+
+    impl Future for BlanketReadFuture {
+        type Output = Result<TransportRead, HttpError>;
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+            record_read_event(&self.events, "poll");
+            if std::mem::take(&mut self.pending_first) {
+                context.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if self.panic_poll {
+                panic!("blanket read poll");
+            }
+            record_read_event(&self.events, "ready_error");
+            Poll::Ready(Err(HttpError::new(HttpErrorCode::TRANSPORT_READ_ERROR)
+                .with_cause(Arc::new(BlanketReadCause {
+                    events: Arc::clone(&self.events),
+                    panic_drop: self.panic_cause,
+                }))))
+        }
+    }
+
+    impl Drop for BlanketReadFuture {
+        fn drop(&mut self) {
+            record_read_event(&self.events, "child_drop");
+            if self.panic_drop {
+                panic!("blanket read child drop");
+            }
+        }
+    }
+
+    struct BlanketReadTransport {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        pending_first: bool,
+        panic_poll: bool,
+        panic_drop: bool,
+        panic_cause: bool,
+    }
+
+    impl ByteStreamTransport for BlanketReadTransport {
+        fn read(
+            &self,
+            _context: &WorkerContext,
+            _maximum: usize,
+            _allocation_size: usize,
+            _timeout: Duration,
+            _cancellation: CancellationToken,
+        ) -> LocalTransportFuture<Result<TransportRead, HttpError>> {
+            record_read_event(&self.events, "admitted");
+            Box::pin(BlanketReadFuture {
+                events: Arc::clone(&self.events),
+                pending_first: self.pending_first,
+                panic_poll: self.panic_poll,
+                panic_drop: self.panic_drop,
+                panic_cause: self.panic_cause,
+            })
+        }
+
+        fn write(
+            &self,
+            _context: &WorkerContext,
+            _data: BufQueue,
+            _timeout: Duration,
+            _cancellation: CancellationToken,
+        ) -> LocalTransportFuture<Result<WriteInfo, TransportWriteError>> {
+            unreachable!("read-only fixture")
+        }
+
+        fn shutdown_write(&self, _context: &WorkerContext) -> Result<(), HttpError> {
+            unreachable!("read-only fixture")
+        }
+
+        fn close(&self, _context: &WorkerContext) -> Result<(), HttpError> {
+            unreachable!("read-only fixture")
+        }
+
+        fn close_with_reset(&self, _context: &WorkerContext) -> Result<(), HttpError> {
+            unreachable!("read-only fixture")
+        }
+
+        fn local_address(&self, _context: &WorkerContext) -> Result<SocketAddress, HttpError> {
+            unreachable!("read-only fixture")
+        }
+
+        fn peer_address(&self, _context: &WorkerContext) -> Result<SocketAddress, HttpError> {
+            unreachable!("read-only fixture")
+        }
+
+        fn peer_identity(
+            &self,
+            _context: &WorkerContext,
+        ) -> Result<Option<PeerIdentity>, HttpError> {
+            unreachable!("read-only fixture")
+        }
+    }
+
+    #[test]
+    fn blanket_transport_read_destroys_child_and_ready_error() {
+        let observations = crate::http1_tests::run_on_worker(|context| {
+            Box::pin(async move {
+                let mut observations = Vec::new();
+                for pending_first in [false, true] {
+                    for (panic_drop, panic_cause) in [(false, false), (true, false), (true, true)] {
+                        let events = Arc::new(Mutex::new(Vec::with_capacity(9)));
+                        let transport = BlanketReadTransport {
+                            events: Arc::clone(&events),
+                            pending_first,
+                            panic_poll: false,
+                            panic_drop,
+                            panic_cause,
+                        };
+                        let cancellation = CancellationSource::new();
+                        let mut read = SessionTransport::read(
+                            &transport,
+                            &context,
+                            1,
+                            1,
+                            Duration::ZERO,
+                            cancellation.token(),
+                        );
+                        let (panic_message, returned_code, output_drop_panicked) =
+                            match catch_future_unwind(pin!(Some(read.as_mut()))).await {
+                                Ok(result) => {
+                                    record_read_event(&events, "output_returned");
+                                    let code = result.as_ref().err().map(HttpError::code);
+                                    let panicked =
+                                        catch_unwind(AssertUnwindSafe(|| drop(result))).is_err();
+                                    (None, code, panicked)
+                                }
+                                Err(payload) => {
+                                    record_read_event(&events, "caught_panic");
+                                    let matches = payload.downcast_ref::<&str>()
+                                        == Some(&"blanket read child drop");
+                                    drop(payload);
+                                    (Some(matches), None, false)
+                                }
+                            };
+                        let wrapper_drop_panicked =
+                            catch_unwind(AssertUnwindSafe(|| drop(read))).is_err();
+                        record_read_event(&events, "wrapper_dropped");
+                        let events = events
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone();
+                        observations.push((
+                            pending_first,
+                            panic_drop,
+                            panic_cause,
+                            panic_message,
+                            returned_code,
+                            output_drop_panicked,
+                            wrapper_drop_panicked,
+                            events,
+                        ));
+                    }
+                }
+                observations
+            })
+        });
+        for (
+            pending_first,
+            panic_drop,
+            panic_cause,
+            panic_message,
+            code,
+            output_panicked,
+            wrapper_panicked,
+            events,
+        ) in &observations
+        {
+            assert_eq!(
+                *panic_message,
+                panic_drop.then_some(true),
+                "{observations:?}"
+            );
+            assert_eq!(
+                *code,
+                (!panic_drop).then_some(HttpErrorCode::TRANSPORT_READ_ERROR),
+                "{observations:?}"
+            );
+            assert!(!output_panicked, "{observations:?}");
+            assert!(!wrapper_panicked, "{observations:?}");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| **event == "cause_drop")
+                    .count(),
+                1,
+                "ready error must be destroyed: {observations:?}"
+            );
+            let mut expected = vec!["admitted", "poll"];
+            if *pending_first {
+                expected.push("poll");
+            }
+            expected.extend(["ready_error", "child_drop"]);
+            if *panic_drop {
+                expected.push("cause_drop");
+                if *panic_cause {
+                    expected.push("secondary_payload_drop");
+                }
+                expected.push("caught_panic");
+            } else {
+                expected.extend(["output_returned", "cause_drop"]);
+            }
+            expected.push("wrapper_dropped");
+            assert_eq!(*events, expected, "{observations:?}");
+        }
+    }
+
+    #[test]
+    fn blanket_transport_read_poll_panic_and_abandonment_drop_child_once() {
+        let observations = crate::http1_tests::run_on_worker(|context| {
+            Box::pin(async move {
+                let mut observations = Vec::new();
+                for (polls, pending_first, panic_poll) in [
+                    (0, false, false),
+                    (1, true, false),
+                    (1, false, true),
+                    (2, true, true),
+                ] {
+                    let events = Arc::new(Mutex::new(Vec::with_capacity(7)));
+                    let transport = BlanketReadTransport {
+                        events: Arc::clone(&events),
+                        pending_first,
+                        panic_poll,
+                        panic_drop: false,
+                        panic_cause: false,
+                    };
+                    let cancellation = CancellationSource::new();
+                    let mut read = SessionTransport::read(
+                        &transport,
+                        &context,
+                        1,
+                        1,
+                        Duration::ZERO,
+                        cancellation.token(),
+                    );
+                    let mut task_context = Context::from_waker(Waker::noop());
+                    let mut pending_polls = 0;
+                    let mut panic_message = None;
+                    for _ in 0..polls {
+                        match catch_unwind(AssertUnwindSafe(|| {
+                            read.as_mut().poll(&mut task_context)
+                        })) {
+                            Ok(Poll::Pending) => pending_polls += 1,
+                            Ok(Poll::Ready(result)) => {
+                                record_read_event(&events, "unexpected_ready");
+                                drop(result);
+                                break;
+                            }
+                            Err(payload) => {
+                                record_read_event(&events, "poll_panic_caught");
+                                panic_message = Some(
+                                    payload.downcast_ref::<&str>() == Some(&"blanket read poll"),
+                                );
+                                drop(payload);
+                                break;
+                            }
+                        }
+                    }
+                    record_read_event(&events, "before_wrapper_drop");
+                    let wrapper_panicked = catch_unwind(AssertUnwindSafe(|| drop(read))).is_err();
+                    record_read_event(&events, "wrapper_dropped");
+                    let events = events
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    observations.push((
+                        polls,
+                        panic_poll,
+                        pending_polls,
+                        panic_message,
+                        wrapper_panicked,
+                        events,
+                    ));
+                }
+                observations
+            })
+        });
+        for (polls, panic_poll, pending_polls, panic_message, wrapper_panicked, events) in
+            &observations
+        {
+            assert_eq!(
+                *panic_message,
+                panic_poll.then_some(true),
+                "{observations:?}"
+            );
+            assert_eq!(
+                *pending_polls,
+                polls - usize::from(*panic_poll),
+                "{observations:?}"
+            );
+            assert!(!wrapper_panicked, "{observations:?}");
+            let mut expected = vec!["admitted"];
+            expected.extend(std::iter::repeat_n("poll", *polls));
+            if *panic_poll {
+                expected.extend(["child_drop", "poll_panic_caught", "before_wrapper_drop"]);
+            } else {
+                expected.extend(["before_wrapper_drop", "child_drop"]);
+            }
+            expected.push("wrapper_dropped");
+            assert_eq!(*events, expected, "{observations:?}");
+        }
+    }
+
+    async fn catch_future_unwind<F: Future>(
+        mut slot: Pin<&mut Option<F>>,
+    ) -> Result<F::Output, Box<dyn std::any::Any + Send>> {
+        let result = poll_fn(|context| {
+            catch_unwind(AssertUnwindSafe(|| {
+                slot.as_mut()
+                    .as_pin_mut()
+                    .expect("polled after completion")
+                    .poll(context)
+            }))
+            .map_or_else(|payload| Poll::Ready(Err(payload)), |poll| poll.map(Ok))
+        })
+        .await;
+        let dropped = catch_unwind(AssertUnwindSafe(|| slot.set(None)));
+        match (result, dropped) {
+            (Err(payload), _) => Err(payload),
+            (Ok(output), Ok(())) => Ok(output),
+            (Ok(_), Err(payload)) => Err(payload),
+        }
+    }
 }

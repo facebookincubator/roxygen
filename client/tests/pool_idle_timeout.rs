@@ -14,14 +14,9 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::rc::Weak;
 use std::sync::Arc;
-use std::task::Context;
-use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -51,20 +46,15 @@ use roxygen_runtime::worker::WorkerCall;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_server::scoped_server::ScopedHttpServer;
 use roxygen_server::server::ServerConfig;
-use roxygen_session::session::LifecycleEvent;
-use roxygen_session::session::LifecycleObserver;
-use roxygen_session::session::RequestReservation;
-use roxygen_session::uniplex::UniplexResponse;
 
-use crate::connector::ClientSession;
 use crate::connector::ConnectionParams;
-use crate::connector::LocalClientFuture;
 use crate::connector::SessionParams;
-use crate::pool::GetSessionResult;
-use crate::pool::HttpSessionPool;
-use crate::pool::IdleSessionObserver;
+use crate::owned::OwnedClientReservation;
+use crate::owned::OwnedClientResponse;
+use crate::owned::OwnedClientSession;
+use crate::owned::OwnedGetSessionResult;
+use crate::owned::OwnedHttpSessionPool;
 use crate::pool::IdleSweep;
-use crate::pool::PoolError;
 use crate::pool::PoolParams;
 use crate::pool::SessionReuseOrder;
 
@@ -224,7 +214,7 @@ where
     );
 }
 
-fn pool(context: WorkerContext, address: SocketAddr, max_connections: u32) -> HttpSessionPool {
+fn pool(context: WorkerContext, address: SocketAddr, max_connections: u32) -> OwnedHttpSessionPool {
     pool_with_order(
         context,
         address,
@@ -238,7 +228,7 @@ fn pool_with_order(
     address: SocketAddr,
     max_connections: u32,
     reuse_order: SessionReuseOrder,
-) -> HttpSessionPool {
+) -> OwnedHttpSessionPool {
     pool_with(context, address, max_connections, reuse_order, IDLE)
 }
 
@@ -248,7 +238,7 @@ fn pool_with(
     max_connections: u32,
     reuse_order: SessionReuseOrder,
     idle_timeout: Duration,
-) -> HttpSessionPool {
+) -> OwnedHttpSessionPool {
     pool_with_sweep(
         context,
         address,
@@ -266,7 +256,7 @@ fn pool_with_sweep(
     reuse_order: SessionReuseOrder,
     idle_timeout: Duration,
     idle_sweep: IdleSweep,
-) -> HttpSessionPool {
+) -> OwnedHttpSessionPool {
     new_pool(
         context,
         address,
@@ -282,14 +272,14 @@ fn pool_with_sweep(
 }
 
 /// A native pool to `address` with the connection limit, idle timeout, reuse
-/// order and sweep from `params`. Its sessions report to `lifecycle_observer`.
+/// order and sweep from `params`. Its sessions report to `upstream_observer`.
 fn new_pool(
     context: WorkerContext,
     address: SocketAddr,
     params: PoolParams,
-    lifecycle_observer: Option<Rc<dyn LifecycleObserver>>,
-) -> HttpSessionPool {
-    HttpSessionPool::new(
+    upstream_observer: Option<Rc<dyn roxygen_session::owned::OwnedUpstreamObserver>>,
+) -> OwnedHttpSessionPool {
+    OwnedHttpSessionPool::new(
         context,
         SocketAddress::new(address.ip().to_string(), address.port()),
         PoolParams {
@@ -303,17 +293,18 @@ fn new_pool(
             stream_read_timeout: Some(Duration::ZERO),
             connection_read_timeout: Some(Duration::ZERO),
             write_timeout: Some(Duration::ZERO),
-            lifecycle_observer,
+            upstream_observer,
             ..SessionParams::default()
         },
     )
+    .expect("pool parameters are supported")
 }
 
 async fn send(
-    session: &ClientSession,
-    reservation: RequestReservation,
+    session: &OwnedClientSession,
+    reservation: OwnedClientReservation,
     path: &[u8],
-) -> UniplexResponse {
+) -> OwnedClientResponse {
     let request = HttpFixedSource::make_get_request(path, None).expect("test request is valid");
     session
         .send_reserved_request(
@@ -328,12 +319,12 @@ async fn send(
 /// Reads a 200 response head, then `pause` before the first body event and
 /// `pause_after_first` after it, and returns the whole body.
 async fn read_response(
-    mut response: UniplexResponse,
+    response: OwnedClientResponse,
     pause: Duration,
     pause_after_first: Duration,
 ) -> Vec<u8> {
-    let head = response
-        .source
+    let mut response_source = response.source.into_source_owner().into_source_holder();
+    let head = response_source
         .read_header_event()
         .await
         .expect("response head");
@@ -343,8 +334,7 @@ async fn read_response(
     let mut eom = head.eom();
     let mut first = true;
     while !eom {
-        let event = response
-            .source
+        let event = response_source
             .read_body_event(u32::MAX)
             .await
             .expect("response body");
@@ -362,8 +352,8 @@ async fn read_response(
 
 /// Sends `path` on a reserved session and returns its whole response body.
 async fn exchange(
-    session: &ClientSession,
-    reservation: RequestReservation,
+    session: &OwnedClientSession,
+    reservation: OwnedClientReservation,
     path: &[u8],
 ) -> Vec<u8> {
     read_response(
@@ -374,22 +364,22 @@ async fn exchange(
     .await
 }
 
-async fn acquire(pool: &HttpSessionPool) -> GetSessionResult {
+async fn acquire(pool: &OwnedHttpSessionPool) -> OwnedGetSessionResult {
     pool.get_session_with_reservation(CancellationToken::never())
         .await
         .expect("acquisition succeeds")
 }
 
 /// Waits until the session stops counting the finished exchange as active.
-async fn settle(session: &ClientSession) {
-    while session.active_transactions() != 0 {
+async fn settle(session: &OwnedClientSession) {
+    while session.in_flight() != 0 {
         tokio::task::yield_now().await;
     }
 }
 
 /// Runs one exchange on the pool's next session and returns that session.
-async fn one_exchange(pool: &HttpSessionPool) -> ClientSession {
-    let GetSessionResult {
+async fn one_exchange(pool: &OwnedHttpSessionPool) -> OwnedClientSession {
+    let OwnedGetSessionResult {
         reservation,
         session,
     } = acquire(pool).await;
@@ -400,7 +390,9 @@ async fn one_exchange(pool: &HttpSessionPool) -> ClientSession {
 
 /// Opens two sessions, then idles them in order: the second is the most
 /// recently used.
-async fn two_idle_sessions(pool: &HttpSessionPool) -> (ClientSession, ClientSession) {
+async fn two_idle_sessions(
+    pool: &OwnedHttpSessionPool,
+) -> (OwnedClientSession, OwnedClientSession) {
     let first = acquire(pool).await;
     let second = acquire(pool).await;
     assert_ne!(
@@ -461,7 +453,7 @@ fn idle_session_is_retired_and_replaced() {
                 .await
                 .expect("the retired session closes")
                 .expect("the retired session closes cleanly");
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session: second,
             } = acquire(&pool).await;
@@ -482,7 +474,7 @@ fn session_streaming_a_long_response_is_not_retired() {
     run_on_worker(move |context| {
         Box::pin(async move {
             let pool = pool(context, address, 1);
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session: first,
             } = acquire(&pool).await;
@@ -492,7 +484,7 @@ fn session_streaming_a_long_response_is_not_retired() {
                 "the response outlives four idle timeouts"
             );
             assert!(!first.is_draining(), "the streaming session is not retired");
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session: second,
             } = acquire(&pool).await;
@@ -513,7 +505,7 @@ fn silent_exchange_is_not_retired() {
     run_on_worker(move |context| {
         Box::pin(async move {
             let pool = pool(context, address, 1);
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session: first,
             } = acquire(&pool).await;
@@ -536,7 +528,7 @@ fn backpressured_response_is_not_retired() {
     run_on_worker(move |context| {
         Box::pin(async move {
             let pool = pool(context, address, 1);
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session: first,
             } = acquire(&pool).await;
@@ -565,7 +557,7 @@ fn buffered_response_survives_a_slow_consumer() {
     run_on_worker(move |context| {
         Box::pin(async move {
             let pool = pool(context, address, 1);
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session,
             } = acquire(&pool).await;
@@ -586,7 +578,7 @@ fn reserved_session_is_not_retired() {
     run_on_worker(move |context| {
         Box::pin(async move {
             let pool = pool(context, address, 1);
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session,
             } = acquire(&pool).await;
@@ -606,7 +598,7 @@ fn waiter_takes_the_released_session() {
         Box::pin(async move {
             let pool = pool(context, address, 1);
             let first = acquire(&pool).await;
-            let second = pool.get_session_with_reservation(CancellationToken::never());
+            let second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             tokio::pin!(second);
             tokio::select! {
                 _ = &mut second => panic!("the waiter was served while the only session was reserved"),
@@ -614,7 +606,7 @@ fn waiter_takes_the_released_session() {
             }
             assert!(!first.session.is_draining());
             drop(first.reservation);
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session,
             } = second.await.expect("the waiter is served");
@@ -624,379 +616,6 @@ fn waiter_takes_the_released_session() {
                 "the waiter reuses the released session"
             );
             assert_eq!(exchange(&session, reservation, b"/").await, b"ok");
-        })
-    });
-}
-
-/// Reserves an exchange on each of `sessions` the first time the pool's idle
-/// session count changes, as an application callback may while the pool drains
-/// a session that it retires.
-struct ReserveOnIdleChange {
-    sessions: Vec<ClientSession>,
-    attempted: Cell<bool>,
-    reserved: RefCell<Vec<(ClientSession, RequestReservation)>>,
-}
-
-impl IdleSessionObserver for ReserveOnIdleChange {
-    fn on_idle_sessions_changed(&self, _pool: &HttpSessionPool) {
-        if self.attempted.replace(true) {
-            return;
-        }
-        let reserved = self
-            .sessions
-            .iter()
-            .filter_map(|session| {
-                let reservation = session.reserve_request().ok()?;
-                Some((session.clone(), reservation))
-            })
-            .collect();
-        *self.reserved.borrow_mut() = reserved;
-    }
-}
-
-fn reserve_on_idle_change(
-    pool: &HttpSessionPool,
-    sessions: Vec<ClientSession>,
-) -> Rc<ReserveOnIdleChange> {
-    let observer = Rc::new(ReserveOnIdleChange {
-        sessions,
-        attempted: Cell::new(false),
-        reserved: RefCell::default(),
-    });
-    pool.set_idle_session_observer(Some(Rc::clone(&observer) as Rc<dyn IdleSessionObserver>))
-        .expect("the pool is open");
-    observer
-}
-
-/// Every reservation the callback took serves an exchange: retirement never
-/// drains a session that a caller could still reserve.
-async fn assert_reservations_served(observer: &ReserveOnIdleChange) {
-    assert!(
-        observer.attempted.get(),
-        "the callback ran during retirement"
-    );
-    let reserved = observer.reserved.take();
-    for (session, reservation) in reserved {
-        let request = HttpFixedSource::make_get_request(b"/", None).expect("test request is valid");
-        let sent = session
-            .send_reserved_request(
-                HttpSourceHolder::new(Box::new(request)),
-                reservation,
-                CancellationToken::never(),
-            )
-            .await;
-        let response = match sent {
-            Ok(response) => response,
-            Err(error) => panic!("a reservation taken during retirement failed: {error}"),
-        };
-        assert_eq!(
-            read_response(response, Duration::ZERO, Duration::ZERO).await,
-            b"ok"
-        );
-    }
-}
-
-/// Two sessions expire together; the drain of the first runs a callback that
-/// reserves the second before the retirement task reaches it.
-#[test]
-fn reservation_made_while_idle_retirement_drains_is_served() {
-    let server = start_server();
-    let address = server.address().expect("server has an address");
-    run_on_worker(move |context| {
-        Box::pin(async move {
-            let pool = pool(context, address, 2);
-            let (first, second) = two_idle_sessions(&pool).await;
-            let observer = reserve_on_idle_change(&pool, vec![first, second]);
-            pool.stamp_sessions_idle_for_test(IDLE * 2);
-            while !observer.attempted.get() {
-                tokio::task::yield_now().await;
-            }
-            assert_reservations_served(&observer).await;
-        })
-    });
-}
-
-/// As `reservation_made_while_idle_retirement_drains_is_served`, for the
-/// sessions that an acquisition retires before it selects one.
-#[test]
-fn reservation_made_while_an_acquisition_retires_sessions_is_served() {
-    let server = start_server();
-    let address = server.address().expect("server has an address");
-    run_on_worker(move |context| {
-        Box::pin(async move {
-            let pool = pool(context, address, 2);
-            let (first, second) = two_idle_sessions(&pool).await;
-            let observer = reserve_on_idle_change(&pool, vec![first.clone(), second.clone()]);
-            // The retirement task cannot run before the acquisition's first poll.
-            pool.age_idle_sessions_for_test(IDLE);
-            let GetSessionResult {
-                reservation,
-                session,
-            } = acquire(&pool).await;
-            assert_ne!(session.local_address(), first.local_address());
-            assert_ne!(session.local_address(), second.local_address());
-            assert_eq!(exchange(&session, reservation, b"/").await, b"ok");
-            assert_reservations_served(&observer).await;
-        })
-    });
-}
-
-/// Starts one acquisition from the pool, polled once, when a session gains its
-/// first reservation, as an application's lifecycle callback may. The session
-/// counts that reservation before the pool is notified of it.
-#[derive(Default)]
-struct AcquireOnActivate {
-    pool: RefCell<Weak<HttpSessionPool>>,
-    armed: Cell<bool>,
-    started: RefCell<Vec<LocalClientFuture<Result<GetSessionResult, PoolError>>>>,
-}
-
-impl LifecycleObserver for AcquireOnActivate {
-    fn on_event(&self, event: LifecycleEvent) {
-        if !matches!(event, LifecycleEvent::ActivateConnection) || !self.armed.replace(false) {
-            return;
-        }
-        let Some(pool) = self.pool.borrow().upgrade() else {
-            return;
-        };
-        let mut acquisition = pool.get_session_with_reservation(CancellationToken::never());
-        let _ = acquisition
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()));
-        self.started.borrow_mut().push(acquisition);
-    }
-}
-
-/// A reservation taken directly on a session idle past the timeout, before
-/// retirement reaches it, keeps the session: an acquisition run by the
-/// reservation's own callback must not retire it.
-#[test]
-fn reservation_on_an_expired_session_survives_an_acquisition_in_its_callback() {
-    for idle_sweep in [IdleSweep::AtExpiry, IdleSweep::Interval] {
-        let server = start_server();
-        let address = server.address().expect("server has an address");
-        run_on_worker(move |context| {
-            Box::pin(async move {
-                let observer = Rc::new(AcquireOnActivate::default());
-                let pool = Rc::new(new_pool(
-                    context,
-                    address,
-                    PoolParams {
-                        max_connections: 2,
-                        idle_timeout: IDLE,
-                        idle_sweep,
-                        ..PoolParams::default()
-                    },
-                    Some(Rc::clone(&observer) as Rc<dyn LifecycleObserver>),
-                ));
-                *observer.pool.borrow_mut() = Rc::downgrade(&pool);
-                let session = one_exchange(&pool).await;
-                // The retirement task cannot run before the reservation below.
-                pool.age_idle_sessions_for_test(IDLE);
-                observer.armed.set(true);
-                let reservation = session
-                    .reserve_request()
-                    .expect("the idle session takes a reservation");
-                assert_eq!(
-                    observer.started.borrow().len(),
-                    1,
-                    "{idle_sweep:?}: the callback acquired"
-                );
-                assert!(
-                    !session.is_draining(),
-                    "{idle_sweep:?}: a reserved session is not retired"
-                );
-                assert_eq!(exchange(&session, reservation, b"/").await, b"ok");
-                observer.started.take();
-            })
-        });
-    }
-}
-
-/// An acquisition that retires an expired session and selects a fresh idle one
-/// keeps its selection when a callback that the retirement runs tries to
-/// reserve that session first.
-#[test]
-fn retirement_callback_cannot_take_the_session_an_acquisition_selected() {
-    for (idle_sweep, reuse_order) in [
-        (IdleSweep::AtExpiry, SessionReuseOrder::LeastRecentlyUsed),
-        (IdleSweep::AtExpiry, SessionReuseOrder::MostRecentlyUsed),
-        (IdleSweep::Interval, SessionReuseOrder::LeastRecentlyUsed),
-    ] {
-        let server = start_server();
-        let address = server.address().expect("server has an address");
-        run_on_worker(move |context| {
-            Box::pin(async move {
-                let pool = pool_with_sweep(context, address, 2, reuse_order, IDLE, idle_sweep);
-                let (expired, fresh) = two_idle_sessions(&pool).await;
-                let observer = reserve_on_idle_change(&pool, vec![fresh.clone()]);
-                // The retirement task cannot run before the acquisition's first poll.
-                pool.age_idle_session_for_test(&expired, IDLE);
-                let GetSessionResult {
-                    reservation,
-                    session,
-                } = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .unwrap_or_else(|error| {
-                        panic!("{idle_sweep:?}, {reuse_order:?}: the acquisition failed: {error}")
-                    });
-                assert_eq!(
-                    session.local_address(),
-                    fresh.local_address(),
-                    "{idle_sweep:?}, {reuse_order:?}: the fresh session serves"
-                );
-                assert!(
-                    expired.is_draining(),
-                    "{idle_sweep:?}, {reuse_order:?}: the expired session is retired"
-                );
-                assert_eq!(exchange(&session, reservation, b"/").await, b"ok");
-                assert_reservations_served(&observer).await;
-            })
-        });
-    }
-}
-
-/// Panics once in the first `ActivateConnection` or `DrainStarted` callback after
-/// that event is armed, as an application's lifecycle callback may.
-#[derive(Default)]
-struct PanicOnArmedEvent {
-    activate: Cell<bool>,
-    drain: Cell<bool>,
-}
-
-impl LifecycleObserver for PanicOnArmedEvent {
-    fn on_event(&self, event: LifecycleEvent) {
-        let armed = match event {
-            LifecycleEvent::ActivateConnection => &self.activate,
-            LifecycleEvent::DrainStarted(_) => &self.drain,
-            _ => return,
-        };
-        if armed.replace(false) {
-            panic!("injected lifecycle callback panic");
-        }
-    }
-}
-
-/// Polls one acquisition once and reports whether that poll panicked.
-fn acquisition_poll_panics(pool: &HttpSessionPool) -> bool {
-    let mut acquisition = pool.get_session_with_reservation(CancellationToken::never());
-    catch_unwind(AssertUnwindSafe(|| {
-        let _ = acquisition
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()));
-    }))
-    .is_err()
-}
-
-/// `retired` closes and then the pool drains and joins, while the caller still
-/// holds a clone of `retired`.
-async fn assert_retired_session_closes_and_pool_drains(
-    pool: &HttpSessionPool,
-    retired: &ClientSession,
-    case: &str,
-) {
-    let closed = tokio::time::timeout(Duration::from_secs(2), async {
-        while !retired.is_finished() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    assert!(closed.is_ok(), "{case}: the retired session closes");
-    let drained = tokio::time::timeout(Duration::from_secs(2), pool.drain_and_join()).await;
-    assert!(
-        matches!(drained, Ok(Ok(()))),
-        "{case}: the pool drains and joins: {drained:?}"
-    );
-}
-
-/// A panic in the callback run by reserving the acquisition's selection still
-/// drains the expired session that the acquisition retired, so that session
-/// closes and the pool can drain while a caller holds a clone of it.
-#[test]
-fn reservation_callback_panic_still_drains_the_sessions_an_acquisition_retired() {
-    for (idle_sweep, reuse_order) in [
-        (IdleSweep::AtExpiry, SessionReuseOrder::LeastRecentlyUsed),
-        (IdleSweep::AtExpiry, SessionReuseOrder::MostRecentlyUsed),
-        (IdleSweep::Interval, SessionReuseOrder::LeastRecentlyUsed),
-    ] {
-        let server = start_server();
-        let address = server.address().expect("server has an address");
-        run_on_worker(move |context| {
-            Box::pin(async move {
-                let case = format!("{idle_sweep:?}, {reuse_order:?}");
-                let observer = Rc::new(PanicOnArmedEvent::default());
-                let pool = new_pool(
-                    context,
-                    address,
-                    PoolParams {
-                        max_connections: 2,
-                        idle_timeout: IDLE,
-                        idle_sweep,
-                        reuse_order,
-                        ..PoolParams::default()
-                    },
-                    Some(Rc::clone(&observer) as Rc<dyn LifecycleObserver>),
-                );
-                let (expired, _fresh) = two_idle_sessions(&pool).await;
-                // The retirement task cannot run before the acquisition's first poll.
-                pool.age_idle_session_for_test(&expired, IDLE);
-                observer.activate.set(true);
-                assert!(
-                    acquisition_poll_panics(&pool),
-                    "{case}: the selection's reservation callback panicked"
-                );
-                assert_retired_session_closes_and_pool_drains(&pool, &expired, &case).await;
-            })
-        });
-    }
-}
-
-/// As `reservation_callback_panic_still_drains_the_sessions_an_acquisition_retired`,
-/// for a panic raised by the drain of a session the acquisition retired for its
-/// age, after it selected another and before it drained the idle-expired one.
-#[test]
-fn drain_callback_panic_still_drains_the_idle_sessions_an_acquisition_retired() {
-    let server = start_server();
-    let address = server.address().expect("server has an address");
-    run_on_worker(move |context| {
-        Box::pin(async move {
-            let observer = Rc::new(PanicOnArmedEvent::default());
-            let pool = new_pool(
-                context,
-                address,
-                PoolParams {
-                    max_connections: 3,
-                    idle_timeout: IDLE,
-                    ..PoolParams::default()
-                },
-                Some(Rc::clone(&observer) as Rc<dyn LifecycleObserver>),
-            );
-            let mut acquired = Vec::new();
-            for _ in 0..3 {
-                acquired.push(acquire(&pool).await);
-            }
-            let mut sessions = Vec::new();
-            for GetSessionResult {
-                reservation,
-                session,
-            } in acquired
-            {
-                assert_eq!(exchange(&session, reservation, b"/").await, b"ok");
-                settle(&session).await;
-                sessions.push(session);
-            }
-            let (idle_expired, aged) = (&sessions[0], &sessions[1]);
-            // The retirement task cannot run before the acquisition's first poll.
-            pool.age_idle_session_for_test(idle_expired, IDLE);
-            pool.expire_session_for_test(aged);
-            observer.drain.set(true);
-            assert!(
-                acquisition_poll_panics(&pool),
-                "the aged session's drain callback panicked"
-            );
-            assert!(!observer.drain.get(), "a drain ran the armed callback");
-            assert_retired_session_closes_and_pool_drains(&pool, idle_expired, "max age").await;
         })
     });
 }
@@ -1011,7 +630,7 @@ fn acquisition_skips_a_session_idle_past_the_timeout() {
             let first = one_exchange(&pool).await;
             // The retirement task cannot run before the acquisition's first poll.
             pool.age_idle_sessions_for_test(IDLE);
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session: second,
             } = acquire(&pool).await;
@@ -1203,13 +822,13 @@ fn assert_model_schedule(steps: &[Step]) {
 /// Acquires from `pool`, checks that it took the connection `model` takes, and
 /// returns that connection's number with the reservation.
 async fn take_as_hyper_util(
-    pool: &HttpSessionPool,
+    pool: &OwnedHttpSessionPool,
     model: &mut HyperUtilPool,
-    connections: &mut Vec<ClientSession>,
+    connections: &mut Vec<OwnedClientSession>,
     step: Step,
-) -> (usize, RequestReservation) {
+) -> (usize, OwnedClientReservation) {
     let at = Instant::now();
-    let GetSessionResult {
+    let OwnedGetSessionResult {
         reservation,
         session,
     } = acquire(pool).await;
@@ -1243,7 +862,7 @@ fn assert_sweeps_as_hyper_util(steps: &'static [Step]) {
             );
             let mut model = HyperUtilPool::new(SWEEP_IDLE);
             let mut connections = Vec::new();
-            let mut held: Vec<Option<(usize, RequestReservation)>> = Vec::new();
+            let mut held: Vec<Option<(usize, OwnedClientReservation)>> = Vec::new();
             let mut start = None;
             for (index, &step) in steps.iter().enumerate() {
                 if let Some(start) = start {
@@ -1633,7 +1252,7 @@ fn many_staggered_idle_sessions_retire_in_release_order() {
             }
             let passes_before = pool.idle_retirement_passes_for_test();
             let retiring_before = pool.idle_retirement_retiring_passes_for_test();
-            let released = RefCell::new(Vec::<(ClientSession, Instant)>::new());
+            let released = RefCell::new(Vec::<(OwnedClientSession, Instant)>::new());
             let release = async {
                 for (index, acquired) in held.into_iter().enumerate() {
                     if index != 0 {
@@ -1899,7 +1518,7 @@ fn stale_idle_stamp_on_a_reserved_session_does_not_spin_retirement() {
     run_on_worker(move |context| {
         Box::pin(async move {
             let pool = pool(context, address, 1);
-            let GetSessionResult {
+            let OwnedGetSessionResult {
                 reservation,
                 session,
             } = acquire(&pool).await;

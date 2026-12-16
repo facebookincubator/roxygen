@@ -2,7 +2,7 @@
 
 [package]
 name = "ferroxygen_qpack"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "QPACK field compression for Roxygen's HTTP/3, with the static table, Huffman coding and a decoder dynamic table"
@@ -25,7 +25,7 @@ name = "roxygen_qpack"
 
 [dependencies]
 bytes = "1.12.2"
-ferroxygen_huffman = { version = "0.1.0", path = "../codec/huffman" }
+ferroxygen_huffman = { version = "0.2.0", path = "../codec/huffman" }
 thiserror = "2.0.21"
 
 [lints]

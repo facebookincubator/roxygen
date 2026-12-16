@@ -61,7 +61,7 @@ use roxygen_runtime::managed::RuntimeOwner;
 use roxygen_runtime::tokio_host::ManagedWorker;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerHandle;
-use roxygen_session::experimental::OwnedRequestProgressExt;
+use roxygen_session::owned::OwnedRequestProgressExt;
 use roxygen_session::owned::OwnedUpstreamObserver;
 use roxygen_transport::tls::builtin_crypto_provider;
 use rustls::DigitallySignedStruct;

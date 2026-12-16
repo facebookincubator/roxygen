@@ -34,8 +34,7 @@
 //!   owned pool for each destination. `OwnedClientSession::attach` takes a connection that
 //!   the caller established. With the `http3` feature, on Linux,
 //!   `OwnedClientSession::connect_http3` dials HTTP/3 over QUIC.
-//! - [`HttpConnector`] and [`HttpSessionPool`] remain for the classic session. New code uses
-//!   the owned session, whose HTTP/1.1 and HTTP/2 sessions carry CONNECT tunnels.
+//! - the owned session carries CONNECT tunnels on HTTP/1.1 and HTTP/2.
 //!
 //! TLS connections offer `h2` and `http/1.1` through ALPN by default. Plaintext connections use
 //! `ConnectionParams::plaintext_protocol`, which defaults to HTTP/1.1. The default
@@ -72,12 +71,8 @@
 //!
 //! [`OwnedClientSession`]: owned::OwnedClientSession
 //! [`OwnedHttpSessionPool`]: owned::OwnedHttpSessionPool
-//! [`HttpConnector`]: connector::HttpConnector
-//! [`HttpSessionPool`]: pool::HttpSessionPool
 //! [`IdentityValidation::Enforcing`]: connector::IdentityValidation::Enforcing
 //! [`IdentityValidation::Logging`]: connector::IdentityValidation::Logging
-
-#![cfg_attr(all(test, target_os = "linux", fbcode_build), feature(linux_pidfd))]
 
 mod connect_session;
 pub mod connector;
@@ -992,8 +987,7 @@ async fn send_request_source(
 /// Closes a one-shot request's connection once its exchange retires, on
 /// success, failure or abandonment. Dropping an owned session's handles does
 /// not close it, and the request is the connection's only user. A panic in a
-/// cleanup callback the close runs is discarded, as on the last
-/// `ClientSession` drop.
+/// cleanup callback the close runs is discarded.
 struct CloseWhenIdle(OwnedClientSession);
 
 impl Drop for CloseWhenIdle {
@@ -1210,10 +1204,6 @@ mod pool_attachment_tests;
 #[path = "../tests/native_readiness.rs"]
 mod native_readiness_tests;
 
-#[cfg(all(test, target_os = "linux"))]
-#[path = "../tests/native_staged_cleanup.rs"]
-mod native_staged_cleanup_tests;
-
 #[cfg(test)]
 #[path = "../tests/ping_probes.rs"]
 mod ping_probes_tests;
@@ -1249,10 +1239,6 @@ mod non_abortive_close_tests;
 #[cfg(test)]
 #[path = "../tests/read_before_write.rs"]
 mod read_before_write_tests;
-
-#[cfg(test)]
-#[path = "../tests/classic_client.rs"]
-mod classic_client;
 
 #[cfg(test)]
 #[path = "../tests/owned_client.rs"]

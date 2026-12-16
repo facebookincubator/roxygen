@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! The owned session pool: `HttpSessionPool`'s acquisition,
+//! The owned session pool: `OwnedHttpSessionPool`'s acquisition,
 //! waiter, admission and idle-retirement behavior on owned client sessions,
 //! over loopback TCP against a hyper origin (HTTP/1.1, and HTTP/2 with prior
 //! knowledge), on a `RuntimeOwner` worker that must quiesce without forcing.
@@ -78,10 +78,10 @@ use roxygen_runtime::tokio_host::ManagedWorkerError;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_server::scoped_server::ScopedHttpServer;
 use roxygen_server::server::ServerConfig;
-use roxygen_session::experimental::OwnedRequestProgressExt;
-use roxygen_session::experimental::PingProbeConfig;
+use roxygen_session::http2::PingProbeConfig;
 use roxygen_session::http2::rate_limit::Http2RateLimitConfig;
 use roxygen_session::http2::rate_limit::RateLimitConfig;
+use roxygen_session::owned::OwnedRequestProgressExt;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
@@ -89,7 +89,6 @@ use roxygen_transport::tls::TlsClientOptions;
 use tokio::sync::Notify;
 
 use crate::connector::ClientAttachOptions;
-use crate::connector::ClientSession;
 use crate::connector::ClientTransportOptions;
 use crate::connector::ConnectionParams;
 use crate::connector::DnsResolver;
@@ -109,8 +108,6 @@ use crate::owned::OwnedSessionSelection;
 use crate::owned::worker_admission_checks_for_test;
 use crate::pool::AttachedConnectFailure;
 use crate::pool::AttachedPoolParams;
-use crate::pool::GetSessionResult;
-use crate::pool::HttpSessionPool;
 use crate::pool::IdleSweep;
 use crate::pool::PoolError;
 use crate::pool::PoolObserver;
@@ -577,7 +574,7 @@ fn a_waiter_takes_the_released_session() {
         let (pending, same, body) = run_on_worker(move |context| async move {
             let pool = pool_with(&context, address, protocol, params(1), one_stream(protocol));
             let first = acquire(&pool).await;
-            let second = pool.get_session_with_reservation(CancellationToken::never());
+            let second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             tokio::pin!(second);
             let pending = tokio::select! {
                 _ = &mut second => false,
@@ -612,7 +609,7 @@ fn acquisitions_beyond_max_waiters_are_refused() {
             untimed(),
         );
         let _held = acquire(&pool).await;
-        let waiter = pool.get_session_with_reservation(CancellationToken::never());
+        let waiter = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         tokio::pin!(waiter);
         tokio::select! {
             _ = &mut waiter => panic!("the waiter was served while the only session was reserved"),
@@ -668,63 +665,37 @@ fn timed_params(connect_timeout: Duration, acquisition_timeout: Option<Duration>
 }
 
 /// How an acquisition from a one-connection pool with `params` ends, and after how long,
-/// while an earlier acquisition holds the session's only slot. The pool is an owned pool, or an
-/// `HttpSessionPool` when `native` is set.
+/// while an earlier acquisition holds the session's only slot.
 fn held_slot_acquisition(
     protocol: CodecProtocol,
     params: PoolParams,
-    native: bool,
 ) -> (Option<PoolError>, Duration) {
     let origin = Origin::start(protocol);
     let address = origin.address;
     run_on_worker(move |context| async move {
-        if native {
-            let pool = HttpSessionPool::new(
-                context,
-                socket_address(address),
-                params,
-                plaintext(protocol),
-                one_stream(protocol),
-            );
-            let _held = pool
-                .get_session_with_reservation(CancellationToken::never())
-                .await
-                .expect("acquisition succeeds");
-            let started = Instant::now();
-            let error = pool
-                .get_session_with_reservation(CancellationToken::never())
-                .await
-                .err();
-            (error, started.elapsed())
-        } else {
-            let pool = pool_with(&context, address, protocol, params, one_stream(protocol));
-            let _held = acquire(&pool).await;
-            let started = Instant::now();
-            let error = pool
-                .get_session_with_reservation(CancellationToken::never())
-                .await
-                .err();
-            (error, started.elapsed())
-        }
+        let pool = pool_with(&context, address, protocol, params, one_stream(protocol));
+        let _held = acquire(&pool).await;
+        let started = Instant::now();
+        let error = pool
+            .get_session_with_reservation(CancellationToken::never())
+            .await
+            .err();
+        (error, started.elapsed())
     })
 }
 
 #[test]
 fn a_waiter_times_out_at_the_acquisition_timeout() {
     let params = timed_params(Duration::from_secs(5), Some(Duration::from_millis(200)));
-    for (protocol, native) in [
-        (CodecProtocol::Http11, false),
-        (CodecProtocol::Http2, false),
-        (CodecProtocol::Http11, true),
-    ] {
-        let (error, waited) = held_slot_acquisition(protocol, params, native);
+    for protocol in PROTOCOLS {
+        let (error, waited) = held_slot_acquisition(protocol, params);
         assert!(
             matches!(error, Some(PoolError::Timeout)),
-            "{protocol:?}, native {native}: {error:?}"
+            "{protocol:?}: {error:?}"
         );
         assert!(
             (Duration::from_millis(200)..Duration::from_secs(2)).contains(&waited),
-            "{protocol:?}, native {native}: waited {waited:?}, not the 200 ms acquisition timeout"
+            "{protocol:?}: waited {waited:?}, not the 200 ms acquisition timeout"
         );
     }
 }
@@ -734,7 +705,7 @@ fn without_an_acquisition_timeout_a_waiter_times_out_at_the_connect_timeout() {
     assert_eq!(PoolParams::default().acquisition_timeout, None);
     let params = timed_params(Duration::from_millis(200), None);
     for protocol in PROTOCOLS {
-        let (error, waited) = held_slot_acquisition(protocol, params, false);
+        let (error, waited) = held_slot_acquisition(protocol, params);
         assert!(
             matches!(error, Some(PoolError::Timeout)),
             "{protocol:?}: {error:?}"
@@ -803,7 +774,7 @@ fn an_http2_waiter_outlives_the_connect_timeout_until_a_stream_frees() {
         );
         let first = acquire(&pool).await;
         let started = Instant::now();
-        let second = pool.get_session_with_reservation(CancellationToken::never());
+        let second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         tokio::pin!(second);
         // The only stream stays reserved for three connect timeouts.
         let early = tokio::select! {
@@ -951,7 +922,7 @@ impl Drop for OneConnectionHttp2Origin {
 }
 
 /// A dial refused beside an HTTP/2 session whose only stream is reserved leaves the acquisition
-/// that started it waiting, as `HttpSessionPool` does, and the session's freed stream then
+/// that started it waiting, and the session's freed stream then
 /// serves it. Only an owned HTTP/1.1 pool fails such an acquisition immediately.
 #[test]
 fn an_http2_dial_refused_beside_a_full_session_waits_for_its_stream() {
@@ -1018,7 +989,7 @@ fn a_waiter_dials_a_replacement_when_the_only_session_closes_admission() {
     let (pending, replaced, body) = run_on_worker(move |context| async move {
         let pool = pool(&context, address, CodecProtocol::Http11, 1);
         let first = acquire(&pool).await;
-        let second = pool.get_session_with_reservation(CancellationToken::never());
+        let second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         tokio::pin!(second);
         let pending = tokio::select! {
             _ = &mut second => false,
@@ -1110,93 +1081,38 @@ fn a_connection_close_response_retires_its_session() {
     assert_eq!((replaced, sessions, origin.accepted()), (true, 1, 2));
 }
 
-/// Runs one exchange on `pool`'s next uniplex session, and returns that session
-/// once it has no active exchange.
-async fn uniplex_one_exchange(pool: &HttpSessionPool) -> ClientSession {
-    uniplex_try_one_exchange(pool)
-        .await
-        .expect("acquisition succeeds")
-}
-
-/// As `uniplex_one_exchange`, or the acquisition's error.
-async fn uniplex_try_one_exchange(pool: &HttpSessionPool) -> Result<ClientSession, PoolError> {
-    let GetSessionResult {
-        reservation,
-        session,
-    } = pool
-        .get_session_with_reservation(CancellationToken::never())
-        .await?;
-    let (head, body) = request("/").await;
-    let mut response = session
-        .send_reserved_request_with_headers(head, body, reservation, CancellationToken::never())
-        .expect("request is committed");
-    let head = response
-        .source
-        .read_header_event()
-        .await
-        .expect("response head");
-    let mut eom = head.eom();
-    while !eom {
-        eom = response
-            .source
-            .read_body_event(u32::MAX)
-            .await
-            .expect("response body")
-            .eom();
-    }
-    drop(response);
-    until(|| session.active_transactions() == 0).await;
-    Ok(session)
-}
-
 /// Whether the session the second exchange took, 120 ms after the first, was
-/// another connection, and whether the first closed cleanly, through an owned
-/// pool or an `HttpSessionPool` whose sessions age out after 28 to 52 ms.
+/// another connection, and whether the first closed cleanly, through a pool whose
+/// sessions age out after 28 to 52 ms.
 ///
-/// The connections the origin accepts are not compared. In both pools the aged
+/// The connections the origin accepts are not asserted. The aged
 /// session's drain wakes the acquisition's own waiter, which then starts a
 /// second dial beside the first, and whether that dial connects before the
 /// waiter is served depends on task timing.
-fn aged_session_scenario(owned: bool) -> (bool, bool) {
+fn aged_session_scenario() -> (bool, bool) {
     let origin = Origin::start(CodecProtocol::Http11);
     let address = origin.address;
-    let (replaced, closed) = run_on_worker(move |context| async move {
+    run_on_worker(move |context| async move {
         let params = PoolParams {
             // Sampled between 70% and 130%.
             max_age: Duration::from_millis(40),
             ..params(4)
         };
-        if owned {
-            let pool = pool_with(&context, address, CodecProtocol::Http11, params, untimed());
-            let first = one_exchange(&pool).await;
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let second = one_exchange(&pool).await;
-            let closed = first.wait_closed().await.is_ok();
-            (local(&first) != local(&second), closed)
-        } else {
-            let pool = HttpSessionPool::new(
-                context,
-                socket_address(address),
-                params,
-                plaintext(CodecProtocol::Http11),
-                untimed(),
-            );
-            let first = uniplex_one_exchange(&pool).await;
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let second = uniplex_one_exchange(&pool).await;
-            let closed = first.wait_closed().await.is_ok();
-            (first.local_address() != second.local_address(), closed)
-        }
-    });
-    (replaced, closed)
+        let pool = pool_with(&context, address, CodecProtocol::Http11, params, untimed());
+        let first = one_exchange(&pool).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let second = one_exchange(&pool).await;
+        let closed = first.wait_closed().await.is_ok();
+        (local(&first) != local(&second), closed)
+    })
 }
 
 #[test]
-fn an_aged_session_is_retired_at_acquisition_as_by_the_uniplex_pool() {
+fn an_aged_session_is_retired_at_acquisition() {
     assert_eq!(
-        [aged_session_scenario(true), aged_session_scenario(false)],
-        [(true, true); 2],
-        "the aged session is replaced and closes cleanly, through either pool"
+        aged_session_scenario(),
+        (true, true),
+        "the aged session is replaced and closes cleanly"
     );
 }
 
@@ -1610,18 +1526,17 @@ fn all_distinct<T: PartialEq>(items: &[T]) -> bool {
 
 /// How each of three sequential exchanges, 20 ms apart, ended (served, or its
 /// acquisition's error), and whether each was served on a connection that an
-/// earlier exchange did not use. The pool is an owned pool or an
-/// `HttpSessionPool` with a 1 ns idle timeout and hyper-util's reuse order and
-/// sweep, which models reqwest's zero `pool_idle_timeout` ("expire as soon as
-/// idle").
+/// earlier exchange did not use. The pool is an `OwnedHttpSessionPool` with a
+/// 1 ns idle timeout and hyper-util's reuse order and sweep, which models
+/// reqwest's zero `pool_idle_timeout` ("expire as soon as idle"), under
+/// `selection`.
 ///
-/// The connections the origin accepts are not compared. In both pools the
+/// The scenario does not count the connections the origin accepts. The
 /// session that the checkout retires wakes the acquisition's own waiter when
 /// its drain closes its admission, and the waiter then starts a second dial
 /// beside the first, as in `aged_session_scenario`. Whether the next exchange
 /// takes that unused session or dials again depends on task timing.
 fn one_nanosecond_idle_scenario(
-    owned: bool,
     protocol: CodecProtocol,
     selection: OwnedSessionSelection,
 ) -> (String, bool) {
@@ -1635,7 +1550,7 @@ fn one_nanosecond_idle_scenario(
             IdleSweep::Interval,
         );
         let mut ends = Vec::new();
-        let distinct = if owned {
+        let distinct = {
             let pool = idle_pool(&context, address, protocol, params);
             pool.set_session_selection(selection)
                 .expect("an open pool takes a selection");
@@ -1660,32 +1575,12 @@ fn one_nanosecond_idle_scenario(
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             all_distinct(&served)
-        } else {
-            let pool = HttpSessionPool::new(
-                context,
-                socket_address(address),
-                params,
-                plaintext(protocol),
-                untimed(),
-            );
-            let mut served = Vec::new();
-            for _ in 0..3 {
-                match uniplex_try_one_exchange(&pool).await {
-                    Ok(session) => {
-                        served.push(session.local_address().clone());
-                        ends.push(Ok(()));
-                    }
-                    Err(error) => ends.push(Err(error)),
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            all_distinct(&served)
         };
         (format!("{ends:?}"), distinct)
     })
 }
 
-/// As in an `HttpSessionPool`, a session the pool dialed counts as idle only
+/// A session the pool dialed counts as idle only
 /// once it has served, so the dialing acquisition takes it before hyper-util's
 /// checkout can retire it, however short the idle timeout. "Expire as soon as
 /// idle" rules out reusing an idle session, not using a fresh one.
@@ -1694,14 +1589,10 @@ fn a_freshly_dialed_session_serves_its_dialing_acquisition_under_a_1_ns_idle_tim
     for protocol in PROTOCOLS {
         let served = || ("[Ok(()), Ok(()), Ok(())]".to_owned(), true);
         assert_eq!(
-            [true, false].map(|owned| one_nanosecond_idle_scenario(
-                owned,
-                protocol,
-                OwnedSessionSelection::FirstAvailable
-            )),
-            [served(), served()],
+            one_nanosecond_idle_scenario(protocol, OwnedSessionSelection::FirstAvailable),
+            served(),
             "{protocol:?}: every exchange is served, each on a connection no earlier exchange \
-             used, through an owned pool and an `HttpSessionPool`"
+             used"
         );
     }
 }
@@ -1713,7 +1604,7 @@ fn a_freshly_dialed_session_serves_its_dialing_acquisition_under_a_1_ns_idle_tim
 fn a_freshly_dialed_session_serves_its_dialing_acquisition_under_least_loaded_selection() {
     for protocol in PROTOCOLS {
         assert_eq!(
-            one_nanosecond_idle_scenario(true, protocol, OwnedSessionSelection::LeastLoaded),
+            one_nanosecond_idle_scenario(protocol, OwnedSessionSelection::LeastLoaded),
             ("[Ok(()), Ok(()), Ok(())]".to_owned(), true),
             "{protocol:?}: every exchange is served, each on a connection no earlier exchange \
              used"
@@ -1721,8 +1612,8 @@ fn a_freshly_dialed_session_serves_its_dialing_acquisition_under_least_loaded_se
     }
 }
 
-/// A reservation taken on a pooled session's handle, as a `ClientSession`'s
-/// `TransactionAttached` reports it, ends the session's idle period.
+/// A reservation taken directly on a pooled session's handle ends the session's idle
+/// period, because the pool records it as if its own acquisition made it.
 #[test]
 fn a_direct_reservation_restarts_the_idle_period() {
     for protocol in PROTOCOLS {
@@ -1857,7 +1748,7 @@ impl Wake for ReentrantWaker {
     }
 }
 
-/// Like `ClientSession`'s draining flag, the admission that the pool closes on
+/// Like `OwnedClientSession`'s draining flag, the admission that the pool closes on
 /// the sessions retired by one idle-retirement pass rejects a reservation that
 /// a waiter's waker takes while the pass drains the first of them.
 #[test]
@@ -2031,7 +1922,8 @@ fn quiescing_drain_scenario(drain: QuiescingDrain) -> Result<(), Option<HttpErro
                     "one acquisition still waits"
                 );
                 wake.armed.store(true, Ordering::SeqCst);
-                let mut acquisition = pool.get_session_with_reservation(CancellationToken::never());
+                let mut acquisition =
+                    Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
                 let outcome = match Pin::new(&mut acquisition).poll(&mut waiting) {
                     Poll::Ready(Ok(_)) => Ok(()),
                     Poll::Ready(Err(PoolError::ReservationFailed { source })) => {
@@ -2067,8 +1959,8 @@ fn quiescing_drain_scenario(drain: QuiescingDrain) -> Result<(), Option<HttpErro
 
 /// An acquisition fails with `DROPPED` when a drain in its own step begins the
 /// worker's quiescence. An aged session is drained before the reservation, so
-/// the acquisition fails as `ClientSession::reserve_request` does once the
-/// worker quiesces. An idle-expired session is drained after the reservation,
+/// the acquisition fails with `DROPPED` once the worker quiesces. An
+/// idle-expired session is drained after the reservation,
 /// so the acquisition releases that reservation instead of returning one that
 /// the quiescing driver would reject at submit.
 #[test]
@@ -2079,11 +1971,11 @@ fn an_acquisition_fails_when_its_own_drain_quiesces_the_worker() {
     );
 }
 
-/// Reserves an HTTP/1.1 session from an owned pool, or from an `HttpSessionPool`
-/// unless `owned`, begins the worker's quiescence and submits a request on the
+/// Reserves an HTTP/1.1 session from an owned pool, begins the worker's
+/// quiescence and submits a request on the
 /// reservation with no yield in between. Returns the error's code and message
 /// if the request is refused, or `Ok` once its 200 response is read.
-fn submitted_after_quiescence(owned: bool) -> Result<(), (HttpErrorCode, String)> {
+fn submitted_after_quiescence() -> Result<(), (HttpErrorCode, String)> {
     let origin = Origin::start(CodecProtocol::Http11);
     let address = origin.address;
     let mut owner = RuntimeOwner::start(RuntimeConfig {
@@ -2102,56 +1994,19 @@ fn submitted_after_quiescence(owned: bool) -> Result<(), (HttpErrorCode, String)
         worker
             .call_local(move |context| async move {
                 let (head, body) = request("/").await;
-                if owned {
-                    let pool = pool(&context, address, CodecProtocol::Http11, 1);
-                    let OwnedGetSessionResult { reservation, .. } = acquire(&pool).await;
-                    drop(quiescing.quiesce(TIMEOUT));
-                    let submission = reservation.submit(head, body, CancellationToken::never());
-                    let outcome = match submission.await {
-                        Ok(response) => {
-                            assert_eq!(read_body(response).await, b"ok");
-                            Ok(())
-                        }
-                        Err(error) => Err(refusal(error)),
-                    };
-                    pool.drain_and_join().await.expect("the pool joins");
-                    return outcome;
-                }
-                let pool = HttpSessionPool::new(
-                    context,
-                    socket_address(address),
-                    params(1),
-                    plaintext(CodecProtocol::Http11),
-                    untimed(),
-                );
-                let GetSessionResult {
-                    reservation,
-                    session,
-                } = pool
-                    .get_session_with_reservation(CancellationToken::never())
-                    .await
-                    .expect("acquisition succeeds");
+                let pool = pool(&context, address, CodecProtocol::Http11, 1);
+                let OwnedGetSessionResult { reservation, .. } = acquire(&pool).await;
                 drop(quiescing.quiesce(TIMEOUT));
-                let mut response = session
-                    .send_reserved_request_with_headers(
-                        head,
-                        body,
-                        reservation,
-                        CancellationToken::never(),
-                    )
-                    .map_err(refusal)?;
-                let head = response.source.read_header_event().await.map_err(refusal)?;
-                assert_eq!(head.headers().response_status(), Some(200));
-                let mut eom = head.eom();
-                while !eom {
-                    eom = response
-                        .source
-                        .read_body_event(u32::MAX)
-                        .await
-                        .map_err(refusal)?
-                        .eom();
-                }
-                Ok(())
+                let submission = reservation.submit(head, body, CancellationToken::never());
+                let outcome = match submission.await {
+                    Ok(response) => {
+                        assert_eq!(read_body(response).await, b"ok");
+                        Ok(())
+                    }
+                    Err(error) => Err(refusal(error)),
+                };
+                pool.drain_and_join().await.expect("the pool joins");
+                outcome
             })
             .expect("scenario admitted"),
     )
@@ -2162,24 +2017,20 @@ fn submitted_after_quiescence(owned: bool) -> Result<(), (HttpErrorCode, String)
 }
 
 /// A request reserved before the worker begins its quiescence and submitted
-/// immediately after it. An `HttpSessionPool`'s `ClientSession` serves it,
-/// because its run has not observed the quiescence yet. An owned session
-/// refuses it with `REFUSED_STREAM`, because its run drains before its driver
+/// immediately after it. The owned session refuses it with `REFUSED_STREAM`,
+/// because its run drains before its driver
 /// commits the submission. The acquisition step's admission recheck after an
 /// idle-expired drain relies on that refusal: if owned sessions ever commit
 /// reservations taken before quiescence, this test fails, and that recheck
 /// should be revisited.
 #[test]
-fn a_request_reserved_before_quiescence_is_served_only_by_the_uniplex_pool() {
+fn a_request_reserved_before_quiescence_is_refused() {
     assert_eq!(
-        [false, true].map(submitted_after_quiescence),
-        [
-            Ok(()),
-            Err((
-                HttpErrorCode::REFUSED_STREAM,
-                "owned upstream connection is draining".to_owned(),
-            )),
-        ],
+        submitted_after_quiescence(),
+        Err((
+            HttpErrorCode::REFUSED_STREAM,
+            "owned upstream connection is draining".to_owned(),
+        )),
     );
 }
 
@@ -2599,7 +2450,7 @@ fn drain_joins_idle_retirement() {
 /// client crate's test build uses it as its global allocator. Some build
 /// systems link every other crate as a shared library whose allocations bypass
 /// it, so there it counts only the client crate's own allocations: the pools'
-/// and the owned session's. A uniplex control checks that it counts them.
+/// and the owned session's. A boxed acquisition checks that it counts them.
 struct CountingAllocator;
 
 std::thread_local! {
@@ -2668,7 +2519,7 @@ fn an_acquisition_that_finds_an_idle_session_allocates_nothing() {
     for protocol in PROTOCOLS {
         let origin = Origin::start(protocol);
         let address = origin.address;
-        let (owned, uniplex) = run_on_worker(move |context| async move {
+        let (owned, boxed) = run_on_worker(move |context| async move {
             let pool = pool(&context, address, protocol, 4);
             let idle = one_exchange(&pool).await;
             let (polled, owned) = first_poll_allocations(|| {
@@ -2679,32 +2530,18 @@ fn an_acquisition_that_finds_an_idle_session_allocates_nothing() {
             };
             assert_eq!(local(&acquired.session), local(&idle));
             drop(acquired);
-
-            let uniplex_pool = HttpSessionPool::new(
-                context.clone(),
-                socket_address(address),
-                params(4),
-                plaintext(protocol),
-                untimed(),
-            );
-            uniplex_one_exchange(&uniplex_pool).await;
-            let (polled, uniplex) = first_poll_allocations(|| {
-                uniplex_pool.get_session_with_reservation(CancellationToken::never())
+            // The control: boxing the same acquisition must be counted.
+            let (polled, boxed) = first_poll_allocations(|| {
+                Box::pin(pool.get_session_with_reservation(CancellationToken::never()))
             });
-            assert!(
-                matches!(polled, Poll::Ready(Ok(_))),
-                "{protocol:?}: the uniplex pool's idle session is acquired on the first poll"
-            );
-            (owned, uniplex)
+            assert!(matches!(polled, Poll::Ready(Ok(_))), "{protocol:?}");
+            (owned, boxed)
         });
         assert!(
-            uniplex >= 1,
-            "{protocol:?}: the counter sees the uniplex pool's boxed acquisition ({uniplex})"
+            boxed >= 1,
+            "{protocol:?}: the counter sees the boxed acquisition ({boxed})"
         );
-        assert_eq!(
-            owned, 0,
-            "{protocol:?}: the owned pool's hit allocates nothing (the uniplex pool's: {uniplex})"
-        );
+        assert_eq!(owned, 0, "{protocol:?}: the pool's hit allocates nothing");
     }
 }
 
@@ -2795,7 +2632,7 @@ fn a_cancelled_acquisition_fails_without_reserving() {
     }
 }
 
-/// As `HttpSessionPool`'s, zero connections disables reuse: the pool drains a
+/// Zero connections disables reuse: the pool drains a
 /// session once its exchange releases it, from within the driver's own
 /// callback.
 #[test]
@@ -4697,7 +4534,7 @@ fn a_waiter_takes_the_session_a_pull_through_exchange_released() {
     let (pending, first_body, same, body) = run_on_worker(move |context| async move {
         let pool = pull_through_pool(&context, address, params(1), untimed());
         let first = acquire(&pool).await;
-        let second = pool.get_session_with_reservation(CancellationToken::never());
+        let second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         tokio::pin!(second);
         let pending = tokio::select! {
             _ = &mut second => false,
@@ -5371,7 +5208,7 @@ fn back_to_back_exchanges_make_no_pass_over_an_empty_pool_batch() {
             })
             .chain([(CodecProtocol::Http2, streams, false, false)])
     });
-    let mut observed: Vec<_> = cases
+    let observed: Vec<_> = cases
         .map(|(protocol, streams, router, pull_through)| {
             let origin = Origin::start(protocol);
             let address = origin.address;
@@ -5397,24 +5234,6 @@ fn back_to_back_exchanges_make_no_pass_over_an_empty_pool_batch() {
         })
         .collect();
 
-    let origin = Origin::start(CodecProtocol::Http11);
-    let address = origin.address;
-    let passes = run_on_worker(move |context| async move {
-        let pool = HttpSessionPool::new(
-            context,
-            socket_address(address),
-            params(1),
-            plaintext(CodecProtocol::Http11),
-            untimed(),
-        );
-        uniplex_one_exchange(&pool).await;
-        take_batch_passes_for_test();
-        for _ in 0..BACK_TO_BACK_REQUESTS {
-            uniplex_one_exchange(&pool).await;
-        }
-        take_batch_passes_for_test()
-    });
-    observed.push(("HttpSessionPool, K = 1".to_owned(), passes));
     let expected: Vec<_> = observed.iter().map(|(case, _)| (case.clone(), 0)).collect();
     assert_eq!(observed, expected, "no pass over an empty batch");
 }
@@ -5431,7 +5250,7 @@ fn a_released_session_wakes_its_waiter_in_one_pool_batch_pass() {
         let (pending, passes, same) = run_on_worker(move |context| async move {
             let pool = pool_with(&context, address, protocol, params(1), one_stream(protocol));
             let first = acquire(&pool).await;
-            let second = pool.get_session_with_reservation(CancellationToken::never());
+            let second = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
             tokio::pin!(second);
             let pending = tokio::select! {
                 _ = &mut second => false,
@@ -6389,11 +6208,11 @@ impl PoolObserver for PendingDials {
     }
 }
 
-/// An attached pool runs the classic attached scheduler on owned sessions:
-/// the factory is called within the connection bounds with the pool's
-/// timeout, its session is reused, the observer sees the pending dial, and
-/// the drain joins the session. The dial does not hand a reservation over, as
-/// in a classic attached pool, so `dialed_for_acquisition` stays false.
+/// An attached pool runs the shared scheduler on owned sessions: the factory
+/// is called within the connection bounds with the pool's timeout, its session
+/// is reused, the observer sees the pending dial, and the drain joins the
+/// session. The dial does not hand a reservation over, so
+/// `dialed_for_acquisition` stays false.
 #[test]
 fn an_attached_factory_pools_owned_sessions() {
     for protocol in PROTOCOLS {
@@ -6475,11 +6294,13 @@ fn an_attached_connect_absorbs_credited_acquisitions() {
             )
             .expect("attached pool"),
         );
-        let acquisitions = futures::stream::iter(
-            (0..3).map(|_| pool.get_session_with_reservation(CancellationToken::never())),
-        )
-        .buffered(3)
-        .collect::<Vec<_>>();
+        let acquisitions = Box::pin(
+            futures::stream::iter(
+                (0..3).map(|_| pool.get_session_with_reservation(CancellationToken::never())),
+            )
+            .buffered(3)
+            .collect::<Vec<_>>(),
+        );
         let releasing = async {
             until(|| pool.stats().waiters == 3 && calls.get() == 1).await;
             let pending_calls = calls.get();
@@ -6789,7 +6610,7 @@ fn the_owned_cache_dials_tls_for_a_secure_destination() {
 }
 
 /// A cache at its pool bound drains the least recently used pool for a new
-/// destination, as the classic cache does.
+/// destination.
 #[test]
 fn the_owned_cache_evicts_the_least_recently_used_pool() {
     let first_origin = Origin::start(CodecProtocol::Http11);
@@ -6890,8 +6711,8 @@ fn the_owned_cache_detaches_a_held_empty_pool_without_draining_it() {
     assert_eq!((first_origin.accepted(), second_origin.accepted()), (1, 1));
 }
 
-/// The pool's TLS session caching choice reaches its dials, as in a classic
-/// pool: a replacement connection resumes the session with caching on and
+/// The pool's TLS session caching choice reaches its dials: a replacement
+/// connection resumes the session with caching on and
 /// handshakes in full with it off.
 #[test]
 fn a_tls_pool_applies_its_session_caching_choice() {
@@ -6953,7 +6774,7 @@ fn an_attached_drain_joins_a_pending_factory() {
             )
             .expect("attached pool"),
         );
-        let acquisition = pool.get_session_with_reservation(CancellationToken::never());
+        let acquisition = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         let draining = async {
             until(|| calls.get() == 1).await;
             pool.drain_and_join().await
@@ -7235,7 +7056,7 @@ fn an_attached_waiter_takes_the_http1_session_its_driver_releases() {
         let pool = counting_http1_pool(&context, address, attached_params(1), &calls);
         let first = acquire(&pool).await;
         let response = submit(first.reservation, "/").await;
-        let acquisition = pool.get_session_with_reservation(CancellationToken::never());
+        let acquisition = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         let releasing = async {
             until(|| pool.stats().waiters == 1).await;
             let calls_while_waiting = calls.get();
@@ -7286,7 +7107,7 @@ fn attached_retiring_sessions_block_a_replacement_until_one_completes() {
         let replaced = local(&second.session) != local(&first.session);
         let second_response = submit(second.reservation, "/").await;
         second.session.close_when_idle().expect("session drains");
-        let acquisition = pool.get_session_with_reservation(CancellationToken::never());
+        let acquisition = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         let completing = async {
             until(|| pool.stats().waiters == 1).await;
             let calls_while_waiting = calls.get();

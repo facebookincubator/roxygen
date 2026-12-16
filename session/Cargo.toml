@@ -2,7 +2,7 @@
 
 [package]
 name = "ferroxygen_session"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "HTTP/1.1 and HTTP/2 connection state machines for Roxygen"
@@ -25,32 +25,25 @@ name = "roxygen_session"
 
 [dependencies]
 bytes = "1.12.2"
-ferroxygen_codec = { version = "0.1.0", path = "../codec" }
-ferroxygen_core = { version = "0.1.0", path = "../core" }
-ferroxygen_http1 = { version = "0.1.0", path = "../codec/http1" }
-ferroxygen_http2 = { version = "0.1.0", path = "../codec/http2" }
-ferroxygen_runtime = { version = "0.1.0", path = "../runtime" }
-ferroxygen_transport = { version = "0.1.0", path = "../transport", default-features = false }
+ferroxygen_codec = { version = "0.2.0", path = "../codec" }
+ferroxygen_core = { version = "0.2.0", path = "../core" }
+ferroxygen_http1 = { version = "0.2.0", path = "../codec/http1" }
+ferroxygen_http2 = { version = "0.2.0", path = "../codec/http2" }
+ferroxygen_runtime = { version = "0.2.0", path = "../runtime" }
+ferroxygen_transport = { version = "0.2.0", path = "../transport", default-features = false }
 foldhash = "0.2.0"
 futures = "0.3.34"
 parking_lot = "0.13.0"
-smallvec = { version = "1.16.5", features = ["const_generics", "union"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
-ferroxygen_server = { path = "../server", default-features = false }
 libc = "0.2.191"
-rcgen = "0.14.12"
-rustls = { version = "0.23.48", features = ["std", "tls12"], default-features = false }
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
-tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = false }
 
 [features]
 aws-lc-rs = ["ferroxygen_transport/aws-lc-rs"]
 default = ["aws-lc-rs"]
 ring = ["ferroxygen_transport/ring"]
-test-hooks = []
 
 [lints]
 workspace = true

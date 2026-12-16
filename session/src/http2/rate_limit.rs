@@ -68,19 +68,11 @@ impl Default for Http2RateLimitConfig {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RateLimitKind {
+pub(crate) enum RateLimitKind {
     ControlFrames,
     HeaderFrames,
     Resets,
     DirectErrors,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RateLimitSample {
-    pub kind: RateLimitKind,
-    pub count: u64,
-    pub limit: u64,
-    pub breached: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,58 +93,33 @@ impl Counter {
         }
     }
 
-    fn record(&mut self, now: Instant) -> Option<RateLimitSample> {
-        let rolled = self
+    fn record(&mut self, now: Instant) {
+        if self
             .started
-            .filter(|started| now.duration_since(*started) >= self.config.interval)
-            .map(|_| self.roll());
+            .is_some_and(|started| now.duration_since(started) >= self.config.interval)
+        {
+            self.roll();
+        }
         self.started.get_or_insert(now);
         self.count = self.count.saturating_add(1);
         if self.count > self.config.maximum.max(self.config.minimum) {
             self.breached = true;
         }
-        if self.breached {
-            Some(RateLimitSample {
-                kind: RateLimitKind::ControlFrames,
-                count: self.count,
-                limit: self.config.maximum.max(self.config.minimum),
-                breached: true,
-            })
-        } else {
-            rolled
-        }
     }
 
-    fn expire(&mut self, now: Instant) -> Option<RateLimitSample> {
-        self.started
-            .filter(|started| now.duration_since(*started) >= self.config.interval)
-            .map(|_| self.roll())
-    }
-
-    fn roll(&mut self) -> RateLimitSample {
-        let sample = RateLimitSample {
-            kind: RateLimitKind::ControlFrames,
-            count: self.count,
-            limit: self.config.maximum.max(self.config.minimum),
-            breached: self.breached,
-        };
+    fn roll(&mut self) {
         self.started = None;
         self.count = 0;
         self.breached = false;
-        sample
-    }
-
-    fn deadline(&self) -> Option<Instant> {
-        self.started.map(|started| started + self.config.interval)
     }
 }
 
-pub struct Http2RateLimiter {
+pub(crate) struct Http2RateLimiter {
     counters: [Counter; 4],
 }
 
 impl Http2RateLimiter {
-    pub fn new(config: Http2RateLimitConfig, _now: Instant) -> Self {
+    pub fn new(config: Http2RateLimitConfig) -> Self {
         Self {
             counters: [
                 Counter::new(config.control_frames),
@@ -167,40 +134,14 @@ impl Http2RateLimiter {
         self.counters[kind as usize].config.is_unbounded()
     }
 
-    pub fn record(&mut self, kind: RateLimitKind, now: Instant) -> (bool, Option<RateLimitSample>) {
-        let index = kind as usize;
-        let sample = self.counters[index].record(now).map(|mut sample| {
-            sample.kind = kind;
-            sample
-        });
-        (self.counters[index].breached, sample)
-    }
-
-    pub fn expire(&mut self, now: Instant) -> Vec<RateLimitSample> {
-        let kinds = [
-            RateLimitKind::ControlFrames,
-            RateLimitKind::HeaderFrames,
-            RateLimitKind::Resets,
-            RateLimitKind::DirectErrors,
-        ];
-        self.counters
-            .iter_mut()
-            .zip(kinds)
-            .filter_map(|(counter, kind)| {
-                counter.expire(now).map(|mut sample| {
-                    sample.kind = kind;
-                    sample
-                })
-            })
-            .collect()
-    }
-
-    pub fn next_deadline(&self) -> Option<Instant> {
-        self.counters.iter().filter_map(Counter::deadline).min()
+    pub fn record(&mut self, kind: RateLimitKind, now: Instant) -> bool {
+        let counter = &mut self.counters[kind as usize];
+        counter.record(now);
+        counter.breached
     }
 }
 
-/// The connection error a breach of `kind` raises, with `UniplexSession`'s messages.
+/// The connection error a breach of `kind` raises.
 #[cold]
 #[inline(never)]
 pub(crate) fn rate_limit_exceeded(kind: RateLimitKind) -> HttpError {

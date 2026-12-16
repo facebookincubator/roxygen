@@ -302,7 +302,6 @@ pub(crate) struct NodelayProbe {
 #[derive(Clone)]
 pub struct ServerSessionConfig {
     pub settings: Vec<CodecSetting>,
-    pub max_concurrent_outgoing_streams: u32,
     /// The HTTP/2 stream receive window, which the driver advertises as `INITIAL_WINDOW_SIZE`
     /// unless `settings` sets it, and on HTTP/1.1 the amount of unread request body at which
     /// parsing pauses. On both protocols it also bounds each transport read. The HTTP/2
@@ -345,8 +344,7 @@ pub struct ServerSessionConfig {
     /// acts. To apply only these deadlines, set the session timeouts to zero.
     pub owned_deadlines: OwnedConnectionDeadlines,
     /// Fails a downstream HTTP/1.1 connection, as a reset does, when the peer's EOF arrives
-    /// while a transaction other than an established tunnel is open. Experimental; off by
-    /// default.
+    /// while a transaction other than an established tunnel is open. Off by default.
     ///
     /// The failure cancels every handler and discards unwritten egress. Reads continue past a
     /// request that closes the connection, discarding the data, so that the EOF is seen. With
@@ -356,7 +354,7 @@ pub struct ServerSessionConfig {
     /// instead.
     pub abort_exchanges_on_eof: bool,
     /// Fails a downstream HTTP/2 connection with `TRANSPORT_EOF` when the peer's EOF arrives
-    /// while a stream is open. Experimental; off by default.
+    /// while a stream is open. Off by default.
     ///
     /// A stream is open while its response's END_STREAM is unserialized or its request head is
     /// still arriving. The failure works like a transport read error. Every stream's handler is
@@ -434,7 +432,6 @@ impl Default for ServerSessionConfig {
                     value: 100,
                 },
             ],
-            max_concurrent_outgoing_streams: 100,
             stream_flow_control: 256 * 1024,
             connection_flow_control: 20 * 256 * 1024,
             stream_read_timeout: Duration::from_secs(10),
@@ -1335,11 +1332,9 @@ pub(crate) fn http2_session_config(config: &ServerSessionConfig) -> Http2Session
         connection_receive_window: config.connection_flow_control,
         stream_receive_window,
         stream_receive_window_mode: StreamReceiveWindowMode::PreserveConfigured,
-        max_concurrent_outgoing_streams: config.max_concurrent_outgoing_streams,
         rate_limits: config.http2_rate_limits,
         goaway_timeout: config.goaway_timeout,
         abort_streams_on_eof: config.abort_http2_streams_on_eof,
-        stats: None,
         ping_probes: None,
         deadlines: config.owned_deadlines,
         ..Http2SessionConfig::default()

@@ -36,8 +36,8 @@ use roxygen_server::server::ServerConfig;
 
 use crate::connector::ConnectionParams;
 use crate::connector::SessionParams;
-use crate::pool::GetSessionResult;
-use crate::pool::HttpSessionPool;
+use crate::owned::OwnedGetSessionResult;
+use crate::owned::OwnedHttpSessionPool;
 use crate::pool::IdleSweep;
 use crate::pool::PoolParams;
 use crate::pool::SessionReuseOrder;
@@ -70,8 +70,8 @@ impl HttpHandler for OkHandler {
 }
 
 /// The router's pool to one engine (connect timeout aside).
-fn router_pool(context: WorkerContext, engine: SocketAddr) -> HttpSessionPool {
-    HttpSessionPool::new(
+fn router_pool(context: WorkerContext, engine: SocketAddr) -> OwnedHttpSessionPool {
+    OwnedHttpSessionPool::new(
         context,
         SocketAddress::new(engine.ip().to_string(), engine.port()),
         PoolParams {
@@ -93,12 +93,13 @@ fn router_pool(context: WorkerContext, engine: SocketAddr) -> HttpSessionPool {
             ..SessionParams::default()
         },
     )
+    .expect("pool parameters are supported")
 }
 
 /// Sends one GET on the pool's next session and reads it to the end. The session
 /// then idles with no waiter, which starts the pool's sweep.
-async fn one_exchange(pool: &HttpSessionPool) {
-    let GetSessionResult {
+async fn one_exchange(pool: &OwnedHttpSessionPool) {
+    let OwnedGetSessionResult {
         reservation,
         session,
     } = pool
@@ -106,7 +107,7 @@ async fn one_exchange(pool: &HttpSessionPool) {
         .await
         .expect("acquisition succeeds");
     let request = HttpFixedSource::make_get_request(b"/", None).expect("test request is valid");
-    let mut response = session
+    let response = session
         .send_reserved_request(
             HttpSourceHolder::new(Box::new(request)),
             reservation,
@@ -114,21 +115,20 @@ async fn one_exchange(pool: &HttpSessionPool) {
         )
         .await
         .expect("request is sent");
-    let head = response
-        .source
+    let mut response_source = response.source.into_source_owner().into_source_holder();
+    let head = response_source
         .read_header_event()
         .await
         .expect("response head");
     let mut eom = head.eom();
     while !eom {
-        eom = response
-            .source
+        eom = response_source
             .read_body_event(u32::MAX)
             .await
             .expect("response body")
             .eom();
     }
-    while session.active_transactions() != 0 {
+    while session.in_flight() != 0 {
         tokio::task::yield_now().await;
     }
 }
@@ -185,16 +185,19 @@ fn measure(engine: SocketAddr, pools: usize) -> IdleSweepCost {
                 (start + IDLE_TIMEOUT * 3 + Duration::from_millis(500)).into(),
             )
             .await;
-            let passes = |pools: &[HttpSessionPool]| -> u64 {
+            let passes = |pools: &[OwnedHttpSessionPool]| -> u64 {
                 pools
                     .iter()
-                    .map(HttpSessionPool::idle_retirement_passes_for_test)
+                    .map(OwnedHttpSessionPool::idle_retirement_passes_for_test)
                     .sum()
             };
-            let sessions = pool_list.iter().map(HttpSessionPool::session_count).sum();
+            let sessions = pool_list
+                .iter()
+                .map(OwnedHttpSessionPool::session_count)
+                .sum();
             let pool_tasks = pool_list
                 .iter()
-                .map(HttpSessionPool::task_count_for_test)
+                .map(OwnedHttpSessionPool::task_count_for_test)
                 .sum();
             let passes_before = passes(&pool_list);
             let cpu_before = thread_cpu_time();

@@ -43,7 +43,6 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
 use crate::acceptor::ServerSessionConfig;
-use crate::allocation_count::COUNTS_EVERY_CRATE;
 use crate::allocation_count::allocations;
 use crate::allocation_count::start_counting;
 use crate::allocation_count::stop_counting;
@@ -469,7 +468,10 @@ fn a_polling_fed_token_stream_polls_its_source_twice_per_body_event() {
 
 /// With `router_session`'s settings, a fed token stream polled in place makes
 /// one fewer heap allocation per body event than the same stream read through
-/// futures (the source's read future), with the same number of source polls.
+/// futures, which is the source's read future, with the same number of source
+/// polls. The exchange holds that read inline, so polling saves nothing else,
+/// and the source is compiled into this test crate, so shared-library test
+/// builds count the saving too.
 #[test]
 fn a_polling_fed_token_stream_saves_one_allocation_per_body_event_with_the_router_settings() {
     let (boxed_polls, boxed_allocations) =
@@ -481,13 +483,11 @@ fn a_polling_fed_token_stream_saves_one_allocation_per_body_event_with_the_route
         (2, 2),
         "source polls per body event with read futures and polled"
     );
-    if COUNTS_EVERY_CRATE {
-        assert_eq!(
-            boxed_allocations - polled_allocations,
-            1,
-            "{boxed_allocations} allocations per body event with read futures, {polled_allocations} polled"
-        );
-    }
+    assert_eq!(
+        boxed_allocations - polled_allocations,
+        1,
+        "{boxed_allocations} allocations per body event with read futures, {polled_allocations} polled"
+    );
 }
 
 /// How a [`BodyHandler`] uses a request body of 16-byte events.

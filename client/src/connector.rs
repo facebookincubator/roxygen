@@ -42,45 +42,24 @@ use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpHeaderEvent;
 use roxygen_core::http::CodecProtocol;
-use roxygen_core::http::TransportDirection;
 use roxygen_core::message::SocketAddress;
-use roxygen_core::source::LocalSourceFuture;
-use roxygen_core::source_filter::HttpSourceFilterHooks;
-use roxygen_core::source_holder::HolderHeaderRead;
-use roxygen_core::source_holder::HttpSourceHolder;
-use roxygen_http2::hpack::HeaderCodecStats;
 use roxygen_http2::hpack::HeaderIndexingStrategy;
 use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
-use roxygen_runtime::cancellation::CancellationWakeRegistration;
 use roxygen_runtime::panic::discard_panic;
 use roxygen_runtime::wait::CancellableBaton;
 use roxygen_runtime::wait::CancellableWait;
 use roxygen_runtime::wait::TimedBaton;
 use roxygen_runtime::wait::WaitStatus;
 use roxygen_runtime::worker::WorkerContext;
-use roxygen_runtime::worker::WorkerHandle;
 use roxygen_runtime::worker::WorkerId;
-use roxygen_runtime::worker::WorkerQuiescing;
 use roxygen_runtime::worker::WorkerState;
 use roxygen_session::driver::RunSummary;
 use roxygen_session::driver::SessionConfig;
 use roxygen_session::driver::SessionTransport;
-use roxygen_session::experimental::PingProbeConfig;
 use roxygen_session::http2::Http2SessionConfig;
-use roxygen_session::http2::rate_limit::RateLimitSample;
-use roxygen_session::http2::stats::Http2SessionStats;
+use roxygen_session::http2::PingProbeConfig;
 use roxygen_session::owned::OwnedUpstreamObserver;
-use roxygen_session::session::LifecycleEvent;
-use roxygen_session::session::LifecycleObserver;
-use roxygen_session::session::OutgoingTransactionActivity;
-use roxygen_session::session::RequestHeadGate;
-use roxygen_session::session::RequestReservation;
-use roxygen_session::uniplex::UniplexHandle;
-use roxygen_session::uniplex::UniplexProtocolConfig;
-use roxygen_session::uniplex::UniplexResponse;
-use roxygen_session::uniplex::UniplexRunOwner;
-use roxygen_session::uniplex::UniplexSession;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::byte_stream::ByteStreamTransport;
 use roxygen_transport::byte_stream::OwnedByteStream;
@@ -101,71 +80,6 @@ pub trait TlsConnectionStats: Send + Sync + 'static {
     fn on_connection(&self, full_handshake: bool);
 
     fn on_connection_error(&self, verification_error: bool);
-}
-
-/// Protocol-neutral client session statistics.
-pub trait ClientSessionStats: Http2SessionStats {}
-
-impl<T> ClientSessionStats for T where T: Http2SessionStats {}
-
-struct Http2ClientSessionStats(Rc<dyn ClientSessionStats>);
-
-impl Http2SessionStats for Http2ClientSessionStats {
-    fn record_transaction_opened(&self) {
-        self.0.record_transaction_opened();
-    }
-
-    fn record_transaction_closed(&self) {
-        self.0.record_transaction_closed();
-    }
-
-    fn record_session_reused(&self) {
-        self.0.record_session_reused();
-    }
-
-    fn record_transactions_served(&self, transactions: u64) {
-        self.0.record_transactions_served(transactions);
-    }
-
-    fn record_connection_idle_time(&self, idle: Duration) {
-        self.0.record_connection_idle_time(idle);
-    }
-
-    fn record_transaction_stalled(&self) {
-        self.0.record_transaction_stalled();
-    }
-
-    fn record_session_stalled(&self) {
-        self.0.record_session_stalled();
-    }
-
-    fn record_buffered_read_bytes(&self, delta: i64) {
-        self.0.record_buffered_read_bytes(delta);
-    }
-
-    fn record_buffered_write_bytes(&self, delta: i64) {
-        self.0.record_buffered_write_bytes(delta);
-    }
-
-    fn record_content_length_mismatch(&self) {
-        self.0.record_content_length_mismatch();
-    }
-
-    fn record_ingress_get_body(&self) {
-        self.0.record_ingress_get_body();
-    }
-
-    fn record_ping_timeout(&self) {
-        self.0.record_ping_timeout();
-    }
-
-    fn record_rate_limit(&self, sample: RateLimitSample) {
-        self.0.record_rate_limit(sample);
-    }
-
-    fn record_read_loop_limit(&self) {
-        self.0.record_read_loop_limit();
-    }
 }
 
 const DEFAULT_STREAM_FLOW_CONTROL: u32 = 1 << 21;
@@ -1114,18 +1028,14 @@ pub struct SessionParams {
     pub stream_read_timeout: Option<Duration>,
     pub connection_read_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
-    pub lifecycle_observer: Option<Rc<dyn LifecycleObserver>>,
-    pub session_stats: Option<Rc<dyn ClientSessionStats>>,
-    pub header_codec_stats: Option<Rc<dyn HeaderCodecStats>>,
     pub header_indexing_strategy: Option<Rc<dyn HeaderIndexingStrategy>>,
-    /// Experimental PING probes for HTTP/2 sessions. PING is an HTTP/2 frame: a classic
-    /// HTTP/1.1 session ignores them, and an owned HTTP/1.1 session rejects a nonzero
-    /// interval, over TLS once ALPN has selected HTTP/1.1. `None` (the default) disables
-    /// them.
+    /// PING probes for HTTP/2 sessions. PING is an HTTP/2 frame, so an HTTP/1.1
+    /// session rejects a nonzero interval, over TLS once ALPN has selected HTTP/1.1.
+    /// `None` (the default) disables them.
     pub ping_probes: Option<PingProbeConfig>,
-    /// The owned drivers' admission, stream and connection events, installed before the
-    /// session runs and composed with its pool's observer when it is pooled. A classic
-    /// `ClientSession` rejects it. Parameters a dialing pool clones share one observer
+    /// The drivers' admission, stream and connection events, installed before the
+    /// session runs and composed with its pool's observer when it is pooled. Parameters
+    /// a dialing pool clones share one observer
     /// across its sessions, whose events do not name the session, so a caller that needs
     /// them apart gives each session its own, as an attached factory can.
     pub upstream_observer: Option<Rc<dyn OwnedUpstreamObserver>>,
@@ -1143,8 +1053,8 @@ pub struct SessionParams {
     /// connection (a dropped response, a failed or cancelled session, an HTTP/1.1
     /// stream reset), as hyper and reqwest do by dropping it. The kernel still sends
     /// the bytes already written, then FIN, or RST only if received bytes are
-    /// unread. Off by default. Plaintext only: connectors and
-    /// `ClientSession::attach_transport` reject it for TLS.
+    /// unread. Off by default. Plaintext only: dialing and attachment
+    /// reject it for TLS.
     pub non_abortive_close: bool,
 }
 
@@ -1352,154 +1262,6 @@ fn retain_wake_panic(first: &mut Option<Box<dyn Any + Send>>, next: Option<Box<d
     }
 }
 
-struct ClientSessionInner {
-    handle: UniplexHandle,
-    local_address: SocketAddress,
-    peer_address: SocketAddress,
-    protocol: CodecProtocol,
-    tls_session_reused: bool,
-    worker_id: WorkerId,
-    worker: WorkerHandle,
-    connection: Arc<ConnectionContext>,
-    cancellation: CancellationSource,
-    attachment_cancellation: CancellationToken,
-    completion: SessionCompletion,
-    transport_retirement: Option<TransportRetirement>,
-    started: std::time::Instant,
-    active_transactions: Cell<u32>,
-    outgoing_activity: OutgoingTransactionActivity,
-    peer_full: Cell<bool>,
-    idle: Cell<bool>,
-    draining: Cell<bool>,
-    finished: Cell<bool>,
-    availability: RefCell<Option<Weak<RefCell<crate::pool::PoolState>>>>,
-}
-
-impl Drop for ClientSessionInner {
-    fn drop(&mut self) {
-        let _ = catch_unwind(AssertUnwindSafe(|| self.handle.initiate_drain()));
-    }
-}
-
-struct SessionLifecycle {
-    session: Weak<ClientSessionInner>,
-}
-
-impl LifecycleObserver for SessionLifecycle {
-    fn on_event(&self, event: LifecycleEvent) {
-        let Some(session) = self.session.upgrade() else {
-            return;
-        };
-        let enqueue_back = match event {
-            LifecycleEvent::TransactionAttached => {
-                session
-                    .active_transactions
-                    .set(session.active_transactions.get().saturating_add(1));
-                let supports_more = session.outgoing_activity.supports_more();
-                let was_full = session.peer_full.replace(!supports_more);
-                session.idle.replace(false) || (!was_full && !supports_more)
-            }
-            LifecycleEvent::TransactionDetached { .. } => {
-                session
-                    .active_transactions
-                    .set(session.active_transactions.get().saturating_sub(1));
-                let supports_more = session.outgoing_activity.supports_more();
-                let was_full = session.peer_full.replace(!supports_more);
-                was_full && supports_more
-            }
-            LifecycleEvent::OutgoingCapacityReleased { .. } => {
-                let supports_more = session.outgoing_activity.supports_more();
-                let was_full = session.peer_full.replace(!supports_more);
-                was_full && supports_more
-            }
-            LifecycleEvent::Http2StreamsFull => {
-                session.peer_full.set(true);
-                session.idle.set(false);
-                true
-            }
-            LifecycleEvent::Http2StreamsNotFull => {
-                session.peer_full.set(false);
-                session.idle.set(false);
-                true
-            }
-            LifecycleEvent::DeactivateConnection => {
-                let supports_more = session.outgoing_activity.supports_more();
-                session.peer_full.set(!supports_more);
-                if supports_more {
-                    !session.idle.replace(true)
-                } else {
-                    session.idle.set(false);
-                    false
-                }
-            }
-            LifecycleEvent::OutgoingAdmissionClosed | LifecycleEvent::DrainStarted(_) => {
-                session.idle.set(false);
-                session.draining.set(true);
-                false
-            }
-            LifecycleEvent::Destroy => {
-                session.idle.set(false);
-                session.finished.set(true);
-                false
-            }
-            _ => false,
-        };
-        let wake_count = match event {
-            LifecycleEvent::TransactionAttached => 0,
-            LifecycleEvent::TransactionDetached { .. }
-            | LifecycleEvent::OutgoingCapacityReleased { .. }
-            | LifecycleEvent::DeactivateConnection
-            | LifecycleEvent::Http2StreamsNotFull => {
-                if session.draining.get() || session.finished.get() || session.peer_full.get() {
-                    0
-                } else {
-                    usize::try_from(session.outgoing_activity.available()).unwrap_or(usize::MAX)
-                }
-            }
-            LifecycleEvent::OutgoingAdmissionClosed
-            | LifecycleEvent::DrainStarted(_)
-            | LifecycleEvent::Destroy => 1,
-            _ => 0,
-        };
-        let pool = session
-            .availability
-            .borrow()
-            .as_ref()
-            .and_then(Weak::upgrade);
-        if matches!(
-            event,
-            LifecycleEvent::TransactionAttached
-                | LifecycleEvent::TransactionDetached { .. }
-                | LifecycleEvent::OutgoingCapacityReleased { .. }
-                | LifecycleEvent::OutgoingAdmissionClosed
-                | LifecycleEvent::DeactivateConnection
-                | LifecycleEvent::Http2StreamsFull
-                | LifecycleEvent::Http2StreamsNotFull
-                | LifecycleEvent::DrainStarted(_)
-                | LifecycleEvent::Destroy
-        ) && let Some(pool) = pool
-        {
-            let changed_session = crate::pool::PooledSession::Uniplex(ClientSession {
-                inner: Rc::clone(&session),
-            });
-            crate::pool::notify_session_event(
-                &pool,
-                session.worker_id,
-                Some(&changed_session),
-                enqueue_back,
-                wake_count,
-                matches!(
-                    event,
-                    LifecycleEvent::TransactionDetached { .. }
-                        | LifecycleEvent::OutgoingCapacityReleased { .. }
-                        | LifecycleEvent::DeactivateConnection
-                        | LifecycleEvent::Http2StreamsNotFull
-                ),
-            );
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct SessionRequestCancellation {
     local: CancellationToken,
@@ -1527,28 +1289,6 @@ impl SessionRequestCancellation {
 
 fn session_cancelled() -> HttpError {
     client_error(HttpErrorCode::CORO_CANCELLED, b"client session cancelled")
-}
-
-/// Gates a request head read on the session's tokens inside the send future.
-impl RequestHeadGate for SessionRequestCancellation {
-    type Read = SessionHeadRead<HolderHeaderRead>;
-
-    fn gate(self, read: HolderHeaderRead) -> Self::Read {
-        SessionHeadRead::new(self, read)
-    }
-}
-
-impl HttpSourceFilterHooks for SessionRequestCancellation {
-    fn filter_name(&self) -> &'static str {
-        "SessionRequestCancellation"
-    }
-
-    fn read_header_event(
-        &mut self,
-        downstream: LocalSourceFuture<Result<HttpHeaderEvent, HttpError>>,
-    ) -> LocalSourceFuture<Result<HttpHeaderEvent, HttpError>> {
-        Box::pin(SessionHeadRead::new(self.clone(), downstream))
-    }
 }
 
 /// A request head read that fails with `CORO_CANCELLED` when either session token is
@@ -1657,440 +1397,7 @@ where
     }
 }
 
-/// Test-only counts of the cancellation waits a request head read builds.
-#[cfg(test)]
-pub(crate) mod head_wait_probe {
-    use std::cell::Cell;
-
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    pub(crate) struct HeadWaitCounts {
-        /// Cancellation batons and their waits built, one pair per token.
-        pub(crate) built: usize,
-        /// Waits currently alive.
-        pub(crate) live: usize,
-    }
-
-    thread_local! {
-        static COUNTS: Cell<HeadWaitCounts> = Cell::new(HeadWaitCounts::default());
-    }
-
-    pub(crate) fn snapshot() -> HeadWaitCounts {
-        COUNTS.with(Cell::get)
-    }
-
-    fn update(change: impl FnOnce(&mut HeadWaitCounts)) {
-        COUNTS.with(|counts| {
-            let mut current = counts.get();
-            change(&mut current);
-            counts.set(current);
-        });
-    }
-
-    /// Accounts for waits of one head read while they are alive: the
-    /// session's two, or the caller's one.
-    pub(crate) struct LiveWaits(usize);
-
-    impl LiveWaits {
-        pub(crate) fn new(waits: usize) -> Self {
-            update(|counts| {
-                counts.built += waits;
-                counts.live += waits;
-            });
-            Self(waits)
-        }
-    }
-
-    impl Drop for LiveWaits {
-        fn drop(&mut self) {
-            update(|counts| counts.live -= self.0);
-        }
-    }
-}
-
-/// Cloneable owner-local handle for a live upstream session.
-#[derive(Clone)]
-pub struct ClientSession {
-    inner: Rc<ClientSessionInner>,
-}
-
-impl ClientSession {
-    /// Starts a session on an established transport, on the transport's owner worker.
-    ///
-    /// The protocol and the immediate-hop security are trusted caller inputs.
-    /// Endpoints and identity are read from the transport, never from request
-    /// headers. On failure the transport is disposed of on its owner. On success
-    /// the session runs in a worker scope rather than in the returned handle.
-    pub fn attach_transport(
-        worker: &WorkerContext,
-        transport: OwnedByteStream,
-        options: ClientAttachOptions,
-    ) -> Result<Self, HttpError> {
-        check_attachment_admission(worker, &options.cancellation)?;
-        if options.session.non_abortive_close {
-            if options.security == TransportSecurity::Tls {
-                return Err(non_abortive_close_with_tls());
-            }
-            transport.enable_non_abortive_close(worker)?;
-        }
-        let limits = transport.limits(worker)?;
-        let connection = connection_context(
-            worker,
-            &transport,
-            options.security,
-            options.upstream_origin,
-        )?;
-        let mut config = session_config_for_params(&options.session);
-        config.maximum_read_size = config.maximum_read_size.min(limits.maximum_read_size());
-        config.read_allocation_size = config.read_allocation_size.min(limits.maximum_read_size());
-        config.maximum_write_size = config.maximum_write_size.min(limits.maximum_write_size());
-        let transport_retirement = transport.retirement();
-        start_client_session(
-            worker,
-            Rc::new(transport),
-            ClientSessionSetup {
-                protocol: options.protocol,
-                connection,
-                session: options.session,
-                config,
-                tls_session_reused: false,
-                cancellation: options.cancellation,
-                transport_retirement,
-            },
-        )
-    }
-
-    /// Returns immutable metadata that can cross a thread boundary without the session.
-    pub fn connection_context(&self) -> &Arc<ConnectionContext> {
-        &self.inner.connection
-    }
-
-    /// Returns an observer that reports when the transport's I/O value and close
-    /// scope are retired.
-    ///
-    /// Native TCP and TLS transports provide one. `None` means the transport does
-    /// not support it, not that cleanup finished. Unlike `wait_closed`, it covers
-    /// the transport's close scope. It does not report whether I/O succeeded.
-    /// Holding or dropping it does not affect the session or the transport.
-    pub fn transport_retirement(&self) -> Option<TransportRetirement> {
-        self.inner.transport_retirement.clone()
-    }
-
-    /// Requests cancellation without submitting a command or waiting for capacity.
-    /// A cancel that races with session completion may have no effect.
-    pub fn cancel(&self) {
-        self.inner.draining.set(true);
-        self.inner.cancellation.request_cancellation();
-    }
-
-    /// Waits until the session finishes, including its tasks and callbacks.
-    /// The transport's flush and shutdown may still be pending, and runtime
-    /// quiescence waits for those. Dropping the future does not cancel cleanup.
-    pub fn wait_closed(&self) -> LocalClientFuture<Result<RunSummary, HttpError>> {
-        wait_session_completion(&self.inner.completion)
-    }
-
-    /// Returns the registered `wait_closed` waiters, live or not.
-    #[cfg(test)]
-    pub(crate) fn completion_waiters_for_test(&self) -> usize {
-        completion_waiters_for_test(&self.inner.completion)
-    }
-
-    /// Holds the session's writer, the next time it would stage egress, until
-    /// `release` is notified. Needs the session crate's `test-hooks` feature.
-    #[cfg(all(test, not(fbcode_build)))]
-    pub(crate) fn hold_writer_for_test(&self, release: Rc<tokio::sync::Notify>) {
-        self.inner.handle.hold_writer_for_test(release);
-    }
-
-    fn check_admission(&self) -> Result<(), HttpError> {
-        if !self.inner.worker.is_accepting()
-            || self.inner.draining.get()
-            || self.inner.cancellation.token().is_cancellation_requested()
-            || self
-                .inner
-                .attachment_cancellation
-                .is_cancellation_requested()
-        {
-            return Err(client_error(
-                HttpErrorCode::DROPPED,
-                b"client session admission closed",
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn reserve_request(&self) -> Result<RequestReservation, HttpError> {
-        self.check_admission()?;
-        self.inner.handle.reserve_request()
-    }
-
-    fn request_cancellation(&self) -> SessionRequestCancellation {
-        SessionRequestCancellation::new(
-            self.inner.cancellation.token(),
-            self.inner.attachment_cancellation.clone(),
-        )
-    }
-
-    pub fn set_max_concurrent_outgoing_streams(&self, maximum: u32) -> Result<bool, HttpError> {
-        self.inner
-            .handle
-            .set_max_concurrent_outgoing_streams(maximum)
-    }
-
-    pub fn send_request(
-        &self,
-        request: HttpSourceHolder,
-        cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<UniplexResponse, HttpError>> {
-        if let Err(error) = self.check_admission() {
-            return Box::pin(std::future::ready(Err(error)));
-        }
-        self.inner
-            .handle
-            .send_request_gated(request, cancellation, self.request_cancellation())
-    }
-
-    pub fn send_reserved_request(
-        &self,
-        request: HttpSourceHolder,
-        reservation: RequestReservation,
-        cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<UniplexResponse, HttpError>> {
-        let body_cancellation = cancellation.clone();
-        self.send_reserved_request_inner(
-            request,
-            reservation,
-            cancellation,
-            Some(body_cancellation),
-        )
-    }
-
-    /// Commits `request` on `reservation`. `cancellation` covers the head read and
-    /// admission. After admission, `body_cancellation`, if present, stays attached to
-    /// the upload.
-    pub(crate) fn send_reserved_request_inner(
-        &self,
-        request: HttpSourceHolder,
-        reservation: RequestReservation,
-        cancellation: CancellationToken,
-        body_cancellation: Option<CancellationToken>,
-    ) -> LocalClientFuture<Result<UniplexResponse, HttpError>> {
-        let session_cancellation = self.request_cancellation();
-        if let Err(error) = session_cancellation.check() {
-            return Box::pin(std::future::ready(Err(error)));
-        }
-        let preparation = UniplexHandle::prepare_request_gated(
-            request,
-            reservation,
-            cancellation,
-            session_cancellation.clone(),
-        );
-        let handle = self.inner.handle.clone();
-        Box::pin(async move {
-            let prepared = preparation.await?;
-            session_cancellation.check()?;
-            match body_cancellation {
-                Some(body_cancellation) => {
-                    handle.send_prepared_request_with_cancellation(prepared, body_cancellation)
-                }
-                None => handle.send_prepared_request(prepared),
-            }
-        })
-    }
-
-    /// Commits an already-read header and its remaining body using reserved capacity.
-    /// Caller and session cancellation are checked before admission. After
-    /// admission, caller cancellation stays attached to the upload.
-    pub fn send_reserved_request_with_headers(
-        &self,
-        headers: HttpHeaderEvent,
-        body: HttpSourceHolder,
-        reservation: RequestReservation,
-        cancellation: CancellationToken,
-    ) -> Result<UniplexResponse, HttpError> {
-        self.request_cancellation().check()?;
-        if cancellation.is_cancellation_requested() {
-            return Err(client_error(
-                HttpErrorCode::CORO_CANCELLED,
-                b"request admission cancelled",
-            ));
-        }
-        let prepared = UniplexHandle::prepare_request_with_headers(headers, body, reservation);
-        self.inner
-            .handle
-            .send_prepared_request_with_cancellation(prepared, cancellation)
-    }
-
-    pub fn initiate_drain(&self) -> Result<bool, HttpError> {
-        self.inner.draining.set(true);
-        self.inner.handle.initiate_drain()
-    }
-
-    /// Rejects new reservations and requests before `initiate_drain` runs, so that
-    /// callbacks run by another session's drain cannot reserve this one.
-    pub(crate) fn close_admission(&self) {
-        self.inner.draining.set(true);
-    }
-
-    pub fn close_when_idle(&self) -> Result<bool, HttpError> {
-        self.inner.draining.set(true);
-        self.inner.handle.close_when_idle()
-    }
-
-    pub fn protocol(&self) -> CodecProtocol {
-        self.inner.protocol
-    }
-
-    /// Whether the connector's TLS handshake resumed a session. Sessions started
-    /// by `attach_transport` report false.
-    pub fn tls_session_reused(&self) -> bool {
-        self.inner.tls_session_reused
-    }
-
-    pub fn local_address(&self) -> &SocketAddress {
-        &self.inner.local_address
-    }
-
-    pub fn peer_address(&self) -> &SocketAddress {
-        &self.inner.peer_address
-    }
-
-    pub fn worker_id(&self) -> WorkerId {
-        self.inner.worker_id
-    }
-
-    pub fn active_transactions(&self) -> u32 {
-        self.inner.active_transactions.get()
-    }
-
-    /// Reserved and active transactions as the session counts them, before the
-    /// lifecycle events that `active_transactions` follows are delivered.
-    pub(crate) fn admitted_transactions(&self) -> u32 {
-        self.inner.outgoing_activity.admitted_transactions()
-    }
-
-    pub fn supports_more_transactions(&self) -> bool {
-        self.check_admission().is_ok()
-            && !self.inner.finished.get()
-            && !self.inner.peer_full.get()
-            && self.inner.outgoing_activity.supports_more()
-    }
-
-    pub(crate) fn available_transactions(&self) -> usize {
-        if self.check_admission().is_err()
-            || self.inner.finished.get()
-            || self.inner.peer_full.get()
-        {
-            return 0;
-        }
-        usize::try_from(self.inner.outgoing_activity.available()).unwrap_or(usize::MAX)
-    }
-
-    pub fn is_idle(&self) -> bool {
-        self.inner.idle.get() && !self.inner.finished.get()
-    }
-
-    pub fn is_finished(&self) -> bool {
-        self.inner.finished.get() || self.inner.handle.is_finished()
-    }
-
-    pub(crate) fn is_draining(&self) -> bool {
-        self.inner.draining.get()
-    }
-
-    pub(crate) fn bind_pool(&self, pool: Weak<RefCell<crate::pool::PoolState>>) {
-        self.inner.availability.replace(Some(pool));
-    }
-
-    pub(crate) fn unbind_pool(&self) {
-        self.inner.availability.replace(None);
-    }
-
-    pub(crate) fn is_bound_to_pool(&self) -> bool {
-        self.inner.availability.borrow().is_some()
-    }
-
-    pub(crate) fn is_same_session(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.inner, &other.inner)
-    }
-
-    pub(crate) fn mark_available(&self) {
-        self.inner.idle.set(false);
-    }
-
-    pub(crate) fn age(&self) -> Duration {
-        self.inner.started.elapsed()
-    }
-}
-
-pub trait SessionConnector: 'static {
-    fn connect(
-        &self,
-        context: WorkerContext,
-        address: SocketAddress,
-        timeout: Duration,
-        connection: ConnectionParams,
-        session: SessionParams,
-        cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<ClientSession, HttpError>>;
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HttpConnector;
-
-/// A classic session does not run an owned driver that reports to an upstream observer.
-fn check_classic_session_params(session: &SessionParams) -> Result<(), HttpError> {
-    if session.upstream_observer.is_some() {
-        return Err(client_error(
-            HttpErrorCode::INVALID_STATE_TRANSITION,
-            b"classic client sessions do not support upstream_observer",
-        ));
-    }
-    Ok(())
-}
-
-impl SessionConnector for HttpConnector {
-    fn connect(
-        &self,
-        context: WorkerContext,
-        address: SocketAddress,
-        timeout: Duration,
-        connection: ConnectionParams,
-        session: SessionParams,
-        cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
-        Box::pin(async move {
-            check_attachment_admission(&context, &cancellation)?;
-            check_classic_session_params(&session)?;
-            let dialed = dial(
-                &context,
-                address,
-                timeout,
-                connection,
-                session.non_abortive_close,
-                cancellation.clone(),
-            )
-            .await?;
-            check_attachment_admission(&context, &cancellation)?;
-            let config = session_config_for_params(&session);
-            start_client_session(
-                &context,
-                dialed.transport,
-                ClientSessionSetup {
-                    protocol: dialed.protocol,
-                    connection: dialed.connection,
-                    session,
-                    config,
-                    tls_session_reused: dialed.tls_session_reused,
-                    cancellation: CancellationToken::never(),
-                    transport_retirement: dialed.transport_retirement,
-                },
-            )
-        })
-    }
-}
-
-/// The byte-stream limits of the connections a connector dials.
+/// The byte-stream limits of the connections the client dials.
 pub(crate) fn client_byte_stream_limits() -> ByteStreamLimits {
     ByteStreamLimits::new(256 * 1024, 256 * 1024, 1_024)
         .expect("client byte-stream limits are nonzero")
@@ -2108,9 +1415,7 @@ pub(crate) struct DialedConnection {
 }
 
 /// Dials `address` as `connection` selects: TCP, then TLS with its identity
-/// validation, session caching and statistics when it selects TLS. The
-/// classic and owned clients start their sessions on what this returns, so
-/// both see the same ALPN, cancellation and failure behavior. A cancellation
+/// validation, session caching and statistics when it selects TLS. A cancellation
 /// that lands while the connect completes closes the connected transport.
 pub(crate) async fn dial(
     context: &WorkerContext,
@@ -2310,195 +1615,6 @@ pub(crate) fn connection_context(
     ))
 }
 
-struct ClientSessionSetup {
-    protocol: CodecProtocol,
-    connection: Arc<ConnectionContext>,
-    session: SessionParams,
-    config: SessionConfig,
-    tls_session_reused: bool,
-    cancellation: CancellationToken,
-    transport_retirement: Option<TransportRetirement>,
-}
-
-fn start_client_session(
-    context: &WorkerContext,
-    transport: Rc<dyn SessionTransport>,
-    setup: ClientSessionSetup,
-) -> Result<ClientSession, HttpError> {
-    check_attachment_admission(context, &setup.cancellation)?;
-    check_classic_session_params(&setup.session)?;
-    let ClientSessionSetup {
-        protocol,
-        connection,
-        session,
-        config,
-        tls_session_reused,
-        cancellation,
-        transport_retirement,
-    } = setup;
-    if !matches!(protocol, CodecProtocol::Http11 | CodecProtocol::Http2) {
-        return Err(client_error(
-            HttpErrorCode::CONNECT_ERROR,
-            b"unsupported attachment protocol",
-        ));
-    }
-    let protocol_config = if protocol == CodecProtocol::Http2 {
-        UniplexProtocolConfig::Http2(http2_session_config(&session))
-    } else {
-        UniplexProtocolConfig::Http1 {
-            stats: session.session_stats.as_ref().map(|stats| {
-                Rc::new(Http2ClientSessionStats(Rc::clone(stats))) as Rc<dyn Http2SessionStats>
-            }),
-        }
-    };
-    let (driver, handle) = UniplexSession::new_owned(
-        context.clone(),
-        TransportDirection::Upstream,
-        Rc::clone(&transport),
-        None,
-        config,
-        protocol_config,
-    )?;
-    let completion = SessionCompletion::default();
-    let local_cancellation = CancellationSource::new();
-    let owner = ClientSessionOwner {
-        external: cancellation.wake_registration(),
-        local: local_cancellation.token().wake_registration(),
-        quiescing: context.quiescing(),
-        context: context.clone(),
-        handle: handle.clone(),
-        transport,
-        draining: false,
-        aborting: false,
-        failure: None,
-        completed: SessionCompletionPublisher(Some(Rc::clone(&completion))),
-    };
-    let inner = Rc::new(ClientSessionInner {
-        outgoing_activity: handle.outgoing_transaction_activity(),
-        handle,
-        local_address: connection
-            .local_endpoint()
-            .socket_address()
-            .cloned()
-            .unwrap_or_default(),
-        peer_address: connection
-            .peer_endpoint()
-            .socket_address()
-            .cloned()
-            .unwrap_or_default(),
-        connection,
-        protocol,
-        tls_session_reused,
-        worker_id: context.worker_id(),
-        worker: context.handle().clone(),
-        cancellation: local_cancellation,
-        attachment_cancellation: cancellation,
-        completion,
-        transport_retirement,
-        started: std::time::Instant::now(),
-        active_transactions: Cell::new(0),
-        peer_full: Cell::new(false),
-        idle: Cell::new(false),
-        draining: Cell::new(false),
-        finished: Cell::new(false),
-        availability: RefCell::new(None),
-    });
-    if let Some(observer) = session.lifecycle_observer {
-        driver.add_lifecycle_observer(observer)?;
-    }
-    driver.add_lifecycle_observer(Rc::new(SessionLifecycle {
-        session: Rc::downgrade(&inner),
-    }))?;
-    check_attachment_admission(context, &inner.attachment_cancellation)?;
-    driver
-        .start(Box::new(owner))
-        .map_err(|error| client_error(HttpErrorCode::DROPPED, error.to_string()))?;
-    Ok(ClientSession { inner })
-}
-
-/// The client's side of a started session. The session's run task observes
-/// the attachment's and the session's cancellation and worker quiescence
-/// through it, then hands it the outcome to publish. The transport handle
-/// drops before the outcome is published, or before the completion closes
-/// when the run task drops this owner without an outcome.
-struct ClientSessionOwner {
-    external: CancellationWakeRegistration,
-    local: CancellationWakeRegistration,
-    quiescing: WorkerQuiescing,
-    context: WorkerContext,
-    handle: UniplexHandle,
-    transport: Rc<dyn SessionTransport>,
-    draining: bool,
-    aborting: bool,
-    failure: Option<HttpError>,
-    completed: SessionCompletionPublisher,
-}
-
-impl UniplexRunOwner for ClientSessionOwner {
-    /// Attachment cancellation takes precedence over session cancellation, and
-    /// either takes precedence over quiescence, which a cancellation still follows.
-    fn poll_stop(&mut self, context: &mut Context<'_>) {
-        loop {
-            if !self.aborting && self.external.update_waker(context.waker()) {
-                self.abort(b"attached session cancelled");
-            } else if !self.aborting && self.local.update_waker(context.waker()) {
-                self.abort(b"client session cancelled");
-            } else if !self.draining && Pin::new(&mut self.quiescing).poll(context).is_ready() {
-                self.draining = true;
-                self.failure = self.stop(false);
-                continue;
-            }
-            return;
-        }
-    }
-
-    fn finish(mut self: Box<Self>, outcome: Result<RunSummary, HttpError>) {
-        let result = self.failure.take().map_or(outcome, Err);
-        let completed = std::mem::replace(&mut self.completed, SessionCompletionPublisher(None));
-        drop(self);
-        completed.publish(result);
-    }
-}
-
-impl ClientSessionOwner {
-    fn abort(&mut self, message: &[u8]) {
-        self.aborting = true;
-        self.draining = true;
-        self.failure = Some(client_error(HttpErrorCode::CORO_CANCELLED, message));
-        let _ = self.stop(true);
-    }
-
-    fn stop(&self, reset: bool) -> Option<HttpError> {
-        let drained = catch_unwind(AssertUnwindSafe(|| {
-            if self.handle.is_finished() {
-                return Ok(false);
-            }
-            if !reset {
-                match self.handle.protocol() {
-                    Ok(_) => {}
-                    Err(error) if error.code() == HttpErrorCode::DROPPED => return Ok(false),
-                    Err(error) => return Err(error),
-                }
-            }
-            self.handle.initiate_drain()
-        }));
-        let failure = match drained {
-            Ok(Ok(_)) => None,
-            Ok(Err(error)) => Some(error),
-            Err(_) => Some(client_error(
-                HttpErrorCode::INTERNAL_ERROR,
-                b"session drain callback panicked",
-            )),
-        };
-        if reset || failure.is_some() {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                self.transport.close_with_reset(&self.context)
-            }));
-        }
-        failure
-    }
-}
-
 fn notify_tls_connection(stats: Option<&Arc<dyn TlsConnectionStats>>, full_handshake: bool) {
     if let Some(stats) = stats {
         let _ = catch_unwind(AssertUnwindSafe(|| stats.on_connection(full_handshake)));
@@ -2510,85 +1626,6 @@ fn notify_tls_error(stats: Option<&Arc<dyn TlsConnectionStats>>, verification_er
         let _ = catch_unwind(AssertUnwindSafe(|| {
             stats.on_connection_error(verification_error)
         }));
-    }
-}
-
-impl HttpConnector {
-    pub fn connect(
-        context: &WorkerContext,
-        address: SocketAddress,
-        timeout: Duration,
-        connection: ConnectionParams,
-        session: SessionParams,
-        cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
-        <Self as SessionConnector>::connect(
-            &Self,
-            context.clone(),
-            address,
-            timeout,
-            connection,
-            session,
-            cancellation,
-        )
-    }
-
-    pub fn happy_eyeballs_connect(
-        context: &WorkerContext,
-        primary: SocketAddress,
-        fallback: SocketAddress,
-        timeout: Duration,
-        delay: Duration,
-        connection: ConnectionParams,
-        session: SessionParams,
-        cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
-        Self::happy_eyeballs_connect_with(
-            Rc::new(Self),
-            context,
-            primary,
-            fallback,
-            timeout,
-            delay,
-            connection,
-            session,
-            cancellation,
-        )
-    }
-
-    pub(crate) fn happy_eyeballs_connect_with(
-        connector: Rc<dyn SessionConnector>,
-        context: &WorkerContext,
-        primary: SocketAddress,
-        fallback: SocketAddress,
-        timeout: Duration,
-        delay: Duration,
-        connection: ConnectionParams,
-        session: SessionParams,
-        cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
-        let context = context.clone();
-        Box::pin(async move {
-            let primary = connector.connect(
-                context.clone(),
-                primary,
-                timeout,
-                connection.clone(),
-                session.clone(),
-                cancellation.clone(),
-            );
-            happy_eyeballs(primary, delay, move || {
-                connector.connect(
-                    context,
-                    fallback,
-                    timeout,
-                    connection,
-                    session,
-                    cancellation,
-                )
-            })
-            .await
-        })
     }
 }
 
@@ -2649,10 +1686,6 @@ pub(crate) fn http2_session_config(session: &SessionParams) -> Http2SessionConfi
             .max_concurrent_outgoing_streams
             .filter(|maximum| *maximum != 0)
             .unwrap_or(100),
-        stats: session.session_stats.as_ref().map(|stats| {
-            Rc::new(Http2ClientSessionStats(Rc::clone(stats))) as Rc<dyn Http2SessionStats>
-        }),
-        header_codec_stats: session.header_codec_stats.clone(),
         header_indexing_strategy: session.header_indexing_strategy.clone(),
         ping_probes: session.ping_probes,
         ..Http2SessionConfig::default()
@@ -2675,4 +1708,54 @@ fn normalized_http2_settings(configured: &[CodecSetting]) -> Vec<CodecSetting> {
         }
     });
     settings
+}
+
+/// Test-only counts of the cancellation waits a request head read builds.
+#[cfg(test)]
+pub(crate) mod head_wait_probe {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub(crate) struct HeadWaitCounts {
+        /// Cancellation batons and their waits built, one pair per token.
+        pub(crate) built: usize,
+        /// Waits currently alive.
+        pub(crate) live: usize,
+    }
+
+    thread_local! {
+        static COUNTS: Cell<HeadWaitCounts> = Cell::new(HeadWaitCounts::default());
+    }
+
+    pub(crate) fn snapshot() -> HeadWaitCounts {
+        COUNTS.with(Cell::get)
+    }
+
+    fn update(change: impl FnOnce(&mut HeadWaitCounts)) {
+        COUNTS.with(|counts| {
+            let mut current = counts.get();
+            change(&mut current);
+            counts.set(current);
+        });
+    }
+
+    /// Accounts for waits of one head read while they are alive: the
+    /// session's two, or the caller's one.
+    pub(crate) struct LiveWaits(usize);
+
+    impl LiveWaits {
+        pub(crate) fn new(waits: usize) -> Self {
+            update(|counts| {
+                counts.built += waits;
+                counts.live += waits;
+            });
+            Self(waits)
+        }
+    }
+
+    impl Drop for LiveWaits {
+        fn drop(&mut self) {
+            update(|counts| counts.live -= self.0);
+        }
+    }
 }

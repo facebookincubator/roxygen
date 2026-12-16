@@ -27,15 +27,12 @@ use std::task::Waker;
 use std::time::Duration;
 
 use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::byte_event::HttpByteEventRegistration;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_transport::byte_event::ByteEventWriteFlags;
-use roxygen_transport::byte_stream::ByteEventCapability;
-use roxygen_transport::byte_stream::ByteEventRegistrationError;
 use roxygen_transport::byte_stream::LocalTransportFuture;
 use roxygen_transport::byte_stream::TransportWriteError;
 use roxygen_transport::byte_stream::WriteInfo;
@@ -44,7 +41,7 @@ use super::ReadSlot;
 use crate::driver::SessionRead;
 use crate::driver::SessionReader;
 use crate::driver::SessionTransport;
-use crate::uniplex_tests::run_on_worker;
+use crate::http1_tests::run_on_worker;
 
 /// What one poll of a scripted read returns.
 #[derive(Clone, Copy, Debug)]
@@ -263,21 +260,6 @@ impl SessionTransport for ScriptTransport {
     }
 
     fn close_with_reset(&self, _context: &WorkerContext) -> Result<(), HttpError> {
-        unreachable!("a read slot only reads")
-    }
-
-    fn byte_event_capability(
-        &self,
-        _context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        unreachable!("a read slot only reads")
-    }
-
-    fn register_byte_event(
-        &self,
-        _context: &WorkerContext,
-        _registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
         unreachable!("a read slot only reads")
     }
 }

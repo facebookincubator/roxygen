@@ -14,13 +14,13 @@ use std::sync::Arc;
 
 use http::Response;
 use roxygen_client::pool::PoolError;
-use roxygen_connect::experimental::connect_rejection;
+use roxygen_connect::stream::connect_rejection;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::message::HttpMessage;
 use roxygen_http_adapter::NetworkHeadContext;
 use roxygen_http_adapter::response_head_to_http;
-use roxygen_session::experimental::is_ping_probe_timeout;
+use roxygen_session::http2::is_ping_probe_timeout;
 
 use crate::runtime::DialError;
 
@@ -252,7 +252,7 @@ pub(crate) struct DialCancelled;
 pub(crate) fn from_pool(error: PoolError) -> Classified {
     let classified = match &error {
         PoolError::Timeout => ConnectError::acquire_timeout(),
-        PoolError::MaxWaiters | PoolError::OwnershipCapacity => ConnectError::overloaded(),
+        PoolError::MaxWaiters => ConnectError::overloaded(),
         PoolError::ReservationFailed { .. } => {
             return Classified {
                 error: refused("proxy session refused the stream reservation").with_source(error),
@@ -276,8 +276,8 @@ pub(crate) fn from_pool(error: PoolError) -> Classified {
         | PoolError::TaskJoin { .. }
         | PoolError::SessionJoin { .. }
         | PoolError::CleanupPanicked
-        | PoolError::NativeConfigurationOnly
-        | PoolError::InvalidConnectionParams => ConnectError::closed(false),
+        | PoolError::InvalidConnectionParams
+        | PoolError::InvalidSessionParams => ConnectError::closed(false),
     };
     Classified::final_error(classified.with_source(error))
 }
@@ -508,7 +508,6 @@ mod tests {
             ("pool draining at shutdown", PoolError::Draining, Closed),
             ("pool cancelled", PoolError::Cancelled, Closed),
             ("waiter limit", PoolError::MaxWaiters, Overloaded),
-            ("ownership bound", PoolError::OwnershipCapacity, Overloaded),
             (
                 "reservation",
                 PoolError::ReservationFailed {

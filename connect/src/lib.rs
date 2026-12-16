@@ -10,9 +10,9 @@
 //! A tunnel is one CONNECT request on an HTTP/1.1 or HTTP/2 proxy session.
 //! Its request body carries the bytes sent to the target, and its response
 //! body carries the bytes that come back. `roxygen_client` implements
-//! [`ConnectSession`](session::ConnectSession) for its `OwnedClientSession`
-//! and its classic `ClientSession`, so a client session can carry tunnels
-//! directly. An owned HTTP/3 session refuses a CONNECT instead of carrying
+//! [`ConnectSession`](session::ConnectSession) for its `OwnedClientSession`,
+//! so a client session can carry tunnels directly. An HTTP/3 session refuses
+//! a CONNECT instead of carrying
 //! it. For a pool of HTTP/2 tunnels
 //! driven from Tokio code, use `roxygen_connect_client`, which builds on this
 //! crate.
@@ -31,9 +31,8 @@
 //! These types are owner-local. Create, use and drop them on the worker that
 //! owns the proxy session.
 //!
-//! The [`experimental`] module exposes the final CONNECT response head, the
-//! response that rejected a connect, and an explicit stream reset. Its API is
-//! experimental and may change.
+//! [`stream`] also exposes the final CONNECT response head, the response that
+//! rejected a connect, and an explicit stream reset.
 //!
 //! # Example
 //!
@@ -74,7 +73,6 @@
 //! ```
 
 pub mod async_transport;
-pub mod experimental;
 pub mod session;
 pub mod stream;
 pub mod transport;

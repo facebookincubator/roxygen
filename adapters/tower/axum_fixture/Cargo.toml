@@ -2,7 +2,7 @@
 
 [package]
 name = "ferroxygen_axum_tower_fixture"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "An end-to-end test of Roxygen's Tower adapter with Axum"
@@ -36,12 +36,12 @@ path = "tests/network.rs"
 [dependencies]
 axum = "0.8.9"
 bytes = "1.12.2"
-ferroxygen_client = { version = "0.1.0", path = "../../../client", default-features = false }
-ferroxygen_core = { version = "0.1.0", path = "../../../core" }
-ferroxygen_hyper_adapter = { version = "0.1.0", path = "../../hyper" }
-ferroxygen_runtime = { version = "0.1.0", path = "../../../runtime" }
-ferroxygen_tower_adapter = { version = "0.1.0", path = "..", default-features = false }
-ferroxygen_transport = { version = "0.1.0", path = "../../../transport", default-features = false }
+ferroxygen_client = { version = "0.2.0", path = "../../../client", default-features = false }
+ferroxygen_core = { version = "0.2.0", path = "../../../core" }
+ferroxygen_hyper_adapter = { version = "0.2.0", path = "../../hyper" }
+ferroxygen_runtime = { version = "0.2.0", path = "../../../runtime" }
+ferroxygen_tower_adapter = { version = "0.2.0", path = "..", default-features = false }
+ferroxygen_transport = { version = "0.2.0", path = "../../../transport", default-features = false }
 http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"

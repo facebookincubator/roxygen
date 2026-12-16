@@ -25,7 +25,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::byte_event::HttpByteEventRegistration;
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
@@ -47,8 +46,6 @@ use roxygen_runtime::wait::TimedWait;
 use roxygen_runtime::wait::WaitStatus;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerId;
-use roxygen_transport::byte_stream::ByteEventCapability;
-use roxygen_transport::byte_stream::ByteEventRegistrationError;
 use roxygen_transport::byte_stream::ByteStreamTransport;
 use roxygen_transport::byte_stream::LocalTransportFuture;
 use roxygen_transport::byte_stream::PeerIdentity;
@@ -547,34 +544,6 @@ impl ByteStreamTransport for HttpConnectTransport {
     fn peer_identity(&self, context: &WorkerContext) -> Result<Option<PeerIdentity>, HttpError> {
         self.check_context(context)?;
         Ok(None)
-    }
-
-    /// Always `Unsupported`.
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.check_context(context)?;
-        Ok(ByteEventCapability::Unsupported)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        mut registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        if let Err(error) = self.check_context(context) {
-            registration.cancel(&error, None);
-            return Err(ByteEventRegistrationError::WrongWorker);
-        }
-        registration.cancel(
-            &HttpError::with_message(
-                HttpErrorCode::INVALID_STATE_TRANSITION,
-                b"byte events are unsupported by this transport",
-            ),
-            None,
-        );
-        Err(ByteEventRegistrationError::Unsupported)
     }
 }
 

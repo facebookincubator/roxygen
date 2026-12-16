@@ -13,8 +13,6 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -40,15 +38,11 @@ use roxygen_runtime::worker::WorkerContext;
 use roxygen_server::scoped_server::ScopedHttpServer;
 use roxygen_server::server::ServerConfig;
 use roxygen_server::server::StaticTlsCredentials;
-use roxygen_session::experimental::PingProbeConfig;
-use roxygen_session::experimental::is_ping_probe_timeout;
-use roxygen_session::http2::stats::Http2SessionStats;
+use roxygen_session::http2::PingProbeConfig;
+use roxygen_session::http2::is_ping_probe_timeout;
 use roxygen_session::owned::OwnedSubmissionRetirement;
 use roxygen_session::owned::OwnedUpstreamDrain;
 use roxygen_session::owned::OwnedUpstreamObserver;
-use roxygen_session::session::LifecycleEvent;
-use roxygen_session::session::LifecycleObserver;
-use roxygen_session::uniplex::UniplexResponse;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
@@ -62,10 +56,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::io::DuplexStream;
 
 use crate::connector::ClientAttachOptions;
-use crate::connector::ClientSession;
 use crate::connector::ClientTransportOptions;
 use crate::connector::ConnectionParams;
-use crate::connector::HttpConnector;
 use crate::connector::LocalClientFuture;
 use crate::connector::SessionParams;
 use crate::owned::OwnedAttachedSessionFactory;
@@ -73,8 +65,6 @@ use crate::owned::OwnedClientSession;
 use crate::owned::OwnedHttpSessionPool;
 use crate::pool::AttachedConnectFailure;
 use crate::pool::AttachedPoolParams;
-use crate::pool::AttachedSessionFactory;
-use crate::pool::HttpSessionPool;
 use crate::pool::PoolError;
 use crate::pool::PoolParams;
 
@@ -152,17 +142,6 @@ async fn until(what: &str, condition: impl Fn() -> bool) {
     })
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
-}
-
-#[derive(Default)]
-struct Stats {
-    ping_timeouts: Cell<usize>,
-}
-
-impl Http2SessionStats for Stats {
-    fn record_ping_timeout(&self) {
-        self.ping_timeouts.set(self.ping_timeouts.get() + 1);
-    }
 }
 
 /// What a raw peer received: each PING request, and every byte.
@@ -295,7 +274,7 @@ fn attach(
     context: &WorkerContext,
     protocol: CodecProtocol,
     session: SessionParams,
-) -> (ClientSession, DuplexStream) {
+) -> (OwnedClientSession, DuplexStream) {
     let (client, server) = tokio::io::duplex(64 * 1024);
     let transport = adopt_local(
         context,
@@ -310,7 +289,7 @@ fn attach(
     .expect("I/O adopted");
     let mut options = ClientAttachOptions::new(protocol, TransportSecurity::Plaintext);
     options.session = session;
-    let session = ClientSession::attach_transport(context, transport, options).expect("attached");
+    let session = OwnedClientSession::attach(context, transport, options).expect("attached");
     (session, server)
 }
 
@@ -320,47 +299,9 @@ fn get() -> HttpSourceHolder {
     ))
 }
 
-/// Sends a GET and reads its `200` head.
-async fn open_exchange(session: &ClientSession) -> UniplexResponse {
-    let mut response = session
-        .send_request(get(), CancellationToken::never())
-        .await
-        .expect("the request is committed");
-    let mut head = response
-        .source
-        .read_header_event()
-        .await
-        .expect("the response head");
-    assert_eq!(head.headers_mut().status_code().expect("status"), 200);
-    response
-}
-
-/// Sends a GET and reads its `200` response to the end.
-async fn exchange(session: &ClientSession) {
-    let mut response = session
-        .send_request(get(), CancellationToken::never())
-        .await
-        .expect("the request is committed");
-    let mut head = response
-        .source
-        .read_header_event()
-        .await
-        .expect("the response head");
-    assert_eq!(head.headers_mut().status_code().expect("status"), 200);
-    let mut eom = head.eom();
-    while !eom {
-        eom = response
-            .source
-            .read_body_event(u32::MAX)
-            .await
-            .expect("the response body")
-            .eom();
-    }
-}
-
-async fn read_error(response: &mut UniplexResponse) -> HttpError {
+async fn read_error(response_source: &mut HttpSourceHolder) -> HttpError {
     loop {
-        match response.source.read_body_event(u32::MAX).await {
+        match response_source.read_body_event(u32::MAX).await {
             Ok(event) if event.as_body().is_none() && !event.eom() => {}
             Ok(_) => panic!("the response ended instead of failing"),
             Err(error) => return error,
@@ -371,17 +312,6 @@ async fn read_error(response: &mut UniplexResponse) -> HttpError {
 fn assert_probe_timeout(error: &HttpError) {
     assert_eq!(error.code(), HttpErrorCode::DROPPED, "{error:?}");
     assert!(is_ping_probe_timeout(error), "{error:?}");
-}
-
-/// Counts the PING acknowledgements a client session received.
-struct PingsAnswered(Arc<AtomicUsize>);
-
-impl LifecycleObserver for PingsAnswered {
-    fn on_event(&self, event: LifecycleEvent) {
-        if matches!(event, LifecycleEvent::Http2PingReplyReceived) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
 }
 
 struct Ok200;
@@ -398,12 +328,6 @@ impl HttpHandler for Ok200 {
             )))
         })
     }
-}
-
-/// Starts a Roxygen server, over TLS with ALPN h2 or over h2c. Returns the
-/// server and the certificate it presents.
-fn start_server(tls: bool) -> (ScopedHttpServer, Option<Vec<u8>>) {
-    start_server_with_alpn(tls, b"h2")
 }
 
 fn start_server_with_alpn(tls: bool, alpn: &[u8]) -> (ScopedHttpServer, Option<Vec<u8>>) {
@@ -435,10 +359,6 @@ fn start_server_with_alpn(tls: bool, alpn: &[u8]) -> (ScopedHttpServer, Option<V
     (server, certificate)
 }
 
-fn pings_answered(pings: &Arc<AtomicUsize>) -> Option<Rc<dyn LifecycleObserver>> {
-    Some(Rc::new(PingsAnswered(Arc::clone(pings))))
-}
-
 fn connection_params(certificate: Option<Vec<u8>>) -> ConnectionParams {
     match certificate {
         Some(certificate) => {
@@ -461,6 +381,88 @@ fn socket_address(address: SocketAddr) -> SocketAddress {
     SocketAddress::new(address.ip().to_string(), address.port())
 }
 
+/// Sends a GET and reads its `200` response to the end.
+async fn exchange(session: &OwnedClientSession) {
+    let response = session
+        .send_request(get(), CancellationToken::never())
+        .await
+        .expect("the request is committed");
+    let mut source = response.source.into_source_owner().into_source_holder();
+    let mut head = source.read_header_event().await.expect("the response head");
+    assert_eq!(head.headers_mut().status_code().expect("status"), 200);
+    let mut eom = head.eom();
+    while !eom {
+        eom = source
+            .read_body_event(u32::MAX)
+            .await
+            .expect("the response body")
+            .eom();
+    }
+}
+
+/// Default parameters put no PING on the wire. The raw peer acknowledges no
+/// PING either, so a default probe would both show in its log and time the
+/// idle session out; instead the session stays open and serves again.
+#[test]
+fn default_session_params_send_no_probe() {
+    assert!(SessionParams::default().ping_probes.is_none());
+    run_on_worker(|context| async move {
+        let (session, server) = attach(&context, CodecProtocol::Http2, SessionParams::default());
+        let log = Log::default();
+        let script = async {
+            exchange(&session).await;
+            tokio::time::sleep((INTERVAL + TIMEOUT) * 3).await;
+            assert!(log.borrow().pings.is_empty(), "no probe");
+            assert!(!session.is_finished(), "the idle session stays open");
+            exchange(&session).await;
+            session.close_when_idle().expect("close");
+            session
+                .wait_closed()
+                .await
+                .expect("the session closes cleanly");
+        };
+        tokio::join!(raw_h2_peer(server, 0, true, Rc::clone(&log)), script);
+
+        // A dialed session takes the same defaults.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("raw peer binds");
+        let address = listener.local_addr().expect("raw peer address");
+        let log = Log::default();
+        let peer_log = Rc::clone(&log);
+        let peer = async move {
+            let (socket, _) = listener.accept().await.expect("raw peer accepts");
+            raw_h2_peer(socket, 0, true, peer_log).await;
+        };
+        let script = async {
+            let session = OwnedClientSession::connect(
+                &context,
+                socket_address(address),
+                DEADLINE,
+                connection_params(None),
+                SessionParams::default(),
+                CancellationToken::never(),
+            )
+            .await
+            .expect("h2c session");
+            exchange(&session).await;
+            tokio::time::sleep((INTERVAL + TIMEOUT) * 3).await;
+            assert!(
+                log.borrow().pings.is_empty(),
+                "no probe on a dialed session"
+            );
+            assert!(!session.is_finished(), "the idle session stays open");
+            exchange(&session).await;
+            session.close_when_idle().expect("close");
+            session
+                .wait_closed()
+                .await
+                .expect("the session closes cleanly");
+        };
+        tokio::join!(peer, script);
+    });
+}
+
 #[test]
 fn attach_options_enable_probes_on_an_http2_session() {
     run_on_worker(|context| async move {
@@ -479,8 +481,7 @@ fn attach_options_enable_probes_on_an_http2_session() {
             limits(),
         )
         .expect("I/O adopted");
-        let session =
-            ClientSession::attach_transport(&context, transport, options).expect("attached");
+        let session = OwnedClientSession::attach(&context, transport, options).expect("attached");
         let log = Log::default();
         let script = async {
             until("two probes", || log.borrow().pings.len() >= 2).await;
@@ -499,230 +500,18 @@ fn attach_options_enable_probes_on_an_http2_session() {
     });
 }
 
-#[test]
-fn connector_session_params_enable_probes() {
-    for tls in [true, false] {
-        let pings = Arc::new(AtomicUsize::new(0));
-        let (server, certificate) = start_server(tls);
-        let address = server.address().expect("server address");
-        run_on_worker(move |context| async move {
-            let session_params = SessionParams {
-                ping_probes: Some(probes(ACK_TIMEOUT)),
-                lifecycle_observer: pings_answered(&pings),
-                ..SessionParams::default()
-            };
-            let session = HttpConnector::connect(
-                &context,
-                socket_address(address),
-                DEADLINE,
-                connection_params(certificate.clone()),
-                session_params.clone(),
-                CancellationToken::never(),
-            )
-            .await
-            .expect("the connector builds an HTTP/2 session");
-            assert_eq!(session.protocol(), CodecProtocol::Http2);
-            until("two answered probes", || pings.load(Ordering::SeqCst) >= 2).await;
-            assert!(!session.is_finished(), "answered probes keep the session");
-            session.close_when_idle().expect("close");
-            session
-                .wait_closed()
-                .await
-                .expect("the session closes cleanly");
-
-            // A native pool's sessions carry the same parameters.
-            let answered = pings.load(Ordering::SeqCst);
-            let pool = HttpSessionPool::new(
-                context.clone(),
-                socket_address(address),
-                PoolParams::default(),
-                connection_params(certificate),
-                session_params,
-            );
-            let pooled = pool
-                .get_session_with_reservation(CancellationToken::never())
-                .await
-                .expect("a pooled session");
-            until("two answered pooled probes", || {
-                pings.load(Ordering::SeqCst) >= answered + 2
-            })
-            .await;
-            assert!(!pooled.session.is_finished());
-            drop(pooled);
-            pool.drain_and_join()
-                .await
-                .expect("the pool drains cleanly");
-        });
-    }
-}
-
-#[test]
-fn peer_that_stops_acking_fails_the_session_and_records_the_timeout() {
-    run_on_worker(|context| async move {
-        let stats = Rc::new(Stats::default());
-        let attached = Instant::now();
-        let (session, server) = attach(
-            &context,
-            CodecProtocol::Http2,
-            SessionParams {
-                ping_probes: Some(dropping_probes()),
-                connection_read_timeout: Some(Duration::ZERO),
-                session_stats: Some(Rc::clone(&stats) as _),
-                ..SessionParams::default()
-            },
-        );
-        let log = Log::default();
-        let script = async {
-            let mut response = open_exchange(&session).await;
-            assert_probe_timeout(&read_error(&mut response).await);
-            let error = session.wait_closed().await.expect_err("the session fails");
-            assert_probe_timeout(&error);
-            assert_eq!(error.message(), b"Ping probe timed out");
-            assert!(attached.elapsed() >= DROP_INTERVAL + TIMEOUT);
-            assert_eq!(stats.ping_timeouts.get(), 1);
-        };
-        tokio::join!(raw_h2_peer(server, 0, false, Rc::clone(&log)), script);
-        // The peer read everything the session wrote before the reset.
-        assert_eq!(log.borrow().pings.len(), 1, "one unanswered probe");
-    });
-}
-
-#[test]
-fn acking_peer_keeps_the_session() {
-    run_on_worker(|context| async move {
-        let stats = Rc::new(Stats::default());
-        let (session, server) = attach(
-            &context,
-            CodecProtocol::Http2,
-            SessionParams {
-                ping_probes: Some(probes(ACK_TIMEOUT)),
-                connection_read_timeout: Some(Duration::ZERO),
-                session_stats: Some(Rc::clone(&stats) as _),
-                ..SessionParams::default()
-            },
-        );
-        let log = Log::default();
-        let script = async {
-            // Each probe after the first needs the previous one acknowledged.
-            until("three probes", || log.borrow().pings.len() >= 3).await;
-            tokio::time::sleep(INTERVAL * 2).await;
-            assert!(
-                !session.is_finished(),
-                "acknowledged probes keep the session"
-            );
-            exchange(&session).await;
-            assert_eq!(stats.ping_timeouts.get(), 0);
-            session.close_when_idle().expect("close");
-            session
-                .wait_closed()
-                .await
-                .expect("the session closes cleanly");
-        };
-        tokio::join!(
-            raw_h2_peer(server, usize::MAX, true, Rc::clone(&log)),
-            script
-        );
-    });
-}
-
-#[test]
-fn http1_session_ignores_ping_probe_params() {
-    run_on_worker(|context| async move {
-        let stats = Rc::new(Stats::default());
-        let (session, server) = attach(
-            &context,
-            CodecProtocol::Http11,
-            SessionParams {
-                ping_probes: Some(probes(TIMEOUT)),
-                connection_read_timeout: Some(Duration::ZERO),
-                session_stats: Some(Rc::clone(&stats) as _),
-                ..SessionParams::default()
-            },
-        );
-        let log = Log::default();
-        let script = async {
-            exchange(&session).await;
-            let request = log.borrow().received.len();
-            tokio::time::sleep((INTERVAL + TIMEOUT) * 3).await;
-            assert!(
-                !session.is_finished(),
-                "an idle HTTP/1.1 session stays open"
-            );
-            assert_eq!(log.borrow().received.len(), request, "no probe bytes");
-            exchange(&session).await;
-            assert!(!log.borrow().received.starts_with(PREFACE));
-            assert_eq!(stats.ping_timeouts.get(), 0);
-            session.close_when_idle().expect("close");
-            session
-                .wait_closed()
-                .await
-                .expect("the session closes cleanly");
-        };
-        tokio::join!(raw_h1_peer(server, Rc::clone(&log)), script);
-    });
-}
-
-#[test]
-fn default_session_params_send_no_probe() {
-    assert!(SessionParams::default().ping_probes.is_none());
-    run_on_worker(|context| async move {
-        let (session, server) = attach(&context, CodecProtocol::Http2, SessionParams::default());
-        let log = Log::default();
-        let script = async {
-            exchange(&session).await;
-            tokio::time::sleep((INTERVAL + TIMEOUT) * 3).await;
-            assert!(log.borrow().pings.is_empty(), "no probe");
-            session.close_when_idle().expect("close");
-            session
-                .wait_closed()
-                .await
-                .expect("the session closes cleanly");
-        };
-        tokio::join!(
-            raw_h2_peer(server, usize::MAX, true, Rc::clone(&log)),
-            script
-        );
-    });
-
-    let pings = Arc::new(AtomicUsize::new(0));
-    let (server, _) = start_server(false);
-    let address = server.address().expect("server address");
-    run_on_worker(move |context| async move {
-        let session = HttpConnector::connect(
-            &context,
-            socket_address(address),
-            DEADLINE,
-            connection_params(None),
-            SessionParams {
-                lifecycle_observer: pings_answered(&pings),
-                ..SessionParams::default()
-            },
-            CancellationToken::never(),
-        )
-        .await
-        .expect("h2c session");
-        tokio::time::sleep((INTERVAL + TIMEOUT) * 3).await;
-        assert_eq!(pings.load(Ordering::SeqCst), 0);
-        session.close_when_idle().expect("close");
-        session
-            .wait_closed()
-            .await
-            .expect("the session closes cleanly");
-    });
-}
-
 struct Factory {
     calls: Rc<Cell<usize>>,
     peers: Rc<RefCell<VecDeque<DuplexStream>>>,
 }
 
-impl AttachedSessionFactory for Factory {
+impl OwnedAttachedSessionFactory for Factory {
     fn create(
         &self,
         context: WorkerContext,
         _timeout: Duration,
         _cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
+    ) -> LocalClientFuture<Result<OwnedClientSession, crate::pool::AttachedConnectFailure>> {
         self.calls.set(self.calls.get() + 1);
         // Only the first session's peer stops acknowledging.
         let ping_probes = if self.calls.get() == 1 {
@@ -749,7 +538,7 @@ fn attached_pool_replaces_a_session_dropped_by_a_probe_timeout() {
     run_on_worker(|context| async move {
         let calls = Rc::new(Cell::new(0));
         let peers = Rc::new(RefCell::new(VecDeque::new()));
-        let pool = HttpSessionPool::try_with_attached_factory(
+        let pool = OwnedHttpSessionPool::try_with_attached_factory(
             context.clone(),
             AttachedPoolParams {
                 max_connections: 1,
@@ -775,14 +564,15 @@ fn attached_pool_replaces_a_session_dropped_by_a_probe_timeout() {
         let silent = peers.borrow_mut().pop_front().expect("first peer");
         let dropped = async {
             let session = first.session.clone();
-            let mut response = session
+            let response = session
                 .send_reserved_request(get(), first.reservation, CancellationToken::never())
                 .await
                 .expect("the request is committed");
-            let head = response.source.read_header_event().await.expect("head");
+            let mut response_source = response.source.into_source_owner().into_source_holder();
+            let head = response_source.read_header_event().await.expect("head");
             assert!(!head.eom());
-            assert_probe_timeout(&read_error(&mut response).await);
-            drop(response);
+            assert_probe_timeout(&read_error(&mut response_source).await);
+            drop(response_source);
             assert_probe_timeout(&session.wait_closed().await.expect_err("the probe drops it"));
             session
         };
@@ -796,20 +586,20 @@ fn attached_pool_replaces_a_session_dropped_by_a_probe_timeout() {
         assert_eq!(calls.get(), 2);
         let acking = peers.borrow_mut().pop_front().expect("second peer");
         let replaced = async {
-            let mut response = replacement
+            let response = replacement
                 .session
                 .send_reserved_request(get(), replacement.reservation, CancellationToken::never())
                 .await
                 .expect("the request is committed");
+            let mut response_source = response.source.into_source_owner().into_source_holder();
             assert!(
-                response
-                    .source
+                response_source
                     .read_header_event()
                     .await
                     .expect("head")
                     .eom()
             );
-            drop(response);
+            drop(response_source);
             // The pool joins the dropped session and reports its failure.
             match pool.drain_and_join().await {
                 Err(PoolError::SessionJoin { source }) => assert_probe_timeout(&source),
@@ -1108,13 +898,14 @@ fn binding_a_pool_after_admission_closed_replays_it_to_the_pool() {
             CodecProtocol::Http2,
             owned_params(&events, PingProbeConfig::default()),
         );
-        let pool = HttpSessionPool::owned(
+        let pool = OwnedHttpSessionPool::new(
             context.clone(),
             SocketAddress::new("127.0.0.1", 9),
             PoolParams::default(),
             ConnectionParams::default(),
             SessionParams::default(),
-        );
+        )
+        .expect("pool");
         let script = async {
             let response = session
                 .send_request(get(), CancellationToken::never())
@@ -1130,10 +921,10 @@ fn binding_a_pool_after_admission_closed_replays_it_to_the_pool() {
                 !session.is_draining(),
                 "the GOAWAY has not reached the pool"
             );
-            assert_eq!(pool.owned_stats().peer_goaways, 0);
+            assert_eq!(pool.stats().peer_goaways, 0);
             session.bind_pool(Rc::downgrade(pool.state()), None);
             assert!(session.is_draining(), "the replay marked it draining");
-            let stats = pool.owned_stats();
+            let stats = pool.stats();
             assert_eq!(stats.peer_goaways, 1, "the pool counted the GOAWAY");
             assert_eq!(stats.peer_goaway_errors, 0);
             assert_eq!(stats.local_drains, 0);
@@ -1317,55 +1108,6 @@ fn owned_tls_probes_follow_the_protocol_alpn_selects() {
         assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
         assert!(
             String::from_utf8_lossy(error.message()).contains("ping_probes"),
-            "{error:?}"
-        );
-    });
-}
-
-/// A classic session does not run an owned driver that reports to the observer, in
-/// an attachment or a dial, and the dial refuses it before connecting.
-#[test]
-fn classic_sessions_refuse_the_upstream_observer() {
-    run_on_worker(|context| async move {
-        let events = Rc::new(Events::default());
-        let params = SessionParams {
-            upstream_observer: Some(Rc::clone(&events) as _),
-            ..SessionParams::default()
-        };
-        let (client, _server) = tokio::io::duplex(64 * 1024);
-        let transport = adopt_local(
-            &context,
-            EstablishedIo::new(
-                client,
-                TransportEndpoint::Unknown,
-                TransportEndpoint::Unknown,
-                None,
-            ),
-            limits(),
-        )
-        .expect("I/O adopted");
-        let mut options =
-            ClientAttachOptions::new(CodecProtocol::Http2, TransportSecurity::Plaintext);
-        options.session = params.clone();
-        let error = ClientSession::attach_transport(&context, transport, options)
-            .err()
-            .expect("the attachment refuses the observer");
-        assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
-        // The address is not listening: a dial would fail to connect instead.
-        let error = HttpConnector::connect(
-            &context,
-            SocketAddress::new("127.0.0.1", 9),
-            DEADLINE,
-            ConnectionParams::default(),
-            params,
-            CancellationToken::never(),
-        )
-        .await
-        .err()
-        .expect("the dial refuses the observer");
-        assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
-        assert!(
-            String::from_utf8_lossy(error.message()).contains("upstream_observer"),
             "{error:?}"
         );
     });

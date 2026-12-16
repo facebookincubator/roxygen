@@ -2,7 +2,7 @@
 
 [package]
 name = "ferroxygen_codec"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "The codec interface shared by Roxygen's HTTP/1 and HTTP/2 codecs"
@@ -24,7 +24,7 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 name = "roxygen_codec"
 
 [dependencies]
-ferroxygen_core = { version = "0.1.0", path = "../core" }
+ferroxygen_core = { version = "0.2.0", path = "../core" }
 
 [lints]
 workspace = true

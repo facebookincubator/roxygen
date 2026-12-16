@@ -27,13 +27,13 @@ use roxygen_runtime::tokio_host::ManagedWorkerError;
 
 use super::*;
 use crate::driver::RunSummary;
-use crate::experimental::OwnedRequestProgressExt;
-use crate::experimental::PingProbeConfig;
-use crate::experimental::is_ping_probe_timeout;
 use crate::external_host_tests::WakerCounts;
 use crate::external_host_tests::after_forced_teardown;
 use crate::external_host_tests::counted_waker;
 use crate::external_host_tests::forced_teardown_of_scope;
+use crate::http2::PingProbeConfig;
+use crate::http2::is_ping_probe_timeout;
+use crate::owned::OwnedRequestProgressExt;
 use crate::owned::OwnedUpstreamDrain;
 use crate::owned::PanicSite;
 use crate::owned::take_contained_panics;
@@ -1826,7 +1826,7 @@ mod idle_peer_close {
     /// client's socket shows it but before the worker's next I/O pass, which alone would wake the
     /// session's parked read.
     fn idle_reuse(steps: &'static [IdlePeer], submissions: usize) -> IdleReuse {
-        crate::uniplex_tests::run_on_hosted_worker(move |context| {
+        crate::http1_tests::run_on_hosted_worker(move |context| {
             Box::pin(async move {
                 use std::io::Read;
                 use std::io::Write;
@@ -3001,7 +3001,7 @@ fn owned_upstream_h2_ignores_rate_limits() {
                 .expect("the upstream driver accepts any rate limits");
             assert!(
                 !session.limits_rates(),
-                "an upstream session counts nothing, as UniplexSession upstream does"
+                "an upstream session counts nothing"
             );
         })
     });
@@ -5276,7 +5276,7 @@ fn an_upload_panic_fails_only_its_request() {
 #[cfg(panic = "unwind")]
 #[test]
 fn an_upload_panic_fails_only_its_request_on_a_hosted_worker() {
-    crate::uniplex_tests::on_hosted_workers(assert_an_upload_panic_fails_only_its_request);
+    crate::http1_tests::on_hosted_workers(assert_an_upload_panic_fails_only_its_request);
 }
 
 /// A response observer whose deadline poll panics fails only its request. The stream is reset,
@@ -5540,7 +5540,7 @@ fn an_upstream_observer_panic_drains_the_session() {
 #[cfg(panic = "unwind")]
 #[test]
 fn an_upstream_observer_panic_drains_the_session_on_a_hosted_worker() {
-    crate::uniplex_tests::on_hosted_workers(assert_an_upstream_observer_panic_drains_the_session);
+    crate::http1_tests::on_hosted_workers(assert_an_upstream_observer_panic_drains_the_session);
 }
 
 /// A panic in a request's commit, which runs only Roxygen code, tears the session down at Driver
@@ -8086,12 +8086,11 @@ struct UpstreamIdleWire {
     result: Result<(), HttpErrorCode>,
 }
 
-/// Runs an upstream connection with `super::owned::IDLE` as its read timeout on the owned driver
-/// or on `UniplexSession`. With `response_at`, a GET goes out at the start and the origin
+/// Runs an upstream connection with `super::owned::IDLE` as its read timeout.
+/// With `response_at`, a GET goes out at the start and the origin
 /// responds at that instant.
 async fn upstream_idle_wire(
     context: WorkerContext,
-    owned: bool,
     response_at: Option<Duration>,
 ) -> UpstreamIdleWire {
     let mut peer = Http2Codec::new(TransportDirection::Downstream);
@@ -8117,7 +8116,7 @@ async fn upstream_idle_wire(
         let response = Rc::clone(&response);
         move |status: u16| response.set(Some((status, begun.elapsed().as_millis() as u64)))
     };
-    let (session, exchange): (Run, Exchange) = if owned {
+    let (session, exchange): (Run, Exchange) = {
         let mut config = options(context, transport);
         config.io.read_timeout = super::owned::IDLE;
         let (session, handle) = OwnedH2UpstreamSession::new(config).expect("owned upstream H2");
@@ -8132,50 +8131,6 @@ async fn upstream_idle_wire(
                     .await
                     .expect("the origin answers")
                     .into_source_parts();
-                let mut head = source.read_header_event().await.expect("response head");
-                record(head.headers_mut().status_code().unwrap());
-            })
-        } else {
-            Box::pin(async {})
-        };
-        (Box::pin(session.run()), exchange)
-    } else {
-        let config = SessionConfig {
-            read_timeout: super::owned::IDLE,
-            stream_read_timeout: Duration::ZERO,
-            write_timeout: Duration::ZERO,
-            ..SessionConfig::default()
-        };
-        let http2 = Http2SessionConfig {
-            settings: vec![roxygen_codec::CodecSetting {
-                identifier: SettingsId::EnablePush.as_u16(),
-                value: 0,
-            }],
-            double_goaway_drain: false,
-            goaway_timeout: Duration::ZERO,
-            ..Http2SessionConfig::default()
-        };
-        let (session, handle) = UniplexSession::new_http2(
-            context,
-            TransportDirection::Upstream,
-            transport,
-            None,
-            config,
-            http2,
-        )
-        .expect("Uniplex upstream H2");
-        let exchange: Exchange = if response_at.is_some() {
-            Box::pin(async move {
-                let request =
-                    HttpFixedSource::make_get_request(b"/owned-upstream", None).expect("fixed GET");
-                let mut source = handle
-                    .send_request(
-                        HttpSourceHolder::new(Box::new(request)),
-                        CancellationSource::new().token(),
-                    )
-                    .await
-                    .expect("request admitted")
-                    .source;
                 let mut head = source.read_header_event().await.expect("response head");
                 record(head.headers_mut().status_code().unwrap());
             })
@@ -8221,39 +8176,16 @@ async fn upstream_idle_wire(
     }
 }
 
-/// Upstream read-timeout drains, owned against `UniplexSession` on the same paused clock. An idle
-/// connection, and one whose request has no response at the timeout, send the same GOAWAY at the
-/// same instant. The late response is still delivered, and both connections then close cleanly.
+/// Upstream read-timeout drains, on a paused clock. An idle
+/// connection, and one whose request has no response at the timeout, send GOAWAY at that
+/// instant. The late response is still delivered, and the connection then closes cleanly.
 #[test]
-fn owned_upstream_idle_drain_matches_uniplex() {
+fn owned_upstream_idle_drain_delivers_a_late_response() {
     let idle = super::owned::IDLE.as_millis() as u64;
     for response_at in [None, Some(super::owned::IDLE + Duration::from_millis(500))] {
-        let (owned, uniplex) = super::owned::run_on_paused_worker(move |context| {
-            Box::pin(async move {
-                let owned = upstream_idle_wire(context.clone(), true, response_at).await;
-                let uniplex = upstream_idle_wire(context, false, response_at).await;
-                (owned, uniplex)
-            })
+        let owned = super::owned::run_on_paused_worker(move |context| {
+            Box::pin(upstream_idle_wire(context, response_at))
         });
-        assert_eq!(
-            owned
-                .goaways
-                .iter()
-                .map(|(_, stream, code)| (*stream, *code))
-                .collect::<Vec<_>>(),
-            uniplex
-                .goaways
-                .iter()
-                .map(|(_, stream, code)| (*stream, *code))
-                .collect::<Vec<_>>(),
-            "owned {owned:?}, uniplex {uniplex:?}"
-        );
-        for ((owned_at, ..), (uniplex_at, ..)) in owned.goaways.iter().zip(&uniplex.goaways) {
-            assert!(
-                owned_at.abs_diff(*uniplex_at) <= 1,
-                "owned {owned:?}, uniplex {uniplex:?}"
-            );
-        }
         assert_eq!(
             owned
                 .goaways
@@ -8267,12 +8199,7 @@ fn owned_upstream_idle_drain_matches_uniplex() {
             owned.response.map(|(status, _)| status),
             response_at.map(|_| 200)
         );
-        assert_eq!(
-            owned.response.map(|(status, _)| status),
-            uniplex.response.map(|(status, _)| status)
-        );
         assert_eq!(owned.result, Ok(()));
-        assert_eq!(owned.result, uniplex.result);
     }
 }
 
@@ -8408,13 +8335,12 @@ struct RetirementFlowWire {
 }
 
 /// Runs upload A (stream 1), blocked on its stream window, beside GET B (stream 3), on the owned
-/// driver or on `UniplexSession`, both with `write_timeout` as their write timeout. The origin
+/// driver, with `write_timeout` as the write timeout. The origin
 /// sends B a header-only response at `respond_at`, and the client consumes it at `consume_at`,
 /// which retires B without a byte read or written. The client drains the connection at
 /// `drain_at`.
 async fn retirement_flow_wire(
     context: WorkerContext,
-    owned: bool,
     write_timeout: Duration,
     respond_at: Duration,
     consume_at: Duration,
@@ -8447,7 +8373,7 @@ async fn retirement_flow_wire(
     let done = Rc::new(Cell::new(false));
     type Run = Pin<Box<dyn Future<Output = Result<RunSummary, HttpError>>>>;
     type Response = Pin<Box<dyn Future<Output = Result<HttpSourceHolder, HttpError>>>>;
-    let (session, upload, fetch, drain): (Run, Response, Response, Box<dyn Fn()>) = if owned {
+    let (session, upload, fetch, drain): (Run, Response, Response, Box<dyn Fn()>) = {
         let mut config = options(context, transport);
         config.io.write_timeout = write_timeout;
         let (session, handle) = OwnedH2UpstreamSession::new(config).expect("owned upstream H2");
@@ -8473,73 +8399,6 @@ async fn retirement_flow_wire(
             response(upload),
             response(fetch),
             Box::new(move || assert!(handle.close_when_idle().unwrap())),
-        )
-    } else {
-        let config = SessionConfig {
-            read_timeout: Duration::ZERO,
-            stream_read_timeout: Duration::ZERO,
-            write_timeout,
-            ..SessionConfig::default()
-        };
-        let http2 = Http2SessionConfig {
-            settings: vec![roxygen_codec::CodecSetting {
-                identifier: SettingsId::EnablePush.as_u16(),
-                value: 0,
-            }],
-            double_goaway_drain: false,
-            goaway_timeout: Duration::ZERO,
-            ..Http2SessionConfig::default()
-        };
-        let (session, handle) = UniplexSession::new_http2(
-            context,
-            TransportDirection::Upstream,
-            transport,
-            None,
-            config,
-            http2,
-        )
-        .expect("Uniplex upstream H2");
-        let handle = Rc::new(handle);
-        let ordered = Rc::new(tokio::sync::Notify::new());
-        let upload: Response = {
-            let (handle, ordered) = (Rc::clone(&handle), Rc::clone(&ordered));
-            Box::pin(async move {
-                let request = HttpFixedSource::make_fixed_request(
-                    b"/owned-upstream",
-                    HttpMethod::Post,
-                    Some(queue(&vec![b'u'; UPLOAD])),
-                )
-                .expect("fixed POST");
-                let sent = handle
-                    .send_request(
-                        HttpSourceHolder::new(Box::new(request)),
-                        CancellationSource::new().token(),
-                    )
-                    .await;
-                ordered.notify_one();
-                Ok(sent?.source)
-            })
-        };
-        let fetch: Response = {
-            let handle = Rc::clone(&handle);
-            Box::pin(async move {
-                ordered.notified().await;
-                let request =
-                    HttpFixedSource::make_get_request(b"/owned-upstream", None).expect("fixed GET");
-                Ok(handle
-                    .send_request(
-                        HttpSourceHolder::new(Box::new(request)),
-                        CancellationSource::new().token(),
-                    )
-                    .await?
-                    .source)
-            })
-        };
-        (
-            Box::pin(session.run()),
-            upload,
-            fetch,
-            Box::new(move || assert!(handle.initiate_drain().unwrap())),
         )
     };
     let upload = async {
@@ -8596,30 +8455,19 @@ async fn retirement_flow_wire(
 }
 
 /// A stream that retires while an upload waits on flow control restarts the upload's
-/// flow-control timeout, because both drivers record the detach as flow activity. B's
+/// flow-control timeout, because the driver records the detach as flow activity. B's
 /// header-only response, read when it arrives, is consumed halfway through the write timeout
-/// with no byte read or written, and both drivers reset the upload a full write timeout after
-/// that, at the same instant.
+/// with no byte read or written, and the driver resets the upload a full write timeout
+/// after that.
 #[test]
-fn owned_upstream_retirement_restarts_the_flow_control_timeout_like_uniplex() {
+fn owned_upstream_retirement_restarts_the_flow_control_timeout() {
     const WRITE: Duration = Duration::from_secs(1);
     let respond_at = Duration::from_millis(100);
     let consume_at = Duration::from_millis(500);
     let drain_at = 3 * WRITE;
-    let (owned, uniplex) = super::owned::run_on_paused_worker(move |context| {
+    let owned = super::owned::run_on_paused_worker(move |context| {
         Box::pin(async move {
-            let owned = retirement_flow_wire(
-                context.clone(),
-                true,
-                WRITE,
-                respond_at,
-                consume_at,
-                drain_at,
-            )
-            .await;
-            let uniplex =
-                retirement_flow_wire(context, false, WRITE, respond_at, consume_at, drain_at).await;
-            (owned, uniplex)
+            retirement_flow_wire(context.clone(), WRITE, respond_at, consume_at, drain_at).await
         })
     });
     let expected = [(
@@ -8627,28 +8475,24 @@ fn owned_upstream_retirement_restarts_the_flow_control_timeout_like_uniplex() {
         StreamId::new(1),
         H2ErrorCode::FLOW_CONTROL_ERROR,
     )];
-    for (driver, wire) in [("uniplex", &uniplex), ("owned", &owned)] {
-        assert_eq!(
-            wire.resets
-                .iter()
-                .map(|(_, stream, code)| (*stream, *code))
-                .collect::<Vec<_>>(),
-            expected
-                .iter()
-                .map(|(_, stream, code)| (*stream, *code))
-                .collect::<Vec<_>>(),
-            "{driver}: owned {owned:?}, uniplex {uniplex:?}"
-        );
-        assert!(
-            wire.resets[0].0.abs_diff(expected[0].0) <= 1,
-            "{driver}: owned {owned:?}, uniplex {uniplex:?}"
-        );
-        assert_eq!(
-            wire.upload,
-            Some(HttpErrorCode::FLOW_CONTROL_ERROR),
-            "{driver}"
-        );
-    }
+    let wire = &owned;
+    assert_eq!(
+        wire.resets
+            .iter()
+            .map(|(_, stream, code)| (*stream, *code))
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|(_, stream, code)| (*stream, *code))
+            .collect::<Vec<_>>(),
+        "{owned:?}"
+    );
+    assert!(wire.resets[0].0.abs_diff(expected[0].0) <= 1, "{owned:?}");
+    assert_eq!(
+        wire.upload,
+        Some(HttpErrorCode::FLOW_CONTROL_ERROR),
+        "{owned:?}"
+    );
 }
 
 /// The stream read timeout of the upstream stream-read-timeout tests.
@@ -8737,13 +8581,12 @@ struct UpstreamStallWire {
     result: Result<(), HttpErrorCode>,
 }
 
-/// Sends a GET on the owned driver or on `UniplexSession`, both with `STREAM_READ` as the
+/// Sends a GET on the owned driver, with `STREAM_READ` as the
 /// stream read timeout and every other timeout zero, to an origin that sends only its SETTINGS
 /// (or, with `response_at`, responds 200 at that instant), then closes the connection once the
 /// response read has ended.
 async fn upstream_stall_wire(
     context: WorkerContext,
-    owned: bool,
     response_at: Option<Duration>,
 ) -> UpstreamStallWire {
     let mut peer = Http2Codec::new(TransportDirection::Downstream);
@@ -8771,7 +8614,7 @@ async fn upstream_stall_wire(
         };
         (begun.elapsed().as_millis() as u64, result)
     };
-    let (session, exchange, close): (Run, Exchange, Box<dyn Fn()>) = if owned {
+    let (session, exchange, close): (Run, Exchange, Box<dyn Fn()>) = {
         let mut config = options(context, transport);
         config.io.stream_read_timeout = STREAM_READ;
         let (session, handle) = OwnedH2UpstreamSession::new(config).expect("owned upstream H2");
@@ -8785,50 +8628,6 @@ async fn upstream_stall_wire(
                 .await
                 .expect("the request is committed")
                 .into_source_parts();
-            read_head(source).await
-        });
-        (
-            Box::pin(session.run()),
-            exchange,
-            Box::new(move || assert!(handle.close_when_idle().unwrap())),
-        )
-    } else {
-        let config = SessionConfig {
-            read_timeout: Duration::ZERO,
-            stream_read_timeout: STREAM_READ,
-            write_timeout: Duration::ZERO,
-            ..SessionConfig::default()
-        };
-        let http2 = Http2SessionConfig {
-            settings: vec![roxygen_codec::CodecSetting {
-                identifier: SettingsId::EnablePush.as_u16(),
-                value: 0,
-            }],
-            double_goaway_drain: false,
-            goaway_timeout: Duration::ZERO,
-            ..Http2SessionConfig::default()
-        };
-        let (session, handle) = UniplexSession::new_http2(
-            context,
-            TransportDirection::Upstream,
-            transport,
-            None,
-            config,
-            http2,
-        )
-        .expect("Uniplex upstream H2");
-        let sender = handle.clone();
-        let exchange: Exchange = Box::pin(async move {
-            let request =
-                HttpFixedSource::make_get_request(b"/owned-upstream", None).expect("fixed GET");
-            let source = sender
-                .send_request(
-                    HttpSourceHolder::new(Box::new(request)),
-                    CancellationSource::new().token(),
-                )
-                .await
-                .expect("request admitted")
-                .source;
             read_head(source).await
         });
         (
@@ -8879,19 +8678,15 @@ async fn upstream_stall_wire(
     }
 }
 
-/// An upstream response that stalls after the request's EOM, owned against `UniplexSession` on
-/// the same paused clock. Both reads fail with "Read timeout after 1000" at the stream read
-/// timeout, both write RST_STREAM(CANCEL) then, and both connections then close cleanly. A
-/// response that arrives within the timeout is delivered by both.
+/// An upstream response that stalls after the request's EOM, on a paused clock.
+/// The read fails with "Read timeout after 1000" at the stream read timeout,
+/// the driver writes RST_STREAM(CANCEL) then, and the connection closes cleanly.
+/// A response that arrives within the timeout is delivered.
 #[test]
-fn owned_upstream_stream_read_timeout_matches_uniplex() {
+fn owned_upstream_stream_read_timeout_resets_the_stream() {
     for response_at in [None, Some(STREAM_READ / 2)] {
-        let (owned, uniplex) = super::owned::run_on_paused_worker(move |context| {
-            Box::pin(async move {
-                let uniplex = upstream_stall_wire(context.clone(), false, response_at).await;
-                let owned = upstream_stall_wire(context, true, response_at).await;
-                (owned, uniplex)
-            })
+        let owned = super::owned::run_on_paused_worker(move |context| {
+            Box::pin(upstream_stall_wire(context, response_at))
         });
         let expected_read = match response_at {
             None => (
@@ -8903,16 +8698,9 @@ fn owned_upstream_stream_read_timeout_matches_uniplex() {
             ),
             Some(at) => (at.as_millis() as u64, Ok(200)),
         };
-        for wire in [&owned, &uniplex] {
-            assert_eq!(
-                wire.read.1, expected_read.1,
-                "owned {owned:?}, uniplex {uniplex:?}"
-            );
-            assert!(
-                wire.read.0.abs_diff(expected_read.0) <= 1,
-                "owned {owned:?}, uniplex {uniplex:?}"
-            );
-        }
+        let wire = &owned;
+        assert_eq!(wire.read.1, expected_read.1, "{owned:?}");
+        assert!(wire.read.0.abs_diff(expected_read.0) <= 1, "{owned:?}");
         let resets = |wire: &UpstreamStallWire| -> Vec<(StreamId, H2ErrorCode)> {
             wire.resets
                 .iter()
@@ -8921,17 +8709,20 @@ fn owned_upstream_stream_read_timeout_matches_uniplex() {
         };
         assert_eq!(
             resets(&owned),
-            resets(&uniplex),
-            "owned {owned:?}, uniplex {uniplex:?}"
+            if response_at.is_none() {
+                vec![(StreamId::new(1), H2ErrorCode::CANCEL)]
+            } else {
+                Vec::new()
+            },
+            "{owned:?}"
         );
-        for ((owned_at, ..), (uniplex_at, ..)) in owned.resets.iter().zip(&uniplex.resets) {
+        if response_at.is_none() {
             assert!(
-                owned_at.abs_diff(*uniplex_at) <= 1,
-                "owned {owned:?}, uniplex {uniplex:?}"
+                owned.resets[0].0.abs_diff(STREAM_READ.as_millis() as u64) <= 1,
+                "the reset goes out at the stream read timeout: {owned:?}"
             );
         }
         assert_eq!(owned.result, Ok(()), "owned {owned:?}");
-        assert_eq!(owned.result, uniplex.result);
     }
 }
 
@@ -9014,7 +8805,7 @@ fn upstream_response_read_is_untimed_during_the_upload() {
 }
 
 /// A read timeout the caller sets on the response before the request's EOM replaces the
-/// session's and, like it, starts at the EOM (Uniplex's `DeferUpdates`).
+/// session's and, like it, starts at the EOM.
 #[test]
 fn caller_read_timeout_before_the_eom_wins() {
     super::owned::on_both_hosts(|host, context| {
@@ -9944,7 +9735,7 @@ fn a_cancellation_racing_a_refusal_follows_it() {
                 complete_credit_wait(|| probe.closed.get() == 1).await;
                 let cancellation = CancellationSource::new();
                 let token = cancellation.token();
-                crate::experimental::after_next_refusal_cause_sample(move || {
+                crate::owned::after_next_refusal_cause_sample(move || {
                     cancellation.request_cancellation();
                 });
                 let mut submission = reservation.submit(
@@ -10060,7 +9851,7 @@ fn unclaimed_peer_refusal(
                 let fired = Rc::new(Cell::new(false));
                 if matches!(cancel, RefusalCancel::RacingTheSample) {
                     let (cancellation, fired) = (cancellation.take().unwrap(), Rc::clone(&fired));
-                    crate::experimental::after_next_refusal_cause_sample(move || {
+                    crate::owned::after_next_refusal_cause_sample(move || {
                         cancellation.request_cancellation();
                         fired.set(true);
                     });
@@ -10351,10 +10142,9 @@ async fn read_after_the_end(
     read
 }
 
-/// Runs a GET whose response ends as `end` through an owned upstream HTTP/2 session, or a
-/// `UniplexSession` HTTP/2 client, with `deliver_ingress_before_abort` set to `deliver`, and
+/// Runs a GET whose response ends as `end` through an owned upstream HTTP/2 session, with `deliver_ingress_before_abort` set to `deliver`, and
 /// reads the response only once its ingress has ended.
-fn late_read(end: StreamEnd, owned: bool, deliver: bool) -> LateRead {
+fn late_read(end: StreamEnd, deliver: bool) -> LateRead {
     run_on_worker(move |context| {
         Box::pin(async move {
             let respond = Arc::new(tokio::sync::Notify::new());
@@ -10363,41 +10153,17 @@ fn late_read(end: StreamEnd, owned: bool, deliver: bool) -> LateRead {
             let mut config = options(context.clone(), transport.clone());
             config.io.deliver_ingress_before_abort = deliver;
             let scenario = async {
-                if owned {
-                    let (session, handle) = OwnedH2UpstreamSession::new(config).unwrap();
-                    let submission = handle.reserve_request().unwrap().submit(
-                        request_head(HttpMethod::Get, true, None),
-                        HttpSourceHolder::empty(),
-                        CancellationToken::never(),
-                    );
-                    let (_run, read) = tokio::join!(session.run(), async {
-                        let (_, source, _request) = submission.await.unwrap().into_source_parts();
-                        read_after_the_end(source, &respond, &finish).await
-                    });
-                    read
-                } else {
-                    let (session, handle) = UniplexSession::new_http2(
-                        context,
-                        TransportDirection::Upstream,
-                        transport,
-                        None,
-                        config.io,
-                        config.http2,
-                    )
-                    .unwrap();
-                    let request = HttpFixedSource::make_get_request(b"/", None).unwrap();
-                    let (_run, read) = tokio::join!(session.run(), async {
-                        let response = handle
-                            .send_request(
-                                HttpSourceHolder::new(Box::new(request)),
-                                CancellationToken::never(),
-                            )
-                            .await
-                            .unwrap();
-                        read_after_the_end(response.source, &respond, &finish).await
-                    });
-                    read
-                }
+                let (session, handle) = OwnedH2UpstreamSession::new(config).unwrap();
+                let submission = handle.reserve_request().unwrap().submit(
+                    request_head(HttpMethod::Get, true, None),
+                    HttpSourceHolder::empty(),
+                    CancellationToken::never(),
+                );
+                let (_run, read) = tokio::join!(session.run(), async {
+                    let (_, source, _request) = submission.await.unwrap().into_source_parts();
+                    read_after_the_end(source, &respond, &finish).await
+                });
+                read
             };
             tokio::time::timeout(Duration::from_secs(10), scenario)
                 .await
@@ -10407,28 +10173,35 @@ fn late_read(end: StreamEnd, owned: bool, deliver: bool) -> LateRead {
 }
 
 /// With `deliver_ingress_before_abort` on, a response whose stream or connection fails after
-/// part of it arrived yields the head and bytes received, then the error, as through a
-/// `UniplexSession` HTTP/2 client. With it off, both discard them.
+/// part of it arrived yields the head and bytes received, then the error. With
+/// it off, the driver discards them.
 #[test]
-fn received_response_events_precede_a_stream_abort_as_uniplex() {
+fn received_response_events_precede_a_stream_abort() {
     for end in StreamEnd::ALL {
-        let owned = late_read(end, true, true);
+        let owned = late_read(end, true);
         assert_eq!(
             owned,
             end.delivered(),
             "{end:?}: with deliver_ingress_before_abort on, the received head and bytes precede \
              the error"
         );
+        let discarded = late_read(end, false);
         assert_eq!(
-            owned,
-            late_read(end, false, true),
-            "{end:?}: the owned session matches Uniplex with deliver_ingress_before_abort on"
+            discarded.error, owned.error,
+            "{end:?}: by default the abort's error reaches the reader first"
         );
-        assert_eq!(
-            late_read(end, true, false),
-            late_read(end, false, false),
-            "{end:?}: the owned session matches Uniplex with deliver_ingress_before_abort off"
-        );
+        if owned.error.is_some() {
+            assert!(
+                discarded.body.is_empty(),
+                "{end:?}: by default the queued bytes are discarded: {discarded:?}"
+            );
+            assert_eq!(
+                discarded.status, None,
+                "{end:?}: by default the queued head is discarded too: {discarded:?}"
+            );
+        } else {
+            assert_eq!(discarded, owned, "{end:?}: a complete response is kept");
+        }
     }
 }
 
@@ -10436,7 +10209,7 @@ fn received_response_events_precede_a_stream_abort_as_uniplex() {
 /// cancel tests, once its response's head and `first` are queued.
 #[derive(Clone, Copy, Debug)]
 enum H2Cancel {
-    /// `OwnedH2UpstreamRequest::cancel`, with the error `UniplexStreamAbort` selects.
+    /// `OwnedH2UpstreamRequest::cancel`, with the error a stream abort selects.
     Request,
     /// The request's cancellation token.
     Token,
@@ -10517,66 +10290,10 @@ fn owned_h2_cancel_read(cancel: H2Cancel, deliver: bool) -> LateRead {
     })
 }
 
-/// As `owned_h2_cancel_read` for a `UniplexSession` HTTP/2 client whose consumer aborts the
-/// stream with `UniplexStreamAbort`.
-fn uniplex_h2_stream_abort_read(deliver: bool) -> LateRead {
-    use crate::experimental::UniplexResponseAbortExt;
-
-    run_on_worker(move |context| {
-        Box::pin(async move {
-            let respond = Arc::new(tokio::sync::Notify::new());
-            let (transport, _wire) = FixtureTransport::new(unfinished_h2_response(&respond));
-            let mut config = options(context.clone(), transport.clone());
-            config.io.deliver_ingress_before_abort = deliver;
-            let (session, handle) = UniplexSession::new_http2(
-                context,
-                TransportDirection::Upstream,
-                transport,
-                None,
-                config.io,
-                config.http2,
-            )
-            .unwrap();
-            let request = HttpFixedSource::make_get_request(b"/", None).unwrap();
-            let scenario = async {
-                let (_run, read) = tokio::join!(session.run(), async {
-                    let mut response = handle
-                        .send_request(
-                            HttpSourceHolder::new(Box::new(request)),
-                            CancellationToken::never(),
-                        )
-                        .await
-                        .unwrap();
-                    let receipt = response
-                        .source
-                        .ingress_completion()
-                        .expect("a fresh response has an ingress receipt");
-                    respond.notify_one();
-                    complete_credit_wait(|| receipt.body_bytes_received() == 5).await;
-                    settle_late_read().await;
-                    response
-                        .take_stream_abort()
-                        .expect("a live stream's abort")
-                        .abort();
-                    settle_late_read().await;
-                    let read = read_late(&mut response.source).await;
-                    drop(response);
-                    handle.close_when_idle().unwrap();
-                    read
-                });
-                read
-            };
-            tokio::time::timeout(Duration::from_secs(10), scenario)
-                .await
-                .expect("the session's run and the read end")
-        })
-    })
-}
-
-/// A cancel that the request's consumer selects discards the response's received events, as a
-/// `UniplexStreamAbort` does, with `deliver_ingress_before_abort` on or off.
+/// A cancel that the request's consumer selects discards the response's received events,
+/// with `deliver_ingress_before_abort` on or off.
 #[test]
-fn an_owned_h2_request_cancel_discards_the_received_response_as_a_uniplex_stream_abort() {
+fn an_owned_h2_request_cancel_discards_the_received_response() {
     for deliver in [true, false] {
         let owned = owned_h2_cancel_read(H2Cancel::Request, deliver);
         assert_eq!(
@@ -10586,11 +10303,6 @@ fn an_owned_h2_request_cancel_discards_the_received_response_as_a_uniplex_stream
                 ..LateRead::default()
             },
             "deliver {deliver}: the consumer's cancel discards the queued head and bytes"
-        );
-        assert_eq!(
-            owned,
-            uniplex_h2_stream_abort_read(deliver),
-            "deliver {deliver}: the owned reader gets what a Uniplex stream abort leaves"
         );
     }
 }
@@ -10732,8 +10444,7 @@ fn peer_reset_connection_credit(deliver: bool, kept: KeptH2Data) -> KeptCredit {
 
 /// By default a peer's reset discards the unread DATA and returns its connection credit
 /// immediately. With `deliver_ingress_before_abort` on, the kept DATA holds that credit until its
-/// reader takes it or drops the response, either of which returns all of it, as in `UniplexSession`
-/// (`h2_peer_reset_returns_connection_credit_for_kept_data_as_it_is_read`). Either way the stream
+/// reader takes it or drops the response, either of which returns all of it. Either way the stream
 /// keeps its admission slot until its source completes: once the reader has taken the error, and
 /// any kept events before it, or dropped the response. The reset stream sends no WINDOW_UPDATE of
 /// its own.

@@ -78,7 +78,7 @@ use roxygen_qpack::FieldLine;
 use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::host::Host;
-use roxygen_session::experimental::OwnedRequestProgressExt;
+use roxygen_session::owned::OwnedRequestProgressExt;
 use roxygen_session::owned::OwnedSubmissionRetirement;
 use roxygen_session::owned::OwnedUpstreamObserver;
 use rustls::CertificateError;

@@ -482,7 +482,7 @@ impl Http2Codec {
     /// that h2 accepts. DEL or a byte below 0x20 other than HTAB makes the message malformed, so
     /// obsolete line folding is rejected. A `content-length` with a non-digit byte or more than
     /// 19 digits, or a `te` other than `trailers`, also makes the message malformed. An empty
-    /// `content-length`, which h2 reads as zero, is kept as an empty field, and a uniplex session
+    /// `content-length`, which h2 reads as zero, is kept as an empty field, and a session
     /// with `verbatim_http2_header_values` checks the body against zero. `cookie` crumbs are
     /// still combined into one value, untrimmed.
     pub fn set_verbatim_field_values(&mut self, enabled: bool) {

@@ -55,7 +55,7 @@ use roxygen_runtime::tokio_host::HostedWorkerOptions;
 use roxygen_runtime::tokio_host::ManagedWorker;
 use roxygen_runtime::worker::WorkerCall;
 use roxygen_runtime::worker::WorkerContext;
-use roxygen_session::experimental::OwnedRequestProgressExt;
+use roxygen_session::owned::OwnedRequestProgressExt;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 
@@ -811,7 +811,7 @@ fn serve_blocking(stream: &mut TcpStream, mut answer: usize) {
 
 /// Runs `prior_exchanges` exchanges on one pooled connection, then the peer's keep-alive close
 /// and the next request's submission in one worker turn, scheduled as `read_before_write.rs`
-/// does for `HttpSessionPool`.
+/// does for `OwnedHttpSessionPool`.
 ///
 /// The worker thread blocks while the peer writes a byte on a side connection and then closes,
 /// so the next reactor turn reports both, the side byte first. The client task then takes the
@@ -887,6 +887,9 @@ fn close_commit(
         let side = tokio::net::TcpStream::from_std(side_client).expect("side registered");
         close_now.send(()).expect("the peer listens");
         closed_rx.recv().expect("the peer closed");
+        // The channel can beat the FIN to this thread. Blocking here lets the
+        // FIN reach the socket while the driver still cannot run.
+        std::thread::sleep(Duration::from_millis(50));
         side.readable().await.expect("side byte readable");
         let OwnedGetSessionResult {
             reservation,

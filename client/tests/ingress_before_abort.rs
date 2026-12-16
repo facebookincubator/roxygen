@@ -32,12 +32,12 @@ use roxygen_runtime::tokio_host::HostedWorkerOptions;
 use roxygen_runtime::tokio_host::ManagedWorker;
 use roxygen_runtime::worker::WorkerCall;
 use roxygen_runtime::worker::WorkerContext;
-use roxygen_session::uniplex::UniplexResponse;
 
 use crate::connector::ConnectionParams;
 use crate::connector::SessionParams;
-use crate::pool::GetSessionResult;
-use crate::pool::HttpSessionPool;
+use crate::owned::OwnedClientResponse;
+use crate::owned::OwnedGetSessionResult;
+use crate::owned::OwnedHttpSessionPool;
 use crate::pool::PoolParams;
 
 #[derive(Clone, Copy)]
@@ -131,8 +131,8 @@ fn pool(
     address: SocketAddr,
     protocol: CodecProtocol,
     deliver_ingress_before_abort: bool,
-) -> HttpSessionPool {
-    HttpSessionPool::new(
+) -> OwnedHttpSessionPool {
+    OwnedHttpSessionPool::new(
         context,
         SocketAddress::new(address.ip().to_string(), address.port()),
         PoolParams {
@@ -151,10 +151,11 @@ fn pool(
             ..SessionParams::default()
         },
     )
+    .expect("pool parameters are supported")
 }
 
-async fn send(pool: &HttpSessionPool) -> UniplexResponse {
-    let GetSessionResult {
+async fn send(pool: &OwnedHttpSessionPool) -> OwnedClientResponse {
+    let OwnedGetSessionResult {
         reservation,
         session,
     } = pool
@@ -174,16 +175,16 @@ async fn send(pool: &HttpSessionPool) -> UniplexResponse {
 
 /// Waits for the producer's terminal event before reading the selected part
 /// of the response.
-async fn read(mut response: UniplexResponse, wait: WaitForIngress) -> Vec<Seen> {
-    let ingress = response
-        .source
+async fn read(response: OwnedClientResponse, wait: WaitForIngress) -> Vec<Seen> {
+    let mut response_source = response.source.into_source_owner().into_source_holder();
+    let ingress = response_source
         .ingress_completion()
         .expect("a fresh response has an ingress receipt");
     if matches!(wait, WaitForIngress::BeforeHead) {
         let _ = ingress.wait().await;
     }
     let mut seen = Vec::new();
-    let head = match response.source.read_header_event().await {
+    let head = match response_source.read_header_event().await {
         Ok(head) => head,
         Err(error) => {
             seen.push(Seen::Error(error.code()));
@@ -196,7 +197,7 @@ async fn read(mut response: UniplexResponse, wait: WaitForIngress) -> Vec<Seen> 
         let _ = ingress.wait().await;
     }
     while !eom {
-        match response.source.read_body_event(u32::MAX).await {
+        match response_source.read_body_event(u32::MAX).await {
             Ok(event) => {
                 if let Some(body) = event.as_body()
                     && !body.is_empty()

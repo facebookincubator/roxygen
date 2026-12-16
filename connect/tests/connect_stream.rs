@@ -19,10 +19,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use futures::FutureExt;
-use roxygen_client::connector::ClientSession;
 use roxygen_client::connector::ConnectionParams;
-use roxygen_client::connector::HttpConnector;
 use roxygen_client::connector::SessionParams;
+use roxygen_client::owned::OwnedClientSession;
 use roxygen_connect::stream::HttpConnectStream;
 use roxygen_connect::stream::RequestHeaderMap;
 use roxygen_core::buf_queue::BufQueue;
@@ -50,8 +49,6 @@ use roxygen_runtime::worker::WorkerContext;
 use roxygen_server::connection::ServeTransportOptions;
 use roxygen_server::connection::ServerConnection;
 use roxygen_server::connection::serve_transport;
-use roxygen_session::session::LifecycleEvent;
-use roxygen_session::session::LifecycleObserver;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
@@ -329,7 +326,7 @@ impl H2cProxy {
         &self,
         context: &WorkerContext,
         session: SessionParams,
-    ) -> ClientSession {
+    ) -> OwnedClientSession {
         let accept = async {
             let (io, remote) = self.listener.accept().await.expect("proxy accept");
             let transport = adopt_local(
@@ -357,7 +354,7 @@ impl H2cProxy {
                 serve_transport(context, transport, handler, options).expect("proxy session");
             self.connections.borrow_mut().push(connection);
         };
-        let connect = HttpConnector::connect(
+        let connect = OwnedClientSession::connect(
             context,
             socket_address(self.address),
             Duration::ZERO,
@@ -429,17 +426,15 @@ pub(crate) struct DrainObserver {
     pub(crate) drains: RefCell<usize>,
 }
 
-impl LifecycleObserver for DrainObserver {
-    fn on_event(&self, event: LifecycleEvent) {
-        if matches!(event, LifecycleEvent::DrainStarted(_)) {
-            *self.drains.borrow_mut() += 1;
-        }
+impl roxygen_session::owned::OwnedUpstreamObserver for DrainObserver {
+    fn admission_closed(&self) {
+        *self.drains.borrow_mut() += 1;
     }
 }
 
 pub(crate) async fn connect_unique(
     context: &WorkerContext,
-    session: &ClientSession,
+    session: &OwnedClientSession,
     connect_headers: RequestHeaderMap,
     cancellation: CancellationToken,
 ) -> Result<HttpConnectStream, HttpError> {
@@ -534,7 +529,7 @@ fn precancelled_connect_unique_drops_safely() {
                 .connect(
                     &context,
                     SessionParams {
-                        lifecycle_observer: Some(observer.clone()),
+                        upstream_observer: Some(observer.clone()),
                         ..SessionParams::default()
                     },
                 )
@@ -558,7 +553,7 @@ fn precancelled_connect_unique_drops_safely() {
                 1,
                 "the unique stream drains its session"
             );
-            assert!(!session.supports_more_transactions());
+            assert!(session.available_capacity() == 0);
             assert!(
                 proxy.log.requests.borrow().is_empty(),
                 "no CONNECT was sent"

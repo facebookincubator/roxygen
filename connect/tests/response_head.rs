@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Tests for the response-head access in `roxygen_connect::experimental`.
+//! Tests for the response-head access in `roxygen_connect::stream`.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -16,15 +16,14 @@ use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
 
-use roxygen_client::connector::ClientSession;
 use roxygen_client::connector::ConnectionParams;
-use roxygen_client::connector::HttpConnector;
 use roxygen_client::connector::SessionParams;
-use roxygen_connect::experimental::ConnectResponseHeadExt;
-use roxygen_connect::experimental::connect_rejection;
+use roxygen_client::owned::OwnedClientSession;
 use roxygen_connect::session::LocalConnectFuture;
+use roxygen_connect::stream::ConnectResponseHeadExt;
 use roxygen_connect::stream::HttpConnectStream;
 use roxygen_connect::stream::RequestHeaderMap;
+use roxygen_connect::stream::connect_rejection;
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::connection::TransportSecurity;
 use roxygen_core::error::HttpError;
@@ -46,7 +45,6 @@ use roxygen_runtime::worker::WorkerContext;
 use roxygen_server::connection::ServeTransportOptions;
 use roxygen_server::connection::ServerConnection;
 use roxygen_server::connection::serve_transport;
-use roxygen_session::http2::stats::Http2SessionStats;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
@@ -66,6 +64,9 @@ use crate::connect_stream::queue;
 use crate::connect_stream::response;
 use crate::connect_stream::run_on_worker;
 use crate::connect_stream::socket_address;
+use crate::stream_oracles::ScriptedSession;
+use crate::stream_oracles::poll_until_head_parked;
+use crate::stream_oracles::queued_head_and_body_byte;
 
 // Fixtures.
 
@@ -155,7 +156,7 @@ impl ScriptedH2cProxy {
         }
     }
 
-    async fn connect(&self, context: &WorkerContext, session: SessionParams) -> ClientSession {
+    async fn connect(&self, context: &WorkerContext, session: SessionParams) -> OwnedClientSession {
         let accept = async {
             let (io, remote) = self.listener.accept().await.expect("proxy accept");
             let transport = adopt_local(
@@ -178,7 +179,7 @@ impl ScriptedH2cProxy {
                 serve_transport(context, transport, handler, options).expect("proxy session");
             self.connections.borrow_mut().push(connection);
         };
-        let connect = HttpConnector::connect(
+        let connect = OwnedClientSession::connect(
             context,
             socket_address(self.address),
             Duration::ZERO,
@@ -251,8 +252,8 @@ impl RawH1Proxy {
         Self { listener, address }
     }
 
-    async fn connect(&self, context: &WorkerContext) -> (ClientSession, TcpStream) {
-        let connect = HttpConnector::connect(
+    async fn connect(&self, context: &WorkerContext) -> (OwnedClientSession, TcpStream) {
+        let connect = OwnedClientSession::connect(
             context,
             socket_address(self.address),
             Duration::ZERO,
@@ -305,30 +306,6 @@ async fn read_until_close(socket: &mut TcpStream) -> PeerClose {
     }
 }
 
-/// Counts tunnel bytes that a client session buffered for a response source,
-/// which it parses after the response head that precedes them.
-#[derive(Default)]
-struct BufferedReads(Cell<i64>);
-
-impl Http2SessionStats for BufferedReads {
-    fn record_buffered_read_bytes(&self, delta: i64) {
-        if delta > 0 {
-            self.0.set(self.0.get() + delta);
-        }
-    }
-}
-
-fn observed_params(reads: &Rc<BufferedReads>) -> SessionParams {
-    SessionParams {
-        session_stats: Some(reads.clone()),
-        ..SessionParams::default()
-    }
-}
-
-async fn buffered(reads: &BufferedReads, bytes: i64) {
-    eventually("buffered tunnel bytes", || reads.0.get() >= bytes).await;
-}
-
 type ConnectFuture = LocalConnectFuture<Result<HttpConnectStream, HttpError>>;
 
 #[derive(Clone, Copy, Debug)]
@@ -340,7 +317,7 @@ enum Ownership {
 fn start_connect(
     ownership: Ownership,
     context: &WorkerContext,
-    session: &ClientSession,
+    session: &OwnedClientSession,
     connect_headers: RequestHeaderMap,
     timeout: Duration,
     cancellation: CancellationToken,
@@ -763,8 +740,8 @@ fn rejection_exposes_status_head_and_core_message() {
                 assert_eq!(fields(rejected_head(&error, "H1")), h1_expected);
                 assert_eq!(
                     read_until_close(&mut socket).await,
-                    PeerClose::Reset(Vec::new()),
-                    "the egress abort resets the proxy connection"
+                    PeerClose::Fin(Vec::new()),
+                    "the egress abort closes the proxy connection with a FIN"
                 );
             }
         })
@@ -820,11 +797,9 @@ fn timeout_cancellation_and_peer_reset_carry_no_rejection() {
                 .err()
                 .expect("duplicate Content-Length fails parsing");
             assert_eq!(error.code(), HttpErrorCode::HEADER_PARSE_ERROR);
-            assert_eq!(
-                error.http_message().and_then(HttpMessage::response_status),
-                Some(500),
-                "the queued head rides on the error"
-            );
+            // The owned driver does not queue a head its codec rejected, so
+            // no message rides on the error either.
+            assert!(error.http_message().is_none());
             assert!(connect_rejection(&error).is_none());
 
             // A cancellation before any head.
@@ -851,19 +826,26 @@ fn timeout_cancellation_and_peer_reset_carry_no_rejection() {
             assert!(connect_rejection(&error).is_none());
 
             // A cancellation after a queued 503 head carries that head but not
-            // a rejection cause.
-            let reads = Rc::new(BufferedReads::default());
-            let session = proxy.connect(&context, observed_params(&reads)).await;
+            // a rejection cause. The head has no EOM, and the body byte behind
+            // it is the gate: once the driver has parsed that byte, it has
+            // queued the head, even though the connect future has not polled
+            // its parked head read again.
+            let session = proxy.connect(&context, SessionParams::default()).await;
+            let scripted = ScriptedSession::new(session.clone());
             let cancel = CancellationSource::new();
-            let mut connect = start_connect(
-                Ownership::Shared,
+            let mut connect = HttpConnectStream::connect(
                 &context,
-                &session,
-                headers(&[("Foo", "Bar")]),
+                &scripted,
+                session
+                    .reserve_request()
+                    .expect("proxy session reservation"),
+                AUTHORITY,
                 CONNECT_TIMEOUT,
+                headers(&[("Foo", "Bar")]),
+                EGRESS_BUFFER_SIZE,
                 cancel.token(),
             );
-            poll_until_parked(&mut connect).await;
+            poll_until_head_parked(&mut connect, &scripted.script).await;
             let tunnel = proxy.tunnel().await;
             tunnel.respond(
                 503,
@@ -871,7 +853,7 @@ fn timeout_cancellation_and_peer_reset_carry_no_rejection() {
                 false,
             );
             tunnel.response.body(queue(b"x"), 0, false);
-            buffered(&reads, 1).await;
+            queued_head_and_body_byte(&scripted.script).await;
             cancel.request_cancellation();
             let error = connect
                 .await
@@ -882,6 +864,15 @@ fn timeout_cancellation_and_peer_reset_carry_no_rejection() {
                 error.http_message().and_then(HttpMessage::response_status),
                 Some(503),
                 "the queued head rides on the error"
+            );
+            assert_eq!(
+                error
+                    .http_message()
+                    .expect("the queued head")
+                    .headers()
+                    .get_single_or_empty(b"Proxy-Status"),
+                b"fwdproxy; error=destination_unavailable",
+                "the head is the one the proxy sent"
             );
             assert!(connect_rejection(&error).is_none());
 
@@ -986,7 +977,7 @@ fn connect_wire_bytes_are_unchanged_by_the_extension() {
             assert!(connect_rejection(&error).is_some());
             assert_eq!(
                 read_until_close(&mut socket).await,
-                PeerClose::Reset(Vec::new())
+                PeerClose::Fin(Vec::new())
             );
         })
     });

@@ -38,7 +38,7 @@ use roxygen_core::ingress_completion::IngressCompletion;
 use roxygen_core::stream_source::HttpResponseSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::cancellation::CancellationWakeRegistration;
-use roxygen_session::experimental::OwnedRequestProgressExt;
+use roxygen_session::owned::OwnedRequestProgressExt;
 use roxygen_session::owned::OwnedSubmissionRetirement;
 use roxygen_session::owned::OwnedUpstreamObserver;
 

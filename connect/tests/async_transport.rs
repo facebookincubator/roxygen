@@ -8,8 +8,8 @@
 //! Tests for `HttpConnectAsyncTransport` through the echoing h2c proxy.
 
 use bytes::BytesMut;
-use roxygen_client::connector::ClientSession;
 use roxygen_client::connector::SessionParams;
+use roxygen_client::owned::OwnedClientSession;
 use roxygen_connect::async_transport::HttpConnectAsyncTransport;
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_runtime::cancellation::CancellationToken;
@@ -29,7 +29,7 @@ const BUFFER_SIZE: usize = 65_536;
 pub(crate) async fn connect_async(
     context: &WorkerContext,
     proxy: &H2cProxy,
-) -> (ClientSession, HttpConnectAsyncTransport) {
+) -> (OwnedClientSession, HttpConnectAsyncTransport) {
     let session = proxy.connect(context, SessionParams::default()).await;
     let stream = connect_unique(
         context,

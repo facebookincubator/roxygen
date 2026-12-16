@@ -48,8 +48,10 @@ use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
 use roxygen_codec::CodecSetting;
 use roxygen_core::buf_queue::BufQueue;
+use roxygen_core::connection::OriginSecurity;
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::connection::TransportSecurity;
+use roxygen_core::connection::UpstreamOrigin;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpBodyEvent;
@@ -57,13 +59,11 @@ use roxygen_core::events::HttpBodyEventKind;
 use roxygen_core::events::HttpHeaderEvent;
 use roxygen_core::fixed_source::HttpFixedSource;
 use roxygen_core::http::CodecProtocol;
-use roxygen_core::http::HttpHeaderSize;
 use roxygen_core::http::HttpMethod;
 use roxygen_core::message::SocketAddress;
 use roxygen_core::source::HttpSource;
 use roxygen_core::source::LocalSourceFuture;
 use roxygen_core::source_holder::HttpSourceHolder;
-use roxygen_http2::hpack::HeaderCodecStats;
 use roxygen_http2::hpack::HeaderIndexingStrategy;
 use roxygen_http2::hpack::HeaderName;
 use roxygen_runtime::cancellation::CancellationSource;
@@ -74,29 +74,27 @@ use roxygen_runtime::managed::RuntimeOwner;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerHandle;
 use roxygen_runtime::worker::WorkerPollStats;
-use roxygen_session::experimental::OwnedRequestProgressExt;
-use roxygen_session::experimental::PingProbeConfig;
-use roxygen_session::http2::stats::Http2SessionStats;
-use roxygen_session::session::LifecycleObserver;
-use roxygen_session::session::RequestReservation;
+use roxygen_session::http2::PingProbeConfig;
+use roxygen_session::owned::OwnedRequestProgressExt;
 use roxygen_transport::byte_stream::ByteStreamLimits;
+use roxygen_transport::byte_stream::PeerIdentity;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
 use roxygen_transport::tcp::TcpTransport;
 use roxygen_transport::tls::TlsClientOptions;
 
 use crate::connector::ClientAttachOptions;
-use crate::connector::ClientSession;
 use crate::connector::ClientTransportOptions;
 use crate::connector::ConnectionParams;
-use crate::connector::HttpConnector;
 use crate::connector::IdentityValidation;
 use crate::connector::SessionParams;
 use crate::integration_tests::start_tls_server;
+use crate::owned::OwnedClientConnectionCache;
 use crate::owned::OwnedClientPullThroughBody;
 use crate::owned::OwnedClientReservation;
 use crate::owned::OwnedClientSession;
 use crate::owned::OwnedHttpSessionPool;
+use crate::pool::PoolError;
 use crate::pool::PoolParams;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -473,15 +471,6 @@ async fn read(source: &mut HttpSourceHolder) -> Received {
     received
 }
 
-async fn reserve_uniplex(session: &ClientSession) -> RequestReservation {
-    loop {
-        if let Ok(reservation) = session.reserve_request() {
-            return reservation;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-}
-
 async fn reserve_owned(session: &OwnedClientSession) -> OwnedClientReservation {
     loop {
         if let Ok(reservation) = session.reserve_request() {
@@ -536,38 +525,6 @@ async fn close(session: &OwnedClientSession) {
     session.wait_closed().await.expect("owned session closes");
 }
 
-/// Every exchange of the table, in order, on one uniplex `ClientSession`.
-async fn through_client_session(
-    context: &WorkerContext,
-    address: SocketAddr,
-    protocol: CodecProtocol,
-) -> Vec<Received> {
-    let session = HttpConnector::connect(
-        context,
-        socket_address(address),
-        TIMEOUT,
-        plaintext(protocol),
-        untimed(),
-        CancellationToken::never(),
-    )
-    .await
-    .expect("client session connects");
-    let mut table = Vec::new();
-    for exchange in Exchange::TABLE {
-        let (head, body) = exchange.request().await;
-        let reservation = reserve_uniplex(&session).await;
-        let mut response = session
-            .send_reserved_request_with_headers(head, body, reservation, CancellationToken::never())
-            .expect("request is committed");
-        let mut received = read(&mut response.source).await;
-        received.sequence = response.sequence_number;
-        table.push(received);
-    }
-    session.close_when_idle().expect("client session drains");
-    session.wait_closed().await.expect("client session closes");
-    table
-}
-
 /// The same exchanges on one owned session.
 async fn through_owned_session(
     context: &WorkerContext,
@@ -584,17 +541,13 @@ async fn through_owned_session(
 }
 
 #[test]
-fn responses_equal_the_uniplex_client_session_s_over_http1_and_http2() {
+fn responses_over_http1_and_http2() {
     for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
         let origin = Origin::start(protocol);
         let address = origin.address;
-        let (uniplex, owned) = run_on_worker(move |context| async move {
-            (
-                through_client_session(&context, address, protocol).await,
-                through_owned_session(&context, address, protocol).await,
-            )
+        let owned = run_on_worker(move |context| async move {
+            through_owned_session(&context, address, protocol).await
         });
-        assert_eq!(owned, uniplex, "{protocol:?}");
         assert_eq!(
             owned
                 .iter()
@@ -629,18 +582,45 @@ fn an_attached_transport_serves_exchanges_and_reports_its_connection() {
                 .await
                 .expect("application connector");
             let local = endpoint(stream.local_addr().expect("local address"));
+            let identity = PeerIdentity::new(b"connector-identity");
             let transport = adopt_local(
                 &context,
-                EstablishedIo::new(stream, local.clone(), endpoint(address), None),
+                EstablishedIo::new(
+                    stream,
+                    local.clone(),
+                    endpoint(address),
+                    Some(identity.clone()),
+                ),
                 ByteStreamLimits::new(4096, 4096, 8).expect("bounded transport"),
             )
             .expect("I/O adopted");
             let mut options = ClientAttachOptions::new(protocol, TransportSecurity::Plaintext);
             options.session = untimed();
+            options.upstream_origin = Some(UpstreamOrigin::new(
+                "logical-origin.example:443",
+                OriginSecurity::Https,
+            ));
             let session = OwnedClientSession::attach(&context, transport, options)
                 .expect("owned session attaches");
-            let metadata = session.connection_context();
+            let metadata = Arc::clone(session.connection_context());
+            assert_eq!(
+                metadata.peer_identity(),
+                Some(b"connector-identity".as_slice())
+            );
+            assert_eq!(
+                metadata.peer_identity().map(<[u8]>::as_ptr),
+                Some(identity.as_bytes().as_ptr()),
+                "the connection context shares the transport's identity bytes"
+            );
+            let origin = metadata.upstream_origin().expect("explicit origin");
+            assert_eq!(origin.authority(), "logical-origin.example:443");
+            assert_eq!(origin.security(), OriginSecurity::Https);
+            // The exchange's request names another authority in its Host.
             let received = exchange(&session, Exchange::Large).await;
+            assert!(
+                Arc::ptr_eq(session.connection_context(), &metadata),
+                "request authority does not rewrite the connection context"
+            );
             let observed = (
                 session.protocol(),
                 metadata.local_endpoint() == &local,
@@ -1019,7 +999,7 @@ fn cancelling_the_session_fails_its_exchange_and_closes_it() {
 
 /// The first SETTINGS that a client's HTTP/2 connection sends, read by a peer
 /// that does not respond. The client then cancels.
-fn first_settings(owned: bool) -> Vec<(u16, u32)> {
+fn first_settings() -> Vec<(u16, u32)> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("peer binds");
     let address = listener.local_addr().expect("peer address");
     let (report, reports) = mpsc::channel();
@@ -1035,50 +1015,20 @@ fn first_settings(owned: bool) -> Vec<(u16, u32)> {
         while read_frame(&mut stream).is_some() {}
     });
     let settings = run_on_worker(move |context| async move {
-        if owned {
-            let session = connect_owned(&context, address, CodecProtocol::Http2, untimed()).await;
-            let settings = received(&reports).await;
-            session.cancel();
-            let _ = session.wait_closed().await;
-            settings
-        } else {
-            let session = HttpConnector::connect(
-                &context,
-                socket_address(address),
-                TIMEOUT,
-                plaintext(CodecProtocol::Http2),
-                untimed(),
-                CancellationToken::never(),
-            )
-            .await
-            .expect("client session connects");
-            let settings = received(&reports).await;
-            session.cancel();
-            let _ = session.wait_closed().await;
-            settings
-        }
+        let session = connect_owned(&context, address, CodecProtocol::Http2, untimed()).await;
+        let settings = received(&reports).await;
+        session.cancel();
+        let _ = session.wait_closed().await;
+        settings
     });
     peer.join().expect("peer ends");
     settings
 }
 
 #[test]
-fn the_owned_http2_session_disables_push_where_the_client_session_enables_it() {
-    let uniplex = first_settings(false);
-    let owned = first_settings(true);
-    assert!(uniplex.contains(&(ENABLE_PUSH, 1)), "{uniplex:?}");
+fn the_owned_http2_session_disables_push() {
+    let owned = first_settings();
     assert!(owned.contains(&(ENABLE_PUSH, 0)), "{owned:?}");
-    let without_push = uniplex
-        .iter()
-        .map(|&(identifier, value)| {
-            if identifier == ENABLE_PUSH {
-                (identifier, 0)
-            } else {
-                (identifier, value)
-            }
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(owned, without_push, "nothing else differs");
 }
 
 /// How the engine's read ends when an owned session with or without
@@ -1574,7 +1524,7 @@ fn a_source_head_that_fails_or_is_cancelled_was_never_submitted() {
             (observed, abandoned, next.status, next.sequence)
         });
         // A pending head is polled once more before the caller's wait
-        // reports the cancellation, as a classic send polls it. A head that
+        // reports the cancellation. A head that
         // arrived or failed has already retired its source in the holder, so
         // it is not stopped again.
         let cancelled = |polls, stops| {
@@ -2383,24 +2333,6 @@ fn cancelling_a_claimed_request_fails_its_response() {
     }
 }
 
-struct QuietObserver;
-
-impl LifecycleObserver for QuietObserver {}
-
-struct QuietStats;
-
-impl Http2SessionStats for QuietStats {}
-
-impl HeaderCodecStats for QuietStats {
-    fn record_encode(&self, _size: HttpHeaderSize) {}
-
-    fn record_decode(&self, _size: HttpHeaderSize) {}
-
-    fn record_decode_error(&self) {}
-
-    fn record_decode_too_large(&self) {}
-}
-
 /// A parameter that the owned client rejects on `protocol`, and the field
 /// named in its error.
 struct Refused {
@@ -2416,36 +2348,6 @@ fn refused() -> Vec<Refused> {
         ..PingProbeConfig::default()
     };
     let mut table = Vec::new();
-    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
-        let cases = [
-            (
-                SessionParams {
-                    lifecycle_observer: Some(Rc::new(QuietObserver)),
-                    ..untimed()
-                },
-                "lifecycle_observer",
-            ),
-            (
-                SessionParams {
-                    session_stats: Some(Rc::new(QuietStats)),
-                    ..untimed()
-                },
-                "session_stats",
-            ),
-            (
-                SessionParams {
-                    header_codec_stats: Some(Rc::new(QuietStats)),
-                    ..untimed()
-                },
-                "header_codec_stats",
-            ),
-        ];
-        table.extend(cases.map(|(session, field)| Refused {
-            protocol,
-            session,
-            field,
-        }));
-    }
     // PING is an HTTP/2 frame, and an HTTP/2 probe needs a timeout.
     table.push(Refused {
         protocol: CodecProtocol::Http11,
@@ -2510,88 +2412,6 @@ fn refused_as(code: HttpErrorCode, observed: &[Refusal]) -> Vec<Refusal> {
         .iter()
         .map(|&(protocol, field, _)| (protocol, field, Some((code, true))))
         .collect()
-}
-
-#[test]
-fn connect_refuses_what_the_owned_drivers_cannot_honor_before_dialing() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("listener binds");
-    listener
-        .set_nonblocking(true)
-        .expect("nonblocking listener");
-    let address = listener.local_addr().expect("listener address");
-    let observed = run_on_worker(move |context| async move {
-        let mut observed = Vec::new();
-        for case in refused() {
-            let result = OwnedClientSession::connect(
-                &context,
-                socket_address(address),
-                TIMEOUT,
-                plaintext(case.protocol),
-                case.session,
-                CancellationToken::never(),
-            )
-            .await;
-            observed.push(refusal(case.protocol, case.field, result));
-        }
-        // Over TLS the dial itself refuses a non-abortive close, so the lifecycle
-        // observer and the zero probe timeout are the cases that only the check
-        // before the dial can refuse before a connection is made. Which protocol
-        // the probes run on waits for ALPN; a timeout the two protocols both
-        // refuse does not.
-        let tls = || ConnectionParams {
-            transport: ClientTransportOptions::Tls(TlsClientOptions::new("origin.example")),
-            ..plaintext(CodecProtocol::Http11)
-        };
-        for (session, field) in [
-            (
-                SessionParams {
-                    non_abortive_close: true,
-                    ..untimed()
-                },
-                "non_abortive_close",
-            ),
-            (
-                SessionParams {
-                    lifecycle_observer: Some(Rc::new(QuietObserver)),
-                    ..untimed()
-                },
-                "lifecycle_observer",
-            ),
-            (
-                SessionParams {
-                    ping_probes: Some(PingProbeConfig {
-                        interval: Duration::from_secs(1),
-                        timeout: Duration::ZERO,
-                        ..PingProbeConfig::default()
-                    }),
-                    ..untimed()
-                },
-                "ping_probes",
-            ),
-        ] {
-            let result = OwnedClientSession::connect(
-                &context,
-                socket_address(address),
-                TIMEOUT,
-                tls(),
-                session,
-                CancellationToken::never(),
-            )
-            .await;
-            observed.push(refusal(CodecProtocol::Http11, field, result));
-        }
-        observed
-    });
-    assert_eq!(observed.len(), 12, "every case ran");
-    assert_eq!(
-        observed,
-        refused_as(HttpErrorCode::INVALID_STATE_TRANSITION, &observed)
-    );
-    assert_eq!(
-        listener.accept().map(|_| ()).map_err(|error| error.kind()),
-        Err(ErrorKind::WouldBlock),
-        "no refused session dialed"
-    );
 }
 
 /// A dialing pool refuses enabled probes with a zero timeout when it is built,
@@ -2667,12 +2487,124 @@ fn attach_refuses_what_the_owned_drivers_cannot_honor() {
             .map(|error| error.code());
         (observed, unsupported)
     });
-    assert_eq!(observed.len(), 10, "every case ran");
+    assert_eq!(observed.len(), 4, "every case ran");
     assert_eq!(
         observed,
         refused_as(HttpErrorCode::INVALID_STATE_TRANSITION, &observed)
     );
     assert_eq!(unsupported, Some(HttpErrorCode::CONNECT_ERROR));
+}
+
+/// A direct connect refuses the same table before it dials. The listening
+/// socket accepts nothing, which the attach test cannot show.
+#[test]
+fn connect_refuses_what_the_owned_drivers_cannot_honor_before_dialing() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener binds");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let address = listener.local_addr().expect("listener address");
+    let observed = run_on_worker(move |context| async move {
+        let mut observed = Vec::new();
+        for case in refused() {
+            let result = OwnedClientSession::connect(
+                &context,
+                socket_address(address),
+                TIMEOUT,
+                plaintext(case.protocol),
+                case.session,
+                CancellationToken::never(),
+            )
+            .await;
+            observed.push(refusal(case.protocol, case.field, result));
+        }
+        // Over TLS the dial has no protocol yet, so it checks what both drivers refuse: a
+        // non-abortive close, and enabled probes with a zero timeout.
+        let tls = || ConnectionParams {
+            transport: ClientTransportOptions::Tls(TlsClientOptions::new("origin.example")),
+            ..plaintext(CodecProtocol::Http11)
+        };
+        for (session, field) in [
+            (
+                SessionParams {
+                    non_abortive_close: true,
+                    ..untimed()
+                },
+                "TLS",
+            ),
+            (
+                SessionParams {
+                    ping_probes: Some(PingProbeConfig {
+                        interval: Duration::from_secs(1),
+                        timeout: Duration::ZERO,
+                        ..PingProbeConfig::default()
+                    }),
+                    ..untimed()
+                },
+                "ping_probes",
+            ),
+        ] {
+            let result = OwnedClientSession::connect(
+                &context,
+                socket_address(address),
+                TIMEOUT,
+                tls(),
+                session,
+                CancellationToken::never(),
+            )
+            .await;
+            observed.push(refusal(CodecProtocol::Http11, field, result));
+        }
+        // Give a dial that should not have happened time to land.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        observed
+    });
+    assert_eq!(observed.len(), 5, "every case ran");
+    assert_eq!(
+        observed,
+        refused_as(HttpErrorCode::INVALID_STATE_TRANSITION, &observed)
+    );
+    match listener.accept() {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("a refused connect dialed: {other:?}"),
+    }
+}
+
+/// A cache refuses session parameters that no driver it can dial would honor, and leaves the
+/// rest to each destination's dial: a mixed cache can honor PING probes on HTTP/2 and a
+/// non-abortive close in plaintext.
+#[test]
+fn a_cache_refuses_only_the_session_parameters_no_driver_honors() {
+    run_on_worker(move |context| async move {
+        let cache = OwnedClientConnectionCache::new(context, 4);
+        let probes = PingProbeConfig {
+            interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(1),
+            ..PingProbeConfig::default()
+        };
+        assert!(matches!(
+            cache.set_session_params(SessionParams {
+                ping_probes: Some(PingProbeConfig {
+                    timeout: Duration::ZERO,
+                    ..probes
+                }),
+                ..untimed()
+            }),
+            Err(PoolError::InvalidSessionParams)
+        ));
+        cache
+            .set_session_params(SessionParams {
+                ping_probes: Some(probes),
+                ..untimed()
+            })
+            .expect("HTTP/2 destinations honor the probes");
+        cache
+            .set_session_params(SessionParams {
+                non_abortive_close: true,
+                ..untimed()
+            })
+            .expect("plaintext destinations honor a non-abortive close");
+    });
 }
 
 /// TLS to the test server's `localhost` certificate, offering `alpn` alone
@@ -2770,7 +2702,7 @@ fn a_second_tls_dial_with_the_same_options_reuses_the_session() {
             .await
             .expect("first TLS session");
         assert_eq!(exchange(&first, Exchange::Fixed).await.status, Some(200));
-        // The ticket arrives after the handshake, as in the classic connector's test.
+        // The ticket arrives after the handshake.
         tokio::time::sleep(Duration::from_millis(50)).await;
         let second = connect_tls(&context, address, connection, untimed())
             .await
@@ -2882,42 +2814,12 @@ fn router_session(protocol: CodecProtocol, strategy: &CountingStrategy) -> Sessi
 /// The statuses of two exchanges and the number of indexing queries they made.
 type Served = (Vec<Option<u16>>, usize);
 
-/// What a uniplex `ClientSession` and an owned session serve with the router's
-/// parameters, or the owned session's error code if it rejects them.
-fn router_exchanges(protocol: CodecProtocol) -> (Served, Result<Served, HttpErrorCode>) {
+/// What an owned session serves with the router's parameters, or its error
+/// code if it rejects them.
+fn router_exchanges(protocol: CodecProtocol) -> Result<Served, HttpErrorCode> {
     let origin = Origin::start(protocol);
     let address = origin.address;
     run_on_worker(move |context| async move {
-        let uniplex = {
-            let strategy = CountingStrategy(Rc::default());
-            let session = HttpConnector::connect(
-                &context,
-                socket_address(address),
-                TIMEOUT,
-                plaintext(protocol),
-                router_session(protocol, &strategy),
-                CancellationToken::never(),
-            )
-            .await
-            .expect("client session connects");
-            let mut statuses = Vec::new();
-            for exchange in [Exchange::Fixed, Exchange::Echo] {
-                let (head, body) = exchange.request().await;
-                let reservation = reserve_uniplex(&session).await;
-                let mut response = session
-                    .send_reserved_request_with_headers(
-                        head,
-                        body,
-                        reservation,
-                        CancellationToken::never(),
-                    )
-                    .expect("request is committed");
-                statuses.push(read(&mut response.source).await.status);
-            }
-            session.close_when_idle().expect("client session drains");
-            session.wait_closed().await.expect("client session closes");
-            (statuses, strategy.0.get())
-        };
         let strategy = CountingStrategy(Rc::default());
         let result = OwnedClientSession::connect(
             &context,
@@ -2928,7 +2830,7 @@ fn router_exchanges(protocol: CodecProtocol) -> (Served, Result<Served, HttpErro
             CancellationToken::never(),
         )
         .await;
-        let owned = match result {
+        match result {
             Ok(session) => {
                 let mut statuses = Vec::new();
                 for entry in [Exchange::Fixed, Exchange::Echo] {
@@ -2938,24 +2840,21 @@ fn router_exchanges(protocol: CodecProtocol) -> (Served, Result<Served, HttpErro
                 Ok((statuses, strategy.0.get()))
             }
             Err(error) => Err(error.code()),
-        };
-        (uniplex, owned)
+        }
     })
 }
 
 #[test]
 fn the_router_s_session_parameters_are_accepted_and_honored() {
-    let (uniplex, owned) = router_exchanges(CodecProtocol::Http11);
-    assert_eq!(owned, Ok(uniplex), "HTTP/1.1");
+    let owned = router_exchanges(CodecProtocol::Http11);
     assert_eq!(
         owned,
         Ok((vec![Some(200), Some(201)], 0)),
         "HTTP/1.1 asks for no HPACK decision"
     );
-    let (uniplex, owned) = router_exchanges(CodecProtocol::Http2);
-    assert_eq!(owned, Ok(uniplex.clone()), "HTTP/2");
-    assert_eq!(uniplex.0, [Some(200), Some(201)]);
-    assert_ne!(uniplex.1, 0, "the indexing strategy is consulted");
+    let owned = router_exchanges(CodecProtocol::Http2).expect("HTTP/2");
+    assert_eq!(owned.0, [Some(200), Some(201)]);
+    assert_ne!(owned.1, 0, "the indexing strategy is consulted");
 }
 
 /// One HTTP/2 frame on `stream`.
@@ -3010,34 +2909,14 @@ async fn read_after_ingress_ends(mut source: HttpSourceHolder) -> Received {
 }
 
 /// A GET to `reset_after_data_peer` with `deliver_ingress_before_abort` set to
-/// `enabled`, through a uniplex `ClientSession` and through an owned session.
-fn reset_after_data_reads(enabled: bool) -> (Received, Received) {
-    let (uniplex, owned, peers) = run_on_worker(move |context| async move {
+/// `enabled`, through an owned session.
+fn reset_after_data_reads(enabled: bool) -> Received {
+    let (owned, peer) = run_on_worker(move |context| async move {
         let session = SessionParams {
             deliver_ingress_before_abort: enabled,
             ..untimed()
         };
         let (address, peer) = reset_after_data_peer();
-        let client = HttpConnector::connect(
-            &context,
-            socket_address(address),
-            TIMEOUT,
-            plaintext(CodecProtocol::Http2),
-            session.clone(),
-            CancellationToken::never(),
-        )
-        .await
-        .expect("client session connects");
-        let (head, body) = Exchange::Fixed.request().await;
-        let reservation = reserve_uniplex(&client).await;
-        let response = client
-            .send_reserved_request_with_headers(head, body, reservation, CancellationToken::never())
-            .expect("request is committed");
-        let uniplex = read_after_ingress_ends(response.source).await;
-        client.close_when_idle().expect("client session drains");
-        client.wait_closed().await.expect("client session closes");
-
-        let (address, owned_peer) = reset_after_data_peer();
         let owned = connect_owned(&context, address, CodecProtocol::Http2, session).await;
         let (head, body) = Exchange::Fixed.request().await;
         let response = reserve_owned(&owned)
@@ -3048,21 +2927,18 @@ fn reset_after_data_reads(enabled: bool) -> (Received, Received) {
         let owned_read =
             read_after_ingress_ends(response.source.into_source_owner().into_source_holder()).await;
         close(&owned).await;
-        (uniplex, owned_read, [peer, owned_peer])
+        (owned_read, peer)
     });
-    for peer in peers {
-        peer.join().expect("peer finishes");
-    }
-    (uniplex, owned)
+    peer.join().expect("peer finishes");
+    owned
 }
 
 /// `deliver_ingress_before_abort` on an owned HTTP/2 session. With the option
 /// on, a response reset after part of it arrived yields the head and bytes
-/// received, then the reset's error, as through a `ClientSession`. With it off,
-/// both sessions drop them.
+/// received, then the reset's error. With it off, the session drops them.
 #[test]
 fn an_owned_http2_reset_after_data_yields_the_data_first_when_enabled() {
-    let (uniplex, owned) = reset_after_data_reads(true);
+    let owned = reset_after_data_reads(true);
     assert_eq!(
         owned,
         Received {
@@ -3073,8 +2949,7 @@ fn an_owned_http2_reset_after_data_yields_the_data_first_when_enabled() {
         },
         "enabled: the head and `first`, then CANCEL"
     );
-    assert_eq!(owned, uniplex, "enabled: as through a ClientSession");
-    let (uniplex, owned) = reset_after_data_reads(false);
+    let owned = reset_after_data_reads(false);
     assert_eq!(
         owned,
         Received {
@@ -3083,7 +2958,6 @@ fn an_owned_http2_reset_after_data_yields_the_data_first_when_enabled() {
         },
         "disabled: only CANCEL"
     );
-    assert_eq!(owned, uniplex, "disabled: as through a ClientSession");
 }
 
 /// Cancelling an attachment's token cancels the attached session: its pending
@@ -3251,7 +3125,7 @@ async fn attach_to_origin(
 
 /// Cancelling the attachment closes the session's admission immediately,
 /// before its run observes the cancellation, so a reservation fails with
-/// `DROPPED` as `ClientSession::reserve_request` does.
+/// `DROPPED`.
 #[test]
 fn attachment_cancellation_closes_admission_before_the_run_observes_it() {
     for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
@@ -3282,8 +3156,8 @@ fn attachment_cancellation_closes_admission_before_the_run_observes_it() {
 }
 
 /// Worker quiescence closes an idle session's admission immediately, before
-/// its run observes it, so a reservation fails with `DROPPED` as
-/// `ClientSession::reserve_request` does. The session then closes.
+/// its run observes it, so a reservation fails with `DROPPED`. The session
+/// then closes.
 #[test]
 fn worker_quiescence_closes_admission_before_the_run_observes_it() {
     for &protocol in DIALED {
@@ -3380,7 +3254,7 @@ async fn queue_a_panicking_upload_then_quiesce(
 }
 
 /// A body that panics while worker quiescence's drain refuses its queued
-/// request is contained as `ClientSession` contains a drain callback's panic.
+/// request is contained.
 /// The session is cancelled, its run's I/O cleanup completes without a forced
 /// worker, and `wait_closed` fails `INTERNAL_ERROR`. The run scope counts the
 /// panic at connection scope.
@@ -3459,8 +3333,7 @@ fn a_failed_quiescence_drain_unsettles_its_pool_s_index() {
 }
 
 /// An attachment cancellation requested inside worker quiescence's drain wins
-/// over the drain's failure, as `ClientSession`'s attachment cancellation
-/// wins over its quiescence.
+/// over the drain's failure.
 #[test]
 fn an_attachment_cancellation_wins_over_a_failed_quiescence_drain() {
     for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
@@ -3489,8 +3362,7 @@ fn an_attachment_cancellation_wins_over_a_failed_quiescence_drain() {
 }
 
 /// Worker quiescence after an attachment cancellation leaves the session to
-/// the cancellation, as `ClientSession`'s owner does not drain a cancelled
-/// session. A queued request fails `CORO_CANCELLED` rather than being refused
+/// the cancellation. A queued request fails `CORO_CANCELLED` rather than being refused
 /// as drained.
 #[test]
 fn quiescence_after_an_attachment_cancellation_does_not_drain_the_session() {
@@ -3554,8 +3426,8 @@ impl HeaderIndexingStrategy for CancelOnLastDrop {
 
 /// An attachment cancellation requested during the run's final poll, while the
 /// owned HTTP/2 driver destroys its header indexing strategy, fails
-/// `wait_closed` with `CORO_CANCELLED`. `ClientSession`'s owner does the same
-/// because it rechecks its attachment after its run's cleanup.
+/// `wait_closed` with `CORO_CANCELLED`, because the owner rechecks its
+/// attachment after its run's cleanup.
 #[test]
 fn an_attachment_cancellation_during_the_run_s_final_poll_fails_wait_closed() {
     let origin = Origin::start(CodecProtocol::Http2);
@@ -4359,7 +4231,7 @@ fn admission_closed_during_an_inline_drive_reaches_the_pool() {
             .get_session_with_reservation(CancellationToken::never())
             .await
             .expect("first acquisition");
-        let waiter = pool.get_session_with_reservation(CancellationToken::never());
+        let waiter = Box::pin(pool.get_session_with_reservation(CancellationToken::never()));
         tokio::pin!(waiter);
         let waiting = tokio::select! {
             _ = &mut waiter => false,

@@ -15,23 +15,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use roxygen_core::buf_queue::BufQueue;
-use roxygen_core::byte_event::HttpByteEventRegistration;
 use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpBodyEventKind;
-use roxygen_core::fixed_source::HttpFixedSource;
-use roxygen_core::handler::HandlerSessionContext;
-use roxygen_core::handler::HttpHandler;
-use roxygen_core::handler::HttpHandlerRef;
-use roxygen_core::handler::LocalHandlerFuture;
-use roxygen_core::http::TransportDirection;
 use roxygen_core::message::SocketAddress;
 use roxygen_core::source::HttpSource;
-use roxygen_core::source_holder::HttpSourceHolder;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::worker::WorkerContext;
-use roxygen_transport::byte_stream::ByteEventCapability;
-use roxygen_transport::byte_stream::ByteEventRegistrationError;
 use roxygen_transport::byte_stream::ByteStreamTransport;
 use roxygen_transport::byte_stream::LocalTransportFuture;
 use roxygen_transport::byte_stream::PeerIdentity;
@@ -41,7 +31,6 @@ use roxygen_transport::byte_stream::WriteInfo;
 
 use crate::driver::SessionConfig;
 use crate::driver::SessionTransport;
-use crate::uniplex::UniplexSession;
 
 const REQUEST: &[u8] = b"POST / HTTP/1.1\r\nHost: example\r\nContent-Length: 3\r\n\r\nabc";
 
@@ -118,51 +107,100 @@ impl ByteStreamTransport for ExternalTransport {
     fn peer_identity(&self, _context: &WorkerContext) -> Result<Option<PeerIdentity>, HttpError> {
         Ok(None)
     }
-
-    fn byte_event_capability(
-        &self,
-        _context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        Ok(ByteEventCapability::Unsupported)
-    }
-
-    fn register_byte_event(
-        &self,
-        _context: &WorkerContext,
-        _registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        Err(ByteEventRegistrationError::Unsupported)
-    }
 }
 
-struct BodyHandler {
+/// Reads each request body to its end, records it, and answers 200 "ok".
+struct BodyApp(Rc<RefCell<Vec<u8>>>);
+
+struct BodyExchange {
     body: Rc<RefCell<Vec<u8>>>,
+    upload: Option<roxygen_core::source::LocalSourceFuture<Result<(), HttpError>>>,
+    header: bool,
 }
 
-impl HttpHandler for BodyHandler {
-    fn handle_request(
+impl crate::owned::OwnedApplication for BodyApp {
+    type Exchange = BodyExchange;
+    fn new_exchange(
         &self,
-        _context: HandlerSessionContext,
-        mut request: HttpSourceHolder,
-    ) -> LocalHandlerFuture {
-        let body = Rc::clone(&self.body);
-        Box::pin(async move {
-            let mut eom = request.read_header_event().await?.eom();
-            while !eom {
-                let event = request.read_body_event(u32::MAX).await?;
-                eom = event.eom();
-                match event.into_kind() {
-                    HttpBodyEventKind::Body(data) => body.borrow_mut().extend(bytes_of(&data)),
-                    HttpBodyEventKind::Suspend(resume) => {
-                        let _ = resume.await;
-                    }
-                    _ => {}
+        _stream: roxygen_core::ids::StreamId,
+        _ingress: roxygen_core::ingress_completion::IngressCompletion,
+    ) -> BodyExchange {
+        BodyExchange {
+            body: Rc::clone(&self.0),
+            upload: None,
+            header: false,
+        }
+    }
+}
+
+impl crate::owned::OwnedExchange for BodyExchange {
+    fn request(
+        &mut self,
+        _head: Box<roxygen_core::message::HttpMessage>,
+        body: roxygen_core::stream_source::HttpStreamSourceOwner,
+        eom: bool,
+    ) {
+        if eom {
+            return;
+        }
+        let recorded = Rc::clone(&self.body);
+        let mut body = body.into_source_holder();
+        self.upload = Some(Box::pin(async move {
+            loop {
+                let event = body.read_body_event(u32::MAX).await?;
+                let done = event.eom();
+                if let HttpBodyEventKind::Body(data) = event.into_kind() {
+                    recorded.borrow_mut().extend(bytes_of(&data));
+                }
+                if done {
+                    return Ok(());
                 }
             }
-            let response = HttpFixedSource::make_fixed_response(200, Some(queue(b"ok"))).unwrap();
-            Ok(HttpSourceHolder::new(Box::new(response)))
-        })
+        }));
     }
+
+    fn poll_headers(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<roxygen_core::events::HttpHeaderEvent, HttpError>> {
+        if let Some(upload) = &mut self.upload {
+            match upload.as_mut().poll(context) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(result) => {
+                    self.upload.take();
+                    if let Err(error) = result {
+                        return std::task::Poll::Ready(Err(error));
+                    }
+                }
+            }
+        }
+        let mut message = roxygen_core::message::HttpMessage::new();
+        message.set_status_code(200).unwrap();
+        message.set_http_version(1, 1);
+        message
+            .headers_mut()
+            .set(roxygen_core::headers::HttpHeaderCode::ContentLength, b"2");
+        self.header = true;
+        std::task::Poll::Ready(Ok(roxygen_core::events::HttpHeaderEvent::new(
+            message, false,
+        )
+        .unwrap()))
+    }
+
+    fn poll_body(
+        &mut self,
+        _context: &mut std::task::Context<'_>,
+        _maximum: u32,
+    ) -> std::task::Poll<Result<roxygen_core::events::HttpBodyEvent, HttpError>> {
+        std::task::Poll::Ready(Ok(roxygen_core::events::HttpBodyEvent::body(
+            queue(b"ok"),
+            true,
+        )))
+    }
+
+    fn cancel(&mut self, _error: &HttpError, _peer_reset: bool) {}
+    fn response_complete(&mut self) {}
+    fn complete(self) {}
 }
 
 struct Outcome {
@@ -183,10 +221,9 @@ fn bytes_of(data: &BufQueue) -> Vec<u8> {
         .collect()
 }
 
-/// Serves one H1 request read through `ExternalTransport` under a downstream
-/// `UniplexSession`.
+/// Serves one H1 request read through `ExternalTransport` under the owned driver.
 fn serve(script: Vec<(&'static [u8], bool)>) -> Outcome {
-    crate::uniplex_tests::run_on_worker(move |context| {
+    crate::http1_tests::run_on_worker(move |context| {
         Box::pin(async move {
             let transport = Rc::new(ExternalTransport {
                 reads: RefCell::new(
@@ -200,16 +237,18 @@ fn serve(script: Vec<(&'static [u8], bool)>) -> Outcome {
                 close: Cell::new(CloseKind::Open),
             });
             let body = Rc::new(RefCell::new(Vec::new()));
-            let handler: HttpHandlerRef = Rc::new(BodyHandler {
-                body: Rc::clone(&body),
-            });
             let erased: Rc<dyn SessionTransport> = transport.clone();
-            let (session, _handle) = UniplexSession::new(
-                context,
-                TransportDirection::Downstream,
-                erased,
-                Some(handler),
-                SessionConfig::default(),
+            let (session, _handle) = crate::owned_h1::OwnedH1Session::new(
+                BodyApp(Rc::clone(&body)),
+                crate::owned_h1::OwnedH1Options {
+                    context,
+                    transport: erased,
+                    io: SessionConfig {
+                        drain_request_body_on_drop: true,
+                        ..SessionConfig::default()
+                    },
+                    http1: crate::owned_h1::Http1DriverConfig::default(),
+                },
             )
             .unwrap();
             let result = session.run().await;
@@ -269,19 +308,19 @@ fn transport_read_new_round_trips_data_and_eof() {
 }
 
 #[test]
-fn external_transport_delivers_data_and_eof_under_uniplex() {
+fn external_transport_delivers_data_and_eof_under_the_owned_driver() {
     assert_served_once(&serve(vec![(REQUEST, true)]), 1);
 }
 
 #[test]
-fn external_transport_empty_read_is_not_eof_under_uniplex() {
+fn external_transport_empty_read_is_not_eof_under_the_owned_driver() {
     assert_served_once(&serve(vec![(b"", false), (REQUEST, false), (b"", true)]), 3);
 }
 
 /// A native TCP byte stream offers its poll-based reader through `SessionTransport`, through
 /// which the owned drivers read.
 #[test]
-fn tcp_byte_stream_offers_its_reader_through_uniplex() {
+fn tcp_byte_stream_offers_its_reader_through_session_transport() {
     use tokio::io::AsyncWriteExt;
 
     tokio::runtime::Builder::new_current_thread()
@@ -351,7 +390,7 @@ fn tcp_byte_stream_offers_its_reader_through_uniplex() {
 /// once its response's end is serialized, while the queue is not saturated. Under a write timeout
 /// the queue answers saturated even while idle, so every exchange keeps its write fence.
 #[test]
-fn tcp_byte_stream_offers_its_write_queue_through_uniplex() {
+fn tcp_byte_stream_offers_its_write_queue_through_session_transport() {
     use tokio::io::AsyncReadExt;
 
     tokio::runtime::Builder::new_current_thread()

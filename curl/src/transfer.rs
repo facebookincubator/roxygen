@@ -1020,21 +1020,20 @@ fn pool_failure(error: PoolError) -> TransferFailure {
             kind: FailureKind::Other,
             message: "connection pool belongs to a different worker".to_owned(),
         },
+        PoolError::InvalidConnectionParams => TransferFailure {
+            kind: FailureKind::Other,
+            message: "default cache connection parameters must configure TLS".to_owned(),
+        },
         PoolError::InvalidSessionState => TransferFailure {
             kind: FailureKind::Other,
             message: "connection pool returned an invalid session".to_owned(),
-        },
-        PoolError::InvalidConnectionParams => TransferFailure {
-            kind: FailureKind::Other,
-            message: "connection pool rejected its TLS configuration".to_owned(),
         },
         error @ (PoolError::CleanupRegistration { .. }
         | PoolError::TaskJoin { .. }
         | PoolError::SessionJoin { .. }
         | PoolError::CleanupPanicked
-        | PoolError::NativeConfigurationOnly
         | PoolError::SecurityMismatch
-        | PoolError::OwnershipCapacity) => TransferFailure {
+        | PoolError::InvalidSessionParams) => TransferFailure {
             kind: FailureKind::Other,
             message: error.to_string(),
         },

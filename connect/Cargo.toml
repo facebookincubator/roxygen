@@ -2,7 +2,7 @@
 
 [package]
 name = "ferroxygen_connect"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "HTTP CONNECT tunnels over Roxygen client sessions"
@@ -28,9 +28,9 @@ name = "roxygen_connect_integration"
 path = "tests/lib.rs"
 
 [dependencies]
-ferroxygen_core = { version = "0.1.0", path = "../core" }
-ferroxygen_runtime = { version = "0.1.0", path = "../runtime" }
-ferroxygen_transport = { version = "0.1.0", path = "../transport", default-features = false }
+ferroxygen_core = { version = "0.2.0", path = "../core" }
+ferroxygen_runtime = { version = "0.2.0", path = "../runtime" }
+ferroxygen_transport = { version = "0.2.0", path = "../transport", default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt"] }
 

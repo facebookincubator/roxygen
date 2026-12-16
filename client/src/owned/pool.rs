@@ -40,16 +40,13 @@ use crate::pool::HttpSessionPool;
 use crate::pool::PoolError;
 use crate::pool::PoolObserver;
 use crate::pool::PoolParams;
-use crate::pool::PoolReservation;
 use crate::pool::PoolState;
-use crate::pool::PooledSession;
 use crate::pool::start_acquisition;
 
 /// Creates one unbound owned session on the supplied worker, keeping the original
 /// application error of a failure.
 ///
-/// It has the execution, timeout, cancellation and cleanup requirements of
-/// `AttachedSessionFactory`: `cancellation` belongs to the pool, a nonzero `timeout` must be
+/// `cancellation` belongs to the pool, a nonzero `timeout` must be
 /// enforced, and a cancelled future disposes of its resources and joins its work before
 /// returning, or returns the session for the pool to drain and join. The session must be an
 /// HTTP/1.1 or HTTP/2 session on that worker that is not bound to a pool, does not hold an
@@ -68,13 +65,13 @@ pub trait OwnedAttachedSessionFactory: 'static {
 /// A worker-local pool of [`OwnedClientSession`]s: sessions it dials to one address, or
 /// attached sessions a factory creates.
 ///
-/// It shares `HttpSessionPool`'s scheduler. A dialing pool takes [`PoolParams`], with the same
-/// connection, waiter, connect-timeout, acquisition-timeout, maximum-age, idle-timeout,
-/// reuse-order and idle-sweep behavior. A plaintext HTTP/1.1 pool keeps the sessions that can
-/// take an exchange in an index, so that an acquisition that takes one, and a release, do not
-/// scan the pool's sessions; a TLS pool, whose dials can land on either protocol, and an
-/// attached pool scan. An attached pool takes [`AttachedPoolParams`] and keeps the classic
-/// attached scheduler's admission, ownership bounds, pending-connect credit and cleanup. The
+/// A dialing pool takes [`PoolParams`], which bounds its connections and waiters and sets
+/// its connect and acquisition timeouts, maximum age, idle timeout, reuse order and idle
+/// sweep. A plaintext HTTP/1.1 pool keeps the sessions that can take an exchange in an
+/// index, so that an acquisition that takes one, and a release, do not scan the pool's
+/// sessions; a TLS pool, whose dials can land on either protocol, and an attached pool
+/// scan. An attached pool takes [`AttachedPoolParams`] and keeps its admission, ownership
+/// bounds, pending-connect credit and cleanup. The
 /// scheduler selects the session unless [`OwnedHttpSessionPool::set_session_selection`]
 /// switches to the least loaded one.
 pub struct OwnedHttpSessionPool(Rc<HttpSessionPool>);
@@ -83,7 +80,7 @@ pub struct OwnedHttpSessionPool(Rc<HttpSessionPool>);
 /// sessions that can take an exchange.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OwnedSessionSelection {
-    /// `HttpSessionPool`'s order: the first session in the pool's order that has an exchange
+    /// The pool's own order: the first session in the pool's order that has an exchange
     /// and can take another, else an idle session in `PoolParams::reuse_order`. Exchanges
     /// pack onto the first session with room.
     #[default]
@@ -121,7 +118,8 @@ pub struct OwnedPoolStats {
     /// Of `peer_goaways`, those whose GOAWAY carried a code other than `NO_ERROR`.
     pub peer_goaway_errors: u64,
     /// Sessions the pool closed to new exchanges to retire them: at `max_age` or
-    /// `idle_timeout`, on release when `max_connections` is zero, or when the pool drains.
+    /// `idle_timeout`, on release when `max_connections` is zero, or when the pool
+    /// drains or flushes.
     pub local_drains: u64,
     /// Streams the peer refused unprocessed, with an RST_STREAM carrying `REFUSED_STREAM`
     /// or a GOAWAY whose last stream ID is lower. Counted at the refusal, also on a session
@@ -147,11 +145,11 @@ pub struct OwnedGetSessionResult {
     pub session: OwnedClientSession,
 }
 
-impl PoolReservation for OwnedGetSessionResult {
-    fn reserve(state: &Rc<RefCell<PoolState>>, session: PooledSession) -> Result<Self, PoolError> {
-        let PooledSession::Owned(session) = session else {
-            return Err(PoolError::InvalidSessionState);
-        };
+impl OwnedGetSessionResult {
+    pub(crate) fn reserve(
+        state: &Rc<RefCell<PoolState>>,
+        session: OwnedClientSession,
+    ) -> Result<Self, PoolError> {
         let reservation = session
             .reserve_pooled(state)
             .map_err(|source| PoolError::ReservationFailed { source })?;
@@ -160,10 +158,6 @@ impl PoolReservation for OwnedGetSessionResult {
             session,
         })
     }
-
-    fn handed_over(reservation: OwnedGetSessionResult) -> Result<Self, PoolError> {
-        Ok(reservation)
-    }
 }
 
 /// A pending [`OwnedHttpSessionPool`] acquisition.
@@ -171,7 +165,7 @@ impl PoolReservation for OwnedGetSessionResult {
 /// Its first poll runs the pool's first acquisition step in place. A selected session is
 /// reserved and returned without allocating or reading the clock for the acquisition's
 /// deadline. A nonzero `idle_timeout` or `max_age` still reads the clock for session
-/// expiry, as in `HttpSessionPool`. Only an acquisition that waits for a session or a dial
+/// expiry. Only an acquisition that waits for a session or a dial
 /// continues in a boxed future.
 ///
 /// While the waiter queue is empty, an HTTP/1.1 session whose slot is returning is taken
@@ -186,11 +180,11 @@ impl PoolReservation for OwnedGetSessionResult {
 /// another dial. [`OwnedClientReservation::dialed_for_acquisition`] reports such a
 /// reservation. In a plaintext HTTP/1.1 pool a failed dial fails it with
 /// [`PoolError::ConnectFailed`], whatever other sessions or dials the pool has, as
-/// hyper-util fails a request whose connect fails. In the other dialing pools, as in
-/// `HttpSessionPool`, a failed dial fails waiters only when it was the last pending dial of
-/// a pool without sessions, and then it fails all of them. An attached pool does not hand
-/// a reservation over: a factory's session wakes the waiters it can serve and the waiters its
-/// connect credited, and a failure fails waiters as in a classic attached pool.
+/// hyper-util fails a request whose connect fails. In the other dialing pools a failed
+/// dial fails waiters only when it was the last pending dial of a pool without sessions,
+/// and then it fails all of them. An attached pool does not hand a reservation over: a
+/// factory's session wakes the waiters it can serve and the waiters its connect credited,
+/// and a failure fails waiters as in those dialing pools.
 ///
 /// Dropping it before it resolves abandons the acquisition and leaves a returning session
 /// it waited for to the next acquisition.
@@ -260,9 +254,8 @@ impl OwnedHttpSessionPool {
         ))))
     }
 
-    /// Creates a pool of attached sessions from `factory`, as
-    /// `HttpSessionPool::try_with_attached_factory_with_cause` creates a classic one:
-    /// `security` describes the immediate hop, pending factories and retiring sessions count
+    /// Creates a pool of attached sessions from `factory`. `security` describes the
+    /// immediate hop, pending factories and retiring sessions count
     /// against the connection bounds, a failure keeps its application error, and construction
     /// fails with [`PoolError::Draining`] once the worker is quiescing.
     pub fn try_with_attached_factory(
@@ -276,8 +269,8 @@ impl OwnedHttpSessionPool {
         )))
     }
 
-    /// Acquires a reservation, like `HttpSessionPool::get_session_with_reservation`
-    /// but on the fast path described at [`OwnedSessionAcquisition`].
+    /// Acquires a reservation, on the fast path described at
+    /// [`OwnedSessionAcquisition`].
     pub fn get_session_with_reservation(
         &self,
         cancellation: CancellationToken,
@@ -290,21 +283,19 @@ impl OwnedHttpSessionPool {
 
     /// Sets how acquisitions select among the pool's established sessions, from the next
     /// acquisition step on. The default is [`OwnedSessionSelection::FirstAvailable`].
-    /// Fails with [`PoolError::Draining`] once the pool drains, like `HttpSessionPool`'s
-    /// setters.
+    /// Fails with [`PoolError::Draining`] once the pool drains.
     pub fn set_session_selection(&self, selection: OwnedSessionSelection) -> Result<(), PoolError> {
         self.0.set_session_selection(selection)
     }
 
-    /// Sets `max_connections` from the next acquisition step on, as
-    /// `HttpSessionPool::set_max_connections` does. Zero disables reuse and retains one
+    /// Sets `max_connections` from the next acquisition step on. Zero disables reuse
+    /// and retains one
     /// connection slot. Lowering the bound does not evict a session.
     pub fn set_max_connections(&self, maximum: u32) -> Result<(), PoolError> {
         self.0.set_max_connections(maximum)
     }
 
-    /// Sets the observer of the pool's pending connects, as `HttpSessionPool::set_observer`
-    /// does.
+    /// Sets the observer of the pool's pending connects.
     pub fn set_observer(&self, observer: Option<Rc<dyn PoolObserver>>) -> Result<(), PoolError> {
         self.0.set_observer(observer)
     }
@@ -323,19 +314,83 @@ impl OwnedHttpSessionPool {
         self.0.empty()
     }
 
-    /// Drains the pool, like `HttpSessionPool::drain`.
+    /// Sets how many times one acquisition tries to connect, from the next
+    /// attempt on. Zero counts as one.
+    pub fn set_max_connection_attempts(&self, attempts: u8) -> Result<(), PoolError> {
+        self.0.set_max_connection_attempts(attempts)
+    }
+
+    /// Whether the pool's connection bounds do not allow a further session.
+    pub fn full(&self) -> bool {
+        self.0.full()
+    }
+
+    /// Drains every session the pool holds and fails its waiters with
+    /// [`PoolError::Draining`], without closing the pool. The pool stays open,
+    /// so the next acquisition dials again.
+    pub fn flush(&self) {
+        self.0.flush();
+    }
+
+    /// Whether the pool holds more connections than [`full`](Self::full)
+    /// allows, for example after `set_max_connections` lowered the limit.
+    pub fn overflowed(&self) -> bool {
+        self.0.overflowed()
+    }
+
+    /// Drains the pool.
     pub fn drain(&self) -> bool {
         self.0.drain()
     }
 
     /// Drains the pool and returns a future that resolves once its tasks and sessions are
-    /// joined, like `HttpSessionPool::drain_and_join`.
+    /// joined.
     pub fn drain_and_join(&self) -> LocalClientFuture<Result<(), PoolError>> {
         self.0.drain_and_join()
     }
 
     pub fn worker_id(&self) -> WorkerId {
         self.0.worker_id()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn task_count_for_test(&self) -> usize {
+        self.0.task_count_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_count_for_test(&self) -> usize {
+        self.0.waiter_count_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_retirement_passes_for_test(&self) -> u64 {
+        self.0.idle_retirement_passes_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_idle_sessions_for_test(&self, by: Duration) {
+        self.0.age_idle_sessions_for_test(by);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stamp_sessions_idle_for_test(&self, by: Duration) {
+        self.0.stamp_sessions_idle_for_test(by);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wake_waiters_for_test(&self, count: usize) {
+        self.0.wake_waiters_for_test(count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> &Rc<std::cell::RefCell<crate::pool::PoolState>> {
+        self.0.state()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_same_pool(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
     }
 
     #[cfg(test)]
@@ -360,14 +415,12 @@ impl OwnedHttpSessionPool {
 
     #[cfg(test)]
     pub(crate) fn age_idle_session_for_test(&self, session: &OwnedClientSession, by: Duration) {
-        self.0
-            .age_idle_pooled_session_for_test(&PooledSession::Owned(session.clone()), by);
+        self.0.age_idle_pooled_session_for_test(session, by);
     }
 
     #[cfg(test)]
     pub(crate) fn expire_session_for_test(&self, session: &OwnedClientSession) {
-        self.0
-            .expire_pooled_session_for_test(&PooledSession::Owned(session.clone()));
+        self.0.expire_pooled_session_for_test(session);
     }
 
     #[cfg(test)]
@@ -423,12 +476,12 @@ impl OwnedHttpSessionPool {
 
 /// A worker-local cache of [`OwnedHttpSessionPool`]s, one for each destination.
 ///
-/// It shares `ClientConnectionCache`'s destination handling: DNS through the cache's
+/// DNS goes through the cache's
 /// resolver or the worker's, a pool keyed by address, port, security and connection options,
 /// the shared TLS session store of a destination without its own connection parameters, empty
 /// pools reaped as destinations arrive, and the least recently used pool drained at the bound.
-/// A pool dials with the cache's pool parameters and the client's default session parameters,
-/// whose timers stay on. Dropping the cache drains its pools.
+/// A pool dials with the cache's pool parameters and session parameters, which
+/// start as the client's defaults, whose timers stay on. Dropping the cache drains its pools.
 pub struct OwnedClientConnectionCache(ClientConnectionCache);
 
 impl OwnedClientConnectionCache {
@@ -449,8 +502,9 @@ impl OwnedClientConnectionCache {
 
     /// Acquires a reservation on the destination's pool, resolving `host` within `timeout`
     /// unless `server_address` gives the address. `secure` selects TLS, and `connection`
-    /// configures the dial and keys the pool among the destination's pools; without it the
-    /// dial takes the default CA paths and certificate verifier and the cache's TLS session
+    /// configures the dial and keys the pool among the destination's pools. Without it the
+    /// dial takes the cache's configured default connection parameters, if it has them, and
+    /// otherwise the default CA paths and certificate verifier and the cache's TLS session
     /// store.
     pub fn get_session_with_connection_params(
         &self,
@@ -492,6 +546,121 @@ impl OwnedClientConnectionCache {
         Ok(OwnedHttpSessionPool(self.0.pool_for_address(
             host, address, port, secure, connection,
         )?))
+    }
+
+    /// How many pools the cache holds at most, as `new` took it. Zero counts
+    /// as one when a destination arrives.
+    pub fn maximum_pools(&self) -> usize {
+        self.0.maximum_pools()
+    }
+
+    /// How many destination pools the cache holds now.
+    pub fn pool_count(&self) -> usize {
+        self.0.pool_count()
+    }
+
+    /// Sets the TLS connection parameters of the pools the cache creates from
+    /// now on for destinations without their own. Plaintext parameters fail
+    /// with [`PoolError::InvalidConnectionParams`].
+    pub fn set_connection_params(&self, params: ConnectionParams) -> Result<(), PoolError> {
+        self.0.set_connection_params(params)
+    }
+
+    /// Sets the session parameters of the pools the cache creates from now on. Parameters
+    /// that the drivers would not honor, meaning enabled PING probes with a zero timeout, fail
+    /// with [`PoolError::InvalidSessionParams`]; each destination's dial checks the rest.
+    pub fn set_session_params(&self, params: SessionParams) -> Result<(), PoolError> {
+        self.0.set_session_params(params)
+    }
+
+    /// Sets the certificate verification logger of the TLS pools the cache
+    /// creates from now on, whenever the connection parameters chosen for a
+    /// destination do not carry a logger of their own. `None` clears it.
+    pub fn set_cert_verify_log_fn(
+        &self,
+        log: Option<crate::connector::CertVerifyLogFn>,
+    ) -> Result<(), PoolError> {
+        self.0.set_cert_verify_log_fn(log)
+    }
+
+    /// Acquires a reservation on `host`'s pool with the cache's default
+    /// connection parameters, as `get_session_with_connection_params` does
+    /// without parameters of its own.
+    pub fn get_session_with_reservation(
+        &self,
+        host: impl Into<Box<str>>,
+        port: u16,
+        secure: bool,
+        timeout: Duration,
+        server_address: Option<Box<str>>,
+        cancellation: CancellationToken,
+    ) -> LocalClientFuture<Result<OwnedGetSessionResult, PoolError>> {
+        self.get_session_with_connection_params(
+            host,
+            port,
+            secure,
+            timeout,
+            server_address,
+            None,
+            cancellation,
+        )
+    }
+
+    /// Acquires a reservation for `url`'s destination: its host and port,
+    /// with TLS when its scheme is secure. A URL that does not parse, or that
+    /// does not have a host, fails with [`PoolError::ConnectFailed`] before the cache
+    /// resolves or dials anything.
+    pub fn get_session_with_url(
+        &self,
+        url: impl AsRef<[u8]>,
+        timeout: Duration,
+        cancellation: CancellationToken,
+    ) -> LocalClientFuture<Result<OwnedGetSessionResult, PoolError>> {
+        let url =
+            roxygen_core::url::Url::parse(url, false, roxygen_core::url::UrlMode::StrictCompat);
+        if !url.is_valid() || !url.has_host() {
+            return Box::pin(std::future::ready(Err(PoolError::ConnectFailed {
+                source: roxygen_core::error::HttpError::with_message(
+                    roxygen_core::error::HttpErrorCode::INVALID_STATE_TRANSITION,
+                    b"invalid URL",
+                ),
+            })));
+        }
+        self.get_session_with_reservation(
+            String::from_utf8_lossy(url.host()).into_owned(),
+            url.port(),
+            url.is_secure(),
+            timeout,
+            None,
+            cancellation,
+        )
+    }
+
+    /// Whether the cache holds a pool for that destination. The key is the
+    /// one a dial would use, so `address` is the resolved address rather
+    /// than a host name, and explicit connection parameters select their
+    /// own pool.
+    pub fn pool_exists(
+        &self,
+        address: impl AsRef<str>,
+        port: u16,
+        secure: bool,
+        connection: Option<&ConnectionParams>,
+    ) -> bool {
+        self.0.pool_exists(address, port, secure, connection)
+    }
+
+    /// Detaches the empty pools among at most `maximum_to_scan` of them,
+    /// starting from the least recently used. A handle a caller still holds
+    /// keeps its pool alive.
+    pub fn reap_empty_pools(&self, maximum_to_scan: usize) {
+        self.0.reap_empty_pools(maximum_to_scan);
+    }
+
+    /// Detaches every empty pool the cache holds, as `reap_empty_pools`
+    /// over all of them.
+    pub fn reap_all_empty_pools(&self) {
+        self.0.reap_all_empty_pools();
     }
 
     /// Drains the cache and its pools. Returns whether this call changed its state.

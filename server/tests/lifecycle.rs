@@ -49,7 +49,6 @@ use roxygen_core::handler::HttpHandler;
 use roxygen_core::handler::HttpHandlerRef;
 use roxygen_core::handler::LocalHandlerFuture;
 use roxygen_core::http::CodecProtocol;
-use roxygen_core::http::TransportDirection;
 use roxygen_core::message::SocketAddress;
 use roxygen_core::source::HttpSource;
 use roxygen_core::source::LocalSourceFuture;
@@ -67,7 +66,6 @@ use roxygen_session::driver::SessionTransport;
 use roxygen_session::http2::Http2SessionConfig;
 use roxygen_session::http2::rate_limit::Http2RateLimitConfig;
 use roxygen_session::http2::rate_limit::RateLimitConfig;
-use roxygen_session::uniplex::UniplexSession;
 use roxygen_transport::byte_stream::ByteStreamLimits;
 use roxygen_transport::byte_stream::TransportRetirement;
 use roxygen_transport::tcp::TcpTransport;
@@ -296,26 +294,35 @@ fn h2_request(address: SocketAddr, certificate: Option<Vec<u8>>) -> Vec<u8> {
                     .expect("plaintext H2 client connects"),
                 ),
             };
-            let (session, handle) = UniplexSession::new_http2(
-                context.clone(),
-                TransportDirection::Upstream,
-                Rc::clone(&transport),
-                None,
-                SessionConfig::default(),
-                Http2SessionConfig::default(),
+            let (session, handle) = roxygen_session::owned_h2::OwnedH2UpstreamSession::new(
+                roxygen_session::owned_h2::OwnedH2Options {
+                    context: context.clone(),
+                    transport: Rc::clone(&transport),
+                    io: SessionConfig::default(),
+                    http2: Http2SessionConfig {
+                        settings: vec![roxygen_codec::CodecSetting {
+                            identifier: 2,
+                            value: 0,
+                        }],
+                        double_goaway_drain: false,
+                        ..Http2SessionConfig::default()
+                    },
+                },
             )
             .expect("H2 client session starts");
             let session_task = tokio::task::spawn_local(session.run());
             let request =
                 HttpFixedSource::make_get_request(b"/h2", None).expect("fixed H2 request is valid");
+            let mut holder = HttpSourceHolder::new(Box::new(request));
+            let head = holder.read_header_event().await.expect("request head");
             let mut response = handle
-                .send_request(
-                    HttpSourceHolder::new(Box::new(request)),
-                    CancellationToken::never(),
-                )
+                .reserve_request()
+                .expect("slot")
+                .submit(head, holder, CancellationToken::never())
                 .await
                 .expect("H2 request admitted")
-                .source;
+                .into_source_parts()
+                .1;
             let mut headers = response
                 .read_header_event()
                 .await
@@ -2244,10 +2251,6 @@ fn http2_defaults_match_server_session_limits() {
         server.connection_flow_control
     );
     assert_eq!(http2.stream_receive_window, server.stream_flow_control);
-    assert_eq!(
-        http2.max_concurrent_outgoing_streams,
-        server.max_concurrent_outgoing_streams
-    );
 }
 
 #[test]
@@ -3476,9 +3479,9 @@ impl Drop for AdmissionHandler {
 }
 
 /// Echoes each request body and records whether its handler context carried an exchange
-/// completion and a response proposer.
+/// completion.
 struct EchoHandler {
-    receipts: Arc<Mutex<Vec<(bool, bool)>>>,
+    receipts: Arc<Mutex<Vec<bool>>>,
 }
 
 impl HttpHandler for EchoHandler {
@@ -3487,10 +3490,10 @@ impl HttpHandler for EchoHandler {
         context: HandlerSessionContext,
         mut request: HttpSourceHolder,
     ) -> LocalHandlerFuture {
-        self.receipts.lock().unwrap().push((
-            context.exchange_completion().is_some(),
-            context.response_proposer().is_some(),
-        ));
+        self.receipts
+            .lock()
+            .unwrap()
+            .push(context.exchange_completion().is_some());
         Box::pin(async move {
             let headers = request.read_header_event().await?;
             let mut body = BufQueue::new(64 * 1024);
@@ -3514,7 +3517,7 @@ impl HttpHandler for EchoHandler {
     }
 }
 
-fn echo_factory(receipts: Arc<Mutex<Vec<(bool, bool)>>>) -> HandlerFactory {
+fn echo_factory(receipts: Arc<Mutex<Vec<bool>>>) -> HandlerFactory {
     Arc::new(move |_| {
         Rc::new(EchoHandler {
             receipts: Arc::clone(&receipts),
@@ -3570,8 +3573,8 @@ fn normalize_date(wire: &[u8]) -> Vec<u8> {
 
 /// Sends three keep-alive requests with bodies on one connection, the last one closing it,
 /// and returns every response byte and whether each handler context had an exchange
-/// completion and a response proposer.
-fn serve_three_requests() -> (Vec<u8>, Vec<(bool, bool)>) {
+/// completion.
+fn serve_three_requests() -> (Vec<u8>, Vec<bool>) {
     let receipts = Arc::new(Mutex::new(Vec::new()));
     let config = ServerConfig {
         session: untimed_session(),
@@ -3621,9 +3624,7 @@ fn owned_http1_serves_requests_through_the_handler() {
             String::from_utf8_lossy(&wire)
         );
     }
-    // The driver gives the handler an exchange completion but does not give it a response
-    // proposer.
-    assert_eq!(receipts, [(true, false); 3]);
+    assert_eq!(receipts, [true; 3]);
 }
 
 /// The HTTP/1.1 driver accepts the default session timeouts and applies

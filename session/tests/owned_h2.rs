@@ -34,6 +34,7 @@ use crate::external_host_tests::ManualHost;
 use crate::external_host_tests::YieldMode;
 use crate::external_host_tests::after_forced_teardown;
 use crate::external_host_tests::forced_teardown_of_scope;
+use crate::http1_tests::ParkedEnd;
 use crate::http2::StreamReceiveWindowMode;
 use crate::http2::protocol::connection_error_goaway_code;
 use crate::http2::scheduler::PriorityEntry;
@@ -64,7 +65,6 @@ use crate::owned_h2::stream_seed_order;
 use crate::owned_h2::take_conn_blocked_peak;
 use crate::owned_h2::take_discarded_streams;
 use crate::owned_h2::turns;
-use crate::uniplex_tests::ParkedEnd;
 
 /// The most stream owner polls that one driver poll runs before it yields.
 pub(super) const OWNER_POLL_BUDGET: usize = TURN_BUDGET * OWNER_POLLS_PER_TURN;
@@ -92,6 +92,8 @@ struct Probe {
     dropped: Cell<usize>,
     push_stops: Cell<usize>,
     cancelled: RefCell<Vec<(HttpErrorCode, bool)>>,
+    /// The errors the exchange's own request body reads returned.
+    request_errors: RefCell<Vec<HttpErrorCode>>,
     ingress: RefCell<Option<IngressCompletion>>,
     held_body: RefCell<Option<HttpSourceHolder>>,
 }
@@ -234,6 +236,8 @@ struct Application {
     stream_order: Option<Rc<StreamOrderProbe>>,
     /// Creates each exchange without its ingress receipt, as the server's handler adapter does.
     skip_receipt: bool,
+    /// Panics in the head poll that observes a request body read error.
+    panic_on_request_error: bool,
 }
 
 impl Application {
@@ -269,6 +273,7 @@ impl Application {
                 probes: Rc::clone(&probes),
                 stream_order: None,
                 skip_receipt: false,
+                panic_on_request_error: false,
             },
             probes,
         )
@@ -307,6 +312,7 @@ struct Exchange {
     byte_events: Option<Rc<ByteEventProbe>>,
     transport_write_events: bool,
     upload: Option<LocalSourceFuture<Result<(), HttpError>>>,
+    panic_on_request_error: bool,
     probe: Rc<Probe>,
     stream_order: Option<(StreamId, Rc<StreamOrderProbe>)>,
 }
@@ -389,6 +395,7 @@ impl Application {
                 .filter(|_| ordinal >= self.byte_events_from),
             transport_write_events: self.transport_write_events,
             upload: None,
+            panic_on_request_error: self.panic_on_request_error,
             probe,
             stream_order: self
                 .stream_order
@@ -432,7 +439,13 @@ impl OwnedH2Exchange for Exchange {
             let await_resume = self.await_request_resume;
             self.upload = Some(Box::pin(async move {
                 loop {
-                    let event = body.read_body_event(4096).await?;
+                    let event = match body.read_body_event(4096).await {
+                        Ok(event) => event,
+                        Err(error) => {
+                            probe.request_errors.borrow_mut().push(error.code());
+                            return Err(error);
+                        }
+                    };
                     if let Some(bytes) = event.as_body() {
                         probe
                             .request_bytes
@@ -527,6 +540,9 @@ impl OwnedH2Exchange for Exchange {
                 }
                 Poll::Ready(result) => {
                     self.upload.take();
+                    if self.panic_on_request_error && result.is_err() {
+                        panic_any("final poll after a request body error");
+                    }
                     result?;
                 }
             }
@@ -1079,11 +1095,11 @@ fn owned_h2_polls_a_drained_reader_once_per_read() {
                 .chain([FixtureRead::DataEof(Vec::new())]);
             let read_count = input.chunks(64).count() + 1;
             let (fixture, _state) = FixtureTransport::new(reads);
-            let (transport, gate) = crate::uniplex_tests::GatedReaderTransport::new(fixture);
+            let (transport, gate) = crate::http1_tests::GatedReaderTransport::new(fixture);
             let (application, probes) = Application::new(vec![Reply::Body(1024)]);
             let (session, _) =
                 OwnedH2Session::new(application, options(context, transport)).unwrap();
-            let (result, counts) = crate::uniplex_tests::GatedReaderTransport::run_gated(
+            let (result, counts) = crate::http1_tests::GatedReaderTransport::run_gated(
                 &gate,
                 tokio::time::timeout(Duration::from_secs(5), session.run()),
             )
@@ -1134,7 +1150,7 @@ fn parked_h2(end: ParkedEnd) -> ParkedH2 {
                 ParkedEnd::Close | ParkedEnd::Cancel => {}
             }
             let (fixture, state) = FixtureTransport::new(reads);
-            let (transport, gate) = crate::uniplex_tests::GatedReaderTransport::new(fixture);
+            let (transport, gate) = crate::http1_tests::GatedReaderTransport::new(fixture);
             let (mut application, probes) = Application::new(vec![Reply::Body(256); 4]);
             application.body_chunk = 32;
             let (session, handle) =
@@ -1248,7 +1264,7 @@ fn owned_h2_reads_through_the_transport_reader() {
                 let (fixture, state) = FixtureTransport::new(reads);
                 let read_count = input.chunks(7).count() + 1;
                 let (transport, counts): (Rc<dyn SessionTransport>, _) = if reader {
-                    let (transport, counts) = crate::uniplex_tests::ReaderTransport::new(fixture);
+                    let (transport, counts) = crate::http1_tests::ReaderTransport::new(fixture);
                     (transport, Some(counts))
                 } else {
                     (fixture, None)
@@ -1948,27 +1964,6 @@ impl OwnedH2Exchange for MethodExchange {
     fn complete(self) {}
 }
 
-/// `MethodApplication` as a `UniplexSession` handler.
-struct MethodHandler(Rc<RefCell<Vec<String>>>);
-
-impl HttpHandler for MethodHandler {
-    fn handle_request(
-        &self,
-        _context: HandlerSessionContext,
-        mut request: HttpSourceHolder,
-    ) -> LocalHandlerFuture {
-        let seen = Rc::clone(&self.0);
-        Box::pin(async move {
-            let head = request.read_header_event().await?;
-            seen.borrow_mut()
-                .push(head.headers().request_method().unwrap().to_owned());
-            Ok(HttpSourceHolder::new(Box::new(
-                HttpFixedSource::make_fixed_response(200, None).expect("a 200 response"),
-            )))
-        })
-    }
-}
-
 /// The client preface, empty SETTINGS, and one bodiless request per method on streams 1, 3,
 /// 5, ..., each `:method` encoded as given.
 fn method_requests(methods: &[&[u8]]) -> Vec<u8> {
@@ -1994,8 +1989,8 @@ fn method_requests(methods: &[&[u8]]) -> Vec<u8> {
 
 /// What one method run produced: the methods the application read, as sent, in sorted order;
 /// each response head's status, by stream; the RST_STREAM and GOAWAY frames written; and the
-/// session's error. The order is normalized because the two sessions start their streams and
-/// send their responses in different orders.
+/// session's error. The order is normalized, because streams do not start or
+/// answer in a fixed order.
 #[derive(Debug, PartialEq)]
 struct MethodRun {
     methods: Vec<String>,
@@ -2005,9 +2000,8 @@ struct MethodRun {
     error: Option<HttpErrorCode>,
 }
 
-/// Serves `methods` (`method_requests`), then peer EOF, with the owned driver (`owned`) or
-/// `UniplexSession`, both configured as `options` with `exact_method_tokens` set to `exact`.
-fn method_run(owned: bool, exact: bool, methods: &[&[u8]]) -> MethodRun {
+/// Serves `methods` (`method_requests`), then peer EOF, with the owned driver, configured as `options` with `exact_method_tokens` set to `exact`.
+fn method_run(exact: bool, methods: &[&[u8]]) -> MethodRun {
     let input = method_requests(methods);
     let requests = methods.len();
     run_on_worker(move |context| {
@@ -2016,27 +2010,9 @@ fn method_run(owned: bool, exact: bool, methods: &[&[u8]]) -> MethodRun {
             let mut config = options(context, transport);
             config.io.exact_method_tokens = exact;
             let seen = Rc::new(RefCell::new(Vec::new()));
-            let result = if owned {
+            let result = {
                 let (session, _) =
                     OwnedH2Session::new(MethodApplication(Rc::clone(&seen)), config).unwrap();
-                tokio::time::timeout(Duration::from_secs(5), session.run()).await
-            } else {
-                let OwnedH2Options {
-                    context,
-                    transport,
-                    io,
-                    http2,
-                } = config;
-                let handler: Rc<dyn HttpHandler> = Rc::new(MethodHandler(Rc::clone(&seen)));
-                let (session, _) = UniplexSession::new_http2(
-                    context,
-                    TransportDirection::Downstream,
-                    transport,
-                    Some(handler),
-                    io,
-                    http2,
-                )
-                .unwrap();
                 tokio::time::timeout(Duration::from_secs(5), session.run()).await
             };
             let error = result
@@ -2060,13 +2036,11 @@ fn method_run(owned: bool, exact: bool, methods: &[&[u8]]) -> MethodRun {
 }
 
 /// Under `exact_method_tokens`, the owned driver hands each token `:method` to its exchange as
-/// sent: `post`, `Post` and `PURGE` as extension methods, kept byte for byte. The application
-/// reads what `UniplexSession` reads under the option, and each stream's response matches
-/// `UniplexSession`'s.
+/// sent: `post`, `Post` and `PURGE` as extension methods, kept byte for byte.
 #[test]
-fn exact_method_tokens_reach_each_stream_as_sent_as_uniplex() {
+fn exact_method_tokens_reach_each_stream_as_sent() {
     const METHODS: [&[u8]; 4] = [b"POST", b"post", b"Post", b"PURGE"];
-    let owned = method_run(true, true, &METHODS);
+    let owned = method_run(true, &METHODS);
     assert_eq!(owned.methods, ["POST", "PURGE", "Post", "post"]);
     assert_eq!(
         owned.statuses,
@@ -2074,34 +2048,30 @@ fn exact_method_tokens_reach_each_stream_as_sent_as_uniplex() {
     );
     assert!(owned.resets.is_empty());
     assert!(owned.goaways.is_empty());
-    assert_eq!(owned, method_run(false, true, &METHODS));
 }
 
 /// Under `exact_method_tokens`, a `:method` that is not a token, the empty one included, is
-/// still malformed. The stream gets the session's 400 and its exchange gets no request, as on
-/// `UniplexSession` under the option.
+/// still malformed. The stream gets the session's 400 and its exchange gets no request.
 #[test]
-fn exact_method_tokens_still_make_a_non_token_method_malformed_as_uniplex() {
+fn exact_method_tokens_still_make_a_non_token_method_malformed() {
     for method in [&b"P@ST"[..], b"(GET)", b"POST ", b"", b"PO\x7fST"] {
         let label = String::from_utf8_lossy(method).escape_debug().to_string();
-        let owned = method_run(true, true, &[method]);
+        let owned = method_run(true, &[method]);
         assert!(owned.methods.is_empty(), "{label}: {:?}", owned.methods);
         assert_eq!(owned.statuses, [(StreamId::new(1), 400)], "{label}");
         assert!(owned.resets.is_empty(), "{label}");
         assert!(owned.goaways.is_empty(), "{label}");
-        assert_eq!(owned, method_run(false, true, &[method]), "{label}");
     }
 }
 
-/// Without `exact_method_tokens`, the owned driver reads methods as `UniplexSession` does:
+/// Without `exact_method_tokens`, the owned driver canonicalizes methods:
 /// recognized methods are canonicalized without regard to case and extension methods are
 /// uppercased.
 #[test]
-fn request_methods_are_canonicalized_by_default_as_uniplex() {
+fn request_methods_are_canonicalized_by_default() {
     const METHODS: [&[u8]; 4] = [b"POST", b"post", b"Post", b"purge"];
-    let owned = method_run(true, false, &METHODS);
+    let owned = method_run(false, &METHODS);
     assert_eq!(owned.methods, ["POST", "POST", "POST", "PURGE"]);
-    assert_eq!(owned, method_run(false, false, &METHODS));
 }
 
 /// Regular request fields whose values have surrounding whitespace, are empty, or repeat, and a
@@ -2298,53 +2268,6 @@ impl OwnedH2Exchange for FieldExchange {
     fn complete(self) {}
 }
 
-/// `FieldApplication` as a `UniplexSession` handler.
-struct FieldHandler(Rc<RefCell<Vec<FieldsSeen>>>, Rc<Cell<usize>>);
-
-impl HttpHandler for FieldHandler {
-    fn handle_request(
-        &self,
-        _context: HandlerSessionContext,
-        mut request: HttpSourceHolder,
-    ) -> LocalHandlerFuture {
-        let seen = Rc::clone(&self.0);
-        let heads = Rc::clone(&self.1);
-        Box::pin(async move {
-            let head = request.read_header_event().await?;
-            heads.set(heads.get() + 1);
-            let fields = message_fields(head.headers());
-            let response = echo_head(head.headers());
-            let mut eom = head.eom();
-            let mut bytes = Vec::new();
-            let mut trailers = Vec::new();
-            while !eom {
-                match request.read_body_event(u32::MAX).await {
-                    Ok(event) => {
-                        eom = event.eom();
-                        record_body_event(&event, &mut bytes, &mut trailers);
-                    }
-                    Err(error) => {
-                        seen.borrow_mut().push(FieldsSeen {
-                            fields,
-                            body: Err(bytes),
-                            trailers,
-                        });
-                        return Err(error);
-                    }
-                }
-            }
-            seen.borrow_mut().push(FieldsSeen {
-                fields,
-                body: Ok(bytes),
-                trailers,
-            });
-            Ok(HttpSourceHolder::new(Box::new(HttpFixedSource::new(
-                response, None,
-            ))))
-        })
-    }
-}
-
 /// The client preface, empty SETTINGS, and one POST per request on streams 1, 3, 5, ...
 /// (`FieldRequest`).
 fn field_requests(requests: &[FieldRequest<'_>]) -> Vec<u8> {
@@ -2478,8 +2401,8 @@ fn decode_response_heads(wire: &[u8], requests: usize) -> ResponseHeads {
 
 /// What one field run produced: what the application read of each request, in sorted order;
 /// each response head, by stream; the RST_STREAM and GOAWAY frames written; and the session's
-/// error. The order is normalized because the two sessions start their streams and send their
-/// responses in different orders.
+/// error. The order is normalized, because streams do not start or answer in
+/// a fixed order.
 #[derive(Debug, PartialEq)]
 struct FieldRun {
     seen: Vec<FieldsSeen>,
@@ -2489,12 +2412,11 @@ struct FieldRun {
     error: Option<HttpErrorCode>,
 }
 
-/// Serves `requests` (`field_requests`), then peer EOF, with the owned driver (`owned`) or
-/// `UniplexSession`, both configured as `options` with `verbatim_http2_header_values` set to
+/// Serves `requests` (`field_requests`), then peer EOF, with the owned driver, configured as `options` with `verbatim_http2_header_values` set to
 /// `verbatim`.
-fn field_run(owned: bool, verbatim: bool, requests: &[FieldRequest<'_>]) -> FieldRun {
+fn field_run(verbatim: bool, requests: &[FieldRequest<'_>]) -> FieldRun {
     let input = field_requests(requests);
-    serve_field_run(owned, verbatim, requests.len(), input, None)
+    serve_field_run(verbatim, requests.len(), input, None)
 }
 
 /// As `field_run` for one request with `fields` and no body, then, in a later read released once
@@ -2502,7 +2424,6 @@ fn field_run(owned: bool, verbatim: bool, requests: &[FieldRequest<'_>]) -> Fiel
 /// `end_stream`. Peer EOF follows END_STREAM immediately; without END_STREAM it waits until the
 /// application recorded the request (its body read failed), for at most a second.
 fn split_field_run(
-    owned: bool,
     verbatim: bool,
     fields: &[(&[u8], &[u8])],
     data: &[u8],
@@ -2515,7 +2436,7 @@ fn split_field_run(
     if !end_stream {
         rest[4] = 0;
     }
-    serve_field_run(owned, verbatim, 1, head.to_vec(), Some((rest, !end_stream)))
+    serve_field_run(verbatim, 1, head.to_vec(), Some((rest, !end_stream)))
 }
 
 /// Serves `input`, then `rest` once the application has a request head (or, without `rest`,
@@ -2523,7 +2444,6 @@ fn split_field_run(
 /// `hold_eof`, peer EOF follows `rest` once the application recorded a request, or a second
 /// passed.
 fn serve_field_run(
-    owned: bool,
     verbatim: bool,
     streams: usize,
     input: Vec<u8>,
@@ -2552,28 +2472,9 @@ fn serve_field_run(
             config.io.verbatim_http2_header_values = verbatim;
             let seen = Rc::new(RefCell::new(Vec::new()));
             let heads = Rc::new(Cell::new(0));
-            let run: LocalSourceFuture<Result<(), HttpError>> = if owned {
+            let run: LocalSourceFuture<Result<(), HttpError>> = {
                 let application = FieldApplication(Rc::clone(&seen), Rc::clone(&heads));
                 let (session, _) = OwnedH2Session::new(application, config).unwrap();
-                Box::pin(async move { session.run().await.map(|_| ()) })
-            } else {
-                let OwnedH2Options {
-                    context,
-                    transport,
-                    io,
-                    http2,
-                } = config;
-                let handler: Rc<dyn HttpHandler> =
-                    Rc::new(FieldHandler(Rc::clone(&seen), Rc::clone(&heads)));
-                let (session, _) = UniplexSession::new_http2(
-                    context,
-                    TransportDirection::Downstream,
-                    transport,
-                    Some(handler),
-                    io,
-                    http2,
-                )
-                .unwrap();
                 Box::pin(async move { session.run().await.map(|_| ()) })
             };
             let releaser = async {
@@ -2643,22 +2544,20 @@ fn answered_run(fields: &[(&[u8], &[u8])], request_id: Option<&[u8]>, padded: &[
 /// exchange exactly as decoded: surrounding spaces and tabs, empty and whitespace-only values and
 /// duplicates are kept, and `cookie` crumbs combine untrimmed. The response head it encodes keeps
 /// the values the application inserted with `add_verbatim` (the echoed request id among them)
-/// byte for byte. Everything equals `UniplexSession` under the option.
+/// byte for byte.
 #[test]
-fn verbatim_field_values_reach_each_stream_as_sent_as_uniplex() {
-    let owned = field_run(true, true, &[(&VERBATIM_FIELDS, None)]);
+fn verbatim_field_values_reach_each_stream_as_sent() {
+    let owned = field_run(true, &[(&VERBATIM_FIELDS, None)]);
     assert_eq!(
         owned,
         answered_run(&VERBATIM_FIELDS, Some(b" rid-7\t"), PADDED_RESPONSE_VALUE)
     );
-    assert_eq!(owned, field_run(false, true, &[(&VERBATIM_FIELDS, None)]));
     let cookies: [(&[u8], &[u8]); 2] = [(b"cookie", b" a=1"), (b"cookie", b"b=2 ")];
-    let owned = field_run(true, true, &[(&cookies, None)]);
+    let owned = field_run(true, &[(&cookies, None)]);
     assert_eq!(
         owned,
         answered_run(&[(b"cookie", b" a=1; b=2 ")], None, PADDED_RESPONSE_VALUE)
     );
-    assert_eq!(owned, field_run(false, true, &[(&cookies, None)]));
 }
 
 /// Request fields that h2 rejects and that the codec rejects under
@@ -2684,42 +2583,71 @@ fn field_label(field: (&[u8], &[u8])) -> String {
     format!("{}: {}", field.0.escape_ascii(), field.1.escape_ascii())
 }
 
-/// Without `verbatim_http2_header_values`, the owned driver trims field values as
-/// `UniplexSession` does: request field values when decoded and response field values when
-/// encoded. Each field h2 rejects gets the same result from both sessions, and folded values
-/// are accepted.
+/// Without `verbatim_http2_header_values`, the owned driver trims field values:
+/// request field values when decoded and response field values when
+/// encoded. Folded values are accepted.
 #[test]
-fn field_values_are_trimmed_by_default_as_uniplex() {
-    let owned = field_run(true, false, &[(&VERBATIM_FIELDS, None)]);
+fn field_values_are_trimmed_by_default() {
+    let owned = field_run(false, &[(&VERBATIM_FIELDS, None)]);
     assert_eq!(
         owned,
         answered_run(&TRIMMED_VERBATIM_FIELDS, Some(b"rid-7"), b"v")
     );
-    assert_eq!(owned, field_run(false, false, &[(&VERBATIM_FIELDS, None)]));
-    for field in H2_REFUSED_FIELDS {
+    // What the exchange sees for each of `H2_REFUSED_FIELDS` without the option, or `None`
+    // when the codec refuses the field. Trimming takes the surrounding whitespace off a folded
+    // tail and a padded `content-length` or `te`, and the checks the option adds do not run, so
+    // a signed or overlong length and `te: gzip` reach the exchange. A control byte inside the
+    // value, DEL included, and `connection` are refused either way.
+    let seen: [Option<&[u8]>; 14] = [
+        Some(b"a\r\n b"),
+        Some(b"abc"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(b"0"),
+        Some(b"0"),
+        Some(b"+0"),
+        Some(b"00000000000000000000"),
+        Some(b"trailers"),
+        Some(b"gzip"),
+        None,
+    ];
+    for (field, seen) in H2_REFUSED_FIELDS.into_iter().zip(seen) {
         let label = field_label(field);
-        let owned = field_run(true, false, &[(&[field], None)]);
-        assert_eq!(
-            owned,
-            field_run(false, false, &[(&[field], None)]),
-            "{label}"
-        );
+        let owned = field_run(false, &[(&[field], None)]);
+        match seen {
+            Some(value) => assert_eq!(
+                owned,
+                answered_run(&[(field.0, value)], None, b"v"),
+                "{label}"
+            ),
+            None => {
+                assert!(owned.seen.is_empty(), "{label}: {:?}", owned.seen);
+                assert_eq!(
+                    owned.responses,
+                    [(StreamId::new(1), 400, Vec::new())],
+                    "{label}"
+                );
+                assert!(owned.resets.is_empty(), "{label}");
+                assert!(owned.goaways.is_empty(), "{label}");
+                assert_eq!(owned.error, None, "{label}");
+            }
+        }
     }
-    let folded = field_run(true, false, &[(&[(b"x-value", b"a\r\n b")], None)]);
-    assert_eq!(folded.responses.len(), 1);
-    assert_eq!(folded.responses[0].1, 200, "{folded:?}");
 }
 
 /// Under `verbatim_http2_header_values`, the owned driver still checks each value as h2 does.
 /// A control byte other than HTAB, or DEL (so no line folding), a `content-length` that is not
 /// at most 19 digits, a `te` other than `trailers`, and `connection` make the request
 /// malformed. It gets the session's 400 and never reaches the exchange. Obsolete text, 19
-/// digits and `te: trailers` are accepted. Each run equals `UniplexSession`'s under the option.
+/// digits and `te: trailers` are accepted.
 #[test]
-fn verbatim_field_values_refuse_what_h2_refuses_as_uniplex() {
+fn verbatim_field_values_refuse_what_h2_refuses() {
     for field in H2_REFUSED_FIELDS {
         let label = field_label(field);
-        let owned = field_run(true, true, &[(&[field], None)]);
+        let owned = field_run(true, &[(&[field], None)]);
         assert!(owned.seen.is_empty(), "{label}: {:?}", owned.seen);
         assert_eq!(
             owned.responses,
@@ -2728,11 +2656,6 @@ fn verbatim_field_values_refuse_what_h2_refuses_as_uniplex() {
         );
         assert!(owned.resets.is_empty(), "{label}");
         assert!(owned.goaways.is_empty(), "{label}");
-        assert_eq!(
-            owned,
-            field_run(false, true, &[(&[field], None)]),
-            "{label}"
-        );
     }
     let accepted: [(&[u8], &[u8]); 3] = [
         (b"x-value", b"\x80\xff"),
@@ -2741,15 +2664,10 @@ fn verbatim_field_values_refuse_what_h2_refuses_as_uniplex() {
     ];
     for field in accepted {
         let label = field_label(field);
-        let owned = field_run(true, true, &[(&[field], None)]);
+        let owned = field_run(true, &[(&[field], None)]);
         assert_eq!(
             owned,
             answered_run(&[field], None, PADDED_RESPONSE_VALUE),
-            "{label}"
-        );
-        assert_eq!(
-            owned,
-            field_run(false, true, &[(&[field], None)]),
             "{label}"
         );
     }
@@ -2774,21 +2692,21 @@ const TRIMMED_VERBATIM_TRAILERS: [(&[u8], &[u8]); 5] = [
 ];
 
 /// Under `verbatim_http2_header_values`, request trailer values reach the owned driver's
-/// exchange exactly as decoded too, and without it trimmed, each equal to `UniplexSession`'s
-/// run. A trailer value h2 rejects makes the trailer section malformed, and both sessions
-/// reset the stream with PROTOCOL_ERROR. When the trailers arrive with the head, the request
+/// exchange exactly as decoded too, and without it trimmed. A trailer value h2
+/// rejects makes the trailer section malformed, and the driver resets the stream
+/// with PROTOCOL_ERROR. When the trailers arrive with the head, the request
 /// never reaches the application.
 #[test]
-fn verbatim_trailer_values_reach_each_stream_as_sent_as_uniplex() {
-    let run = |owned, verbatim, trailers: &[(&[u8], &[u8])]| {
+fn verbatim_trailer_values_reach_each_stream_as_sent() {
+    let run = |verbatim, trailers: &[(&[u8], &[u8])]| {
         let input = trailered_field_request(&[], b"abc", trailers);
-        serve_field_run(owned, verbatim, 1, input, None)
+        serve_field_run(verbatim, 1, input, None)
     };
     for (verbatim, trailers, padded) in [
         (true, &VERBATIM_TRAILERS, PADDED_RESPONSE_VALUE),
         (false, &TRIMMED_VERBATIM_TRAILERS, b"v".as_slice()),
     ] {
-        let owned = run(true, verbatim, &VERBATIM_TRAILERS);
+        let owned = run(verbatim, &VERBATIM_TRAILERS);
         assert_eq!(
             owned,
             FieldRun {
@@ -2801,18 +2719,13 @@ fn verbatim_trailer_values_reach_each_stream_as_sent_as_uniplex() {
             },
             "verbatim {verbatim}"
         );
-        assert_eq!(
-            owned,
-            run(false, verbatim, &VERBATIM_TRAILERS),
-            "verbatim {verbatim}"
-        );
     }
     for field in [
         (b"x-value".as_slice(), b"a\rb".as_slice()),
         (b"x-value", b"a\x7fb"),
     ] {
         let label = field_label(field);
-        let owned = run(true, true, &[field]);
+        let owned = run(true, &[field]);
         assert!(owned.seen.is_empty(), "{label}: {owned:?}");
         assert!(owned.responses.is_empty(), "{label}: {owned:?}");
         assert_eq!(
@@ -2820,27 +2733,24 @@ fn verbatim_trailer_values_reach_each_stream_as_sent_as_uniplex() {
             [(StreamId::new(1), H2ErrorCode::PROTOCOL_ERROR)],
             "{label}"
         );
-        assert_eq!(owned, run(false, true, &[field]), "{label}");
     }
 }
 
 /// Under `verbatim_http2_header_values`, the owned driver reads an empty `content-length` as
 /// zero, as h2 reads it: a request ending with its head reaches the exchange with the empty
 /// field and an empty body, and one followed by DATA fails exactly as the same request with
-/// `content-length: 0` does. Each run equals `UniplexSession`'s under the option, except where
-/// the two sessions already differ for `content-length: 0`. Without the option the empty value
-/// leaves the body unchecked, on both sessions.
+/// `content-length: 0` does. Without the option the empty value leaves the body
+/// unchecked.
 #[test]
-fn an_empty_content_length_reads_as_zero_with_verbatim_field_values_as_uniplex() {
+fn an_empty_content_length_reads_as_zero_with_verbatim_field_values() {
     let empty: [(&[u8], &[u8]); 1] = [(b"content-length", b"")];
     let zero: [(&[u8], &[u8]); 1] = [(b"content-length", b"0")];
-    let owned = field_run(true, true, &[(&empty, None)]);
+    let owned = field_run(true, &[(&empty, None)]);
     assert_eq!(owned, answered_run(&empty, None, PADDED_RESPONSE_VALUE));
-    assert_eq!(owned, field_run(false, true, &[(&empty, None)]));
 
-    let overrun = |owned, verbatim, fields| field_run(owned, verbatim, &[(fields, Some(b"abc"))]);
-    let owned_empty = overrun(true, true, &empty);
-    let owned_zero = overrun(true, true, &zero);
+    let overrun = |verbatim, fields| field_run(verbatim, &[(fields, Some(b"abc"))]);
+    let owned_empty = overrun(true, &empty);
+    let owned_zero = overrun(true, &zero);
     assert!(
         owned_zero.seen.is_empty(),
         "an overrun arriving with the head fails it before the exchange starts: {owned_zero:?}"
@@ -2860,32 +2770,26 @@ fn an_empty_content_length_reads_as_zero_with_verbatim_field_values_as_uniplex()
         error: run.error,
     };
     assert_eq!(normalized(&owned_empty), normalized(&owned_zero));
-    assert_eq!(owned_empty, overrun(false, true, &empty));
-    assert_eq!(owned_zero, overrun(false, true, &zero));
 
     // The same overrun after the application has the head, with or without END_STREAM. The body
-    // read fails before any overrunning byte. With END_STREAM both sessions reset the stream.
-    // Without it the exchange fails while the request is open, for any declared length: the owned
-    // driver resets the stream and `UniplexSession` sends its 500. On each session the empty
-    // length fails exactly as `0` does.
+    // read fails before any overrunning byte, and the driver resets the stream with or
+    // without END_STREAM, for any declared length. The empty length fails exactly as
+    // `0` does.
     for end_stream in [true, false] {
         let split_overrun =
-            |owned, verbatim, fields| split_field_run(owned, verbatim, fields, b"abc", end_stream);
-        let owned_empty = split_overrun(true, true, &empty);
-        let owned_zero = split_overrun(true, true, &zero);
-        let uniplex_empty = split_overrun(false, true, &empty);
-        let uniplex_zero = split_overrun(false, true, &zero);
-        for run in [&owned_zero, &uniplex_zero] {
-            assert_eq!(
-                run.seen,
-                [FieldsSeen {
-                    fields: owned_fields(&zero),
-                    body: Err(Vec::new()),
-                    trailers: Vec::new(),
-                }],
-                "END_STREAM {end_stream}: no overrunning byte is read"
-            );
-        }
+            |verbatim, fields| split_field_run(verbatim, fields, b"abc", end_stream);
+        let owned_empty = split_overrun(true, &empty);
+        let owned_zero = split_overrun(true, &zero);
+        let run = &owned_zero;
+        assert_eq!(
+            run.seen,
+            [FieldsSeen {
+                fields: owned_fields(&zero),
+                body: Err(Vec::new()),
+                trailers: Vec::new(),
+            }],
+            "END_STREAM {end_stream}: no overrunning byte is read"
+        );
         assert_eq!(
             owned_zero.resets,
             [(StreamId::new(1), H2ErrorCode::INTERNAL_ERROR)],
@@ -2896,21 +2800,6 @@ fn an_empty_content_length_reads_as_zero_with_verbatim_field_values_as_uniplex()
             normalized(&owned_zero),
             "END_STREAM {end_stream}"
         );
-        assert_eq!(
-            normalized(&uniplex_empty),
-            normalized(&uniplex_zero),
-            "END_STREAM {end_stream}"
-        );
-        if end_stream {
-            assert_eq!(owned_empty, uniplex_empty);
-            assert_eq!(owned_zero, uniplex_zero);
-        } else {
-            assert_eq!(
-                uniplex_zero.responses,
-                [(StreamId::new(1), 500, Vec::new())]
-            );
-            assert!(uniplex_zero.resets.is_empty());
-        }
     }
 
     let unchecked = FieldRun {
@@ -2921,9 +2810,8 @@ fn an_empty_content_length_reads_as_zero_with_verbatim_field_values_as_uniplex()
         }],
         ..answered_run(&empty, None, b"v")
     };
-    let owned = overrun(true, false, &empty);
+    let owned = overrun(false, &empty);
     assert_eq!(owned, unchecked);
-    assert_eq!(owned, overrun(false, false, &empty));
 }
 
 /// Never responds, and records each exchange dropped while its response is pending.
@@ -2967,31 +2855,6 @@ impl OwnedH2Exchange for HeldExchange {
 impl Drop for HeldExchange {
     fn drop(&mut self) {
         self.0.set(self.0.get() + 1);
-    }
-}
-
-/// `HeldApplication` as a `UniplexSession` handler.
-struct HeldStreamHandler(Rc<Cell<usize>>);
-
-struct AbandonProbe(Rc<Cell<usize>>);
-
-impl Drop for AbandonProbe {
-    fn drop(&mut self) {
-        self.0.set(self.0.get() + 1);
-    }
-}
-
-impl HttpHandler for HeldStreamHandler {
-    fn handle_request(
-        &self,
-        _context: HandlerSessionContext,
-        request: HttpSourceHolder,
-    ) -> LocalHandlerFuture {
-        let probe = AbandonProbe(Rc::clone(&self.0));
-        Box::pin(async move {
-            let _held = (probe, request);
-            std::future::pending::<Result<HttpSourceHolder, HttpError>>().await
-        })
     }
 }
 
@@ -3047,10 +2910,9 @@ struct EofRun {
     error: Option<HttpErrorCode>,
 }
 
-/// Serves `input`, read with EOF, with the owned driver (`owned`) or `UniplexSession`,
-/// both configured as `options` with `abort_streams_on_eof`, then `configure`, and
+/// Serves `input`, read with EOF, with the owned driver, configured as `options` with `abort_streams_on_eof`, then `configure`, and
 /// applications that hold every response.
-fn eof_run(owned: bool, input: &[u8], configure: fn(&mut OwnedH2Options)) -> EofRun {
+fn eof_run(input: &[u8], configure: fn(&mut OwnedH2Options)) -> EofRun {
     let input = input.to_vec();
     run_on_worker(move |context| {
         Box::pin(async move {
@@ -3059,28 +2921,9 @@ fn eof_run(owned: bool, input: &[u8], configure: fn(&mut OwnedH2Options)) -> Eof
             config.http2.abort_streams_on_eof = true;
             configure(&mut config);
             let abandoned = Rc::new(Cell::new(0));
-            let result = if owned {
+            let result = {
                 let (session, _) =
                     OwnedH2Session::new(HeldApplication(Rc::clone(&abandoned)), config).unwrap();
-                tokio::time::timeout(Duration::from_secs(5), session.run()).await
-            } else {
-                let OwnedH2Options {
-                    context,
-                    transport,
-                    io,
-                    http2,
-                } = config;
-                let handler: Rc<dyn HttpHandler> =
-                    Rc::new(HeldStreamHandler(Rc::clone(&abandoned)));
-                let (session, _) = UniplexSession::new_http2(
-                    context,
-                    TransportDirection::Downstream,
-                    transport,
-                    Some(handler),
-                    io,
-                    http2,
-                )
-                .unwrap();
                 tokio::time::timeout(Duration::from_secs(5), session.run()).await
             };
             let error = result
@@ -3100,13 +2943,13 @@ fn eof_run(owned: bool, input: &[u8], configure: fn(&mut OwnedH2Options)) -> Eof
 }
 
 /// Under `abort_streams_on_eof`, the owned driver handles an EOF read with the bytes
-/// before it as `UniplexSession` does, each case read in one segment: held
+/// before it, each case read in one segment: held
 /// requests are aborted with one GOAWAY(INTERNAL_ERROR) and no response, a request
 /// whose head or body is incomplete is open, a stream the peer reset is not open even
 /// before the owned driver applies the reset, and a flood breach parsed with the EOF
 /// keeps its own error.
 #[test]
-fn http2_eof_abort_matches_uniplex() {
+fn http2_eof_abort_fails_open_streams() {
     fn unlimited(_config: &mut OwnedH2Options) {}
     fn one_reset(config: &mut OwnedH2Options) {
         config.http2.rate_limits.resets = RateLimitConfig::new(1, Duration::from_secs(10), 0);
@@ -3182,95 +3025,14 @@ fn http2_eof_abort_matches_uniplex() {
         ),
     ];
     for (label, input, configure, expected) in cases {
-        let owned = eof_run(true, &input, configure);
+        let owned = eof_run(&input, configure);
         assert_eq!(owned, expected, "{label}");
-        assert_eq!(eof_run(false, &input, configure), owned, "{label}");
     }
 }
 
-/// `UniplexSession` under `abort_streams_on_eof`: a REFUSED_STREAM without room in the egress
-/// buffer behind a held write records its error without failing the connection, and the peer's
-/// EOF still aborts the held stream.
-#[test]
-fn uniplex_eof_aborts_a_held_stream_after_a_refusal_found_no_room() {
-    run_on_worker(|context| {
-        Box::pin(async move {
-            let eof = Arc::new(tokio::sync::Notify::new());
-            let write_gate = Arc::new(tokio::sync::Notify::new());
-            // Behind the held first write, the SETTINGS ACK (9 bytes) and 14 PING replies (17
-            // bytes each) leave 9 of the 256 bytes, too few for the 13-byte RST_STREAM.
-            let pings = eof_frame(FrameType::PING, 0, 0, &[0; 8]).repeat(14);
-            let (transport, state) = FixtureTransport::new([
-                FixtureRead::Data(eof_script(&[eof_request(1, true, true)])),
-                FixtureRead::Data(pings),
-                FixtureRead::Data(eof_request(3, true, true)),
-                FixtureRead::WaitDataEof(Arc::clone(&eof), Vec::new()),
-            ]);
-            state.borrow_mut().write_gate = Some(Arc::clone(&write_gate));
-            let OwnedH2Options {
-                context,
-                transport,
-                mut io,
-                mut http2,
-            } = options(context, transport);
-            io.buffer_limit = 256;
-            io.ingress_buffer_limit = 256;
-            io.maximum_read_size = 256;
-            io.read_allocation_size = 256;
-            http2.settings.push(CodecSetting {
-                identifier: SettingsId::MaxConcurrentStreams.as_u16(),
-                value: 1,
-            });
-            http2.abort_streams_on_eof = true;
-            let abandoned = Rc::new(Cell::new(0));
-            let handler: Rc<dyn HttpHandler> = Rc::new(HeldStreamHandler(Rc::clone(&abandoned)));
-            let (session, _) = UniplexSession::new_http2(
-                context,
-                TransportDirection::Downstream,
-                transport,
-                Some(handler),
-                io,
-                http2,
-            )
-            .unwrap();
-            let script = async {
-                wait_until(|| {
-                    state.borrow().reads.is_empty() && state.borrow().write_gate_pending.is_some()
-                })
-                .await;
-                assert_eq!(abandoned.get(), 0, "stream 1 is held until the EOF");
-                eof.notify_one();
-                for _ in 0..256 {
-                    tokio::task::yield_now().await;
-                }
-                write_gate.notify_one();
-            };
-            let (run, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-                tokio::join!(session.run(), script)
-            })
-            .await
-            .expect("the EOF ends the run");
-            let decoded = decode_server_frames_with_requests(&state.borrow().writes.concat(), 3);
-            assert_eq!(decoded.ping_replies.len(), 14);
-            assert!(
-                decoded.resets.is_empty(),
-                "stream 3's REFUSED_STREAM found no room"
-            );
-            assert_eq!(abandoned.get(), 1, "the EOF aborts held stream 1");
-            assert_eq!(state.borrow().close, FixtureClose::ShutdownWrite);
-            assert_eq!(
-                run.err().map(|error| error.code()),
-                Some(HttpErrorCode::PROTOCOL_ERROR),
-                "the session keeps the error the refusal recorded"
-            );
-        })
-    });
-}
-
-/// Serves `input`, read with EOF, on the owned driver (`owned`) or `UniplexSession`, as a
-/// client when `upstream` is set, and returns the GOAWAYs written and the session's error.
+/// Serves `input`, read with EOF, on the owned driver, as a client when
+/// `upstream` is set, and returns the GOAWAYs written and the session's error.
 fn failed_connection_goaways(
-    owned: bool,
     upstream: bool,
     input: Vec<u8>,
 ) -> (Vec<(StreamId, H2ErrorCode)>, Option<HttpErrorCode>) {
@@ -3286,30 +3048,12 @@ fn failed_connection_goaways(
                 });
             }
             let run = async {
-                if owned && upstream {
+                if upstream {
                     let (session, _handle) = OwnedH2UpstreamSession::new(config).unwrap();
                     return session.run().await;
                 }
-                if owned {
-                    let (session, _) =
-                        OwnedH2Session::new(HeldApplication(Rc::default()), config).unwrap();
-                    return session.run().await;
-                }
-                let OwnedH2Options {
-                    context,
-                    transport,
-                    io,
-                    http2,
-                } = config;
-                let (direction, handler) = if upstream {
-                    (TransportDirection::Upstream, None)
-                } else {
-                    let handler: Rc<dyn HttpHandler> = Rc::new(HeldStreamHandler(Rc::default()));
-                    (TransportDirection::Downstream, Some(handler))
-                };
-                let (session, _handle) =
-                    UniplexSession::new_http2(context, direction, transport, handler, io, http2)
-                        .unwrap();
+                let (session, _) =
+                    OwnedH2Session::new(HeldApplication(Rc::default()), config).unwrap();
                 session.run().await
             };
             let result = tokio::time::timeout(Duration::from_secs(5), run)
@@ -3326,8 +3070,8 @@ fn failed_connection_goaways(
     })
 }
 
-/// A failed connection's GOAWAY carries the HTTP/2 code of the codec's connection error, on
-/// both drivers, as a server and as a client. The session's error has the same code. The
+/// A failed connection's GOAWAY carries the HTTP/2 code of the codec's connection error,
+/// as a server and as a client. The session's error has the same code. The
 /// HEADERS frame opens stream 1, so a server's GOAWAY names it as the last stream.
 #[test]
 fn connection_error_goaways_carry_the_error_code() {
@@ -3364,19 +3108,17 @@ fn connection_error_goaways_carry_the_error_code() {
             input.extend(eof_frame(FrameType::SETTINGS, 0, 0, &[]));
             input.extend(frame);
             let last = StreamId::new(if upstream { 0 } else { *stream });
-            for owned in [true, false] {
-                assert_eq!(
-                    failed_connection_goaways(owned, upstream, input.clone()),
-                    (vec![(last, *wire_code)], Some(*code)),
-                    "{code:?}, owned {owned}, upstream {upstream}"
-                );
-            }
+            assert_eq!(
+                failed_connection_goaways(upstream, input.clone()),
+                (vec![(last, *wire_code)], Some(*code)),
+                "{code:?}, upstream {upstream}"
+            );
         }
     }
 }
 
 /// A peer's GOAWAY with an error code fails the connection with that code, but the GOAWAY sent
-/// in reply carries NO_ERROR, on both drivers, as a server and as a client. The error is the
+/// in reply carries NO_ERROR, as a server and as a client. The error is the
 /// peer's, so the reply does not repeat it. A server's reply names its open request's stream.
 #[test]
 fn a_peer_error_goaway_is_answered_with_no_error() {
@@ -3403,16 +3145,14 @@ fn a_peer_error_goaway_is_answered_with_no_error() {
             } else {
                 (eof_script(&[eof_request(1, false, true), goaway]), 1)
             };
-            for owned in [true, false] {
-                assert_eq!(
-                    failed_connection_goaways(owned, upstream, input.clone()),
-                    (
-                        vec![(StreamId::new(last), H2ErrorCode::NO_ERROR)],
-                        Some(code)
-                    ),
-                    "{code:?}, owned {owned}, upstream {upstream}"
-                );
-            }
+            assert_eq!(
+                failed_connection_goaways(upstream, input.clone()),
+                (
+                    vec![(StreamId::new(last), H2ErrorCode::NO_ERROR)],
+                    Some(code)
+                ),
+                "{code:?}, upstream {upstream}"
+            );
         }
     }
 }
@@ -3457,20 +3197,18 @@ fn connection_error_goaway_code_keeps_http2_codes() {
 fn unsupported_config_is_rejected_before_transport_or_application_work() {
     run_on_worker(|context| {
         Box::pin(async move {
-            for case in 0..5 {
+            for case in 0..3 {
                 let (transport, state) = FixtureTransport::new([]);
                 let mut config = options(context.clone(), transport);
                 match case {
                     0 => {
-                        config.http2.ping_probes = Some(crate::experimental::PingProbeConfig {
+                        config.http2.ping_probes = Some(crate::http2::PingProbeConfig {
                             interval: Duration::from_secs(1),
-                            ..crate::experimental::PingProbeConfig::default()
+                            ..crate::http2::PingProbeConfig::default()
                         })
                     }
-                    1 => config.http2.stats = Some(Rc::new(StatsProbe::default())),
-                    2 => config.http2.stream_receive_window = 0,
-                    3 => state.borrow_mut().capability = ByteEventCapability::TransportEvents,
-                    4 => config.io.deliver_ingress_before_abort = true,
+                    1 => config.http2.stream_receive_window = 0,
+                    2 => config.io.deliver_ingress_before_abort = true,
                     _ => unreachable!(),
                 }
                 let (application, probes) = Application::new(vec![]);
@@ -3527,65 +3265,6 @@ fn unsupported_push_retires_its_source_and_leaves_the_sibling_usable() {
                     .iter()
                     .all(|(_, code)| *code == H2ErrorCode::NO_ERROR)
             );
-        })
-    });
-}
-
-#[test]
-fn header_stats_shutdown_skips_encoded_callback_without_byte_events() {
-    use roxygen_core::http::HttpHeaderSize;
-    use roxygen_http2::hpack::HeaderCodecStats;
-    use roxygen_runtime::worker::WorkerHandle;
-
-    struct ShutdownOnEncode {
-        worker: WorkerHandle,
-        encodes: Cell<usize>,
-    }
-
-    impl HeaderCodecStats for ShutdownOnEncode {
-        fn record_encode(&self, _size: HttpHeaderSize) {
-            self.encodes.set(self.encodes.get() + 1);
-            self.worker.begin_shutdown();
-        }
-
-        fn record_decode(&self, _size: HttpHeaderSize) {}
-        fn record_decode_error(&self) {}
-        fn record_decode_too_large(&self) {}
-    }
-
-    run_on_worker(|context| {
-        Box::pin(async move {
-            let input = peer_request_bytes(HttpMethod::Get, &[], None, PeerControl::None);
-            let (transport, state) =
-                FixtureTransport::new([FixtureRead::SegmentedData(queue(&input))]);
-            let cancel = Rc::new(ReentrantCancel {
-                at: CancelAt::HeaderEncoded,
-                handle: RefCell::new(None),
-                transport: state,
-                writes_at_cancel: Cell::new(None),
-            });
-            let stats = Rc::new(ShutdownOnEncode {
-                worker: context.handle().clone(),
-                encodes: Cell::new(0),
-            });
-            let mut config = options(context, transport);
-            config.http2.header_codec_stats = Some(stats.clone());
-            let (mut application, probes) = Application::new(vec![Reply::Body(1)]);
-            application.reentrant_cancel = Some(Rc::clone(&cancel));
-            let (session, handle) = OwnedH2Session::new(application, config).unwrap();
-            *cancel.handle.borrow_mut() = Some(handle);
-            let error = tokio::time::timeout(Duration::from_secs(5), session.run())
-                .await
-                .unwrap()
-                .unwrap_err();
-            assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
-            assert_eq!(stats.encodes.get(), 1);
-            assert_eq!(cancel.writes_at_cancel.get(), None);
-            let probes = probes.borrow();
-            assert_eq!(probes.len(), 1);
-            assert_eq!(probes[0].body_polls.get(), 0);
-            assert_eq!(probes[0].completed.get(), 0);
-            assert_eq!(probes[0].dropped.get(), 1);
         })
     });
 }
@@ -3810,7 +3489,7 @@ fn assert_driver_turn_panic_is_reported_once() {
 #[test]
 fn owned_h2_driver_turn_panic_is_reported_once() {
     assert_driver_turn_panic_is_reported_once();
-    crate::uniplex_tests::on_hosted_workers(assert_driver_turn_panic_is_reported_once);
+    crate::http1_tests::on_hosted_workers(assert_driver_turn_panic_is_reported_once);
 }
 
 /// A header indexing strategy that panics when called for one header name.
@@ -3912,21 +3591,6 @@ impl SessionTransport for DropCountingTransport {
 
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.inner.close_with_reset(context)
-    }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
     }
 }
 
@@ -4682,7 +4346,7 @@ fn assert_a_cancel_all_panic_keeps_the_original_error(byte_event: bool) {
 fn fail_connection_cancel_panic_keeps_the_original_error() {
     for byte_event in [false, true] {
         assert_a_cancel_all_panic_keeps_the_original_error(byte_event);
-        crate::uniplex_tests::on_hosted_workers(|| {
+        crate::http1_tests::on_hosted_workers(|| {
             assert_a_cancel_all_panic_keeps_the_original_error(byte_event)
         });
     }
@@ -4766,7 +4430,7 @@ fn assert_an_eof_abort_cancel_panic_keeps_transport_eof() {
 #[test]
 fn eof_abort_cancel_panic_keeps_transport_eof() {
     assert_an_eof_abort_cancel_panic_keeps_transport_eof();
-    crate::uniplex_tests::on_hosted_workers(assert_an_eof_abort_cancel_panic_keeps_transport_eof);
+    crate::http1_tests::on_hosted_workers(assert_an_eof_abort_cancel_panic_keeps_transport_eof);
 }
 
 /// A run whose poll unwinds, which only a fault in the run's own code can cause, is poisoned.
@@ -4822,21 +4486,6 @@ fn a_run_whose_poll_unwinds_is_poisoned() {
             self.resets.set(self.resets.get() + 1);
             self.inner.close_with_reset(context)
         }
-
-        fn byte_event_capability(
-            &self,
-            context: &WorkerContext,
-        ) -> Result<ByteEventCapability, HttpError> {
-            self.inner.byte_event_capability(context)
-        }
-
-        fn register_byte_event(
-            &self,
-            context: &WorkerContext,
-            registration: HttpByteEventRegistration,
-        ) -> Result<(), ByteEventRegistrationError> {
-            self.inner.register_byte_event(context, registration)
-        }
     }
 
     run_on_worker(|context| {
@@ -4850,14 +4499,8 @@ fn a_run_whose_poll_unwinds_is_poisoned() {
                 resets: Cell::new(0),
             });
             let (application, _) = Application::new(Vec::new());
-            let (mut session, handle) =
+            let (session, handle) =
                 OwnedH2Session::new(application, options(context, transport.clone())).unwrap();
-            let events = Rc::new(RefCell::new(Vec::new()));
-            session
-                .add_lifecycle_observer(Rc::new(LifecycleProbe {
-                    events: Rc::clone(&events),
-                }))
-                .unwrap();
             let mut run = Box::pin(session.run());
             fault_next_run_poll();
             let unwound = poll_fn(|context| {
@@ -4901,7 +4544,6 @@ fn a_run_whose_poll_unwinds_is_poisoned() {
             assert!(token.is_cancellation_requested());
             assert_eq!(transport.resets.get(), 1);
             assert_eq!(state.borrow().close, FixtureClose::Reset);
-            assert_eq!(events.borrow().last(), Some(&LifecycleEvent::Destroy));
             assert!(take_contained_panics().is_empty());
         })
     });
@@ -7156,21 +6798,6 @@ fn cancellation_waker_panic_waits_for_both_native_io_completions() {
             self.receipt.closed.set(true);
             self.inner.close_with_reset(context)
         }
-
-        fn byte_event_capability(
-            &self,
-            context: &WorkerContext,
-        ) -> Result<ByteEventCapability, HttpError> {
-            self.inner.byte_event_capability(context)
-        }
-
-        fn register_byte_event(
-            &self,
-            context: &WorkerContext,
-            registration: HttpByteEventRegistration,
-        ) -> Result<(), ByteEventRegistrationError> {
-            self.inner.register_byte_event(context, registration)
-        }
     }
 
     run_on_worker(|context| {
@@ -7284,21 +6911,6 @@ fn abandoning_a_started_run_signals_io_and_reports_the_missing_join() {
         fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
             self.inner.close_with_reset(context)
         }
-
-        fn byte_event_capability(
-            &self,
-            context: &WorkerContext,
-        ) -> Result<ByteEventCapability, HttpError> {
-            self.inner.byte_event_capability(context)
-        }
-
-        fn register_byte_event(
-            &self,
-            context: &WorkerContext,
-            registration: HttpByteEventRegistration,
-        ) -> Result<(), ByteEventRegistrationError> {
-            self.inner.register_byte_event(context, registration)
-        }
     }
 
     run_on_worker(|context| {
@@ -7391,27 +7003,18 @@ fn a_forced_worker_teardown_abandons_an_owned_h2_downstream() {
     );
 }
 
-/// A lifecycle observer on an owned HTTP/2 downstream that a forced `HostedWorker` teardown
-/// destroys receives its connection's destroy exactly once, as the last event. `Drop` reports it
-/// before the forced-teardown check. The worker reports a clean overrun, not a panic.
+/// A forced `HostedWorker` teardown of an owned HTTP/2 downstream whose read never returns
+/// reports a clean overrun, not a panic.
 #[test]
-fn a_forced_worker_teardown_reports_an_owned_h2_destroy_to_its_observer_once() {
-    let (events_tx, events_rx) = std::sync::mpsc::channel();
+fn a_forced_worker_teardown_of_an_owned_h2_driver_is_a_clean_overrun() {
     let completion = forced_teardown_of_scope(move |context| {
         let (transport, _state) = FixtureTransport::new([FixtureRead::WaitData(
             Arc::new(tokio::sync::Notify::new()),
             Vec::new(),
         )]);
         let (application, _probes) = Application::new(vec![]);
-        let (mut session, handle) =
+        let (session, handle) =
             OwnedH2Session::new(application, options(context, transport)).unwrap();
-        let events = Rc::new(RefCell::new(Vec::new()));
-        session
-            .add_lifecycle_observer(Rc::new(LifecycleProbe {
-                events: Rc::clone(&events),
-            }))
-            .unwrap();
-        after_forced_teardown(move || events_tx.send(events.take()).unwrap());
         Box::pin(async move {
             let _ = session.run().await;
             drop(handle);
@@ -7420,21 +7023,7 @@ fn a_forced_worker_teardown_reports_an_owned_h2_destroy_to_its_observer_once() {
     assert_eq!(
         completion,
         Err(ManagedWorkerError::TeardownDeadlineExceeded),
-        "the forced destruction of the observed driver is a clean overrun"
-    );
-    let events = events_rx.recv().unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| **event == LifecycleEvent::Destroy)
-            .count(),
-        1,
-        "the observer sees one destroy: {events:?}"
-    );
-    assert_eq!(
-        events.last(),
-        Some(&LifecycleEvent::Destroy),
-        "the destroy is the last event: {events:?}"
+        "the forced destruction of the driver is a clean overrun"
     );
 }
 
@@ -7536,6 +7125,157 @@ fn synthesized_error_head_waits_for_the_admitted_ingress_read() {
                 Err(payload) => resume_unwind(payload),
             }
             result.unwrap();
+        })
+    });
+}
+
+/// A POST whose one declared body byte never arrives.
+fn incomplete_post_bytes() -> Vec<u8> {
+    let mut request = HttpMessage::new();
+    request.set_method(HttpMethod::Post).unwrap();
+    request.set_url(b"/incomplete", false).unwrap();
+    request.set_http_version(1, 1);
+    request
+        .headers_mut()
+        .set(HttpHeaderCode::Host, b"example.com");
+    request
+        .headers_mut()
+        .set(HttpHeaderCode::ContentLength, b"1");
+    peer_request_message_bytes(request, None, false)
+}
+
+/// Waits until the first exchange started and its head poll is waiting on the
+/// request body, then runs `release`, and joins the session's run.
+async fn run_incomplete_post_until(
+    session: OwnedH2Session<Application>,
+    handle: &OwnedH2Handle,
+    probes: &Rc<RefCell<Vec<Rc<Probe>>>>,
+    release: &Arc<tokio::sync::Notify>,
+) -> Result<RunSummary, HttpError> {
+    let script = async {
+        let outcome =
+            eligibility_catch_unwind(tokio::time::timeout(Duration::from_secs(5), async {
+                complete_credit_wait(|| {
+                    probes.borrow().first().is_some_and(|probe| {
+                        probe.requested.get() == 1 && !probe.owner_poll_at_poll.borrow().is_empty()
+                    })
+                })
+                .await;
+                release.notify_one();
+            }))
+            .await;
+        release.notify_one();
+        if !matches!(&outcome, Ok(Ok(()))) {
+            handle.cancel();
+        }
+        outcome
+    };
+    let (result, outcome) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(session.run(), script)
+    })
+    .await
+    .expect("the incomplete request's session finishes");
+    match outcome {
+        Ok(result) => result.expect("the exchange started before the failure"),
+        Err(payload) => resume_unwind(payload),
+    }
+    result
+}
+
+/// A panic in the final poll that a peer reset gives a started exchange is
+/// contained as exchange retirement. The waiting body read sees the reset
+/// first, and the cleanup after the poll still cancels the exchange exactly
+/// once, with the reset the driver selected; the retirement panic then fails
+/// the run as any other retirement panic does.
+#[cfg(panic = "unwind")]
+#[test]
+fn a_panic_in_the_final_poll_after_a_peer_reset_still_cancels_the_exchange() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            take_contained_panics();
+            let worker = context.handle().clone();
+            let start = worker.poll_stats();
+            let release_reset = Arc::new(tokio::sync::Notify::new());
+            let mut peer = Http2Codec::new(TransportDirection::Upstream);
+            let reset = eligibility_frame(
+                &mut peer,
+                EgressFrame::Reset {
+                    stream: StreamId::new(1),
+                    code: H2ErrorCode::CANCEL,
+                },
+            );
+            let (transport, _state) = FixtureTransport::new([
+                FixtureRead::Data(incomplete_post_bytes()),
+                FixtureRead::WaitData(Arc::clone(&release_reset), reset),
+            ]);
+            let (mut application, probes) = Application::new(vec![Reply::Body(0)]);
+            application.panic_on_request_error = true;
+            let (session, handle) =
+                OwnedH2Session::new(application, options(context, transport)).unwrap();
+            let result = run_incomplete_post_until(session, &handle, &probes, &release_reset).await;
+            let error = result.expect_err("the retirement panic fails the run");
+            assert_eq!(error.code(), HttpErrorCode::INTERNAL_ERROR);
+            let probe = Rc::clone(&probes.borrow()[0]);
+            assert_eq!(
+                probe.request_errors.borrow().as_slice(),
+                &[HttpErrorCode::CANCEL],
+                "the waiting body read itself saw the reset"
+            );
+            assert_eq!(
+                probe.cancelled.borrow().as_slice(),
+                &[(HttpErrorCode::CANCEL, true)],
+                "cancel runs exactly once, with the selected reset"
+            );
+            assert_eq!(probe.dropped.get(), 1);
+            assert_eq!(probe.completed.get(), 0);
+            assert_eq!(
+                take_contained_panics(),
+                [(
+                    PanicSite::ExchangeRetirement,
+                    Some(StreamId::new(1)),
+                    Some("final poll after a request body error".to_owned())
+                )]
+            );
+            assert_eq!(contained_panic_counts(&worker, &start), (1, 0, 0));
+        })
+    });
+}
+
+/// On the default EOF path, without `abort_streams_on_eof`, a peer EOF that
+/// leaves a request incomplete is a stream-local ingress failure: the final
+/// poll lets the waiting body read see `TRANSPORT_EOF` itself, before
+/// cancellation drops the read and the driver sends its 500.
+#[test]
+fn a_waiting_body_read_sees_transport_eof_on_the_default_eof_path() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let send_eof = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) = FixtureTransport::new([
+                FixtureRead::Data(incomplete_post_bytes()),
+                FixtureRead::WaitDataEof(Arc::clone(&send_eof), Vec::new()),
+            ]);
+            let (application, probes) = Application::new(vec![Reply::Body(0)]);
+            let config = options(context, transport);
+            assert!(!config.http2.abort_streams_on_eof);
+            let (session, handle) = OwnedH2Session::new(application, config).unwrap();
+            run_incomplete_post_until(session, &handle, &probes, &send_eof)
+                .await
+                .expect("the EOF error response finishes the session");
+            let probe = Rc::clone(&probes.borrow()[0]);
+            assert_eq!(
+                probe.request_errors.borrow().as_slice(),
+                &[HttpErrorCode::TRANSPORT_EOF],
+                "the waiting body read itself saw the EOF"
+            );
+            assert_eq!(
+                probe.cancelled.borrow().as_slice(),
+                &[(HttpErrorCode::TRANSPORT_EOF, false)]
+            );
+            assert_eq!(probe.dropped.get(), 1);
+            assert_eq!(probe.completed.get(), 0);
+            let decoded = decode_server_frames(&state.borrow().writes.concat());
+            assert_eq!(decoded.header_statuses, [(StreamId::new(1), 500)]);
+            assert!(decoded.errors.is_empty());
         })
     });
 }
@@ -8293,65 +8033,6 @@ fn a_fixed_response_over_a_saturated_write_queue_takes_two_owner_polls() {
     });
 }
 
-/// A stream that its own owner poll retires reports its detach and the connection's deactivation
-/// right after its request end, before any write that carries its response completes.
-#[test]
-fn a_stream_retired_by_its_owner_poll_detaches_before_its_response_is_written() {
-    run_on_worker(|context| {
-        Box::pin(async move {
-            let send_eof = Arc::new(tokio::sync::Notify::new());
-            let (_, input) = ready_owner_requests(1);
-            let transport = unsaturated_transport([
-                FixtureRead::SegmentedData(queue(&input)),
-                FixtureRead::WaitDataEof(Arc::clone(&send_eof), Vec::new()),
-            ]);
-            let state = Rc::clone(&transport.state);
-            let (application, probes) = Application::new(vec![Reply::Body(16)]);
-            let (mut session, _) =
-                OwnedH2Session::new(application, options(context, transport)).unwrap();
-            let events = Rc::new(RefCell::new(Vec::new()));
-            session
-                .add_lifecycle_observer(Rc::new(LifecycleProbe {
-                    events: Rc::clone(&events),
-                }))
-                .unwrap();
-            let mut run = Box::pin(session.run());
-            assert_eq!(owner_polls_of_one_poll(run.as_mut()), 1);
-            assert_eq!(probes.borrow()[0].completed.get(), 1);
-            send_eof.notify_one();
-            tokio::time::timeout(Duration::from_secs(5), run)
-                .await
-                .expect("the connection closes at the peer's EOF")
-                .unwrap();
-            join_scripted_tasks(&state).await;
-            let events = events.borrow();
-            let stream = StreamId::new(1);
-            let end = event_position(
-                &events,
-                |event| *event == LifecycleEvent::RequestEnd { stream },
-                "request end",
-            );
-            assert_eq!(
-                events[end..end + 3],
-                [
-                    LifecycleEvent::RequestEnd { stream },
-                    LifecycleEvent::TransactionDetached {
-                        stream: Some(stream)
-                    },
-                    LifecycleEvent::DeactivateConnection,
-                ],
-                "{events:?}"
-            );
-            assert!(
-                events[end..]
-                    .iter()
-                    .any(|event| matches!(event, LifecycleEvent::Http2Write { .. })),
-                "the response's write completes after the detach: {events:?}"
-            );
-        })
-    });
-}
-
 /// A head with END_STREAM, whose request source's completion an earlier owner poll consumed,
 /// retires in the owner poll that serializes it. A drain that the handler requests in that head's
 /// poll starts first: the owner is queued, and the next turn starts the drain before an owner poll
@@ -8371,19 +8052,13 @@ fn a_drain_from_a_final_head_poll_starts_before_its_stream_retires() {
                 let state = Rc::clone(&transport.state);
                 let (mut application, probes) = Application::new(vec![Reply::Body(0)]);
                 application.owner_poll_gate = Some(Rc::clone(&gate));
-                let (mut session, _) =
+                let (session, _) =
                     OwnedH2Session::new_with(options(context, transport), |handle| {
                         if drain {
                             application.drain_at_head = Some(handle.clone());
                         }
                         application
                     })
-                    .unwrap();
-                let events = Rc::new(RefCell::new(Vec::new()));
-                session
-                    .add_lifecycle_observer(Rc::new(LifecycleProbe {
-                        events: Rc::clone(&events),
-                    }))
                     .unwrap();
                 let mut run = Box::pin(session.run());
                 owner_polls_of_one_poll(run.as_mut());
@@ -8406,20 +8081,6 @@ fn a_drain_from_a_final_head_poll_starts_before_its_stream_retires() {
                     .expect("the connection closes")
                     .unwrap();
                 join_scripted_tasks(&state).await;
-                if drain {
-                    let events = events.borrow();
-                    let started = event_position(
-                        &events,
-                        |event| matches!(event, LifecycleEvent::DrainStarted(_)),
-                        "drain started",
-                    );
-                    let detached = event_position(
-                        &events,
-                        |event| matches!(event, LifecycleEvent::TransactionDetached { .. }),
-                        "transaction detached",
-                    );
-                    assert!(started < detached, "{events:?}");
-                }
             })
         });
     }
@@ -10274,102 +9935,6 @@ fn a_reset_fan_out_during_a_poll_does_not_wake_the_session() {
     });
 }
 
-/// Reads the first retained request body at the first lifecycle event after it is armed.
-struct ReadHeldBody {
-    probes: Rc<RefCell<Vec<Rc<Probe>>>>,
-    armed: Cell<bool>,
-    body: RefCell<Option<HttpSourceHolder>>,
-}
-
-impl LifecycleObserver for ReadHeldBody {
-    fn on_event(&self, _event: LifecycleEvent) {
-        if !self.armed.replace(false) {
-            return;
-        }
-        let probe = Rc::clone(&self.probes.borrow()[0]);
-        let mut body = probe.held_body.borrow_mut().take().unwrap();
-        assert_eq!(read_buffered_body(&mut body), 64);
-        *self.body.borrow_mut() = Some(body);
-    }
-}
-
-/// An owner queued after the turns, here by a lifecycle observer that reads a request body as the
-/// poll delivers its events, wakes the session as the poll returns. A session waker that panics
-/// there is reported at Driver scope, and the connection continues.
-#[cfg(panic = "unwind")]
-#[test]
-fn a_session_waker_panic_at_the_poll_exit_is_contained() {
-    run_on_worker(|context| {
-        Box::pin(async move {
-            take_contained_panics();
-            let input = peer_posts(&[(64, 16_384, None)]);
-            let ping = eligibility_frame(
-                &mut Http2Codec::new(TransportDirection::Upstream),
-                EgressFrame::PingRequest { data: Some(42) },
-            );
-            let send_ping = Arc::new(tokio::sync::Notify::new());
-            let (transport, state) = FixtureTransport::new([
-                FixtureRead::SegmentedData(queue(&input)),
-                FixtureRead::WaitData(Arc::clone(&send_ping), ping),
-            ]);
-            let (mut application, probes) = Application::new(vec![Reply::Body(0)]);
-            application.retain_request = true;
-            application.hold_headers = true;
-            let (mut session, handle) =
-                OwnedH2Session::new(application, options(context, transport)).unwrap();
-            let observer = Rc::new(ReadHeldBody {
-                probes: Rc::clone(&probes),
-                armed: Cell::new(false),
-                body: RefCell::new(None),
-            });
-            session.add_lifecycle_observer(observer.clone()).unwrap();
-            let armed = Arc::new(ArmedPanic(AtomicBool::new(false)));
-            let waker = Waker::from(Arc::clone(&armed));
-            let mut run = Box::pin(session.run());
-            // Reads the request; the held head leaves the owner idle and unqueued.
-            for _ in 0..DRIVE_LIMIT {
-                assert!(
-                    run.as_mut()
-                        .poll(&mut Context::from_waker(&waker))
-                        .is_pending()
-                );
-                tokio::task::yield_now().await;
-            }
-            assert!(state.borrow().reads.is_empty() && held_body_buffered(&probes, 0, 64));
-            observer.armed.set(true);
-            send_ping.notify_one();
-            armed.0.store(true, Ordering::SeqCst);
-            let polled = run.as_mut().poll(&mut Context::from_waker(&waker));
-            armed.0.store(false, Ordering::SeqCst);
-            assert!(polled.is_pending());
-            assert!(
-                observer.body.borrow().is_some(),
-                "the observer read the body as the poll delivered the PING's events"
-            );
-            assert_eq!(
-                take_contained_panics(),
-                [(
-                    PanicSite::DriverTurn,
-                    None,
-                    Some("session waker".to_owned())
-                )],
-                "the wake for the owner left queued panics as the poll returns"
-            );
-            drop(observer.body.take());
-            handle.cancel();
-            let error = tokio::time::timeout(Duration::from_secs(5), run)
-                .await
-                .unwrap()
-                .expect_err("the cancelled session fails its run");
-            assert_eq!(
-                error.code(),
-                HttpErrorCode::CORO_CANCELLED,
-                "the waker's panic does not abort the connection"
-            );
-        })
-    });
-}
-
 /// A Driver-scope panic in the turns starts a teardown inside the poll. The owner's schedules,
 /// in the turns and in the abort's resets, only queue it, and the poll's exit leaves the teardown
 /// to its own wakes.
@@ -10603,21 +10168,6 @@ impl SessionTransport for PollCountingTransport {
 
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.inner.close_with_reset(context)
-    }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
     }
 }
 
@@ -10943,32 +10493,6 @@ impl SessionTransport for PanickingReaderTransport {
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.inner.close_with_reset(context)
     }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
-    }
-}
-
-/// Logs `Destroy`.
-struct LogDestroy(Rc<RefCell<Vec<String>>>);
-
-impl LifecycleObserver for LogDestroy {
-    fn on_event(&self, event: LifecycleEvent) {
-        if event == LifecycleEvent::Destroy {
-            self.0.borrow_mut().push("destroy".to_owned());
-        }
-    }
 }
 
 /// A reader whose every poll panics is dropped, with the read it holds, at its third panicking
@@ -10988,11 +10512,8 @@ fn a_poisoned_reader_is_dropped_after_bounded_teardown_polls() {
                 log: Rc::clone(&log),
             });
             let (application, _) = Application::new(Vec::new());
-            let (mut session, _) =
+            let (session, _) =
                 OwnedH2Session::new(application, options(context, transport)).unwrap();
-            session
-                .add_lifecycle_observer(Rc::new(LogDestroy(Rc::clone(&log))))
-                .unwrap();
             let error = tokio::time::timeout(Duration::from_secs(5), session.run())
                 .await
                 .expect("a poisoned reader is dropped within the deadline")
@@ -11006,7 +10527,6 @@ fn a_poisoned_reader_is_dropped_after_bounded_teardown_polls() {
                     "reader poll 3",
                     "reader poll 4",
                     "reader drop",
-                    "destroy",
                 ],
                 "the third panicking teardown poll drops the reader"
             );
@@ -12200,21 +11720,6 @@ impl SessionTransport for QueuedFixtureTransport {
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.inner.close_with_reset(context)
     }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
-    }
 }
 
 async fn exercise_queued<A: OwnedH2Application>(
@@ -12833,7 +12338,7 @@ fn preserved_stream_window_is_advertised_and_enforced() {
     assert_eq!(
         written.settings.last().map(|setting| setting.identifier),
         Some(SettingsId::InitialWindowSize.as_u16()),
-        "it follows the configured settings, as UniplexSession appends it"
+        "the driver appends it after the configured settings"
     );
     assert_eq!(
         consumed[0], 200_000,
@@ -13337,21 +12842,6 @@ impl SessionTransport for CancellableWaitData {
 
     fn peer_identity(&self, context: &WorkerContext) -> Result<Option<PeerIdentity>, HttpError> {
         self.0.peer_identity(context)
-    }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.0.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.0.register_byte_event(context, registration)
     }
 }
 
@@ -14010,21 +13500,6 @@ impl SessionTransport for InlineWriteTransport {
 
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.inner.close_with_reset(context)
-    }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
     }
 }
 
@@ -15068,21 +14543,6 @@ impl SessionTransport for ScriptedWriteTransport {
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.inner.close_with_reset(context)
     }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
-    }
 }
 
 /// Holds [`ArmingExchange`] responses until the test releases them.
@@ -15959,8 +15419,7 @@ fn eof_inside_a_request_head_above_the_final_goaway_closes_cleanly_when_enabled(
 /// serializes into its egress buffer while a write is held, so an endless response can fill the
 /// buffer and leave no room for the abort's GOAWAY. The driver then aborts immediately: the
 /// exchange is cancelled, the transport is reset while the write is still held, and the bytes
-/// serialized after that write are never written. (`UniplexSession` serializes only between
-/// writes, and ignores a GOAWAY that does not fit.)
+/// serialized after that write are never written.
 #[test]
 fn eof_abort_without_room_for_its_goaway_resets_at_once() {
     run_on_worker(|context| {
@@ -19943,21 +19402,6 @@ impl SessionTransport for PolledCancellationTransport {
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.0.close_with_reset(context)
     }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.0.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.0.register_byte_event(context, registration)
-    }
 }
 
 /// A draining idle connection's close polls the outstanding read again after requesting its
@@ -19982,382 +19426,6 @@ fn drain_close_polls_the_read_again_after_cancelling_it() {
     });
 }
 
-/// Runs one downstream connection fed `input` then EOF, observed by a recording probe, with an
-/// empty 200 for each of `requests` requests. Returns the events and the run's outcome.
-async fn owned_lifecycle(
-    context: WorkerContext,
-    input: Vec<u8>,
-    requests: usize,
-) -> (Vec<LifecycleEvent>, Result<(), HttpErrorCode>) {
-    let (transport, _) = FixtureTransport::new([FixtureRead::DataEof(input)]);
-    let (application, _) = Application::new(vec![Reply::Body(0); requests]);
-    let (mut session, _) = OwnedH2Session::new(application, options(context, transport)).unwrap();
-    let events = Rc::new(RefCell::new(Vec::new()));
-    session
-        .add_lifecycle_observer(Rc::new(LifecycleProbe {
-            events: Rc::clone(&events),
-        }))
-        .unwrap();
-    let run = tokio::time::timeout(Duration::from_secs(5), session.run())
-        .await
-        .expect("the observed connection finishes at EOF");
-    (events.take(), run.map(drop).map_err(|error| error.code()))
-}
-
-/// The same connection under `UniplexSession` with its default configuration.
-async fn uniplex_lifecycle(
-    context: WorkerContext,
-    input: Vec<u8>,
-) -> (Vec<LifecycleEvent>, Result<(), HttpErrorCode>) {
-    let (transport, _) = FixtureTransport::new([FixtureRead::DataEof(input)]);
-    let handler: Rc<dyn HttpHandler> = Rc::new(FixtureHandler {
-        status: 200,
-        response_body: 0,
-        response_error: None,
-        invocations: Rc::new(Cell::new(0)),
-        request_body: Rc::new(Cell::new(0)),
-    });
-    let (session, _) = UniplexSession::new_http2(
-        context,
-        TransportDirection::Downstream,
-        transport,
-        Some(handler),
-        SessionConfig::default(),
-        Http2SessionConfig::default(),
-    )
-    .unwrap();
-    let events = Rc::new(RefCell::new(Vec::new()));
-    session
-        .add_lifecycle_observer(Rc::new(LifecycleProbe {
-            events: Rc::clone(&events),
-        }))
-        .unwrap();
-    let run = tokio::time::timeout(Duration::from_secs(5), session.run())
-        .await
-        .expect("the observed connection finishes at EOF");
-    (events.take(), run.map(drop).map_err(|error| error.code()))
-}
-
-#[test]
-fn owned_h2_lifecycle_order_matches_uniplex_get() {
-    run_on_worker(|context| {
-        Box::pin(async move {
-            let input = peer_request_bytes(HttpMethod::Get, &[], None, PeerControl::None);
-            let input_length = input.len();
-            let (transport, transport_state) = FixtureTransport::new([FixtureRead::DataEof(input)]);
-            let (application, _probes) = Application::new(vec![Reply::Body(0)]);
-            let (mut session, _) =
-                OwnedH2Session::new(application, options(context, transport)).unwrap();
-            let events = Rc::new(RefCell::new(Vec::new()));
-            let observer = Rc::new(RegisteredLifecycleProbe::new(Rc::clone(&events)));
-            session.add_lifecycle_observer(observer.clone()).unwrap();
-            assert_eq!(
-                observer.attached.get(),
-                1,
-                "attachment runs at registration"
-            );
-            tokio::time::timeout(Duration::from_secs(5), session.run())
-                .await
-                .unwrap()
-                .expect("session completes");
-            let events = events.borrow();
-            let read = event_position(
-                &events,
-                |event| {
-                    *event
-                        == LifecycleEvent::Http2Read {
-                            bytes: input_length,
-                            stream: None,
-                        }
-                },
-                "HTTP/2 transport read",
-            );
-            let settings = event_position(
-                &events,
-                |event| matches!(event, LifecycleEvent::Http2Settings { .. }),
-                "HTTP/2 settings",
-            );
-            let request_begin = event_position(
-                &events,
-                |event| {
-                    *event
-                        == LifecycleEvent::RequestBegin {
-                            stream: StreamId::new(1),
-                            sequence_number: 0,
-                        }
-                },
-                "request begin",
-            );
-            let activated = event_position(
-                &events,
-                |event| *event == LifecycleEvent::ActivateConnection,
-                "activate connection",
-            );
-            let attached = event_position(
-                &events,
-                |event| *event == LifecycleEvent::TransactionAttached,
-                "transaction attached",
-            );
-            let ingress_message = event_position(
-                &events,
-                |event| {
-                    *event
-                        == LifecycleEvent::Http2IngressMessage {
-                            stream: StreamId::new(1),
-                        }
-                },
-                "HTTP/2 ingress message",
-            );
-            let request_end = event_position(
-                &events,
-                |event| {
-                    *event
-                        == LifecycleEvent::RequestEnd {
-                            stream: StreamId::new(1),
-                        }
-                },
-                "request end",
-            );
-            let detached = event_position(
-                &events,
-                |event| {
-                    *event
-                        == LifecycleEvent::TransactionDetached {
-                            stream: Some(StreamId::new(1)),
-                        }
-                },
-                "transaction detached",
-            );
-            let deactivated = event_position(
-                &events,
-                |event| *event == LifecycleEvent::DeactivateConnection,
-                "deactivate connection",
-            );
-            let eof = event_position(
-                &events,
-                |event| *event == LifecycleEvent::Http2IngressEof,
-                "HTTP/2 ingress EOF",
-            );
-            let destroy = event_position(
-                &events,
-                |event| *event == LifecycleEvent::Destroy,
-                "destroy",
-            );
-            let written = events
-                .iter()
-                .filter_map(|event| match event {
-                    LifecycleEvent::Http2Write { bytes } => Some(*bytes),
-                    _ => None,
-                })
-                .sum::<usize>();
-            assert_eq!(
-                written,
-                transport_state
-                    .borrow()
-                    .writes
-                    .iter()
-                    .map(Vec::len)
-                    .sum::<usize>()
-            );
-            assert!(written > 0);
-            assert!(read < settings);
-            assert!(settings < request_begin);
-            assert!(request_begin < activated && activated < attached);
-            assert!(attached < ingress_message && ingress_message < request_end);
-            assert!(request_end < detached);
-            assert!(read < eof && eof < destroy);
-            assert!(detached < deactivated && deactivated < destroy);
-            assert_eq!(destroy, events.len() - 1);
-            let drain = event_position(
-                &events,
-                |event| matches!(event, LifecycleEvent::DrainStarted(_)),
-                "close drain",
-            );
-            assert_eq!(
-                events[drain],
-                LifecycleEvent::DrainStarted(DrainTrigger::CloseWhenIdle),
-                "a connection that closes at EOF reports the close as `UniplexSession` does"
-            );
-            assert!(deactivated < drain && drain < destroy);
-        })
-    });
-}
-
-/// The events both drivers report alike: everything but writes, whose coalescing differs,
-/// flow-window transitions, and the detach and deactivation, which the owned driver reports at
-/// retirement and which are returned separately.
-fn comparable_lifecycle(events: &[LifecycleEvent]) -> (Vec<LifecycleEvent>, Vec<LifecycleEvent>) {
-    events
-        .iter()
-        .copied()
-        .filter(|event| {
-            !matches!(
-                event,
-                LifecycleEvent::Http2Write { .. }
-                    | LifecycleEvent::Http2FlowWindowOpen
-                    | LifecycleEvent::Http2FlowWindowClosed
-            )
-        })
-        .partition(|event| {
-            !matches!(
-                event,
-                LifecycleEvent::TransactionDetached { .. } | LifecycleEvent::DeactivateConnection
-            )
-        })
-}
-
-#[test]
-fn owned_h2_lifecycle_sequence_equals_uniplex() {
-    let cases: [(&str, fn() -> Vec<u8>, usize); 4] = [
-        (
-            "GET",
-            || peer_request_bytes(HttpMethod::Get, &[], None, PeerControl::None),
-            1,
-        ),
-        ("two requests", peer_two_requests_bytes, 2),
-        (
-            "POST with body",
-            || peer_request_bytes(HttpMethod::Post, &[b'q'; 1024], None, PeerControl::None),
-            1,
-        ),
-        (
-            "peer RST",
-            || {
-                peer_request_bytes(
-                    HttpMethod::Get,
-                    &[],
-                    None,
-                    PeerControl::Reset(H2ErrorCode::CANCEL),
-                )
-            },
-            1,
-        ),
-    ];
-    for (name, input, requests) in cases {
-        let (owned, owned_run) =
-            run_on_worker(move |context| Box::pin(owned_lifecycle(context, input(), requests)));
-        let (uniplex, uniplex_run) =
-            run_on_worker(move |context| Box::pin(uniplex_lifecycle(context, input())));
-        assert_eq!(owned_run, uniplex_run, "{name}: run outcome");
-        let (owned_sequence, owned_detached) = comparable_lifecycle(&owned);
-        let (uniplex_sequence, uniplex_detached) = comparable_lifecycle(&uniplex);
-        assert_eq!(
-            owned_sequence, uniplex_sequence,
-            "{name}: owned {owned:?}\nuniplex {uniplex:?}"
-        );
-        assert_eq!(
-            owned_detached, uniplex_detached,
-            "{name}: owned {owned:?}\nuniplex {uniplex:?}"
-        );
-        assert_eq!(owned.last(), Some(&LifecycleEvent::Destroy), "{name}");
-    }
-}
-
-#[test]
-fn owned_h2_reset_and_error_lifecycle_order() {
-    let (events, run) = run_on_worker(|context| {
-        Box::pin(owned_lifecycle(
-            context,
-            peer_request_bytes(
-                HttpMethod::Get,
-                &[],
-                None,
-                PeerControl::Reset(H2ErrorCode::CANCEL),
-            ),
-            1,
-        ))
-    });
-    assert_eq!(run, Ok(()), "a peer reset stays stream-local");
-    let begin = event_position(
-        &events,
-        |event| matches!(event, LifecycleEvent::RequestBegin { .. }),
-        "request begin",
-    );
-    let message = event_position(
-        &events,
-        |event| matches!(event, LifecycleEvent::Http2IngressMessage { .. }),
-        "ingress message",
-    );
-    let reset = event_position(
-        &events,
-        |event| {
-            *event
-                == LifecycleEvent::PeerReset {
-                    stream: StreamId::new(1),
-                    code: HttpErrorCode::CANCEL,
-                }
-        },
-        "peer reset",
-    );
-    let detached = event_position(
-        &events,
-        |event| matches!(event, LifecycleEvent::TransactionDetached { .. }),
-        "transaction detached",
-    );
-    let eof = event_position(
-        &events,
-        |event| *event == LifecycleEvent::Http2IngressEof,
-        "ingress EOF",
-    );
-    assert!(begin < message && message < reset);
-    assert!(reset < eof && eof < detached);
-    assert_eq!(
-        event_count(&events, |event| matches!(
-            event,
-            LifecycleEvent::RequestEnd { .. }
-        )),
-        0,
-        "a reset stream reports no request end"
-    );
-
-    let (events, run) = run_on_worker(|context| {
-        Box::pin(owned_lifecycle(
-            context,
-            peer_request_bytes(
-                HttpMethod::Get,
-                &[],
-                None,
-                PeerControl::WindowUpdate {
-                    connection: true,
-                    amount: 0x7fff_ffff,
-                },
-            ),
-            1,
-        ))
-    });
-    assert_eq!(run, Err(HttpErrorCode::FLOW_CONTROL_ERROR));
-    let message = event_position(
-        &events,
-        |event| matches!(event, LifecycleEvent::Http2IngressMessage { .. }),
-        "ingress message",
-    );
-    let ingress_error = event_position(
-        &events,
-        |event| {
-            *event
-                == LifecycleEvent::Http2IngressError {
-                    stream: StreamId::UNSPECIFIED,
-                    code: HttpErrorCode::FLOW_CONTROL_ERROR,
-                }
-        },
-        "ingress error",
-    );
-    let drain = event_position(
-        &events,
-        |event| *event == LifecycleEvent::DrainStarted(DrainTrigger::ConnectionError),
-        "connection-error drain",
-    );
-    assert!(message < ingress_error && ingress_error < drain);
-    assert_eq!(
-        event_count(&events, |event| matches!(
-            event,
-            LifecycleEvent::Http2IngressError { .. }
-        )),
-        1
-    );
-    assert_eq!(events.last(), Some(&LifecycleEvent::Destroy));
-}
-
 /// A client preface and SETTINGS followed by `frames`.
 fn peer_control_bytes(frames: &[EgressFrame<'_>]) -> Vec<u8> {
     let mut peer = Http2Codec::new(TransportDirection::Upstream);
@@ -20373,456 +19441,6 @@ fn peer_control_bytes(frames: &[EgressFrame<'_>]) -> Vec<u8> {
         input.extend(eligibility_frame(&mut peer, frame));
     }
     input
-}
-
-#[test]
-fn owned_h2_control_frame_events() {
-    let (events, run) = run_on_worker(|context| {
-        Box::pin(owned_lifecycle(
-            context,
-            peer_control_bytes(&[
-                EgressFrame::SettingsAck,
-                EgressFrame::PingRequest { data: Some(12_345) },
-                EgressFrame::PingReply { data: 54_321 },
-            ]),
-            0,
-        ))
-    });
-    assert_eq!(run, Ok(()));
-    let settings = events
-        .iter()
-        .find_map(|event| match event {
-            LifecycleEvent::Http2Settings { count } => Some(*count),
-            _ => None,
-        })
-        .expect("the peer's SETTINGS are reported");
-    assert_eq!(
-        event_count(&events, |event| matches!(
-            event,
-            LifecycleEvent::Http2Setting { .. }
-        )),
-        settings,
-        "each setting follows its frame's report"
-    );
-    let acknowledged = event_position(
-        &events,
-        |event| *event == LifecycleEvent::Http2SettingsAck,
-        "settings acknowledgement",
-    );
-    let reply_sent = event_position(
-        &events,
-        |event| {
-            *event
-                == LifecycleEvent::Http2PingReplySent {
-                    latency: Duration::ZERO,
-                }
-        },
-        "PING reply sent",
-    );
-    let reply_received = event_position(
-        &events,
-        |event| *event == LifecycleEvent::Http2PingReplyReceived,
-        "PING reply received",
-    );
-    assert!(acknowledged < reply_sent && reply_sent < reply_received);
-    assert!(!events.iter().any(|event| matches!(
-        event,
-        LifecycleEvent::Http2StreamsFull | LifecycleEvent::Http2StreamsNotFull
-    )));
-
-    let (events, run) = run_on_worker(|context| {
-        Box::pin(owned_lifecycle(
-            context,
-            peer_stream_limit_transition_bytes(),
-            0,
-        ))
-    });
-    assert_eq!(run, Ok(()));
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(
-                event,
-                LifecycleEvent::Http2StreamsFull | LifecycleEvent::Http2StreamsNotFull
-            ))
-            .copied()
-            .collect::<Vec<_>>(),
-        [
-            LifecycleEvent::Http2StreamsFull,
-            LifecycleEvent::Http2StreamsNotFull
-        ]
-    );
-
-    let (events, _) = run_on_worker(|context| {
-        Box::pin(owned_lifecycle(
-            context,
-            peer_idle_goaway_bytes(H2ErrorCode::NO_ERROR),
-            0,
-        ))
-    });
-    let goaway = event_position(
-        &events,
-        |event| {
-            *event
-                == LifecycleEvent::Http2Goaway {
-                    last_good_stream: StreamId::UNSPECIFIED,
-                    code: HttpErrorCode::NO_ERROR,
-                }
-        },
-        "peer GOAWAY",
-    );
-    let drain = event_position(
-        &events,
-        |event| *event == LifecycleEvent::DrainStarted(DrainTrigger::PeerGoaway),
-        "peer GOAWAY drain",
-    );
-    assert!(goaway < drain);
-}
-
-#[test]
-fn owned_h2_peer_reset_of_unknown_stream_is_reported() {
-    let (events, run) = run_on_worker(|context| {
-        let mut input = peer_control_bytes(&[]);
-        // RST_STREAM(9, CANCEL) for a stream the peer never opened.
-        input.extend([0, 0, 4, 3, 0, 0, 0, 0, 9, 0, 0, 0, 8]);
-        Box::pin(owned_lifecycle(context, input, 0))
-    });
-    assert_eq!(run, Ok(()));
-    assert_eq!(
-        event_count(&events, |event| *event
-            == LifecycleEvent::PeerReset {
-                stream: StreamId::new(9),
-                code: HttpErrorCode::CANCEL,
-            }),
-        1
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, LifecycleEvent::RequestBegin { .. }))
-    );
-    assert_eq!(events.last(), Some(&LifecycleEvent::Destroy));
-}
-
-#[test]
-fn owned_h2_drain_started_once() {
-    // (drain locally before the run, peer GOAWAY code, the one drain reported)
-    let cases = [
-        (true, H2ErrorCode::NO_ERROR, DrainTrigger::Local),
-        (false, H2ErrorCode::NO_ERROR, DrainTrigger::PeerGoaway),
-        (true, H2ErrorCode::PROTOCOL_ERROR, DrainTrigger::Local),
-        (
-            false,
-            H2ErrorCode::PROTOCOL_ERROR,
-            DrainTrigger::ConnectionError,
-        ),
-    ];
-    for (local, code, trigger) in cases {
-        let events = run_on_worker(move |context| {
-            Box::pin(async move {
-                let (transport, _) =
-                    FixtureTransport::new([FixtureRead::DataEof(peer_idle_goaway_bytes(code))]);
-                let (application, _) = Application::new(Vec::new());
-                let (mut session, handle) =
-                    OwnedH2Session::new(application, options(context, transport)).unwrap();
-                let events = Rc::new(RefCell::new(Vec::new()));
-                session
-                    .add_lifecycle_observer(Rc::new(LifecycleProbe {
-                        events: Rc::clone(&events),
-                    }))
-                    .unwrap();
-                if local {
-                    assert!(handle.initiate_drain().unwrap());
-                }
-                let _ = tokio::time::timeout(Duration::from_secs(5), session.run())
-                    .await
-                    .expect("the drained connection finishes");
-                events.take()
-            })
-        });
-        let drains: Vec<_> = events
-            .iter()
-            .filter(|event| matches!(event, LifecycleEvent::DrainStarted(_)))
-            .copied()
-            .collect();
-        assert_eq!(
-            drains,
-            [LifecycleEvent::DrainStarted(trigger)],
-            "local={local} {code:?}: {events:?}"
-        );
-        assert_eq!(events.last(), Some(&LifecycleEvent::Destroy));
-    }
-}
-
-#[test]
-fn owned_h2_unrun_session_reports_destroy_and_drops_observer() {
-    run_on_worker(|context| {
-        Box::pin(async move {
-            let (transport, state) = FixtureTransport::new([]);
-            let (application, probes) = Application::new(Vec::new());
-            let (mut session, _) =
-                OwnedH2Session::new(application, options(context, transport)).unwrap();
-            let events = Rc::new(RefCell::new(Vec::new()));
-            let observer = Rc::new(LifecycleProbe {
-                events: Rc::clone(&events),
-            });
-            session.add_lifecycle_observer(observer.clone()).unwrap();
-            assert_eq!(Rc::strong_count(&observer), 2);
-            drop(session);
-            assert_eq!(events.borrow().as_slice(), [LifecycleEvent::Destroy]);
-            assert_eq!(
-                Rc::strong_count(&observer),
-                1,
-                "the dropped session releases its observer"
-            );
-            assert!(probes.borrow().is_empty());
-            assert!(state.borrow().writes.is_empty());
-        })
-    });
-}
-
-/// Panics on the first `TransactionAttached` it receives.
-struct PanicOnAttach {
-    panicked: Cell<bool>,
-}
-
-impl LifecycleObserver for PanicOnAttach {
-    fn on_event(&self, event: LifecycleEvent) {
-        if event == LifecycleEvent::TransactionAttached && !self.panicked.replace(true) {
-            panic_any("lifecycle observer");
-        }
-    }
-}
-
-/// A lifecycle observer panic aborts the connection, and once cleanup has joined the run
-/// returns `Err(INTERNAL_ERROR)`. The panic is reported at Connection scope.
-#[cfg(panic = "unwind")]
-#[test]
-fn owned_h2_observer_panic_aborts_after_cleanup() {
-    run_on_worker(|context| {
-        Box::pin(async move {
-            take_contained_panics();
-            let worker = context.handle().clone();
-            let start = worker.poll_stats();
-            let input = peer_request_bytes(HttpMethod::Get, &[], None, PeerControl::None);
-            let (transport, state) = FixtureTransport::new([FixtureRead::Data(input)]);
-            let (mut application, probes) = Application::new(vec![Reply::Body(0)]);
-            application.hold_headers = true;
-            let (mut session, _) =
-                OwnedH2Session::new(application, options(context, transport)).unwrap();
-            let events = Rc::new(RefCell::new(Vec::new()));
-            session
-                .add_lifecycle_observer(Rc::new(LifecycleProbe {
-                    events: Rc::clone(&events),
-                }))
-                .unwrap();
-            session
-                .add_lifecycle_observer(Rc::new(PanicOnAttach {
-                    panicked: Cell::new(false),
-                }))
-                .unwrap();
-            let error = tokio::time::timeout(Duration::from_secs(5), session.run())
-                .await
-                .expect("the panicked connection joins its I/O")
-                .expect_err("the observer's panic fails the run after cleanup");
-            assert_eq!(error.code(), HttpErrorCode::INTERNAL_ERROR);
-            assert_eq!(
-                take_contained_panics(),
-                [(
-                    PanicSite::LifecycleObserver,
-                    None,
-                    Some("lifecycle observer".to_owned())
-                )]
-            );
-            assert_eq!(contained_panic_counts(&worker, &start), (0, 1, 0));
-            assert_eq!(state.borrow().close, FixtureClose::Reset);
-            let probes = probes.borrow();
-            assert_eq!(
-                probes[0].cancelled.borrow().as_slice(),
-                [(HttpErrorCode::INTERNAL_ERROR, false)]
-            );
-            assert_eq!(probes[0].dropped.get(), 1);
-            let events = events.borrow();
-            let drain = event_position(
-                &events,
-                |event| *event == LifecycleEvent::DrainStarted(DrainTrigger::ConnectionError),
-                "connection-error drain",
-            );
-            let detached = event_position(
-                &events,
-                |event| matches!(event, LifecycleEvent::TransactionDetached { .. }),
-                "transaction detached",
-            );
-            assert!(drain < detached);
-            assert_eq!(
-                events.last(),
-                Some(&LifecycleEvent::Destroy),
-                "the other observer still sees the teardown"
-            );
-        })
-    });
-}
-
-/// Panics on the first `event` it receives.
-struct PanicOnEvent {
-    event: LifecycleEvent,
-    panicked: Cell<bool>,
-}
-
-impl LifecycleObserver for PanicOnEvent {
-    fn on_event(&self, event: LifecycleEvent) {
-        if event == self.event && !self.panicked.replace(true) {
-            panic_any("lifecycle observer");
-        }
-    }
-}
-
-/// The peer's EOF retires the one stream and closes the connection in the poll that completes
-/// the run, so its last events reach the observers only as the run completes. An observer panic
-/// on one of them still fails the run with `INTERNAL_ERROR`, as one at the end of a poll does,
-/// and is reported once at Connection scope.
-#[cfg(panic = "unwind")]
-#[test]
-fn owned_h2_observer_panic_at_completion_fails_the_run() {
-    for event in [
-        LifecycleEvent::TransactionDetached {
-            stream: Some(StreamId::new(1)),
-        },
-        LifecycleEvent::DrainStarted(DrainTrigger::CloseWhenIdle),
-        LifecycleEvent::Destroy,
-    ] {
-        let (outcome, panics, counts) = run_on_worker(move |context| {
-            Box::pin(async move {
-                take_contained_panics();
-                let worker = context.handle().clone();
-                let start = worker.poll_stats();
-                let input = peer_request_bytes(HttpMethod::Get, &[], None, PeerControl::None);
-                let (transport, _) = FixtureTransport::new([FixtureRead::DataEof(input)]);
-                let (application, _) = Application::new(vec![Reply::Body(0)]);
-                let (mut session, _) =
-                    OwnedH2Session::new(application, options(context, transport)).unwrap();
-                session
-                    .add_lifecycle_observer(Rc::new(PanicOnEvent {
-                        event,
-                        panicked: Cell::new(false),
-                    }))
-                    .unwrap();
-                let run = tokio::time::timeout(Duration::from_secs(5), session.run())
-                    .await
-                    .expect("the connection finishes");
-                (
-                    run.map(drop).map_err(|error| error.code()),
-                    take_contained_panics(),
-                    contained_panic_counts(&worker, &start),
-                )
-            })
-        });
-        assert_eq!(outcome, Err(HttpErrorCode::INTERNAL_ERROR), "{event:?}");
-        assert_eq!(
-            panics,
-            [(
-                PanicSite::LifecycleObserver,
-                None,
-                Some("lifecycle observer".to_owned())
-            )],
-            "{event:?}"
-        );
-        assert_eq!(counts, (0, 1, 0), "{event:?}");
-    }
-}
-
-/// Records each event it receives, tagged with its own number.
-struct TaggedProbe {
-    tag: u8,
-    seen: Rc<RefCell<Vec<(u8, LifecycleEvent)>>>,
-}
-
-impl LifecycleObserver for TaggedProbe {
-    fn on_event(&self, event: LifecycleEvent) {
-        self.seen.borrow_mut().push((self.tag, event));
-    }
-}
-
-#[test]
-fn owned_h2_registration_adds_and_removes_observers() {
-    run_on_worker(|context| {
-        Box::pin(async move {
-            let input = peer_request_bytes(HttpMethod::Get, &[], None, PeerControl::None);
-            let (transport, _) = FixtureTransport::new([FixtureRead::DataEof(input)]);
-            let (application, _) = Application::new(vec![Reply::Body(0)]);
-            let (mut session, _) =
-                OwnedH2Session::new(application, options(context, transport)).unwrap();
-            let removed_events = Rc::new(RefCell::new(Vec::new()));
-            let removed = Rc::new(RegisteredLifecycleProbe::new(Rc::clone(&removed_events)));
-            let self_removed_events = Rc::new(RefCell::new(Vec::new()));
-            let self_removed = Rc::new(SelfRemovingAttachedObserver {
-                attached: Cell::new(0),
-                removed: Cell::new(false),
-                events: Rc::clone(&self_removed_events),
-            });
-            let seen = Rc::new(RefCell::new(Vec::new()));
-            let first = session
-                .add_lifecycle_observer(Rc::new(TaggedProbe {
-                    tag: 1,
-                    seen: Rc::clone(&seen),
-                }))
-                .unwrap();
-            let second = session.add_lifecycle_observer(removed.clone()).unwrap();
-            let third = session
-                .add_lifecycle_observer(self_removed.clone())
-                .unwrap();
-            let fourth = session
-                .add_lifecycle_observer(Rc::new(TaggedProbe {
-                    tag: 2,
-                    seen: Rc::clone(&seen),
-                }))
-                .unwrap();
-            assert!(first < second && second < third && third < fourth);
-            assert!(self_removed.removed.get());
-            assert!(removed.remove(), "a registration removes its observer");
-            assert!(!removed.remove(), "a removed observer is removed once");
-            tokio::time::timeout(Duration::from_secs(5), session.run())
-                .await
-                .unwrap()
-                .expect("session completes");
-            assert!(removed_events.borrow().is_empty());
-            assert!(self_removed_events.borrow().is_empty());
-            assert_eq!(Rc::strong_count(&removed), 1);
-            let seen = seen.borrow();
-            assert_eq!(seen.len() % 2, 0);
-            for pair in seen.chunks(2) {
-                assert_eq!(
-                    [pair[0].0, pair[1].0],
-                    [2, 1],
-                    "the newest observer sees each event first"
-                );
-                assert_eq!(pair[0].1, pair[1].1);
-            }
-            assert_eq!(
-                seen.last().map(|(_, event)| *event),
-                Some(LifecycleEvent::Destroy)
-            );
-        })
-    });
-}
-
-#[test]
-fn owned_h2_default_path_has_no_observation() {
-    run_on_worker(|context| {
-        Box::pin(async move {
-            let (transport, _) = FixtureTransport::new([]);
-            let (application, _) = Application::new(Vec::new());
-            let (mut session, _) =
-                OwnedH2Session::new(application, options(context, transport)).unwrap();
-            assert!(!session.observed(), "no observer, no observation state");
-            session
-                .add_lifecycle_observer(Rc::new(LifecycleProbe {
-                    events: Rc::default(),
-                }))
-                .unwrap();
-            assert!(session.observed());
-        })
-    });
 }
 
 /// A connection whose responses register no byte events builds no byte-event observer. One whose
@@ -20974,21 +19592,6 @@ impl SessionTransport for ShutdownOnWriteCompletion {
 
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.0.close_with_reset(context)
-    }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.0.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.0.register_byte_event(context, registration)
     }
 }
 
@@ -21708,60 +20311,6 @@ fn owned_unbounded_categories_read_no_clock() {
     );
 }
 
-#[test]
-fn owned_header_rate_limit_reports_drain_and_suppresses_ingress_message() {
-    run_on_worker(|context| {
-        Box::pin(async move {
-            let (transport, _) =
-                FixtureTransport::new([FixtureRead::DataEof(peer_two_requests_bytes())]);
-            let (application, _) = Application::new(vec![Reply::Body(0); 2]);
-            let mut config = options(context, transport);
-            config.http2.rate_limits = Http2RateLimitConfig {
-                header_frames: RateLimitConfig::new(1, Duration::from_secs(60), 0),
-                ..unbounded_rates()
-            };
-            let (mut session, _) = OwnedH2Session::new(application, config).unwrap();
-            let events = Rc::new(RefCell::new(Vec::new()));
-            session
-                .add_lifecycle_observer(Rc::new(LifecycleProbe {
-                    events: Rc::clone(&events),
-                }))
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), session.run())
-                .await
-                .unwrap()
-                .expect("a header breach drains gracefully");
-            let events = events.borrow();
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| matches!(event, LifecycleEvent::Http2IngressMessage { .. }))
-                    .copied()
-                    .collect::<Vec<_>>(),
-                [LifecycleEvent::Http2IngressMessage {
-                    stream: StreamId::new(1)
-                }],
-                "the crossing head is not reported"
-            );
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| matches!(event, LifecycleEvent::DrainStarted(_)))
-                    .copied()
-                    .collect::<Vec<_>>(),
-                [LifecycleEvent::DrainStarted(DrainTrigger::HeaderRateLimit)]
-            );
-            // `UniplexSession` aborts the crossing stream without queuing a codec failure.
-            assert!(
-                !events
-                    .iter()
-                    .any(|event| matches!(event, LifecycleEvent::Http2IngressError { .. })),
-                "a header breach reports no ingress error: {events:?}"
-            );
-        })
-    });
-}
-
 /// The read idle timeout of the connection-timer tests.
 pub(super) const IDLE: Duration = Duration::from_secs(10);
 
@@ -21847,21 +20396,6 @@ impl SessionTransport for UntimedReads {
 
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.0.close_with_reset(context)
-    }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.0.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.0.register_byte_event(context, registration)
     }
 }
 
@@ -21952,7 +20486,7 @@ fn idle_connection_with_a_parked_reader_drains_at_its_read_timeout() {
             let (_, preface) = ready_owner_requests(0);
             let (fixture, state) = FixtureTransport::new([FixtureRead::Data(preface)]);
             let (transport, gate) =
-                crate::uniplex_tests::GatedReaderTransport::new(Rc::new(UntimedReads(fixture)));
+                crate::http1_tests::GatedReaderTransport::new(Rc::new(UntimedReads(fixture)));
             let (application, probes) = Application::new(Vec::new());
             let mut config = options(context, transport);
             config.io.read_timeout = IDLE;
@@ -22036,9 +20570,9 @@ fn data_at_the_read_deadline_beats_the_idle_timeout() {
     });
 }
 
-/// An idle drain keeps a grace period: it sends GOAWAY(2^31-1), serves a request that arrives
-/// before the GOAWAY timeout, sends the final GOAWAY exactly at that timeout, then closes.
-/// `UniplexSession` refuses streams during an idle drain instead.
+/// An idle drain keeps a grace period: it sends GOAWAY(2^31-1), serves
+/// a request that arrives before the GOAWAY timeout, sends the final GOAWAY exactly at that
+/// timeout, then closes.
 #[test]
 fn idle_drain_keeps_grace_until_the_goaway_timeout() {
     on_both_hosts(|host, context| {
@@ -22348,7 +20882,6 @@ struct ReceiptCase {
 #[derive(Debug, PartialEq)]
 struct ReceiptRun {
     wire: Vec<u8>,
-    events: Vec<LifecycleEvent>,
     outcome: Result<(), HttpErrorCode>,
     exchanges: Vec<ExchangeOutcome>,
     request_eoms: Vec<bool>,
@@ -22378,14 +20911,8 @@ fn receipt_run(case: ReceiptCase, skip_receipt: bool) -> (ReceiptRun, ReceiptCou
             application.reentrant_cancel = Some(Rc::clone(&cancel));
             let mut config = options(context, transport);
             (case.configure)(&mut config);
-            let (mut session, handle) = OwnedH2Session::new(application, config).unwrap();
+            let (session, handle) = OwnedH2Session::new(application, config).unwrap();
             *cancel.handle.borrow_mut() = Some(handle);
-            let events = Rc::new(RefCell::new(Vec::new()));
-            session
-                .add_lifecycle_observer(Rc::new(LifecycleProbe {
-                    events: Rc::clone(&events),
-                }))
-                .unwrap();
             let (sources, signals, polls) = (request_sources(), shared_signals(), owner_polls());
             let outcome = tokio::time::timeout(Duration::from_secs(5), session.run())
                 .await
@@ -22397,7 +20924,6 @@ fn receipt_run(case: ReceiptCase, skip_receipt: bool) -> (ReceiptRun, ReceiptCou
             };
             let run = ReceiptRun {
                 wire: state.borrow().writes.concat(),
-                events: events.take(),
                 outcome: outcome.map(drop).map_err(|error| error.code()),
                 exchanges: exchange_outcomes(&probes),
                 request_eoms: probes
@@ -22713,7 +21239,7 @@ enum DrainStart {
     Local,
 }
 
-/// Scripted reads that both drivers time the same way. A read waits for its gate, if any, and a
+/// Scripted reads with a read timeout. A read waits for its gate, if any, and a
 /// nonzero read timeout ends a read still waiting with `READ_TIMEOUT`, keeping its bytes for the
 /// next read, as a socket read does. Past the script, a read waits for cancellation or its
 /// timeout.
@@ -22789,21 +21315,6 @@ impl SessionTransport for GatedReads {
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.inner.close_with_reset(context)
     }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
-    }
 }
 
 /// What a downstream driver wrote while it drained an idle connection.
@@ -22815,11 +21326,10 @@ struct DrainWire {
     resets: Vec<(StreamId, H2ErrorCode)>,
 }
 
-/// Drains an idle connection on the owned driver or on `UniplexSession`. A GET arrives at
+/// Drains an idle connection on the owned driver. A GET arrives at
 /// `request_at`, if given.
 async fn drain_wire(
     context: WorkerContext,
-    owned: bool,
     start: DrainStart,
     read_timeout: Duration,
     goaway_timeout: Duration,
@@ -22838,41 +21348,12 @@ async fn drain_wire(
     });
     let begun = tokio::time::Instant::now();
     let done = Rc::new(Cell::new(false));
-    let session: Pin<Box<dyn Future<Output = Result<RunSummary, HttpError>>>> = if owned {
+    let session: Pin<Box<dyn Future<Output = Result<RunSummary, HttpError>>>> = {
         let (application, _probes) = Application::new(vec![Reply::Body(0)]);
         let mut config = options(context, transport);
         config.io.read_timeout = read_timeout;
         config.http2.goaway_timeout = goaway_timeout;
         let (session, handle) = OwnedH2Session::new(application, config).expect("owned H2");
-        if let DrainStart::Local = start {
-            assert!(handle.initiate_drain().unwrap());
-        }
-        Box::pin(session.run())
-    } else {
-        let handler: Rc<dyn HttpHandler> = Rc::new(FixtureHandler {
-            status: 200,
-            response_body: 0,
-            response_error: None,
-            invocations: Rc::new(Cell::new(0)),
-            request_body: Rc::new(Cell::new(0)),
-        });
-        let config = SessionConfig {
-            read_timeout,
-            ..SessionConfig::default()
-        };
-        let http2 = Http2SessionConfig {
-            goaway_timeout,
-            ..Http2SessionConfig::default()
-        };
-        let (session, handle) = UniplexSession::new_http2(
-            context,
-            TransportDirection::Downstream,
-            transport,
-            Some(handler),
-            config,
-            http2,
-        )
-        .expect("Uniplex H2");
         if let DrainStart::Local = start {
             assert!(handle.initiate_drain().unwrap());
         }
@@ -22915,31 +21396,11 @@ async fn drain_wire(
     }
 }
 
-/// Asserts the same GOAWAYs, each within the millisecond the timelines sample at.
-fn assert_same_goaways(owned: &[(u64, StreamId)], uniplex: &[(u64, StreamId)]) {
-    assert_eq!(
-        owned.iter().map(|(_, stream)| *stream).collect::<Vec<_>>(),
-        uniplex
-            .iter()
-            .map(|(_, stream)| *stream)
-            .collect::<Vec<_>>(),
-    );
-    for ((owned_at, _), (uniplex_at, _)) in owned.iter().zip(uniplex) {
-        assert!(
-            owned_at.abs_diff(*uniplex_at) <= 1,
-            "owned {owned:?}, uniplex {uniplex:?}"
-        );
-    }
-}
-
-/// Downstream drains of an idle connection, owned against `UniplexSession` on the same paused
-/// clock: a local drain, and an idle drain with a zero and with a nonzero GOAWAY timeout, write
-/// the same GOAWAYs at the same instants, and a request inside a local drain's grace is served
-/// by both. A request inside an idle drain's grace is served by the owned driver, which keeps
-/// the grace for an idle drain too, while `UniplexSession` keeps grace only for a local drain and
-/// refuses it.
+/// Downstream drains of an idle connection on a paused clock: a local drain, and an idle
+/// drain with a zero and with a nonzero GOAWAY timeout. A request inside either drain's
+/// grace is served, since the driver keeps the grace for an idle drain too.
 #[test]
-fn owned_drain_goaways_match_uniplex_apart_from_idle_grace() {
+fn owned_drain_goaways_follow_the_grace() {
     let half = GRACE / 2;
     let cases = [
         (DrainStart::Local, Duration::ZERO, GRACE, None),
@@ -22949,84 +21410,68 @@ fn owned_drain_goaways_match_uniplex_apart_from_idle_grace() {
         (DrainStart::Idle, IDLE, GRACE, Some(IDLE + half)),
     ];
     for (start, read_timeout, goaway_timeout, request_at) in cases {
-        let (owned, uniplex) = run_on_paused_worker(move |context| {
+        let owned = run_on_paused_worker(move |context| {
             Box::pin(async move {
-                let owned = drain_wire(
-                    context.clone(),
-                    true,
-                    start,
-                    read_timeout,
-                    goaway_timeout,
-                    request_at,
-                )
-                .await;
-                let uniplex = drain_wire(
-                    context,
-                    false,
-                    start,
-                    read_timeout,
-                    goaway_timeout,
-                    request_at,
-                )
-                .await;
-                (owned, uniplex)
+                drain_wire(context, start, read_timeout, goaway_timeout, request_at).await
             })
         });
-        assert_same_goaways(&owned.goaways, &uniplex.goaways);
-        let idle_grace = matches!(start, DrainStart::Idle) && request_at.is_some();
-        if !idle_grace {
-            assert_eq!(owned.header_statuses, uniplex.header_statuses);
-            assert_eq!(owned.resets, uniplex.resets);
-            continue;
-        }
-        assert_eq!(owned.header_statuses, [(StreamId::new(1), 200)]);
-        assert!(owned.resets.is_empty());
-        // `UniplexSession` does not keep grace for an idle drain. It refuses the request, with
-        // PROTOCOL_ERROR rather than REFUSED_STREAM.
-        assert!(uniplex.header_statuses.is_empty());
+        let drain_at = if matches!(start, DrainStart::Idle) {
+            IDLE.as_millis() as u64
+        } else {
+            0
+        };
+        let last = if request_at.is_some() {
+            StreamId::new(1)
+        } else {
+            StreamId::UNSPECIFIED
+        };
+        let expected = [
+            (drain_at, GOAWAY_MAX),
+            (drain_at + goaway_timeout.as_millis() as u64, last),
+        ];
         assert_eq!(
-            uniplex.resets,
-            [(StreamId::new(1), H2ErrorCode::PROTOCOL_ERROR)]
+            owned
+                .goaways
+                .iter()
+                .map(|(_, stream)| *stream)
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(_, stream)| *stream)
+                .collect::<Vec<_>>(),
+            "{start:?} read {read_timeout:?} goaway {goaway_timeout:?} request {request_at:?}"
         );
+        for ((at, _), (expected_at, _)) in owned.goaways.iter().zip(expected) {
+            assert!(
+                at.abs_diff(expected_at) <= 1,
+                "{:?} against {expected:?}",
+                owned.goaways
+            );
+        }
+        if request_at.is_some() {
+            assert_eq!(owned.header_statuses, [(StreamId::new(1), 200)]);
+            assert!(owned.resets.is_empty());
+        } else {
+            assert!(owned.header_statuses.is_empty());
+            assert!(owned.resets.is_empty());
+        }
     }
 }
 
-/// Records `session`'s lifecycle events.
-fn observe_lifecycle(
-    session: &mut OwnedH2Session<Application>,
-) -> Rc<RefCell<Vec<LifecycleEvent>>> {
-    let events = Rc::new(RefCell::new(Vec::new()));
-    session
-        .add_lifecycle_observer(Rc::new(LifecycleProbe {
-            events: Rc::clone(&events),
-        }))
-        .unwrap();
-    events
-}
-
-fn drains_started(events: &[LifecycleEvent]) -> Vec<LifecycleEvent> {
-    events
-        .iter()
-        .filter(|event| matches!(event, LifecycleEvent::DrainStarted(_)))
-        .copied()
-        .collect()
-}
-
-/// An observer receives an idle drain as `DrainStarted(IdleTimeout)`, once. The read idle
-/// expiries that follow while the drain waits out its GOAWAY timeout report no further event.
+/// An idle drain sends its grace GOAWAY once. The read idle expiries that follow while the
+/// drain waits out its GOAWAY timeout do not send another frame.
 #[test]
-fn an_idle_drain_reports_one_idle_timeout_drain() {
+fn an_idle_drain_sends_one_grace_then_the_final_goaway() {
     on_both_hosts(|host, context| {
         Box::pin(async move {
             let (_, preface) = ready_owner_requests(0);
-            let (mut session, _handle, state, _probes) = timed_session(
+            let (session, _handle, state, _probes) = timed_session(
                 context,
                 [FixtureRead::Data(preface)],
                 Vec::new(),
                 IDLE,
                 IDLE * 2 + IDLE / 2,
             );
-            let events = observe_lifecycle(&mut session);
             let (run, ()) = futures::join!(session.run(), async {
                 settle_turns(32).await;
                 for _ in 0..3 {
@@ -23048,24 +21493,17 @@ fn an_idle_drain_reports_one_idle_timeout_drain() {
                     (StreamId::UNSPECIFIED, H2ErrorCode::NO_ERROR)
                 ]
             );
-            let events = events.take();
-            assert_eq!(
-                drains_started(&events),
-                [LifecycleEvent::DrainStarted(DrainTrigger::IdleTimeout)],
-                "{events:?}"
-            );
-            assert_eq!(events.last(), Some(&LifecycleEvent::Destroy));
         })
     });
 }
 
-/// On a connection with a read idle timeout and a GOAWAY timeout, an observer receives a
-/// header-rate breach as `DrainStarted(HeaderRateLimit)`, and the wire gets only the breach's one
-/// final GOAWAY. A later read idle expiry does not start a drain. The accepted stream's response
+/// On a connection with a read idle timeout and a GOAWAY timeout, a header-rate breach
+/// drains once, and the wire gets only the breach's one final GOAWAY. A later read idle
+/// expiry does not start a drain. The accepted stream's response
 /// holds its end after one body byte while the clock passes the GOAWAY timeout and then the read
 /// idle timeout, so the connection is still in its final drain when both would fire.
 #[test]
-fn a_header_rate_limit_trip_on_a_timed_connection_reports_one_drain() {
+fn a_header_rate_limit_trip_on_a_timed_connection_drains_once() {
     on_both_hosts(|host, context| {
         Box::pin(async move {
             let (fixture, state) =
@@ -23080,8 +21518,7 @@ fn a_header_rate_limit_trip_on_a_timed_connection_reports_one_drain() {
                 header_frames: RateLimitConfig::new(1, Duration::from_secs(60), 0),
                 ..unbounded_rates()
             };
-            let (mut session, _) = OwnedH2Session::new(application, config).unwrap();
-            let events = observe_lifecycle(&mut session);
+            let (session, _) = OwnedH2Session::new(application, config).unwrap();
             let done = Cell::new(false);
             let run = async {
                 let result = session.run().await;
@@ -23114,64 +21551,6 @@ fn a_header_rate_limit_trip_on_a_timed_connection_reports_one_drain() {
             assert!(written.resets.is_empty());
             assert_eq!(written.header_statuses, [(StreamId::new(1), 200)]);
             assert_eq!(probes.borrow()[0].completed.get(), 1);
-            let events = events.take();
-            assert_eq!(
-                drains_started(&events),
-                [LifecycleEvent::DrainStarted(DrainTrigger::HeaderRateLimit)],
-                "{events:?}"
-            );
-        })
-    });
-}
-
-/// A connection without an observer creates no `Observation`, on both hosts: not for requests
-/// served to EOF or a local drain with every timeout zero, nor for an idle drain on a timed
-/// connection, whose `DrainStarted(IdleTimeout)` has no observer to receive it. Adding an
-/// observer creates exactly one.
-#[test]
-fn unobserved_connections_create_no_observation() {
-    on_both_hosts(|host, context| {
-        Box::pin(async move {
-            let created = crate::owned_h2::observations_created();
-            for drain in [false, true] {
-                let (transport, _) =
-                    FixtureTransport::new([FixtureRead::DataEof(peer_two_requests_bytes())]);
-                let (application, probes) = Application::new(vec![Reply::Body(0); 2]);
-                let (session, handle) =
-                    OwnedH2Session::new(application, options(context.clone(), transport)).unwrap();
-                if drain {
-                    assert!(handle.initiate_drain().unwrap());
-                }
-                session.run().await.expect("the connection closes cleanly");
-                if !drain {
-                    assert_eq!(probes.borrow().len(), 2);
-                }
-            }
-
-            let (_, preface) = ready_owner_requests(0);
-            let (session, _handle, state, _probes) = timed_session(
-                context.clone(),
-                [FixtureRead::Data(preface)],
-                Vec::new(),
-                IDLE,
-                Duration::ZERO,
-            );
-            let (run, ()) = futures::join!(session.run(), async {
-                settle_turns(32).await;
-                host.advance(IDLE);
-            });
-            run.expect("an idle drain closes cleanly");
-            assert_eq!(written_goaways(&state).len(), 2);
-            assert_eq!(
-                crate::owned_h2::observations_created(),
-                created,
-                "an unobserved connection created an Observation"
-            );
-
-            let (mut session, ..) = timed_session(context, [], Vec::new(), IDLE, Duration::ZERO);
-            observe_lifecycle(&mut session);
-            observe_lifecycle(&mut session);
-            assert_eq!(crate::owned_h2::observations_created(), created + 1);
         })
     });
 }
@@ -23189,40 +21568,18 @@ struct StalledWriteEnd {
     close: FixtureClose,
 }
 
-/// Runs a downstream driver, the owned one or `UniplexSession`, whose transport accepts no write:
+/// Runs the downstream driver, whose transport accepts no write:
 /// the fixture ends a stalled write with `WRITE_TIMEOUT` once its timeout passes.
-async fn stalled_write_end(context: WorkerContext, owned: bool) -> StalledWriteEnd {
+async fn stalled_write_end(context: WorkerContext) -> StalledWriteEnd {
     let (_, preface) = ready_owner_requests(0);
     let (transport, state) = FixtureTransport::new([FixtureRead::Data(preface)]);
     state.borrow_mut().stall_writes = true;
     let begun = tokio::time::Instant::now();
-    let result = if owned {
+    let result = {
         let (application, _probes) = Application::new(Vec::new());
         let mut config = options(context, transport);
         config.io.write_timeout = WRITE;
         let (session, _handle) = OwnedH2Session::new(application, config).expect("owned H2");
-        session.run().await
-    } else {
-        let handler: Rc<dyn HttpHandler> = Rc::new(FixtureHandler {
-            status: 200,
-            response_body: 0,
-            response_error: None,
-            invocations: Rc::new(Cell::new(0)),
-            request_body: Rc::new(Cell::new(0)),
-        });
-        let config = SessionConfig {
-            write_timeout: WRITE,
-            ..SessionConfig::default()
-        };
-        let (session, _handle) = UniplexSession::new_http2(
-            context,
-            TransportDirection::Downstream,
-            transport,
-            Some(handler),
-            config,
-            Http2SessionConfig::default(),
-        )
-        .expect("Uniplex H2");
         session.run().await
     };
     let ended_at = begun.elapsed().as_millis();
@@ -23236,26 +21593,19 @@ async fn stalled_write_end(context: WorkerContext, owned: bool) -> StalledWriteE
 }
 
 /// The owned driver hands its write timeout to the transport, which arms it only while a write
-/// pends: a transport that accepts no write fails the connection with `WRITE_TIMEOUT` and resets
-/// it, at the instant and in the way `UniplexSession` does.
+/// pends: a transport that accepts no write fails the connection with `WRITE_TIMEOUT` at
+/// that instant, and resets it.
 #[test]
-fn owned_write_stall_fails_the_connection_like_uniplex() {
-    let (owned, uniplex) = run_on_paused_worker(|context| {
-        Box::pin(async move {
-            let owned = stalled_write_end(context.clone(), true).await;
-            let uniplex = stalled_write_end(context, false).await;
-            (owned, uniplex)
-        })
-    });
+fn owned_write_stall_fails_the_connection_with_write_timeout() {
+    let owned = run_on_paused_worker(|context| Box::pin(stalled_write_end(context)));
     assert_eq!(
-        uniplex,
+        owned,
         StalledWriteEnd {
             ended_at: WRITE.as_millis(),
             error: Some(HttpErrorCode::WRITE_TIMEOUT),
             close: FixtureClose::Reset,
         }
     );
-    assert_eq!(owned, uniplex);
 }
 
 /// Response bytes the flow-control timer tests send on a stream: more than the 65,535 bytes of
@@ -23391,7 +21741,7 @@ fn connection_flow_control_timeout_fails_the_connection() {
     });
 }
 
-/// Activity restarts the flow-control timeout, as in `UniplexSession`. A PING halfway through the
+/// Activity restarts the flow-control timeout. A PING halfway through the
 /// timeout, and the PING reply written for it, move the stream reset to a full write timeout
 /// after the PING.
 #[test]
@@ -23497,12 +21847,11 @@ struct FlowWire {
 }
 
 /// Serves `flow_blocked_get(connection_blocked)` with a response of `body` bytes on the owned
-/// driver or on `UniplexSession`, both with `WRITE` as the write timeout and a zero GOAWAY
-/// timeout. A PING arrives at `ping_at`, if given, and the application drains the connection at
+/// driver, with `WRITE` as the write timeout and a zero GOAWAY timeout. A PING arrives at
+/// `ping_at`, if given, and the application drains the connection at
 /// `drain_at` if it is still open.
 async fn flow_wire(
     context: WorkerContext,
-    owned: bool,
     connection_blocked: bool,
     body: usize,
     ping_at: Option<Duration>,
@@ -23525,40 +21874,11 @@ async fn flow_wire(
     let begun = tokio::time::Instant::now();
     let done = Rc::new(Cell::new(false));
     type Run = Pin<Box<dyn Future<Output = Result<RunSummary, HttpError>>>>;
-    let (session, drain): (Run, Box<dyn Fn()>) = if owned {
+    let (session, drain): (Run, Box<dyn Fn()>) = {
         let (application, _probes) = Application::new(vec![Reply::Body(body)]);
         let mut config = options(context, transport);
         config.io.write_timeout = WRITE;
         let (session, handle) = OwnedH2Session::new(application, config).expect("owned H2");
-        (
-            Box::pin(session.run()),
-            Box::new(move || assert!(handle.initiate_drain().unwrap())),
-        )
-    } else {
-        let handler: Rc<dyn HttpHandler> = Rc::new(FixtureHandler {
-            status: 200,
-            response_body: body,
-            response_error: None,
-            invocations: Rc::new(Cell::new(0)),
-            request_body: Rc::new(Cell::new(0)),
-        });
-        let config = SessionConfig {
-            write_timeout: WRITE,
-            ..SessionConfig::default()
-        };
-        let http2 = Http2SessionConfig {
-            goaway_timeout: Duration::ZERO,
-            ..Http2SessionConfig::default()
-        };
-        let (session, handle) = UniplexSession::new_http2(
-            context,
-            TransportDirection::Downstream,
-            transport,
-            Some(handler),
-            config,
-            http2,
-        )
-        .expect("Uniplex H2");
         (
             Box::pin(session.run()),
             Box::new(move || assert!(handle.initiate_drain().unwrap())),
@@ -23622,20 +21942,10 @@ fn assert_timeline(
     timeline: &[(u64, StreamId, H2ErrorCode)],
     expected: &[(Duration, StreamId, H2ErrorCode)],
 ) {
-    let at = |expected: &[(Duration, StreamId, H2ErrorCode)]| -> Vec<(u64, StreamId, H2ErrorCode)> {
-        expected
-            .iter()
-            .map(|(at, stream, code)| (at.as_millis() as u64, *stream, *code))
-            .collect()
-    };
-    assert_same_timeline(timeline, &at(expected));
-}
-
-/// Asserts the same frames, each seen within the millisecond the timelines sample at.
-fn assert_same_timeline(
-    owned: &[(u64, StreamId, H2ErrorCode)],
-    uniplex: &[(u64, StreamId, H2ErrorCode)],
-) {
+    let expected: Vec<(u64, StreamId, H2ErrorCode)> = expected
+        .iter()
+        .map(|(at, stream, code)| (at.as_millis() as u64, *stream, *code))
+        .collect();
     let frames = |timeline: &[(u64, StreamId, H2ErrorCode)]| -> Vec<(StreamId, H2ErrorCode)> {
         timeline
             .iter()
@@ -23643,101 +21953,81 @@ fn assert_same_timeline(
             .collect()
     };
     assert_eq!(
-        frames(owned),
-        frames(uniplex),
-        "owned {owned:?}, uniplex {uniplex:?}"
+        frames(timeline),
+        frames(&expected),
+        "timeline {timeline:?}, expected {expected:?}"
     );
-    for ((owned_at, ..), (uniplex_at, ..)) in owned.iter().zip(uniplex) {
+    for ((at, ..), (expected_at, ..)) in timeline.iter().zip(&expected) {
         assert!(
-            owned_at.abs_diff(*uniplex_at) <= 1,
-            "owned {owned:?}, uniplex {uniplex:?}"
+            at.abs_diff(*expected_at) <= 1,
+            "timeline {timeline:?}, expected {expected:?}"
         );
     }
 }
 
-/// Flow-control timeouts, owned against `UniplexSession` on the same paused clock: a response
-/// blocked on its stream window is reset with FLOW_CONTROL_ERROR at the write timeout and the
-/// connection drains later, and one blocked on the connection window fails the connection with
-/// GOAWAY(FLOW_CONTROL_ERROR) and then FIN at the write timeout. Both drivers write the same
-/// frames at the same instants and end with the same result. (They end the transport
-/// differently, which is not a timer property: the owned driver closes the transport where
-/// `UniplexSession` shuts down its write side.)
+/// Flow-control timeouts on a paused clock: a response blocked on its stream window is
+/// reset with FLOW_CONTROL_ERROR at the write timeout and the connection drains later, and
+/// one blocked on the connection window fails the connection with
+/// GOAWAY(FLOW_CONTROL_ERROR) at the write timeout and closes the transport.
 #[test]
-fn owned_flow_control_timeouts_match_uniplex() {
+fn owned_flow_control_timeouts_reset_or_fail() {
     let drain_at = 3 * WRITE;
     for connection_blocked in [false, true] {
-        let (owned, uniplex) = run_on_paused_worker(move |context| {
+        let owned = run_on_paused_worker(move |context| {
             Box::pin(async move {
-                let owned = flow_wire(
+                flow_wire(
                     context.clone(),
-                    true,
                     connection_blocked,
                     FLOW_BODY,
                     None,
                     drain_at,
                 )
-                .await;
-                let uniplex = flow_wire(
-                    context,
-                    false,
-                    connection_blocked,
-                    FLOW_BODY,
-                    None,
-                    drain_at,
-                )
-                .await;
-                (owned, uniplex)
+                .await
             })
         });
-        assert_same_timeline(&owned.resets, &uniplex.resets);
-        assert_same_timeline(&owned.goaways, &uniplex.goaways);
-        assert_eq!(owned.header_statuses, uniplex.header_statuses);
-        assert_eq!(owned.body_bytes, uniplex.body_bytes);
-        assert_eq!(owned.error, uniplex.error);
+        assert_eq!(
+            owned.body_bytes, 65_535,
+            "one send window went out before the response blocked"
+        );
         let timeout = [(WRITE, StreamId::new(1), H2ErrorCode::FLOW_CONTROL_ERROR)];
         if connection_blocked {
-            assert_eq!(
-                (owned.close, uniplex.close),
-                (FixtureClose::Closed, FixtureClose::ShutdownWrite)
-            );
+            assert_eq!(owned.close, FixtureClose::Closed);
             assert!(owned.resets.is_empty());
             assert_timeline(&owned.goaways, &timeout);
             assert_eq!(owned.error, Some(HttpErrorCode::FLOW_CONTROL_ERROR));
         } else {
             assert_timeline(&owned.resets, &timeout);
+            // The reset leaves the connection open, so the later drain still
+            // writes both of its GOAWAYs, naming the reset stream last.
+            assert_timeline(
+                &owned.goaways,
+                &[
+                    (drain_at, GOAWAY_MAX, H2ErrorCode::NO_ERROR),
+                    (drain_at, StreamId::new(1), H2ErrorCode::NO_ERROR),
+                ],
+            );
             assert_eq!(owned.error, None);
         }
     }
 }
 
-/// `UniplexSession`'s HTTP/2 buffer timeout becomes a flow-control timeout on the owned driver.
-/// A response blocked on its stream window fills Uniplex's egress body queue, which arms a buffer
-/// deadline that activity does not move. A PING halfway through the write timeout moves only the
-/// flow deadline, so Uniplex's buffer timeout fires first and fails the stream's source with
-/// READ_TIMEOUT ("timed out waiting for buffer space"). The owned driver reads response body only
-/// within credit and has no egress body queue to time. The PING restarts its flow-control
-/// timeout, which resets the stream with FLOW_CONTROL_ERROR a full write timeout after the PING.
+/// The driver reads a response body only within credit, so a response blocked on its
+/// stream window has only a flow-control timeout. A PING halfway through the write timeout
+/// restarts that timeout, which resets the stream with FLOW_CONTROL_ERROR a full write
+/// timeout after the PING.
 #[test]
-fn uniplex_buffer_timeout_is_a_flow_control_timeout_on_the_owned_driver() {
-    // Enough that what the window holds back fills Uniplex's 65,535-byte egress body queue.
+fn a_ping_restarts_the_flow_control_timeout() {
     const BUFFER_BODY: usize = 256 << 10;
     let drain_at = 3 * WRITE;
     let ping_at = WRITE / 2;
-    let (owned, uniplex) = run_on_paused_worker(move |context| {
-        Box::pin(async move {
-            let owned = flow_wire(
-                context.clone(),
-                true,
-                false,
-                BUFFER_BODY,
-                Some(ping_at),
-                drain_at,
-            )
-            .await;
-            let uniplex =
-                flow_wire(context, false, false, BUFFER_BODY, Some(ping_at), drain_at).await;
-            (owned, uniplex)
-        })
+    let owned = run_on_paused_worker(move |context| {
+        Box::pin(flow_wire(
+            context,
+            false,
+            BUFFER_BODY,
+            Some(ping_at),
+            drain_at,
+        ))
     });
     assert_timeline(
         &owned.resets,
@@ -23747,17 +22037,8 @@ fn uniplex_buffer_timeout_is_a_flow_control_timeout_on_the_owned_driver() {
             H2ErrorCode::FLOW_CONTROL_ERROR,
         )],
     );
-    // Uniplex's buffer timeout fails the source with READ_TIMEOUT, which resets the stream with
-    // INTERNAL_ERROR, at the buffer deadline the PING did not move.
-    assert_timeline(
-        &uniplex.resets,
-        &[(WRITE, StreamId::new(1), H2ErrorCode::INTERNAL_ERROR)],
-    );
-    assert_eq!(owned.header_statuses, uniplex.header_statuses);
-    assert_eq!(owned.body_bytes, uniplex.body_bytes);
-    assert_same_timeline(&owned.goaways, &uniplex.goaways);
     assert_eq!(owned.error, None);
-    assert_eq!(uniplex.error, None);
+    assert_eq!(owned.header_statuses, [(StreamId::new(1), 200)]);
 }
 
 /// `streams` GETs whose responses each need `extra` bytes beyond the 65,535-byte stream window,
@@ -24393,8 +22674,8 @@ enum Stall {
     /// The application sends its head immediately and reads the request body before its
     /// one-byte response body.
     BodyAfterHead,
-    /// No request body stalls: the application's response head fails with `READ_TIMEOUT`, as a
-    /// response source whose head read times out does on `UniplexSession`.
+    /// No request body stalls: the application's response head fails with `READ_TIMEOUT`,
+    /// as a response source's timed-out head read does.
     HeadError,
     /// As `Handler`, but the owned application responds to the read timeout with its own 408 head,
     /// in the poll that observed it, as the server's handler adapter does.
@@ -24402,47 +22683,6 @@ enum Stall {
     /// The handler reads the request body. When a read times out it awaits this cleanup (a
     /// sleep, if nonzero), then responds with this status and a 4-byte body.
     CleanupThenAnswer(u16, Duration),
-}
-
-/// Reads the request body as `FixtureHandler` does. When a read times out, awaits `cleanup` (a
-/// sleep, if nonzero) and responds with `status` and the body `rrrr`.
-struct CleanupThenAnswerHandler {
-    status: u16,
-    cleanup: Duration,
-}
-
-impl HttpHandler for CleanupThenAnswerHandler {
-    fn handle_request(
-        &self,
-        _context: HandlerSessionContext,
-        mut request: HttpSourceHolder,
-    ) -> LocalHandlerFuture {
-        let (status, cleanup) = (self.status, self.cleanup);
-        Box::pin(async move {
-            request.read_header_event().await?;
-            loop {
-                match request.read_body_event(u32::MAX).await {
-                    Ok(event) if event.eom() => break,
-                    Ok(event) => {
-                        if let HttpBodyEventKind::Suspend(resume) = event.into_kind() {
-                            let _ = resume.await;
-                        }
-                    }
-                    Err(error) if error.code() == HttpErrorCode::READ_TIMEOUT => {
-                        if !cleanup.is_zero() {
-                            tokio::time::sleep(cleanup).await;
-                        }
-                        let response =
-                            HttpFixedSource::make_fixed_response(status, Some(queue(b"rrrr")))
-                                .expect("fixture response");
-                        return Ok(HttpSourceHolder::new(Box::new(response)));
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            panic!("the request body stalls");
-        })
-    }
 }
 
 /// What a downstream driver wrote for one request whose body stalls.
@@ -24458,114 +22698,6 @@ struct StreamReadWire {
     /// How the test's read of a held request body ended, and when.
     held_read: Option<(u64, HttpErrorCode, Vec<u8>)>,
     result: Result<(), HttpErrorCode>,
-}
-
-/// A response whose head never arrives, so a handler that returned it is inactive while the
-/// response head is still unsent.
-struct UnsentHead;
-
-impl HttpSource for UnsentHead {
-    fn read_header_event(&mut self) -> LocalSourceFuture<Result<HttpHeaderEvent, HttpError>> {
-        Box::pin(std::future::pending())
-    }
-
-    fn read_body_event(
-        &mut self,
-        _maximum: u32,
-    ) -> LocalSourceFuture<Result<HttpBodyEvent, HttpError>> {
-        Box::pin(std::future::pending())
-    }
-
-    fn stop_reading(&mut self, _error: Option<HttpErrorCode>) {}
-}
-
-/// Holds the request and responds with `head_sent`'s response: a header-only 200 with
-/// `Content-Length: 0`, as the fixture application's, or `UnsentHead`.
-struct HoldingHandler {
-    held: Rc<RefCell<Option<HttpSourceHolder>>>,
-    head_sent: bool,
-}
-
-impl HttpHandler for HoldingHandler {
-    fn handle_request(
-        &self,
-        _context: HandlerSessionContext,
-        mut request: HttpSourceHolder,
-    ) -> LocalHandlerFuture {
-        let held = Rc::clone(&self.held);
-        let head_sent = self.head_sent;
-        Box::pin(async move {
-            request.read_header_event().await?;
-            held.replace(Some(request));
-            let response: Box<dyn HttpSource> = if head_sent {
-                Box::new(
-                    HttpFixedSource::make_fixed_response(200, Some(queue(&[]))).expect("fixed 200"),
-                )
-            } else {
-                Box::new(UnsentHead)
-            };
-            Ok(HttpSourceHolder::new(response))
-        })
-    }
-}
-
-/// Sends a 200 with `Content-Length: 1` immediately and reads the request body, awaiting each
-/// suspend's resume, before its one body byte.
-struct BodyAfterHeadHandler;
-
-struct BodyAfterHeadSource(Rc<RefCell<HttpSourceHolder>>);
-
-impl HttpHandler for BodyAfterHeadHandler {
-    fn handle_request(
-        &self,
-        _context: HandlerSessionContext,
-        mut request: HttpSourceHolder,
-    ) -> LocalHandlerFuture {
-        Box::pin(async move {
-            request.read_header_event().await?;
-            Ok(HttpSourceHolder::new(Box::new(BodyAfterHeadSource(
-                Rc::new(RefCell::new(request)),
-            ))))
-        })
-    }
-}
-
-impl HttpSource for BodyAfterHeadSource {
-    fn read_header_event(&mut self) -> LocalSourceFuture<Result<HttpHeaderEvent, HttpError>> {
-        let mut response = HttpMessage::new();
-        response.set_status_code(200).unwrap();
-        response.set_http_version(1, 1);
-        response
-            .headers_mut()
-            .set(HttpHeaderCode::ContentLength, b"1");
-        Box::pin(std::future::ready(Ok(HttpHeaderEvent::new(
-            response, false,
-        )
-        .unwrap())))
-    }
-
-    fn read_body_event(
-        &mut self,
-        _maximum: u32,
-    ) -> LocalSourceFuture<Result<HttpBodyEvent, HttpError>> {
-        let request = Rc::clone(&self.0);
-        Box::pin(async move {
-            loop {
-                let read = request.borrow_mut().read_body_event(u32::MAX);
-                let event = read.await?;
-                if event.eom() {
-                    return Ok(HttpBodyEvent::body(queue(b"r"), true));
-                }
-                if let HttpBodyEventKind::Suspend(resume) = event.into_kind() {
-                    let _ = resume.await;
-                }
-            }
-        })
-    }
-
-    fn stop_reading(&mut self, error: Option<HttpErrorCode>) {
-        self.0.borrow_mut().stop_reading(error);
-    }
 }
 
 /// Reads a held request body until it fails, awaiting each suspend's resume, and returns the
@@ -24599,13 +22731,11 @@ async fn read_held_body(
     }
 }
 
-/// Serves `input` on the owned driver (the fixture application) or on `UniplexSession` (a
-/// handler that does the same), both with `STREAM_READ` as the stream read timeout and every
+/// Serves `input` on the owned driver, with `STREAM_READ` as the stream read timeout and every
 /// other timeout zero. `stall` selects how the request body is consumed. The application drains
 /// the connection at `drain_at` if it is still open.
 async fn stream_read_wire(
     context: WorkerContext,
-    owned: bool,
     stall: Stall,
     input: Vec<u8>,
     drain_at: Duration,
@@ -24622,7 +22752,7 @@ async fn stream_read_wire(
     let held_by_test = matches!(stall, Stall::HeldHeadUnsent | Stall::HeldHeadSent);
     type Run = Pin<Box<dyn Future<Output = Result<RunSummary, HttpError>>>>;
     type Held = Box<dyn Fn() -> Option<HttpSourceHolder>>;
-    let (session, drain, held): (Run, Box<dyn Fn()>, Held) = if owned {
+    let (session, drain, held): (Run, Box<dyn Fn()>, Held) = {
         let reply = match stall {
             Stall::BodyAfterHead => Reply::Body(1),
             Stall::CleanupThenAnswer(..) => Reply::Body(4),
@@ -24649,52 +22779,6 @@ async fn stream_read_wire(
                 let probe = probes.borrow().first().cloned()?;
                 probe.held_body.borrow_mut().take()
             }),
-        )
-    } else {
-        let held = Rc::new(RefCell::new(None));
-        let handler: Rc<dyn HttpHandler> = match stall {
-            Stall::Handler | Stall::AnsweredHandler => Rc::new(FixtureHandler {
-                status: 200,
-                response_body: 0,
-                response_error: None,
-                invocations: Rc::new(Cell::new(0)),
-                request_body: Rc::new(Cell::new(0)),
-            }),
-            Stall::HeldHeadUnsent | Stall::HeldHeadSent => Rc::new(HoldingHandler {
-                held: Rc::clone(&held),
-                head_sent: matches!(stall, Stall::HeldHeadSent),
-            }),
-            Stall::BodyAfterHead => Rc::new(BodyAfterHeadHandler),
-            Stall::CleanupThenAnswer(status, cleanup) => {
-                Rc::new(CleanupThenAnswerHandler { status, cleanup })
-            }
-            Stall::HeadError => Rc::new(FixtureHandler {
-                status: 200,
-                response_body: 0,
-                response_error: Some(HttpErrorCode::READ_TIMEOUT),
-                invocations: Rc::new(Cell::new(0)),
-                request_body: Rc::new(Cell::new(0)),
-            }),
-        };
-        let OwnedH2Options {
-            context,
-            transport,
-            io,
-            http2,
-        } = config;
-        let (session, handle) = UniplexSession::new_http2(
-            context,
-            TransportDirection::Downstream,
-            transport,
-            Some(handler),
-            io,
-            http2,
-        )
-        .expect("Uniplex H2");
-        (
-            Box::pin(session.run()),
-            Box::new(move || assert!(handle.initiate_drain().unwrap())),
-            Box::new(move || held.borrow_mut().take()),
         )
     };
     let monitor = async {
@@ -24758,9 +22842,9 @@ async fn stream_read_wire(
     }
 }
 
-/// Runs `stall` on `UniplexSession`, then on the owned driver, on one paused clock, over a POST
+/// Runs `stall` on the owned driver on a paused clock, over a POST
 /// whose 5 body bytes arrive without END_STREAM (or a GET, for `Stall::HeadError`).
-fn stream_read_wires(stall: Stall) -> (StreamReadWire, StreamReadWire) {
+fn stream_read_wires(stall: Stall) -> StreamReadWire {
     let input = move || match stall {
         Stall::HeadError => ready_owner_requests(1).1,
         _ => peer_incomplete_post_bytes(5),
@@ -24768,9 +22852,7 @@ fn stream_read_wires(stall: Stall) -> (StreamReadWire, StreamReadWire) {
     run_on_paused_worker(move |context| {
         Box::pin(async move {
             let drain_at = 3 * STREAM_READ;
-            let uniplex = stream_read_wire(context.clone(), false, stall, input(), drain_at).await;
-            let owned = stream_read_wire(context, true, stall, input(), drain_at).await;
-            (owned, uniplex)
+            stream_read_wire(context, stall, input(), drain_at).await
         })
     })
 }
@@ -24785,217 +22867,191 @@ fn assert_held_read_timed_out(wire: &StreamReadWire, at: Duration) {
     assert!(read_at.abs_diff(at.as_millis() as u64) <= 1, "{wire:?}");
 }
 
-/// Asserts the same response heads, resets and GOAWAYs at the same instants, the same bytes and
-/// the same result.
-fn assert_same_stream_read_wire(owned: &StreamReadWire, uniplex: &StreamReadWire) {
-    let heads = |wire: &StreamReadWire| -> Vec<(StreamId, u16)> {
-        wire.statuses
-            .iter()
-            .map(|(_, stream, status)| (*stream, *status))
-            .collect()
-    };
-    assert_eq!(
-        heads(owned),
-        heads(uniplex),
-        "owned {owned:?}, uniplex {uniplex:?}"
-    );
-    for ((owned_at, ..), (uniplex_at, ..)) in owned.statuses.iter().zip(&uniplex.statuses) {
-        assert!(
-            owned_at.abs_diff(*uniplex_at) <= 1,
-            "owned {owned:?}, uniplex {uniplex:?}"
-        );
-    }
-    assert_same_timeline(&owned.resets, &uniplex.resets);
-    assert_same_timeline(&owned.goaways, &uniplex.goaways);
-    assert_eq!(
-        owned.written, uniplex.written,
-        "owned {owned:?}, uniplex {uniplex:?}"
-    );
-    assert_eq!(owned.result, uniplex.result);
-}
-
-/// A request whose handler is blocked on its body gets a 408 at the stream read timeout, owned
-/// against `UniplexSession` on the same paused clock: the same frames at the same instants and
-/// the same bytes, then the same drain. Both handlers read the 5 buffered bytes, then await the
-/// source's suspend event, whose wait times out first (the handler reads on), then the next read
-/// times out: 408 at twice the stream read timeout.
+/// A request whose handler is blocked on its body gets a 408 at the stream read timeout, on
+/// a paused clock. The handler reads the 5 buffered bytes, then awaits the source's suspend
+/// event, whose wait times out first (the handler reads on), then the next read times out:
+/// 408 at twice the stream read timeout, then a clean drain.
 #[test]
-fn stalled_request_body_gets_408_like_uniplex() {
-    let (owned, uniplex) = stream_read_wires(Stall::Handler);
+fn stalled_request_body_gets_408() {
+    let owned = stream_read_wires(Stall::Handler);
     let stream_read = STREAM_READ.as_millis() as u64;
     assert_eq!(
-        uniplex
+        owned
             .statuses
             .iter()
             .map(|(_, stream, status)| (*stream, *status))
             .collect::<Vec<_>>(),
         [(StreamId::new(1), 408)],
-        "uniplex {uniplex:?}"
+        "owned {owned:?}"
     );
     assert!(
-        uniplex.statuses[0].0.abs_diff(2 * stream_read) <= 1,
-        "uniplex {uniplex:?}"
+        owned.statuses[0].0.abs_diff(2 * stream_read) <= 1,
+        "owned {owned:?}"
     );
-    assert!(uniplex.resets.is_empty(), "uniplex {uniplex:?}");
-    assert_same_stream_read_wire(&owned, &uniplex);
+    assert!(owned.resets.is_empty(), "owned {owned:?}");
+    assert_eq!(owned.result, Ok(()), "owned {owned:?}");
+    assert!(
+        !owned.goaways.is_empty()
+            && owned
+                .goaways
+                .iter()
+                .all(|(_, _, code)| *code == H2ErrorCode::NO_ERROR),
+        "the drain that follows is clean: owned {owned:?}"
+    );
+    assert!(owned.written.0 > 0, "owned {owned:?}");
 }
 
 /// A held request body whose read times out outside the application's poll, while the response
-/// head is unsent, gets a 408, as on `UniplexSession` when the handler has returned a response
-/// that has not produced its head. The frames and bytes match, and the reader gets the same read
-/// timeout.
+/// head is unsent, gets a 408. The handler has returned a response that has not
+/// produced its head. The reader gets the read timeout, and the stream
+/// isn't reset.
 #[test]
-fn held_request_body_timeout_before_the_head_gets_408_like_uniplex() {
-    let (owned, uniplex) = stream_read_wires(Stall::HeldHeadUnsent);
-    assert_held_read_timed_out(&uniplex, 2 * STREAM_READ);
+fn held_request_body_timeout_before_the_head_gets_408() {
+    let owned = stream_read_wires(Stall::HeldHeadUnsent);
     assert_held_read_timed_out(&owned, 2 * STREAM_READ);
     assert_eq!(
-        uniplex
+        owned
             .statuses
             .iter()
             .map(|(_, stream, status)| (*stream, *status))
             .collect::<Vec<_>>(),
         [(StreamId::new(1), 408)],
-        "uniplex {uniplex:?}"
+        "owned {owned:?}"
     );
-    assert!(uniplex.resets.is_empty(), "uniplex {uniplex:?}");
-    assert_same_stream_read_wire(&owned, &uniplex);
+    assert!(owned.resets.is_empty(), "owned {owned:?}");
 }
 
-/// A held request body whose read times out after the response went out resets the stream as
-/// `UniplexSession` does.
+/// A held request body whose read times out after the response went out resets the stream.
 #[test]
-fn held_request_body_timeout_after_the_head_resets_like_uniplex() {
-    let (owned, uniplex) = stream_read_wires(Stall::HeldHeadSent);
-    assert_held_read_timed_out(&uniplex, 2 * STREAM_READ);
+fn held_request_body_timeout_after_the_head_resets() {
+    let owned = stream_read_wires(Stall::HeldHeadSent);
     assert_held_read_timed_out(&owned, 2 * STREAM_READ);
     assert_eq!(
-        uniplex
+        owned
             .resets
             .iter()
             .map(|(_, stream, code)| (*stream, *code))
             .collect::<Vec<_>>(),
         [(StreamId::new(1), H2ErrorCode::CANCEL)],
-        "uniplex {uniplex:?}"
+        "owned {owned:?}"
     );
-    assert_same_stream_read_wire(&owned, &uniplex);
 }
 
 /// A response body that waits on a request body whose read times out after the response head
-/// went out resets the stream with CANCEL, as on `UniplexSession`: the request body's failure,
-/// published while the response body was polled, is handled before the poll's result (Uniplex
-/// runs the source's completion callback before the egress producer's failure).
+/// went out resets the stream with CANCEL: the request body's failure, published while the
+/// response body was polled, is handled before the poll's result.
 #[test]
-fn request_body_timeout_after_a_sent_head_resets_like_uniplex() {
-    let (owned, uniplex) = stream_read_wires(Stall::BodyAfterHead);
+fn request_body_timeout_after_a_sent_head_resets() {
+    let owned = stream_read_wires(Stall::BodyAfterHead);
     assert_eq!(
-        uniplex
+        owned
             .resets
             .iter()
             .map(|(_, stream, code)| (*stream, *code))
             .collect::<Vec<_>>(),
         [(StreamId::new(1), H2ErrorCode::CANCEL)],
-        "uniplex {uniplex:?}"
+        "owned {owned:?}"
     );
-    assert_same_stream_read_wire(&owned, &uniplex);
 }
 
 /// A `READ_TIMEOUT` response head that no request body read caused resets the stream with
-/// INTERNAL_ERROR, as `UniplexSession` resets a stream whose response source fails its head read
-/// with it. Only a request body read timeout leads to a 408.
+/// INTERNAL_ERROR. Only a request body read timeout leads to a 408.
 #[test]
-fn response_head_read_timeout_resets_like_uniplex() {
-    let (owned, uniplex) = stream_read_wires(Stall::HeadError);
+fn response_head_read_timeout_resets() {
+    let owned = stream_read_wires(Stall::HeadError);
     assert_eq!(
-        uniplex
+        owned
             .resets
             .iter()
             .map(|(_, stream, code)| (*stream, *code))
             .collect::<Vec<_>>(),
         [(StreamId::new(1), H2ErrorCode::INTERNAL_ERROR)],
-        "uniplex {uniplex:?}"
+        "owned {owned:?}"
     );
-    assert!(uniplex.statuses.is_empty(), "uniplex {uniplex:?}");
-    assert_same_stream_read_wire(&owned, &uniplex);
+    assert!(owned.statuses.is_empty(), "owned {owned:?}");
 }
 
 /// An application that responds to the request body's read timeout with its own 408 head in the
-/// poll that observed it, as the server's handler adapter does, gets the same wire as
-/// `UniplexSession`: one 408 and no RST_STREAM after it. The read timeout is handled before the
-/// polled head, as the session core handles the source's completion before the handler result.
+/// poll that observed it, as the server's handler adapter does, gets one 408 and no
+/// RST_STREAM after it. The read timeout is handled before the
+/// polled head, because the driver handles the source's completion before the handler result.
 #[test]
-fn application_408_for_a_stalled_request_body_matches_uniplex() {
-    let (owned, uniplex) = stream_read_wires(Stall::AnsweredHandler);
-    assert!(uniplex.resets.is_empty(), "uniplex {uniplex:?}");
-    assert_same_stream_read_wire(&owned, &uniplex);
+fn application_408_for_a_stalled_request_body_is_kept() {
+    let owned = stream_read_wires(Stall::AnsweredHandler);
+    assert_eq!(
+        owned
+            .statuses
+            .iter()
+            .map(|(_, stream, status)| (*stream, *status))
+            .collect::<Vec<_>>(),
+        [(StreamId::new(1), 408)],
+        "{owned:?}"
+    );
+    assert!(owned.resets.is_empty(), "{owned:?}");
 }
 
 /// A running handler whose request body read times out keeps running. Its own 408 after a
-/// cleanup goes out with its body, as `UniplexSession` waits for an active handler and keeps the
-/// handler's 408.
+/// cleanup goes out with its body, because the driver waits for an active handler and
+/// keeps the handler's 408.
 #[test]
-fn running_handlers_own_408_after_a_read_timeout_is_kept_like_uniplex() {
-    let (owned, uniplex) = stream_read_wires(Stall::CleanupThenAnswer(408, CLEANUP));
+fn running_handlers_own_408_after_a_read_timeout_is_kept() {
+    let owned = stream_read_wires(Stall::CleanupThenAnswer(408, CLEANUP));
     let answered = (2 * STREAM_READ + CLEANUP).as_millis() as u64;
     assert_eq!(
-        uniplex
+        owned
             .statuses
             .iter()
             .map(|(_, stream, status)| (*stream, *status))
             .collect::<Vec<_>>(),
         [(StreamId::new(1), 408)],
-        "uniplex {uniplex:?}"
+        "owned {owned:?}"
     );
     assert!(
-        uniplex.statuses[0].0.abs_diff(answered) <= 1,
-        "the handler's 408 follows its cleanup: uniplex {uniplex:?}"
+        owned.statuses[0].0.abs_diff(answered) <= 1,
+        "the handler's 408 follows its cleanup: owned {owned:?}"
     );
-    assert!(uniplex.resets.is_empty(), "uniplex {uniplex:?}");
-    assert_same_stream_read_wire(&owned, &uniplex);
+    assert!(owned.resets.is_empty(), "owned {owned:?}");
 }
 
 /// A running handler that responds to its request body's read timeout with its own 408 in the
-/// poll that observed it keeps that 408 and its body, as `UniplexSession` handles the source's
+/// poll that observed it keeps that 408 and its body. The driver handles the source's
 /// completion while the handler is still active, before the handler's result. The driver checks
 /// whether the handler ran before that poll, not after it.
 #[test]
-fn running_handlers_own_408_in_the_timed_out_poll_is_kept_like_uniplex() {
-    let (owned, uniplex) = stream_read_wires(Stall::CleanupThenAnswer(408, Duration::ZERO));
+fn running_handlers_own_408_in_the_timed_out_poll_is_kept() {
+    let owned = stream_read_wires(Stall::CleanupThenAnswer(408, Duration::ZERO));
     assert_eq!(
-        uniplex
+        owned
             .statuses
             .iter()
             .map(|(_, stream, status)| (*stream, *status))
             .collect::<Vec<_>>(),
         [(StreamId::new(1), 408)],
-        "uniplex {uniplex:?}"
+        "owned {owned:?}"
     );
-    assert!(uniplex.resets.is_empty(), "uniplex {uniplex:?}");
-    assert_same_stream_read_wire(&owned, &uniplex);
+    assert!(owned.resets.is_empty(), "owned {owned:?}");
 }
 
 /// If a running handler's request body read times out and the handler then responds with
-/// anything but 408, its response is replaced with a bare 408, as `UniplexSession` replaces an
-/// active handler's response that is not the expected 408.
+/// anything but 408, the driver replaces its response with a bare 408.
 #[test]
-fn running_handlers_non_408_after_a_read_timeout_becomes_408_like_uniplex() {
-    let (owned, uniplex) = stream_read_wires(Stall::CleanupThenAnswer(200, CLEANUP));
+fn running_handlers_non_408_after_a_read_timeout_becomes_408() {
+    let owned = stream_read_wires(Stall::CleanupThenAnswer(200, CLEANUP));
     let answered = (2 * STREAM_READ + CLEANUP).as_millis() as u64;
     assert_eq!(
-        uniplex
+        owned
             .statuses
             .iter()
             .map(|(_, stream, status)| (*stream, *status))
             .collect::<Vec<_>>(),
         [(StreamId::new(1), 408)],
-        "uniplex {uniplex:?}"
+        "owned {owned:?}"
     );
     assert!(
-        uniplex.statuses[0].0.abs_diff(answered) <= 1,
-        "the replacement waits for the handler: uniplex {uniplex:?}"
+        owned.statuses[0].0.abs_diff(answered) <= 1,
+        "the replacement waits for the handler: owned {owned:?}"
     );
-    assert!(uniplex.resets.is_empty(), "uniplex {uniplex:?}");
-    assert_same_stream_read_wire(&owned, &uniplex);
+    assert!(owned.resets.is_empty(), "owned {owned:?}");
 }
 
 /// A downstream session over `reads` that responds with `replies`, with the given stream read
@@ -25666,21 +23722,6 @@ impl SessionTransport for InlineCompletionWakes {
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.inner.close_with_reset(context)
     }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
-    }
 }
 
 /// One SSE response's feed: the test pushes events and wakes the stream's owner.
@@ -25960,7 +24001,7 @@ fn inline_read_wake_polls(through_reader: bool) -> usize {
                 let (transport, wakes) =
                     InlineCompletionWakes::wrap(Rc::new(UntimedReads(fixture)));
                 let transport: Rc<dyn SessionTransport> = if through_reader {
-                    crate::uniplex_tests::ReaderTransport::new(transport).0
+                    crate::http1_tests::ReaderTransport::new(transport).0
                 } else {
                     transport
                 };
@@ -26231,21 +24272,6 @@ impl SessionTransport for PanickingInlineWrite {
     fn close_with_reset(&self, context: &WorkerContext) -> Result<(), HttpError> {
         self.inner.close_with_reset(context)
     }
-
-    fn byte_event_capability(
-        &self,
-        context: &WorkerContext,
-    ) -> Result<ByteEventCapability, HttpError> {
-        self.inner.byte_event_capability(context)
-    }
-
-    fn register_byte_event(
-        &self,
-        context: &WorkerContext,
-        registration: HttpByteEventRegistration,
-    ) -> Result<(), ByteEventRegistrationError> {
-        self.inner.register_byte_event(context, registration)
-    }
 }
 
 /// A write poll that wakes the session and panics leaves the session to abort, keep polling the
@@ -26372,7 +24398,7 @@ fn requests_over_a_reader_and_write_queue(requests: usize) -> ServedWindow {
             }
             let queued = QueuedFixtureTransport::new(reads);
             queued.probe.borrow_mut().complete_inline = true;
-            let (transport, reads) = crate::uniplex_tests::ReaderTransport::new(queued);
+            let (transport, reads) = crate::http1_tests::ReaderTransport::new(queued);
             let (application, probes) = Application::new(vec![Reply::Body(128); requests]);
             let (session, handle) =
                 OwnedH2Session::new(application, options(context, transport)).unwrap();
@@ -26467,28 +24493,10 @@ enum ClosedStreamAnswer {
     Fail,
 }
 
-/// Answers each request with a response that fails at once.
-struct FailedResponseHandler;
-
-impl HttpHandler for FailedResponseHandler {
-    fn handle_request(
-        &self,
-        _context: HandlerSessionContext,
-        _request: HttpSourceHolder,
-    ) -> LocalHandlerFuture {
-        Box::pin(async {
-            Ok(HttpSourceHolder::new(Box::new(HttpErrorSource::new(
-                HttpError::with_message(HttpErrorCode::INTERNAL_ERROR, b"scripted response error"),
-            ))))
-        })
-    }
-}
-
-/// Serves `requests` and then `frames`, read with EOF, on the owned driver (`owned`) or
-/// `UniplexSession`, both configured as `options` with `abort_streams_on_eof`, then
-/// `configure`, with applications that answer as `answer`.
+/// Serves `requests` and then `frames`, read with EOF, on the owned driver,
+/// configured as `options` with `abort_streams_on_eof` and then `configure`, with an
+/// application that answers as `answer`.
 fn closed_stream_run(
-    owned: bool,
     requests: &[Vec<u8>],
     frames: &[Vec<u8>],
     answer: ClosedStreamAnswer,
@@ -26512,42 +24520,19 @@ fn closed_stream_run(
             config.http2.abort_streams_on_eof = true;
             configure(&mut config);
             let run = async {
-                if owned && answer == ClosedStreamAnswer::Respond {
+                if answer == ClosedStreamAnswer::Respond {
                     let (session, _) =
                         OwnedH2Session::new(MethodApplication(Rc::default()), config).unwrap();
                     return session.run().await;
                 }
-                if owned && answer == ClosedStreamAnswer::Fail {
+                if answer == ClosedStreamAnswer::Fail {
                     let (mut application, _) = Application::new(vec![Reply::Body(0)]);
                     application.response_head_error = Some(HttpErrorCode::INTERNAL_ERROR);
                     let (session, _) = OwnedH2Session::new(application, config).unwrap();
                     return session.run().await;
                 }
-                if owned {
-                    let (session, _) =
-                        OwnedH2Session::new(HeldApplication(Rc::default()), config).unwrap();
-                    return session.run().await;
-                }
-                let OwnedH2Options {
-                    context,
-                    transport,
-                    io,
-                    http2,
-                } = config;
-                let handler: Rc<dyn HttpHandler> = match answer {
-                    ClosedStreamAnswer::Hold => Rc::new(HeldStreamHandler(Rc::default())),
-                    ClosedStreamAnswer::Respond => Rc::new(MethodHandler(Rc::default())),
-                    ClosedStreamAnswer::Fail => Rc::new(FailedResponseHandler),
-                };
-                let (session, _) = UniplexSession::new_http2(
-                    context,
-                    TransportDirection::Downstream,
-                    transport,
-                    Some(handler),
-                    io,
-                    http2,
-                )
-                .unwrap();
+                let (session, _) =
+                    OwnedH2Session::new(HeldApplication(Rc::default()), config).unwrap();
                 session.run().await
             };
             let script = async {
@@ -26608,126 +24593,109 @@ fn stream_closed_reset(stream: u64) -> ClosedStreamRun {
 }
 
 /// RFC 9113: DATA or HEADERS on a stream that the peer ended while the server still holds the
-/// response (half-closed (remote)) is a stream error of type STREAM_CLOSED, on both drivers.
+/// response (half-closed (remote)) is a stream error of type STREAM_CLOSED.
 /// WINDOW_UPDATE and PRIORITY on such a stream are not.
 #[test]
 fn frames_on_a_half_closed_stream_get_stream_closed() {
-    for owned in [true, false] {
-        for frame in [
-            eof_frame(FrameType::DATA, 0, 1, b"late"),
-            repeated_request(),
-        ] {
-            assert_eq!(
-                closed_stream_run(
-                    owned,
-                    &[eof_request(1, true, true)],
-                    &[frame],
-                    ClosedStreamAnswer::Hold,
-                    unconfigured
-                ),
-                stream_closed_reset(1),
-                "owned: {owned}"
-            );
-        }
-        let held = ClosedStreamRun {
-            resets: Vec::new(),
-            goaways: vec![(StreamId::new(1), H2ErrorCode::INTERNAL_ERROR)],
-            connection_credit: 0,
-            error: Some(HttpErrorCode::TRANSPORT_EOF),
-        };
+    for frame in [
+        eof_frame(FrameType::DATA, 0, 1, b"late"),
+        repeated_request(),
+    ] {
         assert_eq!(
             closed_stream_run(
-                owned,
                 &[eof_request(1, true, true)],
-                &[
-                    eof_frame(FrameType::WINDOW_UPDATE, 0, 1, &1_u32.to_be_bytes()),
-                    eof_frame(FrameType::PRIORITY, 0, 1, &[0, 0, 0, 0, 15]),
-                ],
+                &[frame],
                 ClosedStreamAnswer::Hold,
                 unconfigured
             ),
-            held,
-            "owned: {owned}"
+            stream_closed_reset(1),
+            "closed stream"
         );
     }
+    let held = ClosedStreamRun {
+        resets: Vec::new(),
+        goaways: vec![(StreamId::new(1), H2ErrorCode::INTERNAL_ERROR)],
+        connection_credit: 0,
+        error: Some(HttpErrorCode::TRANSPORT_EOF),
+    };
+    assert_eq!(
+        closed_stream_run(
+            &[eof_request(1, true, true)],
+            &[
+                eof_frame(FrameType::WINDOW_UPDATE, 0, 1, &1_u32.to_be_bytes()),
+                eof_frame(FrameType::PRIORITY, 0, 1, &[0, 0, 0, 0, 15]),
+            ],
+            ClosedStreamAnswer::Hold,
+            unconfigured
+        ),
+        held,
+        "closed stream"
+    );
 }
 
-/// DATA or HEADERS after the peer's RST_STREAM is a stream error of type STREAM_CLOSED, on both
-/// drivers.
+/// DATA or HEADERS after the peer's RST_STREAM is a stream error of type STREAM_CLOSED.
 #[test]
 fn frames_after_a_peer_reset_get_stream_closed() {
-    for owned in [true, false] {
-        for frame in [
-            eof_frame(FrameType::DATA, 0, 1, b"late"),
-            repeated_request(),
-        ] {
-            assert_eq!(
-                closed_stream_run(
-                    owned,
-                    &[eof_request(1, false, true), eof_reset(1)],
-                    &[frame],
-                    ClosedStreamAnswer::Hold,
-                    unconfigured
-                ),
-                stream_closed_reset(1),
-                "owned: {owned}"
-            );
-        }
+    for frame in [
+        eof_frame(FrameType::DATA, 0, 1, b"late"),
+        repeated_request(),
+    ] {
+        assert_eq!(
+            closed_stream_run(
+                &[eof_request(1, false, true), eof_reset(1)],
+                &[frame],
+                ClosedStreamAnswer::Hold,
+                unconfigured
+            ),
+            stream_closed_reset(1),
+            "closed stream"
+        );
     }
 }
 
 /// A request head on a stream that closed after the peer ended it and the server answered it is
-/// a connection error of type STREAM_CLOSED, on both drivers.
+/// a connection error of type STREAM_CLOSED.
 #[test]
 fn headers_on_a_closed_stream_fail_the_connection() {
-    for owned in [true, false] {
-        assert_eq!(
-            closed_stream_run(
-                owned,
-                &[eof_request(1, true, true)],
-                &[repeated_request()],
-                ClosedStreamAnswer::Respond,
-                unconfigured
-            ),
-            ClosedStreamRun {
-                resets: Vec::new(),
-                goaways: vec![(StreamId::new(1), H2ErrorCode::STREAM_CLOSED)],
-                connection_credit: 0,
-                error: Some(HttpErrorCode::STREAM_CLOSED),
-            },
-            "owned: {owned}"
-        );
-    }
+    assert_eq!(
+        closed_stream_run(
+            &[eof_request(1, true, true)],
+            &[repeated_request()],
+            ClosedStreamAnswer::Respond,
+            unconfigured
+        ),
+        ClosedStreamRun {
+            resets: Vec::new(),
+            goaways: vec![(StreamId::new(1), H2ErrorCode::STREAM_CLOSED)],
+            connection_credit: 0,
+            error: Some(HttpErrorCode::STREAM_CLOSED),
+        },
+        "closed stream"
+    );
 }
 
 /// RFC 9113: DATA on a stream that closed after the peer ended it and the server answered it is
-/// a stream error of type STREAM_CLOSED, on both drivers. The server resets the stream once,
+/// a stream error of type STREAM_CLOSED. The server resets the stream once,
 /// ignores the DATA that follows its reset, returns the connection credit of all of it, and
 /// does not fail the connection.
 #[test]
 fn data_on_a_closed_stream_is_reset_once_and_credited() {
-    for owned in [true, false] {
-        let run = closed_stream_run(
-            owned,
-            &[eof_request(1, true, true)],
-            &three_data_frames(1),
-            ClosedStreamAnswer::Respond,
-            unconfigured,
-        );
-        assert_eq!(
-            run.resets,
-            [(StreamId::new(1), H2ErrorCode::STREAM_CLOSED)],
-            "owned: {owned}: {run:?}"
-        );
-        assert!(
-            run.goaways.is_empty() && run.error.is_none(),
-            "owned: {owned}: {run:?}"
-        );
-        assert_eq!(run.connection_credit, 33_000, "owned: {owned}: {run:?}");
-    }
+    let run = closed_stream_run(
+        &[eof_request(1, true, true)],
+        &three_data_frames(1),
+        ClosedStreamAnswer::Respond,
+        unconfigured,
+    );
+    assert_eq!(
+        run.resets,
+        [(StreamId::new(1), H2ErrorCode::STREAM_CLOSED)],
+        "{run:?}"
+    );
+    assert!(run.goaways.is_empty() && run.error.is_none(), "{run:?}");
+    assert_eq!(run.connection_credit, 33_000, "{run:?}");
 }
 
-/// DATA on a stream that the server refused is ignored, on both drivers, and still returns all
+/// DATA on a stream that the server refused is ignored, and still returns all
 /// of its connection credit: the server neither resets the stream again nor fails the connection.
 #[test]
 fn data_after_a_refusal_is_ignored_and_credited() {
@@ -26737,48 +24705,42 @@ fn data_after_a_refusal_is_ignored_and_credited() {
             value: 1,
         });
     }
-    for owned in [true, false] {
-        let run = closed_stream_run(
-            owned,
-            &[eof_request(1, true, true), eof_request(3, false, true)],
-            &three_data_frames(3),
-            ClosedStreamAnswer::Hold,
-            one_stream,
-        );
-        assert_eq!(
-            run.resets,
-            [(StreamId::new(3), H2ErrorCode::REFUSED_STREAM)],
-            "owned: {owned}: {run:?}"
-        );
-        assert_eq!(
-            run.goaways,
-            [(StreamId::new(3), H2ErrorCode::INTERNAL_ERROR)],
-            "owned: {owned}: only the EOF fails the connection"
-        );
-        assert_eq!(run.connection_credit, 33_000, "owned: {owned}: {run:?}");
-    }
+    let run = closed_stream_run(
+        &[eof_request(1, true, true), eof_request(3, false, true)],
+        &three_data_frames(3),
+        ClosedStreamAnswer::Hold,
+        one_stream,
+    );
+    assert_eq!(
+        run.resets,
+        [(StreamId::new(3), H2ErrorCode::REFUSED_STREAM)],
+        "{run:?}"
+    );
+    assert_eq!(
+        run.goaways,
+        [(StreamId::new(3), H2ErrorCode::INTERNAL_ERROR)],
+        "only the EOF fails the connection"
+    );
+    assert_eq!(run.connection_credit, 33_000, "{run:?}");
 }
 
-/// DATA on an upload that the server reset when its response failed is ignored, on both
-/// drivers, and still returns all of its connection credit.
+/// DATA on an upload that the server reset when its response failed is ignored, and
+/// still returns all of its connection credit.
 #[test]
 fn data_after_a_server_reset_is_ignored_and_credited() {
-    for owned in [true, false] {
-        let run = closed_stream_run(
-            owned,
-            &[eof_request(1, false, true)],
-            &three_data_frames(1),
-            ClosedStreamAnswer::Fail,
-            unconfigured,
-        );
-        assert_eq!(
-            run.resets,
-            [(StreamId::new(1), H2ErrorCode::INTERNAL_ERROR)],
-            "owned: {owned}: {run:?}"
-        );
-        assert!(run.goaways.is_empty(), "owned: {owned}: {run:?}");
-        assert_eq!(run.connection_credit, 33_000, "owned: {owned}: {run:?}");
-    }
+    let run = closed_stream_run(
+        &[eof_request(1, false, true)],
+        &three_data_frames(1),
+        ClosedStreamAnswer::Fail,
+        unconfigured,
+    );
+    assert_eq!(
+        run.resets,
+        [(StreamId::new(1), H2ErrorCode::INTERNAL_ERROR)],
+        "{run:?}"
+    );
+    assert!(run.goaways.is_empty(), "{run:?}");
+    assert_eq!(run.connection_credit, 33_000, "{run:?}");
 }
 
 /// A peer reset returns the connection credit of a started upload's unread buffered
@@ -26877,27 +24839,24 @@ fn a_peer_reset_returns_the_connection_credit_of_unread_buffered_data() {
     });
 }
 
-/// DATA on an idle stream is a connection error of type PROTOCOL_ERROR, on both drivers.
+/// DATA on an idle stream is a connection error of type PROTOCOL_ERROR.
 #[test]
 fn data_on_an_idle_stream_fails_the_connection() {
-    for owned in [true, false] {
-        assert_eq!(
-            closed_stream_run(
-                owned,
-                &[eof_request(1, true, true)],
-                &[eof_frame(FrameType::DATA, 0, 5, b"early")],
-                ClosedStreamAnswer::Hold,
-                unconfigured
-            ),
-            ClosedStreamRun {
-                resets: Vec::new(),
-                goaways: vec![(StreamId::new(1), H2ErrorCode::PROTOCOL_ERROR)],
-                connection_credit: 0,
-                error: Some(HttpErrorCode::PROTOCOL_ERROR),
-            },
-            "owned: {owned}"
-        );
-    }
+    assert_eq!(
+        closed_stream_run(
+            &[eof_request(1, true, true)],
+            &[eof_frame(FrameType::DATA, 0, 5, b"early")],
+            ClosedStreamAnswer::Hold,
+            unconfigured
+        ),
+        ClosedStreamRun {
+            resets: Vec::new(),
+            goaways: vec![(StreamId::new(1), H2ErrorCode::PROTOCOL_ERROR)],
+            connection_credit: 0,
+            error: Some(HttpErrorCode::PROTOCOL_ERROR),
+        },
+        "closed stream"
+    );
 }
 
 /// The client's request on stream 1 in `client_closed_stream_run`.
@@ -26930,15 +24889,11 @@ impl HttpSource for PendingBody {
     fn stop_reading(&mut self, _error: Option<HttpErrorCode>) {}
 }
 
-/// Sends `request` from an owned upstream session (`owned`) or a `UniplexSession` client. The
+/// Sends `request` from an owned upstream session. The
 /// server answers with a 200 head, and once the client has read it, and has sent its reset and
 /// dropped the response for `ClientRequest::CancelledGet`, sends `frames` and EOF. The other
 /// responses stay held until the run ends. Returns what the client wrote.
-fn client_closed_stream_run(
-    owned: bool,
-    request: ClientRequest,
-    frames: &[Vec<u8>],
-) -> ClosedStreamRun {
+fn client_closed_stream_run(request: ClientRequest, frames: &[Vec<u8>]) -> ClosedStreamRun {
     let frames = frames.concat();
     run_on_worker(move |context| {
         Box::pin(async move {
@@ -26996,7 +24951,7 @@ fn client_closed_stream_run(
                 send_frames.notify_one();
             };
             let ends = Duration::from_secs(5);
-            let result = if owned {
+            let result = {
                 let (session, handle) = OwnedH2UpstreamSession::new(config).unwrap();
                 let body = if request == ClientRequest::OpenUpload {
                     HttpSourceHolder::new(Box::new(PendingBody(None)))
@@ -27030,47 +24985,6 @@ fn client_closed_stream_run(
                         .await
                         .expect("the run ends");
                 result
-            } else {
-                use crate::experimental::UniplexResponseAbortExt;
-
-                let OwnedH2Options {
-                    context,
-                    transport,
-                    io,
-                    http2,
-                } = config;
-                let (session, handle) = UniplexSession::new_http2(
-                    context,
-                    TransportDirection::Upstream,
-                    transport,
-                    None,
-                    io,
-                    http2,
-                )
-                .unwrap();
-                let exchange = async {
-                    let source = HttpSourceHolder::new(Box::new(PendingBody(Some(head))));
-                    let mut response = handle
-                        .send_request(source, CancellationToken::never())
-                        .await
-                        .unwrap();
-                    sent.await;
-                    respond.notify_one();
-                    response.source.read_header_event().await.unwrap();
-                    let held = if request == ClientRequest::CancelledGet {
-                        response.take_stream_abort().unwrap().abort();
-                        None
-                    } else {
-                        Some(response)
-                    };
-                    finish.await;
-                    held
-                };
-                let (result, _held) =
-                    tokio::time::timeout(ends, async { tokio::join!(session.run(), exchange) })
-                        .await
-                        .expect("the run ends");
-                result
             };
             let decoded = decode_client_frames(&state.borrow().writes.concat());
             ClosedStreamRun {
@@ -27095,7 +25009,7 @@ fn ends_without_error(run: &ClosedStreamRun) -> bool {
 /// A client answers DATA on a stream whose response ended, while its upload is open or after its
 /// request ended too, with RST_STREAM(STREAM_CLOSED), and the EOF that follows ends the run
 /// without an error. It answers trailers on a stream whose request and response both ended with
-/// GOAWAY(STREAM_CLOSED). Both drivers behave the same.
+/// GOAWAY(STREAM_CLOSED).
 #[test]
 fn client_frames_on_ended_responses_get_stream_closed() {
     let late = || [eof_frame(FrameType::DATA, 0, 1, b"late")];
@@ -27106,47 +25020,39 @@ fn client_frames_on_ended_responses_get_stream_closed() {
         1,
         &trailers,
     )];
-    for owned in [true, false] {
-        for request in [ClientRequest::OpenUpload, ClientRequest::Get] {
-            let run = client_closed_stream_run(owned, request, &late());
-            assert_eq!(
-                run.resets,
-                [(StreamId::new(1), H2ErrorCode::STREAM_CLOSED)],
-                "owned: {owned}: {request:?}: {run:?}"
-            );
-            assert!(
-                ends_without_error(&run),
-                "owned: {owned}: {request:?}: {run:?}"
-            );
-        }
+    for request in [ClientRequest::OpenUpload, ClientRequest::Get] {
+        let run = client_closed_stream_run(request, &late());
         assert_eq!(
-            client_closed_stream_run(owned, ClientRequest::Get, &late_trailers),
-            ClosedStreamRun {
-                resets: Vec::new(),
-                goaways: vec![(StreamId::new(0), H2ErrorCode::STREAM_CLOSED)],
-                connection_credit: 0,
-                error: Some(HttpErrorCode::STREAM_CLOSED),
-            },
-            "owned: {owned}"
+            run.resets,
+            [(StreamId::new(1), H2ErrorCode::STREAM_CLOSED)],
+            "{request:?}: {run:?}"
         );
+        assert!(ends_without_error(&run), "{request:?}: {run:?}");
     }
+    assert_eq!(
+        client_closed_stream_run(ClientRequest::Get, &late_trailers),
+        ClosedStreamRun {
+            resets: Vec::new(),
+            goaways: vec![(StreamId::new(0), H2ErrorCode::STREAM_CLOSED)],
+            connection_credit: 0,
+            error: Some(HttpErrorCode::STREAM_CLOSED),
+        },
+        "closed stream"
+    );
 }
 
-/// A client ignores DATA after its own CANCEL reset, on both drivers, and still returns all of
+/// A client ignores DATA after its own CANCEL reset, and still returns all of
 /// the DATA's connection credit. The connection then closes without an error at the EOF.
 #[test]
 fn client_data_after_its_cancel_is_ignored_and_credited() {
-    for owned in [true, false] {
-        let run =
-            client_closed_stream_run(owned, ClientRequest::CancelledGet, &three_data_frames(1));
-        assert_eq!(
-            run.resets,
-            [(StreamId::new(1), H2ErrorCode::CANCEL)],
-            "owned: {owned}: {run:?}"
-        );
-        assert!(ends_without_error(&run), "owned: {owned}: {run:?}");
-        assert_eq!(run.connection_credit, 33_000, "owned: {owned}: {run:?}");
-    }
+    let run = client_closed_stream_run(ClientRequest::CancelledGet, &three_data_frames(1));
+    assert_eq!(
+        run.resets,
+        [(StreamId::new(1), H2ErrorCode::CANCEL)],
+        "{run:?}"
+    );
+    assert!(ends_without_error(&run), "{run:?}");
+    assert_eq!(run.connection_credit, 33_000, "{run:?}");
 }
 
 /// The idle deadline of the connection-deadline tests.

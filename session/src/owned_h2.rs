@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Experimental poll-driven HTTP/2 driver, for downstream and upstream connections.
+//! Poll-driven HTTP/2 driver, for downstream and upstream connections.
 //!
 //! One driver future per connection runs `Http2Codec`, every stream's exchange and every body
 //! source, and does not spawn a task for each stream. [`OwnedH2Session`] serves a downstream
@@ -104,7 +104,6 @@ use roxygen_transport::byte_event::AsyncSocketByteEventObserver;
 use roxygen_transport::byte_event::ByteEventOffsets;
 use roxygen_transport::byte_event::ByteEventWriteFlags;
 use roxygen_transport::byte_event::SocketByteEventType;
-use roxygen_transport::byte_stream::ByteEventCapability;
 use roxygen_transport::byte_stream::LocalTransportFuture;
 use roxygen_transport::byte_stream::TransportWriteError;
 use roxygen_transport::byte_stream::WriteInfo;
@@ -123,11 +122,11 @@ use crate::driver::RunSummary;
 use crate::driver::SessionConfig;
 use crate::driver::SessionTransport;
 use crate::driver::SessionWriteQueue;
-use crate::experimental::next_ping_token;
-use crate::experimental::ping_probe_timeout_error;
 use crate::http2::DEFAULT_STREAM_WINDOW;
 use crate::http2::Http2SessionConfig;
 use crate::http2::StreamReceiveWindowMode;
+use crate::http2::next_ping_token;
+use crate::http2::ping_probe_timeout_error;
 use crate::http2::protocol::CodecFailureContext;
 use crate::http2::protocol::CodecFailureDisposition;
 use crate::http2::protocol::PeerSetting;
@@ -149,11 +148,6 @@ use crate::owned::OwnedUpstreamDrain;
 use crate::owned::PanicSite;
 use crate::owned::ReadSlot;
 use crate::owned::report_contained_panic;
-use crate::session::LifecycleEvent;
-use crate::session::LifecycleObserver;
-use crate::session::LifecycleObserverId;
-use crate::shutdown::DrainTrigger;
-use crate::uniplex::UniplexLifecycleDispatcher;
 
 /// The turns that one poll runs before it yields to the host. Each turn runs every phase once.
 pub(crate) const TURN_BUDGET: usize = 64;
@@ -166,6 +160,14 @@ pub(crate) const OWNER_POLLS_PER_TURN: usize = 16;
 
 /// The status of the error response sent after a downstream stream read timeout.
 const REQUEST_TIMEOUT: u16 = 408;
+
+/// Why a drain started, which decides the ingress grace and the drain the upstream
+/// observer receives.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DrainTrigger {
+    Local,
+    IdleTimeout,
+}
 
 /// Inputs selected once, before starting an owned HTTP/2 connection.
 pub struct OwnedH2Options {
@@ -457,9 +459,8 @@ impl ConnectionTimers {
 }
 
 /// The progress that restarts the `flow` wait besides a change in the blocked streams: bytes read
-/// and scheduled for writing, EOF, and stream retirement. They cover the points where
-/// `UniplexSession` calls `note_flow_timeout_activity` (ingress parsing, writes, PING replies,
-/// resets, drains, detaches).
+/// and scheduled for writing, EOF, and stream retirement. Ingress parsing, writes, PING replies,
+/// resets, drains and detaches all move one of them.
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct FlowMarks {
     bytes_read: u64,
@@ -732,9 +733,6 @@ struct Control {
     /// Streams whose request source completed without error while quiescent.
     early_completed: RefCell<Vec<StreamId>>,
     folds_pending: Cell<bool>,
-    /// The connection send window's last transition, `Some(true)` when it opened, which a
-    /// lifecycle observer receives as `Http2FlowWindowOpen` or `Http2FlowWindowClosed`.
-    window_transition: Cell<Option<bool>>,
 }
 
 impl Control {
@@ -903,117 +901,13 @@ impl ConnectionFlowControlCallback for ConnectionWindowWake {
     // The window opens only inside a parse that consumed the WINDOW_UPDATE. That is progress,
     // so the turns serialize again before the poll returns or yields.
     fn on_connection_send_window_open(&self) {
-        self.0.window_transition.set(Some(true));
         if !self.0.polling.get() {
             self.0.ready.busy.store(true, Ordering::Release);
             self.0.notify();
         }
     }
 
-    fn on_connection_send_window_closed(&self) {
-        self.0.window_transition.set(Some(false));
-    }
-}
-
-/// Opt-in lifecycle observation of a downstream session, present only once an observer was
-/// added. Events queue in the dispatcher, which delivers them at the end of each
-/// poll and at teardown.
-struct Observation {
-    lifecycle: Rc<UniplexLifecycleDispatcher>,
-    /// Only the first drain is reported, as `SessionCore` reports only the first.
-    drain_started: bool,
-    /// `Http2SessionConfig::max_concurrent_outgoing_streams`, which caps the peer's
-    /// `MAX_CONCURRENT_STREAMS` in the outgoing capacity that `Http2StreamsFull` reports.
-    max_outgoing: u32,
-}
-
-impl Observation {
-    #[cold]
-    #[inline(never)]
-    fn new(max_outgoing: u32) -> Box<Self> {
-        #[cfg(test)]
-        OBSERVATIONS_CREATED.set(OBSERVATIONS_CREATED.get() + 1);
-        Box::new(Self {
-            lifecycle: Rc::new(UniplexLifecycleDispatcher::new(None)),
-            drain_started: false,
-            max_outgoing,
-        })
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn push(&self, event: LifecycleEvent) {
-        self.lifecycle.on_event(event);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn drain(&mut self, trigger: DrainTrigger) {
-        if !std::mem::replace(&mut self.drain_started, true) {
-            self.push(LifecycleEvent::DrainStarted(trigger));
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn opened(&self, stream: StreamId, first: bool) {
-        self.push(LifecycleEvent::RequestBegin {
-            stream,
-            sequence_number: stream.get() / 2,
-        });
-        if first {
-            self.push(LifecycleEvent::ActivateConnection);
-        }
-        self.push(LifecycleEvent::TransactionAttached);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn retired(&self, stream: StreamId, last: bool) {
-        self.push(LifecycleEvent::TransactionDetached {
-            stream: Some(stream),
-        });
-        if last {
-            self.push(LifecycleEvent::DeactivateConnection);
-        }
-    }
-
-    /// Reports a peer SETTINGS frame as `UniplexSession` does: its size, each entry, and each
-    /// change in whether the peer's `MAX_CONCURRENT_STREAMS` leaves room for an outgoing
-    /// stream.
-    #[cold]
-    #[inline(never)]
-    fn settings(&self, settings: &[CodecSetting], mut peer_maximum: u32, draining: bool) {
-        self.push(LifecycleEvent::Http2Settings {
-            count: settings.len(),
-        });
-        let available = |maximum: u32| !draining && maximum.min(self.max_outgoing) != 0;
-        for setting in settings {
-            self.push(LifecycleEvent::Http2Setting { setting: *setting });
-            if let PeerSetting::MaxConcurrentStreams(maximum) = PeerSetting::from(*setting) {
-                let was_available = available(peer_maximum);
-                peer_maximum = maximum;
-                if was_available != available(maximum) {
-                    self.push(if available(maximum) {
-                        LifecycleEvent::Http2StreamsNotFull
-                    } else {
-                        LifecycleEvent::Http2StreamsFull
-                    });
-                }
-            }
-        }
-    }
-
-    /// Reports the connection send window's last transition since the previous report.
-    fn window_transition(&self, control: &Control) {
-        if let Some(open) = control.window_transition.take() {
-            self.push(if open {
-                LifecycleEvent::Http2FlowWindowOpen
-            } else {
-                LifecycleEvent::Http2FlowWindowClosed
-            });
-        }
-    }
+    fn on_connection_send_window_closed(&self) {}
 }
 
 enum PendingEgress {
@@ -1504,8 +1398,10 @@ struct Failure {
     wire_code: Option<H2ErrorCode>,
     direction: HttpExceptionDirection,
     new_stream: bool,
-    /// Set by `CodecInput::fail` when parsing ingress raised the failure. A lifecycle observer
-    /// receives it as `Http2IngressError`.
+    /// Set when parsing ingress raised the failure, which the upstream observer receives
+    /// through `ingress_error`, and for a downstream incomplete stream at peer EOF. A
+    /// stream-local failure with it set gives a started downstream exchange one final poll. A
+    /// peer reset reaches that poll through `reset_owner`'s flag instead, without a `Failure`.
     ingress: bool,
     /// The stream's header block breached the header rate limit: the stream is aborted
     /// without a reset and the connection drains with one final GOAWAY.
@@ -1925,7 +1821,7 @@ where
     }
 }
 
-/// Brackets one poll of a session's run, including its teardown and its lifecycle delivery, so
+/// Brackets one poll of a session's run, including its teardown, so
 /// that `Control::schedule` only queues owners and a stream's credit report only counts credit.
 /// On every way out, an owner left queued wakes the session through `Control::owner_waker`,
 /// unless the session waits for a budget yield or tears down, which does not poll owners. So
@@ -2098,9 +1994,6 @@ where
             // Every step a session test drives ends with a pending poll.
             #[cfg(test)]
             driver.debug_assert_stream_counts();
-            if driver.connection.state.observation.is_some() {
-                driver.flush_observation(context);
-            }
         }
         if let Some(driver) = &this.driver {
             exit.finish(driver);
@@ -2183,7 +2076,6 @@ struct ConnectionState {
     write_fences: VecDeque<(u64, StreamId)>,
     peer_initial_window: u32,
     peer_maximum_streams: u32,
-    peer_push_enabled: bool,
     incoming_limit: u64,
     zero_write_pending: bool,
     /// Live streams that still await wire ingress: neither ingress-complete nor reset.
@@ -2197,7 +2089,6 @@ struct ConnectionState {
     draining: bool,
     ingress_grace: bool,
     summary: RunSummary,
-    observation: Option<Box<Observation>>,
     /// Downstream flood limits; `None` while every category is unbounded.
     rate_limits: Option<Box<Http2RateLimiter>>,
 }
@@ -2348,28 +2239,7 @@ fn record_rate(
     kind: RateLimitKind,
     now: impl FnOnce() -> Instant,
 ) -> bool {
-    !limiter.is_unbounded(kind) && limiter.record(kind, now()).0
-}
-
-#[cfg(test)]
-thread_local! {
-    static OBSERVATIONS_CREATED: Cell<usize> = const { Cell::new(0) };
-}
-
-/// How many sessions on this thread have created their `Observation`.
-#[cfg(test)]
-pub(crate) fn observations_created() -> usize {
-    OBSERVATIONS_CREATED.get()
-}
-
-/// Reports a refused or rejected stream's head as an ingress message, unless it has a forbidden
-/// body, as `UniplexSession` does.
-#[cold]
-#[inline(never)]
-fn observe_rejected_head(observation: &Observation, stream: StreamId, message: &mut HttpMessage) {
-    if !crate::driver::request_has_forbidden_body(message) {
-        observation.push(LifecycleEvent::Http2IngressMessage { stream });
-    }
+    !limiter.is_unbounded(kind) && limiter.record(kind, now())
 }
 
 const fn transport_direction<const UPSTREAM: bool>() -> TransportDirection {
@@ -2382,10 +2252,10 @@ const fn transport_direction<const UPSTREAM: bool>() -> TransportDirection {
 
 /// Resolves the stream receive window and whether it must be advertised.
 ///
-/// As in `UniplexSession`, `configured` is normalized against the last advertised
+/// `configured` is normalized against the last advertised
 /// `INITIAL_WINDOW_SIZE`: a non-default window with no advertised value is advertised, and a
-/// mirrored advertised value replaces the default window. Unlike `UniplexSession`, which keeps
-/// both, a preserved window must equal an advertised one, because a source window below the
+/// mirrored advertised value replaces the default window. A preserved window must equal an
+/// advertised one, because a source window below the
 /// advertised one resets streams that stay within the peer's credit. Returns `None` to reject
 /// the configuration.
 fn owned_receive_window(
@@ -2422,7 +2292,7 @@ impl<A: OwnedApplication> OwnedH2Session<A> {
     /// through its end. Without it, input already in flight is discarded and the stream retires
     /// after its response, resetting without error an upload that was unfinished when
     /// its reader stopped it. Options the driver does not support, such as
-    /// `Http2SessionConfig::stats` or PING probes, make this return an error.
+    /// PING probes, make this return an error.
     pub fn new(
         application: A,
         options: OwnedH2Options,
@@ -2464,36 +2334,6 @@ impl<A: OwnedApplication> OwnedH2Session<A> {
             .take()
             .expect("an unrun session holds its driver")
             .run()
-    }
-
-    /// Adds an owner-local lifecycle observer, as `UniplexSession::add_lifecycle_observer`
-    /// does. Its `on_attached` runs before this returns. The run delivers events at the end of
-    /// each poll, and `Destroy` when it completes. A session dropped unrun delivers only
-    /// `Destroy`. A session without observers does not queue events.
-    pub fn add_lifecycle_observer(
-        &mut self,
-        observer: Rc<dyn LifecycleObserver>,
-    ) -> Result<LifecycleObserverId, HttpError> {
-        let driver = self.0.as_mut().expect("an unrun session holds its driver");
-        let lifecycle = match &driver.connection.state.observation {
-            Some(observation) => Rc::clone(&observation.lifecycle),
-            None => {
-                driver.connection.state.control.window_transition.set(None);
-                let observation = Observation::new(driver.h2.max_concurrent_outgoing_streams);
-                let lifecycle = Rc::clone(&observation.lifecycle);
-                driver.connection.state.observation = Some(observation);
-                lifecycle
-            }
-        };
-        Ok(lifecycle.add_observer(observer))
-    }
-
-    /// Whether the session observes its lifecycle.
-    #[cfg(test)]
-    pub(crate) fn observed(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|driver| driver.connection.state.observation.is_some())
     }
 
     /// Whether the session built a flood-limit counter.
@@ -2561,13 +2401,11 @@ where
             || (UPSTREAM && io.drain_request_body_on_drop)
             || (!UPSTREAM && io.deliver_ingress_before_abort)
             || (UPSTREAM && http2.abort_streams_on_eof)
-            || http2.stats.is_some()
             || (!UPSTREAM
                 && http2
                     .ping_probes
                     .is_some_and(|probes| !probes.interval.is_zero()))
             || http2.connection_receive_window > i32::MAX as u32
-            || transport.byte_event_capability(&context)? != ByteEventCapability::Unsupported
         {
             return Err(failure(
                 HttpErrorCode::INVALID_STATE_TRANSITION,
@@ -2630,12 +2468,8 @@ where
                 b"owned upstream H2 requires nonzero admission and disabled push",
             ));
         }
-        let rate_limits = (!UPSTREAM && !http2.rate_limits.is_unbounded()).then(|| {
-            Box::new(Http2RateLimiter::new(
-                http2.rate_limits,
-                context.host().now(),
-            ))
-        });
+        let rate_limits = (!UPSTREAM && !http2.rate_limits.is_unbounded())
+            .then(|| Box::new(Http2RateLimiter::new(http2.rate_limits)));
         let ready = Arc::new(ReadyQueue::default());
         let upstream = UPSTREAM.then(|| {
             Rc::new(upstream::Admission::new(
@@ -2665,7 +2499,6 @@ where
             credit_crossing: Cell::new(0),
             early_completed: RefCell::new(Vec::new()),
             folds_pending: Cell::new(false),
-            window_transition: Cell::new(None),
         });
         let mut egress = BufQueue::new(io.buffer_limit);
         let mut codec = Http2Codec::new(transport_direction::<UPSTREAM>());
@@ -2686,7 +2519,6 @@ where
         } else {
             codec.disable_double_goaway_drain();
         }
-        codec.set_header_codec_stats(http2.header_codec_stats.clone());
         if let Some(strategy) = &http2.header_indexing_strategy {
             codec.set_header_indexing_strategy(Rc::clone(strategy));
         }
@@ -2751,7 +2583,6 @@ where
                         write_fences: VecDeque::new(),
                         peer_initial_window: DEFAULT_STREAM_WINDOW,
                         peer_maximum_streams: u32::MAX,
-                        peer_push_enabled: true,
                         incoming_limit,
                         zero_write_pending: false,
                         awaiting_ingress: 0,
@@ -2761,7 +2592,6 @@ where
                         draining: false,
                         ingress_grace: false,
                         summary: RunSummary::default(),
-                        observation: None,
                         rate_limits,
                     },
                 },
@@ -2838,8 +2668,8 @@ where
     /// One poll of the teardown. Native I/O is polled until it completes; timers and the codec
     /// are not polled. A teardown poll that panics is polled again, and an operation whose
     /// teardown polls panicked `TEARDOWN_PANIC_LIMIT` times in total is dropped unfinished. Once
-    /// every native operation has finished or been dropped, the observers receive `Destroy`, and
-    /// each stream is cancelled (unless its exchange already was) and dropped. Every step runs
+    /// every native operation has finished or been dropped, each stream is cancelled (unless
+    /// its exchange already was) and dropped. Every step runs
     /// under its own unwind boundary.
     #[cold]
     #[inline(never)]
@@ -2863,7 +2693,6 @@ where
         if self.read.is_reading() || self.writes_pending() {
             return Poll::Pending;
         }
-        self.observe_destroy();
         let error = failure(HttpErrorCode::INTERNAL_ERROR, b"owned H2 callback panicked");
         self.drop_streams(&error);
         Poll::Ready(Err(self.failure.fatal.take().unwrap_or(error)))
@@ -2968,7 +2797,7 @@ where
                 && let Err(panic) = guarded(|| {
                     self.stream_connection()
                         .1
-                        .cancel_owner(id, &mut stream, error, false)
+                        .cancel_owner(id, &mut stream, error, false, false)
                 })
             {
                 stream.mark_completion_unconfirmed();
@@ -2989,8 +2818,8 @@ where
 
     /// Abandons a run dropped unfinished, or a session dropped unrun.
     ///
-    /// The observers receive `Destroy`. The connection then aborts with `CORO_CANCELLED`, which
-    /// cancels every exchange and resets the transport. The streams, then the driver's fields,
+    /// The connection aborts with `CORO_CANCELLED`, which cancels every exchange and resets
+    /// the transport. The streams, then the driver's fields,
     /// are dropped, each under its own unwind boundary. A started run then panics, because its
     /// owner dropped it before its cleanup joined, unless its poll unwound (`poisoned`), its
     /// thread is unwinding, or the worker is in a forced teardown.
@@ -2998,7 +2827,6 @@ where
     #[inline(never)]
     fn abandon(mut self, poisoned: bool) {
         let polling = AdmissionPolling::enter(&self);
-        self.observe_destroy();
         let error = failure(
             HttpErrorCode::CORO_CANCELLED,
             b"owned H2 runner abandoned before cleanup completed",
@@ -3084,55 +2912,8 @@ where
         drop(context);
     }
 
-    /// Delivers the queued lifecycle events. An observer panic aborts the connection and starts
-    /// the teardown, as a Driver-scope panic does.
-    #[cold]
-    #[inline(never)]
-    fn flush_observation(&mut self, context: &Context<'_>) {
-        let Some(observation) = self.connection.state.observation.as_deref() else {
-            return;
-        };
-        observation.window_transition(&self.connection.state.control);
-        let lifecycle = Rc::clone(&observation.lifecycle);
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| lifecycle.flush())) {
-            report_contained_panic(&self.context, PanicSite::LifecycleObserver, None, &*panic);
-            self.poll_panicked(panic, context);
-        }
-    }
-
-    /// Reports the end of the session once. Queues `TransactionDetached` for each remaining
-    /// stream (then `DeactivateConnection`) and `Destroy`, delivers the queue and drops the
-    /// observers. Panics are contained.
-    #[cold]
-    #[inline(never)]
-    fn observe_destroy(&mut self) {
-        let Some(observation) = self.connection.state.observation.take() else {
-            return;
-        };
-        observation.window_transition(&self.connection.state.control);
-        let remaining = self.streams.ids_in_order();
-        for id in &remaining {
-            observation.push(LifecycleEvent::TransactionDetached { stream: Some(*id) });
-        }
-        if !remaining.is_empty() {
-            observation.push(LifecycleEvent::DeactivateConnection);
-        }
-        observation.push(LifecycleEvent::Destroy);
-        let lifecycle = &observation.lifecycle;
-        let site = PanicSite::LifecycleObserver;
-        contain(&self.context, &mut self.failure, site, None, || {
-            lifecycle.flush()
-        });
-        contain(&self.context, &mut self.failure, site, None, || {
-            lifecycle.clear()
-        });
-        contain(&self.context, &mut self.failure, site, None, || {
-            drop(observation)
-        });
-    }
-
-    /// A panic contained while the completion closes admission or delivers the last lifecycle
-    /// events fails a run that would have succeeded, as a panic at the end of a poll does.
+    /// A panic contained while the completion closes admission fails a run that would have
+    /// succeeded, as a panic at the end of a poll does.
     #[cold]
     #[inline(never)]
     fn finish_run(
@@ -3154,7 +2935,6 @@ where
                 },
             );
         }
-        self.observe_destroy();
         self.connection.state.control.complete.set(true);
         if let Some(admission) = &self.connection.state.control.upstream {
             admission.session_destroyed();
@@ -3590,9 +3370,6 @@ where
         if UPSTREAM {
             self.sent_initial_goaway = true;
         }
-        if let Some(observation) = self.connection.state.observation.as_deref_mut() {
-            observation.drain(trigger);
-        }
         if let Some(admission) = &self.connection.state.control.upstream {
             // Admission closes first, as it does for a caller's drain and a peer GOAWAY,
             // so the callback below cannot reserve a request. The upstream paths here do
@@ -3634,12 +3411,6 @@ where
         if let Some(admission) = &self.connection.state.control.upstream {
             admission.ingress_error(None);
         }
-        if let Some(observation) = self.connection.state.observation.as_deref() {
-            observation.push(LifecycleEvent::Http2IngressError {
-                stream: StreamId::UNSPECIFIED,
-                code: error.code(),
-            });
-        }
         self.fail_connection(error);
     }
 
@@ -3669,7 +3440,7 @@ where
     #[inline(never)]
     fn reset_polled_stream(&mut self, stream: StreamId, error: HttpError) {
         let wire = http_error_code_to_h2_error_code(error.code(), true);
-        self.reset_stream(stream, error, false, Some(wire));
+        self.reset_stream(stream, error, false, Some(wire), false);
     }
 
     #[cold]
@@ -3685,9 +3456,6 @@ where
     #[cold]
     #[inline(never)]
     fn close_idle(&mut self) -> Option<Result<RunSummary, HttpError>> {
-        if let Some(observation) = self.connection.state.observation.as_deref_mut() {
-            observation.drain(DrainTrigger::CloseWhenIdle);
-        }
         if self.cancellation.request_cancellation() {
             self.read_wake.ready.store(true, Ordering::Release);
         }
@@ -3797,12 +3565,6 @@ where
         };
         match result {
             Ok(read) => {
-                if let Some(observation) = self.connection.state.observation.as_deref() {
-                    observation.push(LifecycleEvent::Http2Read {
-                        bytes: read.bytes_read(),
-                        stream: None,
-                    });
-                }
                 self.connection.state.summary.bytes_read = self
                     .connection
                     .state
@@ -3948,7 +3710,7 @@ where
             && !self.transport_reset
     }
 
-    /// Mirrors `UniplexSession`'s `h2_blocked_streams`. Fills `blocked`, sorted by id, with the
+    /// Fills `blocked`, sorted by id, with the
     /// streams whose next body needs credit if the connection is out of send credit, and
     /// otherwise with the streams out of stream credit. Returns whether the connection is out of
     /// credit. Reading the flow index costs the streams reached mutably since the last check plus
@@ -4094,6 +3856,7 @@ where
                     ),
                     false,
                     Some(H2ErrorCode::FLOW_CONTROL_ERROR),
+                    false,
                 );
             }
         }
@@ -4364,11 +4127,7 @@ where
                         HttpErrorCode::TRANSPORT_WRITE_ERROR,
                         b"transport reported a short successful write",
                     )),
-                Ok(_) => {
-                    if let Some(observation) = self.connection.state.observation.as_deref() {
-                        observation.push(LifecycleEvent::Http2Write { bytes });
-                    }
-                }
+                Ok(_) => {}
             }
         }
         self.retire_write_fences();
@@ -4432,11 +4191,7 @@ where
                 observed => retain_observer_failure(&mut failed, observed),
             }
             match completion.result {
-                Ok(_) if bytes == completion.requested_bytes => {
-                    if let Some(observation) = self.connection.state.observation.as_deref() {
-                        observation.push(LifecycleEvent::Http2Write { bytes });
-                    }
-                }
+                Ok(_) if bytes == completion.requested_bytes => {}
                 result => retain_write_failure(&mut failed, result),
             }
             if self.cancelled() {
@@ -4521,7 +4276,7 @@ fn request_source(
         source.read_empty_content_length_as_zero();
     }
     let producer = source.producer();
-    // As in `UniplexSession`, a request body is timed from the stream's creation.
+    // A request body is timed from the stream's creation.
     if !config.stream_read_timeout.is_zero() {
         producer.set_read_timeout(config.stream_read_timeout);
     }
@@ -4719,8 +4474,8 @@ where
         ));
     }
 
-    /// Counts a completed header block, unless its request has a forbidden body, which
-    /// `UniplexSession` rejects before counting. On a breach the stream's head is not
+    /// Counts a completed header block, unless its request has a forbidden body, which is
+    /// rejected before counting. On a breach the stream's head is not
     /// delivered and the stream is queued to be aborted without a reset.
     #[cold]
     #[inline(never)]
@@ -4734,8 +4489,8 @@ where
         if let Some(owner) = self.streams.get_mut(&stream) {
             owner.ingress_rejected = true;
         }
-        // Not `fail`: as in `UniplexSession`, a breach is not a codec failure, so a lifecycle
-        // observer does not receive `Http2IngressError` for it.
+        // Not `fail`: a breach is not a codec failure, and it happens downstream, where an
+        // upstream observer is not listening.
         self.failures.push_back(Failure {
             header_rate_limit: true,
             ..Failure::new(stream, rate_limit_exceeded(RateLimitKind::HeaderFrames))
@@ -4927,8 +4682,6 @@ where
                     }));
                 } else if let Err(error) = self.new_stream(stream) {
                     self.fail(Failure::new(stream, error));
-                } else if let Some(observation) = self.state.observation.as_deref() {
-                    observation.opened(stream, self.streams.len() == 1);
                 }
             }
             CodecEvent::HeadersComplete {
@@ -4945,16 +4698,10 @@ where
                 // unknown one: its DATA returns credit, and its trailers, END_STREAM and codec
                 // errors are ignored.
                 if self.state.discarded.remove(&stream) {
-                    if let Some(observation) = self.state.observation.as_deref() {
-                        observe_rejected_head(observation, stream, &mut message);
-                    }
                     return actions.into();
                 }
                 let owner = self.streams.get_mut(&stream);
                 if owner.as_ref().is_some_and(|owner| owner.ingress_rejected) {
-                    if let Some(observation) = self.state.observation.as_deref() {
-                        observe_rejected_head(observation, stream, &mut message);
-                    }
                     return actions.into();
                 }
                 if UPSTREAM {
@@ -4998,9 +4745,6 @@ where
                         rejected_before: false,
                     });
                     return actions.into();
-                }
-                if let Some(observation) = self.state.observation.as_deref() {
-                    observation.push(LifecycleEvent::Http2IngressMessage { stream });
                 }
                 let Some(owner) = owner else {
                     return actions.into();
@@ -5134,7 +4878,7 @@ where
                 let closed = peer_ended && owner.response_complete;
                 owner.request_body_events = true;
                 let source_dropped = owner.response_source_dropped();
-                // As `UniplexSession`: the source's `trailers` leaves the body open for a
+                // The source's `trailers` leaves the body open for a
                 // later EOM, and the trailers end this message, so EOM follows them here.
                 let accepted = owner.producer.trailers(*trailers) && owner.producer.eom();
                 self.state.settle_ingress(owner);
@@ -5270,18 +5014,6 @@ where
                     return actions.into();
                 }
                 let code = h2_error_code_to_http_error_code(code);
-                if let Some(observation) = self.state.observation.as_deref() {
-                    // Observers are downstream-only and receive a peer's NO_ERROR as CANCEL.
-                    let observed = if code == HttpErrorCode::NO_ERROR {
-                        HttpErrorCode::CANCEL
-                    } else {
-                        code
-                    };
-                    observation.push(LifecycleEvent::PeerReset {
-                        stream,
-                        code: observed,
-                    });
-                }
                 if let Some(owner) = self.streams.get_mut(&stream) {
                     // Once the whole response has arrived, an upstream peer's NO_ERROR stops
                     // the upload without error. RFC 9113 lets a server that has sent a complete
@@ -5341,13 +5073,6 @@ where
                     return actions.into();
                 }
                 self.state.control.complete_handshake();
-                if let Some(observation) = self.state.observation.as_deref() {
-                    observation.settings(
-                        &settings,
-                        self.state.peer_maximum_streams,
-                        self.state.draining,
-                    );
-                }
                 let folded = self.fold_initial_windows(&settings);
                 for setting in settings.iter() {
                     match PeerSetting::from(*setting) {
@@ -5357,7 +5082,7 @@ where
                                 admission.set_peer_limit(maximum);
                             }
                         }
-                        PeerSetting::EnablePush(enabled) => self.state.peer_push_enabled = enabled,
+                        PeerSetting::EnablePush(_) => {}
                         PeerSetting::InitialWindowSize(_) if folded => {}
                         PeerSetting::InitialWindowSize(capacity) => {
                             #[cfg(test)]
@@ -5400,12 +5125,6 @@ where
                 code,
                 ..
             } => {
-                if let Some(observation) = self.state.observation.as_deref() {
-                    observation.push(LifecycleEvent::Http2Goaway {
-                        last_good_stream,
-                        code: h2_error_code_to_http_error_code(code),
-                    });
-                }
                 if let Some(admission) = &self.state.control.upstream {
                     admission.peer_goaway(last_good_stream);
                 }
@@ -5415,12 +5134,6 @@ where
                         last_good_stream,
                         transport_direction::<UPSTREAM>(),
                     ) {
-                        if let Some(observation) = self.state.observation.as_deref() {
-                            observation.push(LifecycleEvent::PeerReset {
-                                stream: id,
-                                code: HttpErrorCode::REFUSED_STREAM,
-                            });
-                        }
                         let owner = self
                             .streams
                             .get_mut(&id)
@@ -5452,9 +5165,6 @@ where
                 } else if !self.state.draining {
                     self.state.draining = true;
                     self.state.ingress_grace = false;
-                    if let Some(observation) = self.state.observation.as_deref_mut() {
-                        observation.drain(DrainTrigger::PeerGoaway);
-                    }
                     if let Some(admission) = &self.state.control.upstream {
                         admission.drain_started(OwnedUpstreamDrain::PeerGoaway);
                     }
@@ -5475,24 +5185,12 @@ where
                     self.fail_rate_limit(RateLimitKind::ControlFrames);
                     return actions.into();
                 }
-                if let Some(observation) = self.state.observation.as_deref() {
-                    observation.push(LifecycleEvent::Http2PingReplySent {
-                        latency: Duration::ZERO,
-                    });
-                }
                 actions.push(CodecCallbackAction::Generate(OwnedEgressFrame::PingReply {
                     data,
                 }))
             }
-            CodecEvent::SettingsAck => {
-                if let Some(observation) = self.state.observation.as_deref() {
-                    observation.push(LifecycleEvent::Http2SettingsAck);
-                }
-            }
+            CodecEvent::SettingsAck => {}
             CodecEvent::PingReply { data } => {
-                if let Some(observation) = self.state.observation.as_deref() {
-                    observation.push(LifecycleEvent::Http2PingReplyReceived);
-                }
                 if let Some(probes) = self
                     .state
                     .control
@@ -5590,9 +5288,6 @@ where
             self.eof && !self.eof_processed && (consumed == input_length || consumed == 0);
         if finishing_eof {
             self.eof_processed = true;
-            if let Some(observation) = callback.state.observation.as_deref() {
-                observation.push(LifecycleEvent::Http2IngressEof);
-            }
             // In wire order, after the bytes the EOF arrived with and before admission
             // closes or an incomplete stream fails for it. A fatal failure or an ingress
             // overflow does not reach this parse, and `connection_failed` covers that end.
@@ -5655,21 +5350,9 @@ where
         for result in egress_results {
             result?;
         }
-        let mut ingress_error_reported = false;
         while self.failure.fatal.is_none()
             && let Some(problem) = self.failure.failures.pop_front()
         {
-            if problem.ingress
-                && !ingress_error_reported
-                && let Some(observation) = self.connection.state.observation.as_deref()
-            {
-                // `UniplexSession` reports one codec failure per parse.
-                ingress_error_reported = true;
-                observation.push(LifecycleEvent::Http2IngressError {
-                    stream: problem.stream,
-                    code: problem.error.code(),
-                });
-            }
             self.handle_failure(problem);
             self.check_cancel();
         }
@@ -5695,7 +5378,9 @@ where
                     wire_code: None,
                     direction: HttpExceptionDirection::Ingress,
                     new_stream: false,
-                    ingress: false,
+                    // Downstream only: upstream, the flag also drives the discarded and
+                    // peer-reset decisions for codec failures, which EOF does not join.
+                    ingress: !UPSTREAM,
                     header_rate_limit: false,
                     rejected_before: false,
                 });
@@ -5845,9 +5530,6 @@ where
             if let Some(admission) = &self.connection.state.control.upstream {
                 admission.stream_retired(id);
             }
-            if let Some(observation) = self.connection.state.observation.as_deref() {
-                observation.retired(id, self.streams.is_empty());
-            }
         }
         // A poll that serialized leaves a contained panic to the next owner poll, unless it
         // retired its stream.
@@ -5969,7 +5651,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         stream: &mut Stream<E, UPSTREAM>,
     ) -> Result<(), HttpError> {
         if let Some(error) = stream.peer_reset.take() {
-            self.reset_owner(id, stream, &error, true, None);
+            self.reset_owner(id, stream, &error, true, None, true);
         }
         if UPSTREAM {
             let waker = waker_ref(&stream.wake);
@@ -6156,7 +5838,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
                     if matches!(event.kind(), HttpBodyEventKind::PushPromise(_)) {
                         return Err(failure(
                             HttpErrorCode::PROTOCOL_ERROR,
-                            b"owned downstream experiment does not admit push responses",
+                            b"the owned downstream driver does not admit push responses",
                         ));
                     }
                     if matches!(event.kind(), HttpBodyEventKind::Suspend(_)) {
@@ -6277,9 +5959,9 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
     }
 
     /// Whether a request body read timeout that the application's last poll observed has ended
-    /// the stream (`Stream::reset`), with a reset or an immediate 408. The session core runs the
-    /// source's completion callback, queued inside that read, before the handler's result or
-    /// the response's failure, so the timeout determines the outcome and the poll's result is
+    /// the stream (`Stream::reset`), with a reset or an immediate 408. The driver runs the
+    /// source's completion, queued inside that read, before the handler's result or the
+    /// response's failure, so the timeout determines the outcome and the poll's result is
     /// ignored. `handler_active` is whether the handler ran before that poll, and so when the
     /// read timed out.
     #[cold]
@@ -6295,7 +5977,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
     }
 
     /// Enforces the 408 that a request body read timeout requires of a running handler's
-    /// pending head, as the session core's `ExpectedStatusSource` does. A final 408 is sent as
+    /// pending head. A final 408 is sent as
     /// written, and any other final head cancels the exchange and becomes a bare 408. Returns
     /// whether it replaced the head.
     #[cold]
@@ -6323,7 +6005,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             HttpErrorCode::CANCEL,
             b"handler answered a request body read timeout without 408",
         );
-        self.respond_with_error(id, stream, REQUEST_TIMEOUT, &error);
+        self.respond_with_error(id, stream, REQUEST_TIMEOUT, &error, false);
         true
     }
 
@@ -6342,7 +6024,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
                     .upstream()
                     .and_then(|exchange| exchange.status.selected_error())
                     .unwrap_or(error);
-                let code = crate::session::source_complete_reset_code(error.code());
+                let code = crate::driver::source_complete_reset_code(error.code());
                 let code = if code == HttpErrorCode::NO_ERROR {
                     HttpErrorCode::CANCEL
                 } else {
@@ -6357,7 +6039,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
                 } else {
                     error
                 };
-                self.reset_owner(id, stream, &error, false, Some(wire));
+                self.reset_owner(id, stream, &error, false, Some(wire), false);
             }
         } else if error.code() == HttpErrorCode::NO_ERROR {
             if !stream.response_complete {
@@ -6366,8 +6048,8 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
                 self.reset_stopped_after_response(id, stream);
             }
         } else if error.code() == HttpErrorCode::READ_TIMEOUT && !stream.response_headers {
-            // The session core's stream read timeout before the response head: 408, from a
-            // running handler when it responds, otherwise immediately.
+            // A stream read timeout before the response head: 408, from a running handler
+            // when it responds, otherwise immediately.
             let handler_active = handler_active.unwrap_or_else(|| {
                 stream.application.as_mut().is_some_and(|application| {
                     <E as ExchangeStorage<UPSTREAM>>::downstream(application).handler_active()
@@ -6376,12 +6058,12 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             if handler_active {
                 stream.expects_408 = true;
             } else {
-                self.respond_with_error(id, stream, REQUEST_TIMEOUT, &error);
+                self.respond_with_error(id, stream, REQUEST_TIMEOUT, &error, false);
             }
         } else if !stream.response_complete || !stream.wire_ingress_complete {
-            let code = crate::session::source_complete_reset_code(error.code());
+            let code = crate::driver::source_complete_reset_code(error.code());
             let wire = http_error_code_to_h2_error_code(code, false);
-            self.reset_owner(id, stream, &error, false, Some(wire));
+            self.reset_owner(id, stream, &error, false, Some(wire), false);
         }
     }
 
@@ -6422,6 +6104,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         stream: &mut Stream<E, UPSTREAM>,
         error: &HttpError,
         peer: bool,
+        ingress_error: bool,
     ) {
         if stream.reset {
             return;
@@ -6432,14 +6115,14 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         stream.reset = true;
         stream.ingress_rejected = true;
         stream.signals.close_protocol();
+        let response_complete = stream.response_complete;
         stream.response_complete = true;
         stream.signals.response_complete();
         self.connection
             .state
             .scheduler
             .dequeue(id, &mut stream.scheduling);
-        // A cause selected by the request's consumer discards the response's queued events, as
-        // `UniplexStreamAbort` does.
+        // A cause selected by the request's consumer discards the response's queued events.
         let discard = stream
             .upstream()
             .is_some_and(|exchange| exchange.status.cause_selected());
@@ -6454,6 +6137,54 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
                 stream.producer.abort_with_error(error.clone(), details)
             }
         });
+        // A stream-local ingress failure, a peer reset, and the default EOF
+        // failure for an incomplete stream each give a started downstream
+        // exchange one final poll, now that its ingress carries the error. A body read that
+        // was waiting for input then observes that error itself, before
+        // cancellation drops the read. The failure has already been selected,
+        // so whatever the poll produces stays pending only for the discard
+        // below, and a poll error does not replace it.
+        if ingress_error
+            && !UPSTREAM
+            && !self.cancelled()
+            && stream.started
+            && !response_complete
+            && stream.pending.is_none()
+            && stream.resume.is_none()
+            && (stream.response_headers || stream.wake.take_headers_ready())
+            && let Some(storage) = stream.application.as_mut()
+        {
+            let waker = waker_ref(&stream.wake);
+            let mut poll_context = Context::from_waker(&waker);
+            let response_headers = stream.response_headers;
+            let maximum = self.connection.state.config.buffer_limit.min(64 << 10) as u32;
+            // The poll and the drop of a result the driver discards share the
+            // retirement boundary, so a panic in either leaves the cleanup
+            // below to run.
+            let pending = contain(context, self.failure, site, Some(id), || {
+                let application = <E as ExchangeStorage<UPSTREAM>>::downstream(storage);
+                let polled = if response_headers {
+                    application
+                        .poll_body(&mut poll_context, maximum)
+                        .map(|result| result.map(PendingEgress::Body))
+                } else {
+                    application
+                        .poll_headers(&mut poll_context)
+                        .map(|result| result.map(PendingEgress::Headers))
+                };
+                match polled {
+                    Poll::Ready(Ok(event)) => Some(event),
+                    discarded => {
+                        drop(discarded);
+                        None
+                    }
+                }
+            })
+            .flatten();
+            if let Some(event) = pending {
+                stream.pending = Some(event);
+            }
+        }
         if let Some(application) = &mut stream.application {
             if contain(context, self.failure, site, Some(id), || {
                 <E as ExchangeStorage<UPSTREAM>>::cancel_stored(application, error, peer)
@@ -6506,7 +6237,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
     }
 
     /// Cancels the owner with `error` and responds with a bodiless `status` that ends the
-    /// stream, like the session core's error response.
+    /// stream.
     #[cold]
     fn respond_with_error<E: ExchangeStorage<UPSTREAM>>(
         &mut self,
@@ -6514,8 +6245,9 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         stream: &mut Stream<E, UPSTREAM>,
         status: u16,
         error: &HttpError,
+        ingress_error: bool,
     ) {
-        self.cancel_owner(id, stream, error, false);
+        self.cancel_owner(id, stream, error, false, ingress_error);
         let mut message = HttpMessage::new();
         message
             .set_status_code(status)
@@ -6553,6 +6285,7 @@ where
         error: HttpError,
         peer: bool,
         wire: Option<H2ErrorCode>,
+        ingress_error: bool,
     ) {
         let (streams, mut connection) = self.stream_connection();
         let Some(stream) = streams.get_mut(&id) else {
@@ -6573,7 +6306,7 @@ where
         } else {
             (error, peer, wire)
         };
-        connection.reset_owner(id, stream, &error, peer, wire);
+        connection.reset_owner(id, stream, &error, peer, wire, ingress_error);
     }
 
     /// Aborts the stream whose header block breached the header rate limit, without a reset,
@@ -6582,7 +6315,7 @@ where
     #[inline(never)]
     fn header_rate_limit_breached(&mut self, stream: StreamId, error: HttpError) {
         self.abort_stream_without_wire(stream, error);
-        self.start_final_drain(DrainTrigger::HeaderRateLimit);
+        self.start_final_drain();
     }
 
     /// Cancels a live stream's exchange and sources as a local reset does, but does not
@@ -6593,7 +6326,7 @@ where
         if let Some(stream) = streams.get_mut(&id)
             && !stream.reset
         {
-            connection.cancel_owner(id, stream, &error, false);
+            connection.cancel_owner(id, stream, &error, false, true);
             connection.fence_reset(id, stream);
         }
     }
@@ -6602,16 +6335,13 @@ where
     /// connection already drains or failed.
     #[cold]
     #[inline(never)]
-    fn start_final_drain(&mut self, trigger: DrainTrigger) {
+    fn start_final_drain(&mut self) {
         if self.connection.state.draining || self.failure.fatal.is_some() {
             return;
         }
         self.connection.state.draining = true;
         self.connection.state.ingress_grace = false;
         self.sent_initial_goaway = true;
-        if let Some(observation) = self.connection.state.observation.as_deref_mut() {
-            observation.drain(trigger);
-        }
         if let Err(error) = self.generate_goaway(H2ErrorCode::NO_ERROR) {
             self.abort(error);
         }
@@ -6627,6 +6357,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         error: &HttpError,
         peer: bool,
         wire: Option<H2ErrorCode>,
+        ingress_error: bool,
     ) {
         stream.signals.wake_on_completion.set(true);
         if stream.reset && self.failure.fatal.is_some() {
@@ -6666,7 +6397,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
             }
         }
         if !stream.reset {
-            self.cancel_owner(id, stream, error, peer);
+            self.cancel_owner(id, stream, error, peer, ingress_error);
             if !peer && self.failure.fatal.is_none() && (!UPSTREAM || stream.response_headers) {
                 let code =
                     wire.unwrap_or_else(|| http_error_code_to_h2_error_code(error.code(), false));
@@ -6770,9 +6501,6 @@ where
             return;
         }
         self.failure.fatal = Some(error.clone());
-        if let Some(observation) = self.connection.state.observation.as_deref_mut() {
-            observation.drain(DrainTrigger::ConnectionError);
-        }
         if let Some(admission) = &self.connection.state.control.upstream {
             admission.connection_failed();
             contain(
@@ -6796,7 +6524,7 @@ where
         let generated = self.generate_goaway(wire);
         let ids = self.streams.ids_in_order();
         for &id in &ids {
-            self.reset_stream(id, error.clone(), false, None);
+            self.reset_stream(id, error.clone(), false, None, false);
         }
         if let Some(observer) = self.connection.state.observer.as_deref() {
             contain(
@@ -6829,9 +6557,6 @@ where
         let first = self.failure.fatal.is_none();
         if first {
             self.failure.fatal = Some(error.clone());
-            if let Some(observation) = self.connection.state.observation.as_deref_mut() {
-                observation.drain(DrainTrigger::ConnectionError);
-            }
         }
         if let Some(admission) = &self.connection.state.control.upstream {
             if first {
@@ -6848,7 +6573,7 @@ where
         self.failure.failures.clear();
         self.reset_transport(ids);
         for &id in ids {
-            self.reset_stream(id, error.clone(), false, None);
+            self.reset_stream(id, error.clone(), false, None, false);
         }
         self.egress = BufQueue::new(self.connection.state.config.buffer_limit);
         self.connection.state.zero_write_pending = false;
@@ -6954,7 +6679,13 @@ where
                             .streams
                             .get_mut(&problem.stream)
                             .is_some_and(|owner| owner.peer_reset.take().is_some());
-                    self.reset_stream(problem.stream, problem.error, peer, explicit_wire_code);
+                    self.reset_stream(
+                        problem.stream,
+                        problem.error,
+                        peer,
+                        explicit_wire_code,
+                        problem.ingress,
+                    );
                 } else if let Err(error) = self.connection.codec.generate(
                     &mut self.egress,
                     EgressFrame::Reset {
@@ -6976,7 +6707,13 @@ where
                 {
                     source.initialize_body_only(&mut message, false);
                 }
-                connection.respond_with_error(problem.stream, stream, status, &problem.error);
+                connection.respond_with_error(
+                    problem.stream,
+                    stream,
+                    status,
+                    &problem.error,
+                    problem.ingress,
+                );
             }
         }
     }
@@ -7286,7 +7023,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
                     HttpBodyEventKind::Upgrade => Ok(roxygen_codec::GeneratedFrame::default()),
                     HttpBodyEventKind::PushPromise(_) => Err(failure(
                         HttpErrorCode::PROTOCOL_ERROR,
-                        b"owned downstream experiment does not admit push responses",
+                        b"the owned downstream driver does not admit push responses",
                     )),
                     HttpBodyEventKind::Suspend(_) => Err(failure(
                         HttpErrorCode::INVALID_STATE_TRANSITION,
@@ -7334,9 +7071,6 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
                     .as_mut()
                     .expect("application remains owned"),
             );
-            if let Some(observation) = self.connection.state.observation.as_deref() {
-                observation.push(LifecycleEvent::RequestEnd { stream: id });
-            }
             if let Some(admission) = &self.connection.state.control.upstream {
                 admission.request_end(id);
             }
@@ -7429,7 +7163,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         (error, wire): (HttpError, H2ErrorCode),
     ) {
         stream.pending = Some(event);
-        self.reset_owner(id, stream, &error, false, Some(wire));
+        self.reset_owner(id, stream, &error, false, Some(wire), false);
     }
 }
 
@@ -7525,7 +7259,11 @@ mod codec_input_tests {
 mod ready_queue_tests {
     use std::thread;
 
+    use roxygen_core::stream_source::HttpStreamSourceOwner;
+    use roxygen_runtime::cancellation::CancellationToken;
+
     use super::*;
+    use crate::driver::SessionRead;
 
     #[test]
     fn wake_after_publishes_busy_before_its_mark() {
@@ -7582,7 +7320,6 @@ mod ready_queue_tests {
             credit_crossing: Cell::new(0),
             early_completed: RefCell::new(Vec::new()),
             folds_pending: Cell::new(false),
-            window_transition: Cell::new(None),
         }
     }
 
@@ -8170,6 +7907,193 @@ mod ready_queue_tests {
         );
     }
 
+    /// A transport that never completes a read or a write, so a driver built
+    /// on it stays unrun.
+    struct IdleTransport;
+
+    impl SessionTransport for IdleTransport {
+        fn read(
+            &self,
+            _context: &WorkerContext,
+            _maximum: usize,
+            _allocation_size: usize,
+            _timeout: Duration,
+            _cancellation: CancellationToken,
+        ) -> LocalTransportFuture<Result<SessionRead, HttpError>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn write(
+            &self,
+            _context: &WorkerContext,
+            _data: BufQueue,
+            _flags: ByteEventWriteFlags,
+            _timeout: Duration,
+            _cancellation: CancellationToken,
+        ) -> LocalTransportFuture<Result<WriteInfo, TransportWriteError>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn shutdown_write(&self, _context: &WorkerContext) -> Result<(), HttpError> {
+            Ok(())
+        }
+
+        fn close(&self, _context: &WorkerContext) -> Result<(), HttpError> {
+            Ok(())
+        }
+
+        fn close_with_reset(&self, _context: &WorkerContext) -> Result<(), HttpError> {
+            Ok(())
+        }
+    }
+
+    /// An application whose exchange is never constructed.
+    struct Idle;
+
+    enum Never {}
+
+    impl OwnedExchange for Never {
+        fn request(&mut self, _head: Box<HttpMessage>, _body: HttpStreamSourceOwner, _eom: bool) {
+            match *self {}
+        }
+
+        fn poll_headers(
+            &mut self,
+            _context: &mut Context<'_>,
+        ) -> Poll<Result<HttpHeaderEvent, HttpError>> {
+            match *self {}
+        }
+
+        fn poll_body(
+            &mut self,
+            _context: &mut Context<'_>,
+            _maximum: u32,
+        ) -> Poll<Result<HttpBodyEvent, HttpError>> {
+            match *self {}
+        }
+
+        fn cancel(&mut self, _error: &HttpError, _peer_reset: bool) {
+            match *self {}
+        }
+
+        fn response_complete(&mut self) {
+            match *self {}
+        }
+
+        fn complete(self) {
+            match self {}
+        }
+    }
+
+    impl OwnedApplication for Idle {
+        type Exchange = Never;
+
+        fn new_exchange(&self, _stream: StreamId, _ingress: IngressCompletion) -> Never {
+            unreachable!("an unrun driver admits no stream")
+        }
+    }
+
+    fn unrun_driver(context: &WorkerContext) -> Driver<Idle, false> {
+        Driver::new(
+            Idle,
+            OwnedH2Options {
+                context: context.clone(),
+                transport: Rc::new(IdleTransport),
+                io: SessionConfig::default(),
+                http2: Http2SessionConfig::default(),
+            },
+        )
+        .expect("an unrun driver")
+        .0
+    }
+
+    /// The exit of a poll after which the run continues. Work left queued
+    /// wakes the session, whether it's an owner or credit to return, and a
+    /// waker that panics there is reported at `DriverTurn` scope instead of
+    /// unwinding out of the poll. A budget yield and a teardown don't poll
+    /// owners, so their exits leave the work queued without a wake.
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_continuing_poll_exit_reports_a_waker_panic_and_suppresses_both_held_exits() {
+        crate::http1_tests::run_on_worker(|context| {
+            Box::pin(async move {
+                crate::owned::take_contained_panics();
+                let driver = unrun_driver(&context);
+                let control = Rc::clone(&driver.connection.state.control);
+                let wakes = install_panicking_waker(&control, 1);
+                let [a, b] = [1, 3].map(|id| stream_wake(&control, id));
+                let exit = PollExit::enter(&control);
+                control.schedule(&a);
+                exit.finish(&driver);
+                assert!(!control.polling.get(), "the poll is over");
+                assert_eq!(
+                    wakes.wakes.load(Ordering::SeqCst),
+                    1,
+                    "the owner left queued wakes the session as the poll returns"
+                );
+                assert_eq!(
+                    crate::owned::take_contained_panics(),
+                    [(
+                        PanicSite::DriverTurn,
+                        None,
+                        Some("session waker".to_owned())
+                    )],
+                    "the waker's panic is reported, and doesn't abort the run"
+                );
+                control.schedule(&b);
+                assert_eq!(
+                    wakes.wakes.load(Ordering::SeqCst),
+                    2,
+                    "a wake that panicked doesn't hold back the next schedule's wake"
+                );
+                drop(driver);
+
+                // Credit alone is queued work too, and no work doesn't wake.
+                for (credit, expected) in [(0, 0), (1, 1)] {
+                    crate::owned::take_contained_panics();
+                    let driver = unrun_driver(&context);
+                    let control = Rc::clone(&driver.connection.state.control);
+                    let wakes = install_waker(&control);
+                    let exit = PollExit::enter(&control);
+                    control.credit.set(credit);
+                    exit.finish(&driver);
+                    assert!(!control.polling.get());
+                    assert_eq!(session_wakes(&wakes), expected, "credit {credit}");
+                    drop(driver);
+                }
+
+                for held in ["budget yield", "teardown"] {
+                    crate::owned::take_contained_panics();
+                    let mut driver = unrun_driver(&context);
+                    if held == "budget yield" {
+                        driver.budget_yield = Some(Box::pin(std::future::pending()));
+                    } else {
+                        driver.teardown = Some(Box::default());
+                    }
+                    let control = Rc::clone(&driver.connection.state.control);
+                    let wakes = install_panicking_waker(&control, usize::MAX);
+                    let a = stream_wake(&control, 1);
+                    let exit = PollExit::enter(&control);
+                    control.schedule(&a);
+                    control.credit.set(1);
+                    exit.finish(&driver);
+                    assert!(!control.polling.get(), "{held}: the poll is over");
+                    assert_eq!(
+                        wakes.wakes.load(Ordering::SeqCst),
+                        0,
+                        "{held}: the exit doesn't wake the session for queued work"
+                    );
+                    assert!(
+                        control.has_queued_work(),
+                        "{held}: the work stays queued for the wakes that own it"
+                    );
+                    assert!(crate::owned::take_contained_panics().is_empty(), "{held}");
+                    drop(driver);
+                }
+            })
+        });
+    }
+
     /// Each connection allocates one `Control` behind an `Rc`, which adds its two counts.
     #[test]
     fn control_allocation_stays_in_the_192_class() {
@@ -8186,17 +8110,17 @@ mod receive_window_tests {
     use super::*;
 
     #[test]
-    fn owned_receive_window_normalizes_like_uniplex_but_refuses_a_preserved_mismatch() {
+    fn owned_receive_window_refuses_a_preserved_mismatch() {
         use StreamReceiveWindowMode::MirrorAdvertisedSettings as Mirror;
         use StreamReceiveWindowMode::PreserveConfigured as Preserve;
 
-        // (mode, last advertised INITIAL_WINDOW_SIZE, configured window, OwnedH2's window and
-        // whether it adds INITIAL_WINDOW_SIZE). The comment names UniplexSession's result.
+        // (mode, last advertised INITIAL_WINDOW_SIZE, configured window, the driver's window and
+        // whether it adds INITIAL_WINDOW_SIZE).
         let cases = [
-            // Uniplex: the default window, without adding INITIAL_WINDOW_SIZE.
+            // The default window, without adding INITIAL_WINDOW_SIZE.
             (Mirror, None, 65_535, Some((65_535, false))),
             (Preserve, None, 65_535, Some((65_535, false))),
-            // Uniplex: the configured window, and it adds INITIAL_WINDOW_SIZE.
+            // The configured window, and it adds INITIAL_WINDOW_SIZE.
             (Mirror, None, 262_144, Some((262_144, true))),
             (Preserve, None, 262_144, Some((262_144, true))),
             (
@@ -8205,18 +8129,18 @@ mod receive_window_tests {
                 i32::MAX as u32,
                 Some((i32::MAX as u32, true)),
             ),
-            // Uniplex: the advertised window replaces the default one.
+            // The advertised window replaces the default one.
             (Mirror, Some(131_072), 65_535, Some((131_072, false))),
-            // Uniplex: the matching window.
+            // The matching window.
             (Mirror, Some(131_072), 131_072, Some((131_072, false))),
             (Preserve, Some(131_072), 131_072, Some((131_072, false))),
             (Mirror, Some(65_535), 65_535, Some((65_535, false))),
-            // Uniplex: rejected as conflicting with the advertised SETTINGS.
+            // Rejected as conflicting with the advertised SETTINGS.
             (Mirror, Some(131_072), 262_144, None),
-            // Uniplex: keeps both windows.
+            // A preserved mismatch, which the driver refuses.
             (Preserve, Some(131_072), 65_535, None),
             (Preserve, Some(131_072), 262_144, None),
-            // Uniplex: rejected as not representable.
+            // Rejected as not representable.
             (Mirror, Some(0), 65_535, None),
             (Mirror, Some(1 << 31), 65_535, None),
             (Mirror, Some(u64::from(u32::MAX) + 1), 65_535, None),

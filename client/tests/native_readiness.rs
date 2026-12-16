@@ -94,13 +94,11 @@ use crate::Response;
 use crate::ResponseVisitor;
 use crate::SourceRequest;
 use crate::VisitAction;
-use crate::classic_client::ClassicHttpClient;
-use crate::connector::ClientSession;
 use crate::connector::ClientTransportOptions;
 use crate::connector::ConnectionParams;
-use crate::connector::HttpConnector;
 use crate::connector::IdentityValidation;
 use crate::connector::SessionParams;
+use crate::owned::OwnedClientSession;
 
 const OPERATION_BOUND: Duration = Duration::from_secs(10);
 const CLEANUP_BOUND: Duration = Duration::from_secs(5);
@@ -449,7 +447,7 @@ struct RequestContext {
 }
 
 fn exchange(
-    session: &ClientSession,
+    session: &OwnedClientSession,
     ordinal: usize,
     channels: NativeChannels,
     context: &RequestContext,
@@ -498,7 +496,7 @@ fn exchange(
         proof: Arc::clone(&context.proof),
     }));
     Ok(Exchange {
-        response: ClassicHttpClient::request_source(session, request),
+        response: crate::HttpClient::request_source(session, request),
         prefix_ready: prefix_observed,
         release: Some(channels.response_release),
         observation,
@@ -558,7 +556,7 @@ fn verify_response(mut response: Response, exchange: &Exchange) -> io::Result<()
 }
 
 async fn exercise(
-    sessions: &[ClientSession],
+    sessions: &[OwnedClientSession],
     channels: Vec<NativeChannels>,
     context: RequestContext,
 ) -> io::Result<()> {
@@ -650,11 +648,11 @@ struct NativeSetup {
     proof: Arc<Proof>,
 }
 
-async fn retire_session(session: &ClientSession, graceful: bool) -> io::Result<()> {
+async fn retire_session(session: &OwnedClientSession, graceful: bool) -> io::Result<()> {
     let mut errors = Vec::new();
     if graceful {
         let close = timeout(CLEANUP_BOUND, async {
-            while session.active_transactions() != 0 {
+            while session.has_outstanding_requests() {
                 tokio::task::yield_now().await;
             }
             require(
@@ -706,7 +704,7 @@ async fn retire_session(session: &ClientSession, graceful: bool) -> io::Result<(
         &mut errors,
         "native transaction retirement",
         require(
-            session.active_transactions() == 0,
+            !session.has_outstanding_requests(),
             "native transactions remain after close",
         ),
     );
@@ -727,7 +725,7 @@ async fn run_native(context: WorkerContext, setup: NativeSetup) -> io::Result<()
                 }
                 None => ClientTransportOptions::Plaintext,
             };
-            let session = HttpConnector::connect(
+            let session = OwnedClientSession::connect(
                 &context,
                 SocketAddress::new(setup.address.ip().to_string(), setup.address.port()),
                 OPERATION_BOUND,
@@ -1627,7 +1625,7 @@ async fn retirement_native(
         }
         None => ClientTransportOptions::Plaintext,
     };
-    let session = HttpConnector::connect(
+    let session = OwnedClientSession::connect(
         &context,
         SocketAddress::new(setup.address.ip().to_string(), setup.address.port()),
         OPERATION_BOUND,
@@ -1669,15 +1667,16 @@ async fn retirement_native(
         message.set_secure(setup.case.tls);
         message.set_wants_keepalive(true);
         message.headers_mut().set(b"host", b"localhost");
-        let mut response = session
+        let response = session
             .send_request(
                 HttpSourceHolder::new(Box::new(HttpFixedSource::new(message, None))),
                 CancellationToken::never(),
             )
             .await
             .map_err(failure)?;
-        let completion = response.completion.clone();
-        let mut header = response.source.read_header_event().await.map_err(failure)?;
+        let mut response_source = response.source.into_source_owner().into_source_holder();
+        let completion = response.request.completion().expect("exchange completion");
+        let mut header = response_source.read_header_event().await.map_err(failure)?;
         require(
             header.headers_mut().status_code().map_err(failure)? == 200
                 && setup.case.protocol.matches_message(header.headers()),
@@ -1685,7 +1684,7 @@ async fn retirement_native(
         )?;
         let mut eom = header.eom();
         while !eom {
-            let event = response.source.read_body_event(1).await.map_err(failure)?;
+            let event = response_source.read_body_event(1).await.map_err(failure)?;
             eom = event.eom();
             match event.into_kind() {
                 HttpBodyEventKind::Body(body) => {
@@ -1698,7 +1697,7 @@ async fn retirement_native(
                 _ => return Err(failure("unexpected empty-response event")),
             }
         }
-        drop(response);
+        drop(response_source);
         completion.wait().await.map_err(failure)?;
         completion.wait().await.map_err(failure)?;
         setup
@@ -1745,7 +1744,7 @@ async fn retirement_native(
         &mut errors,
         "actual native session and transaction retirement",
         require(
-            session.is_finished() && session.active_transactions() == 0,
+            session.is_finished() && !session.has_outstanding_requests(),
             "native Run retires every admitted transaction",
         ),
     );
