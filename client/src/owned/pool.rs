@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! The experimental owned session pool.
+//! The owned session pool and connection cache.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -35,6 +35,7 @@ use crate::pool::AcquisitionStart;
 use crate::pool::AttachedConnectFailure;
 use crate::pool::AttachedPoolParams;
 use crate::pool::ClientConnectionCache;
+use crate::pool::HttpSessionFactory;
 use crate::pool::HttpSessionPool;
 use crate::pool::PoolError;
 use crate::pool::PoolObserver;
@@ -495,5 +496,27 @@ impl OwnedClientConnectionCache {
     /// Drains the cache and its pools. Returns whether this call changed its state.
     pub fn drain(&self) -> bool {
         self.0.drain()
+    }
+}
+
+impl HttpSessionFactory for OwnedClientConnectionCache {
+    fn get_session_with_reservation(
+        &self,
+        host: Box<str>,
+        port: u16,
+        secure: bool,
+        connect_timeout: Duration,
+        server_address: Option<Box<str>>,
+        cancellation: CancellationToken,
+    ) -> LocalClientFuture<Result<OwnedGetSessionResult, PoolError>> {
+        self.get_session_with_connection_params(
+            host,
+            port,
+            secure,
+            connect_timeout,
+            server_address,
+            None,
+            cancellation,
+        )
     }
 }

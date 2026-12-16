@@ -3474,7 +3474,7 @@ async fn tunneled_get(
         ByteStreamLimits::new(64 * 1024, 64 * 1024, 8).expect("tunnel limits"),
     )
     .expect("adopted tunnel");
-    let session = ClientSession::attach_transport(
+    let session = roxygen_client::owned::OwnedClientSession::attach(
         context,
         established,
         ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Tls),
@@ -3486,7 +3486,13 @@ async fn tunneled_get(
         .expect("tunneled GET");
     let mut head = response.headers;
     assert_eq!(head.status_code().expect("status"), 200);
-    bytes_of(&response.body)
+    let body = bytes_of(&response.body);
+    session.close_when_idle().expect("tunneled session drains");
+    session
+        .wait_closed()
+        .await
+        .expect("tunneled session closes");
+    body
 }
 
 /// Copies one tunnel's bytes between a proxy CONNECT stream and the origin.

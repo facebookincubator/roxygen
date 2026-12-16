@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! The experimental owned session pool: `HttpSessionPool`'s acquisition,
+//! The owned session pool: `HttpSessionPool`'s acquisition,
 //! waiter, admission and idle-retirement behavior on owned client sessions,
 //! over loopback TCP against a hyper origin (HTTP/1.1, and HTTP/2 with prior
 //! knowledge), on a `RuntimeOwner` worker that must quiesce without forcing.
@@ -96,17 +96,17 @@ use crate::connector::DnsResolver;
 use crate::connector::IdentityValidation;
 use crate::connector::LocalClientFuture;
 use crate::connector::SessionParams;
-use crate::experimental::owned::OwnedAttachedSessionFactory;
-use crate::experimental::owned::OwnedClientConnectionCache;
-use crate::experimental::owned::OwnedClientReservation;
-use crate::experimental::owned::OwnedClientResponse;
-use crate::experimental::owned::OwnedClientSession;
-use crate::experimental::owned::OwnedGetSessionResult;
-use crate::experimental::owned::OwnedHttpSessionPool;
-use crate::experimental::owned::OwnedPoolStats;
-use crate::experimental::owned::OwnedSessionSelection;
-use crate::experimental::owned::worker_admission_checks_for_test;
 use crate::integration_tests::start_tls_server;
+use crate::owned::OwnedAttachedSessionFactory;
+use crate::owned::OwnedClientConnectionCache;
+use crate::owned::OwnedClientReservation;
+use crate::owned::OwnedClientResponse;
+use crate::owned::OwnedClientSession;
+use crate::owned::OwnedGetSessionResult;
+use crate::owned::OwnedHttpSessionPool;
+use crate::owned::OwnedPoolStats;
+use crate::owned::OwnedSessionSelection;
+use crate::owned::worker_admission_checks_for_test;
 use crate::pool::AttachedConnectFailure;
 use crate::pool::AttachedPoolParams;
 use crate::pool::GetSessionResult;

@@ -25,8 +25,8 @@ use bytes::Bytes;
 use roxygen_client::HttpClient;
 use roxygen_client::RequestSpec;
 use roxygen_client::connector::ConnectionParams;
-use roxygen_client::connector::HttpConnector;
 use roxygen_client::connector::SessionParams;
+use roxygen_client::owned::OwnedClientSession;
 use roxygen_core::buf_queue::BufQueue;
 use roxygen_core::connection::ConnectionContext;
 use roxygen_core::connection::OriginSecurity;
@@ -251,7 +251,7 @@ fn server_attachment() {
             .expect("accept initializer admitted");
         let request = worker
             .call_local(move |context| async move {
-                let client = HttpConnector::connect(
+                let client = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     TIMEOUT,

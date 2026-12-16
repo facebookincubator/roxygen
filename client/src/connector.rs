@@ -1498,12 +1498,16 @@ pub(crate) struct SessionRequestCancellation {
 }
 
 impl SessionRequestCancellation {
-    #[cfg(test)]
-    pub(crate) fn for_test(local: CancellationToken, attachment: CancellationToken) -> Self {
+    pub(crate) fn new(local: CancellationToken, attachment: CancellationToken) -> Self {
         Self { local, attachment }
     }
 
-    fn check(&self) -> Result<(), HttpError> {
+    #[cfg(test)]
+    pub(crate) fn for_test(local: CancellationToken, attachment: CancellationToken) -> Self {
+        Self::new(local, attachment)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), HttpError> {
         if self.local.is_cancellation_requested() || self.attachment.is_cancellation_requested() {
             Err(session_cancelled())
         } else {
@@ -1569,7 +1573,7 @@ impl HeadWaits {
             attachment_wait: Some(attachment_wait),
             local_wait: Some(local_wait),
             #[cfg(test)]
-            _live: head_wait_probe::LiveWaits::new(),
+            _live: head_wait_probe::LiveWaits::new(2),
             _attachment_baton: attachment_baton,
             _local_baton: local_baton,
         }
@@ -1590,7 +1594,7 @@ fn poll_head_wait(wait: &mut Option<Pin<Box<CancellableWait>>>, context: &mut Co
 }
 
 impl<F> SessionHeadRead<F> {
-    fn new(cancellation: SessionRequestCancellation, downstream: F) -> Self {
+    pub(crate) fn new(cancellation: SessionRequestCancellation, downstream: F) -> Self {
         Self {
             downstream: Some(downstream),
             cancellation,
@@ -1673,22 +1677,23 @@ pub(crate) mod head_wait_probe {
         });
     }
 
-    /// Accounts for the two waits of one head read while they are alive.
-    pub(crate) struct LiveWaits;
+    /// Accounts for waits of one head read while they are alive: the
+    /// session's two, or the caller's one.
+    pub(crate) struct LiveWaits(usize);
 
     impl LiveWaits {
-        pub(crate) fn new() -> Self {
+        pub(crate) fn new(waits: usize) -> Self {
             update(|counts| {
-                counts.built += 2;
-                counts.live += 2;
+                counts.built += waits;
+                counts.live += waits;
             });
-            Self
+            Self(waits)
         }
     }
 
     impl Drop for LiveWaits {
         fn drop(&mut self) {
-            update(|counts| counts.live -= 2);
+            update(|counts| counts.live -= self.0);
         }
     }
 }
@@ -1811,10 +1816,10 @@ impl ClientSession {
     }
 
     fn request_cancellation(&self) -> SessionRequestCancellation {
-        SessionRequestCancellation {
-            local: self.inner.cancellation.token(),
-            attachment: self.inner.attachment_cancellation.clone(),
-        }
+        SessionRequestCancellation::new(
+            self.inner.cancellation.token(),
+            self.inner.attachment_cancellation.clone(),
+        )
     }
 
     pub fn set_max_concurrent_outgoing_streams(&self, maximum: u32) -> Result<bool, HttpError> {

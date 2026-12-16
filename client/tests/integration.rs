@@ -51,8 +51,8 @@ use roxygen_server::server::StaticTlsCredentials;
 use roxygen_transport::tls::TlsClientOptions;
 use roxygen_transport::tls::TlsServerOptions;
 
-use crate::HttpClient;
 use crate::RequestSpec;
+use crate::classic_client::ClassicHttpClient;
 use crate::connector::ClientTransportOptions;
 use crate::connector::ConnectionParams;
 use crate::connector::HttpConnector;
@@ -544,7 +544,7 @@ fn zero_copy_h1_h2_plaintext_tls_matrix() {
                             false,
                             UrlMode::StrictCompat,
                         );
-                        let mut response = HttpClient::request(
+                        let mut response = ClassicHttpClient::request(
                             &session,
                             None,
                             RequestSpec::post(url, &request_payload),
@@ -1591,6 +1591,7 @@ mod connector {
     use super::start_tls_server;
     use crate::HttpClient;
     use crate::RequestSpec;
+    use crate::classic_client::ClassicHttpClient;
     use crate::connector::CertVerifyResult;
     use crate::connector::ClientSession;
     use crate::connector::ClientTransportOptions;
@@ -1954,7 +1955,7 @@ mod connector {
                     } else {
                         RequestSpec::post(url, b"session stats body")
                     };
-                    HttpClient::request(&session, None, request)
+                    ClassicHttpClient::request(&session, None, request)
                         .await
                         .expect("HTTP/1 request succeeds");
                     tokio::time::timeout(Duration::from_secs(1), async {
@@ -2055,7 +2056,7 @@ mod connector {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(&session, None, RequestSpec::get(url))
+                ClassicHttpClient::request(&session, None, RequestSpec::get(url))
                     .await
                     .expect("HTTP/2 request succeeds");
                 tokio::task::yield_now().await;
@@ -2092,7 +2093,7 @@ mod connector {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(&session, None, RequestSpec::get(url))
+                ClassicHttpClient::request(&session, None, RequestSpec::get(url))
                     .await
                     .expect("HTTP/1 request succeeds");
                 tokio::task::yield_now().await;
@@ -2143,7 +2144,7 @@ mod connector {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(&session, None, RequestSpec::get(url))
+                ClassicHttpClient::request(&session, None, RequestSpec::get(url))
                     .await
                     .expect("HTTP/2 request succeeds");
                 tokio::task::yield_now().await;
@@ -2465,7 +2466,7 @@ mod connector {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(&first, None, RequestSpec::get(url))
+                ClassicHttpClient::request(&first, None, RequestSpec::get(url))
                     .await
                     .expect("first TLS request processes session tickets");
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2950,6 +2951,36 @@ mod connector {
         assert_eq!(attempts, (2, address.port()));
     }
 
+    /// The owned dial behind `HttpClient` races a resolution's fallback: a
+    /// primary that fails at once starts the fallback, whose session serves.
+    #[test]
+    fn the_owned_dial_races_the_fallback_after_a_fast_failure() {
+        let (server, _) = start_plain_server();
+        let address = server.address().expect("server has an address");
+        let peer = run_on_worker(move |context| {
+            Box::pin(async move {
+                let session = crate::connect_destination(
+                    &context,
+                    crate::connector::ResolvedHost {
+                        primary: roxygen_core::message::SocketAddress::new("127.0.0.1", 0),
+                        fallback: Some(socket_address(address)),
+                    },
+                    Duration::from_secs(1),
+                    ConnectionParams::default(),
+                    SessionParams::default(),
+                    CancellationToken::never(),
+                )
+                .await
+                .expect("the fallback connects");
+                let peer = session.peer_address().port();
+                session.close_when_idle().expect("owned session drains");
+                session.wait_closed().await.expect("owned session closes");
+                peer
+            })
+        });
+        assert_eq!(peer, address.port());
+    }
+
     #[test]
     fn address_override_bypasses_dns() {
         let (server, _) = start_plain_server();
@@ -3038,9 +3069,9 @@ mod request {
     use crate::VisitAction;
     use crate::connector::ClientTransportOptions;
     use crate::connector::ConnectionParams;
-    use crate::connector::HttpConnector;
     use crate::connector::LocalClientFuture;
     use crate::connector::SessionParams;
+    use crate::owned::OwnedClientSession;
 
     struct RecordingClientLogger(Arc<Mutex<Vec<&'static str>>>);
 
@@ -3091,7 +3122,7 @@ mod request {
     }
 
     impl ClientRequestLogger for TimeoutShieldLogger {
-        fn create(&self, _session: &crate::connector::ClientSession) -> Box<dyn ClientRequestLog> {
+        fn create(&self, _session: &crate::owned::OwnedClientSession) -> Box<dyn ClientRequestLog> {
             Box::new(TimeoutShieldRequestLog)
         }
     }
@@ -3103,7 +3134,7 @@ mod request {
     }
 
     impl ClientRequestLogger for CorrelatedClientLogger {
-        fn create(&self, _session: &crate::connector::ClientSession) -> Box<dyn ClientRequestLog> {
+        fn create(&self, _session: &crate::owned::OwnedClientSession) -> Box<dyn ClientRequestLog> {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             self.events
                 .lock()
@@ -3145,7 +3176,7 @@ mod request {
     }
 
     impl ClientRequestLogger for RecordingClientLogger {
-        fn create(&self, _session: &crate::connector::ClientSession) -> Box<dyn ClientRequestLog> {
+        fn create(&self, _session: &crate::owned::OwnedClientSession) -> Box<dyn ClientRequestLog> {
             Box::new(RecordingClientRequestLog(Arc::clone(&self.0)))
         }
     }
@@ -3430,7 +3461,7 @@ mod request {
                 let mut tls = roxygen_transport::tls::TlsClientOptions::new("localhost");
                 tls.add_root_certificate(certificate);
                 tls.set_alpn_protocols([b"h2".as_slice()]);
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -3531,7 +3562,7 @@ mod request {
         let address = server.address().expect("server has an address");
         let code = run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -3567,7 +3598,7 @@ mod request {
         let address = server.address().expect("server has an address");
         let code = run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -3629,7 +3660,7 @@ mod request {
         let url = test_url(address.port(), "/");
         let (custom_count, body_is_empty) = run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -3728,7 +3759,7 @@ mod request {
         let url = test_url(address.port(), "/");
         let code = run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -3769,7 +3800,7 @@ mod request {
         let url = test_url(address.port(), "/");
         let (before, after, body) = run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -3837,7 +3868,7 @@ mod request {
         let url = test_url(address.port(), "/");
         let observed = run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -3900,7 +3931,7 @@ mod request {
         let url = test_url(address.port(), "/informational");
         let (statuses, final_status) = run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -3942,7 +3973,7 @@ mod request {
         let url = test_url(address.port(), "/");
         let method = run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -3988,7 +4019,7 @@ mod request {
         let url = test_url(address.port(), "/");
         let observed = run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -4151,7 +4182,7 @@ mod request {
         let url = test_url(address.port(), "/");
         let error = run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -4454,7 +4485,7 @@ mod request {
         impl ClientRequestLogger for BodyObservationLogger {
             fn create(
                 &self,
-                _session: &crate::connector::ClientSession,
+                _session: &crate::owned::OwnedClientSession,
             ) -> Box<dyn ClientRequestLog> {
                 let acknowledgement = self
                     .acknowledgement
@@ -4666,13 +4697,285 @@ mod request {
         );
     }
 
+    /// A one-shot request's connection closes when the call ends: on success,
+    /// when the caller abandons a response that never arrives, when an
+    /// HTTP/2 peer resets the request's stream, which leaves the connection
+    /// usable, and through a reader. The closes come well before the session
+    /// timers would close the connections.
+    #[test]
+    fn a_one_shot_request_closes_its_connection() {
+        use std::io::Read;
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::net::TcpStream;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        use roxygen_core::http::CodecProtocol;
+
+        // A peer's port, its request-head and connection-close reports, and
+        // its thread, which the test joins.
+        type Peer = (
+            u16,
+            mpsc::Receiver<()>,
+            mpsc::Receiver<bool>,
+            std::thread::JoinHandle<()>,
+        );
+
+        /// Accepts one connection, or gives up when the client does not dial.
+        fn accept(listener: TcpListener) -> Option<TcpStream> {
+            listener.set_nonblocking(true).expect("bounded accept");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).expect("blocking peer");
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .expect("bounded peer");
+                        return Some(stream);
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+
+        /// Whether the connection ends, rather than the read timing out. An
+        /// HTTP/2 close sends GOAWAY first.
+        fn ends(stream: &mut TcpStream) -> bool {
+            let mut buffer = [0; 1024];
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) => return true,
+                    Ok(_) => {}
+                    Err(error) => return error.kind() == std::io::ErrorKind::ConnectionReset,
+                }
+            }
+        }
+
+        fn spawn(
+            handler: impl FnOnce(&mut TcpStream, &mpsc::Sender<()>) -> bool + Send + 'static,
+        ) -> Peer {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("peer binds");
+            let port = listener.local_addr().expect("peer address").port();
+            let (read_head, heads) = mpsc::channel();
+            let (closed, closes) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let ended =
+                    accept(listener).is_some_and(|mut stream| handler(&mut stream, &read_head));
+                let _ = closed.send(ended);
+            });
+            (port, heads, closes, thread)
+        }
+
+        /// An HTTP/1.1 peer that answers its request when `respond` is set.
+        fn peer(respond: bool) -> Peer {
+            spawn(move |stream, read_head| {
+                let mut input = Vec::new();
+                let mut buffer = [0; 1024];
+                while !input.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => return false,
+                        Ok(read) => input.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                read_head.send(()).expect("the client waits");
+                if respond {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .expect("peer replies");
+                }
+                ends(stream)
+            })
+        }
+
+        /// An HTTP/2 peer that resets the request's stream with `CANCEL`.
+        fn resetting_peer() -> Peer {
+            spawn(|stream, _read_head| {
+                const HEADERS: u8 = 1;
+                // The peer's SETTINGS, before the client's preface.
+                if stream.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).is_err()
+                    || stream.read_exact(&mut [0; 24]).is_err()
+                {
+                    return false;
+                }
+                loop {
+                    let mut header = [0; 9];
+                    if stream.read_exact(&mut header).is_err() {
+                        return false;
+                    }
+                    let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+                    if stream.read_exact(&mut vec![0; length]).is_err() {
+                        return false;
+                    }
+                    if header[3] == HEADERS {
+                        break;
+                    }
+                }
+                // RST_STREAM on stream 1, CANCEL.
+                if stream
+                    .write_all(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8])
+                    .is_err()
+                {
+                    return false;
+                }
+                ends(stream)
+            })
+        }
+
+        // Waits for the peer's close inside the scenario, before the
+        // worker's shutdown would drain the session anyway.
+        async fn peer_closed(closes: &mpsc::Receiver<bool>) -> bool {
+            tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    if let Ok(ended) = closes.try_recv() {
+                        return ended;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or(false)
+        }
+
+        fn options() -> RequestOptions {
+            RequestOptions {
+                timeout: Some(Duration::from_secs(10)),
+                server_address: Some(Box::from("127.0.0.1")),
+                ..RequestOptions::default()
+            }
+        }
+
+        let (port, _heads, closes, thread) = peer(true);
+        let observed = run_on_worker(move |context| {
+            Box::pin(async move {
+                let status = HttpClient::get(&context, test_url(port, "/"), options())
+                    .await
+                    .expect("request succeeds")
+                    .headers
+                    .response_status();
+                (status, peer_closed(&closes).await)
+            })
+        });
+        thread.join().expect("the peer ends");
+        assert_eq!(observed, (Some(200), true), "the peer saw the close");
+
+        let (port, heads, closes, thread) = peer(false);
+        let closed = run_on_worker(move |context| {
+            Box::pin(async move {
+                let mut request = HttpClient::get(&context, test_url(port, "/"), options());
+                // Drive the request until the peer has its head, then abandon it.
+                while heads.try_recv().is_err() {
+                    tokio::select! {
+                        result = &mut request => panic!("the response never arrives: {result:?}"),
+                        () = tokio::time::sleep(Duration::from_millis(1)) => {}
+                    }
+                }
+                drop(request);
+                peer_closed(&closes).await
+            })
+        });
+        thread.join().expect("the peer ends");
+        assert!(closed, "the peer saw the abandoned connection close");
+
+        let (port, _heads, closes, thread) = resetting_peer();
+        let observed = run_on_worker(move |context| {
+            Box::pin(async move {
+                let mut options = options();
+                options.connection = Some(ConnectionParams {
+                    plaintext_protocol: CodecProtocol::Http2,
+                    ..ConnectionParams::default()
+                });
+                // A stream reset leaves the connection usable, and these
+                // timers run well beyond the peer's observation.
+                options.session = Some(SessionParams {
+                    stream_read_timeout: Some(Duration::from_secs(30)),
+                    connection_read_timeout: Some(Duration::from_secs(30)),
+                    write_timeout: Some(Duration::from_secs(30)),
+                    ..SessionParams::default()
+                });
+                let error = HttpClient::get(&context, test_url(port, "/"), options)
+                    .await
+                    .err()
+                    .map(|error| error.code());
+                (error, peer_closed(&closes).await)
+            })
+        });
+        thread.join().expect("the peer ends");
+        assert_eq!(
+            observed,
+            (Some(HttpErrorCode::CANCEL), true),
+            "the peer saw the failed request's connection close"
+        );
+
+        let (port, _heads, closes, thread) = peer(true);
+        let observed = run_on_worker(move |context| {
+            Box::pin(async move {
+                let (reader, response) = HttpClient::make_default_reader(4096);
+                HttpClient::get_with_reader(&context, test_url(port, "/"), options(), reader)
+                    .await
+                    .expect("reader request succeeds");
+                let response = response.take_response().expect("the reader collected it");
+                (
+                    response.headers.response_status(),
+                    response.body.coalesce(2).expect("bounded body").to_vec(),
+                    peer_closed(&closes).await,
+                )
+            })
+        });
+        thread.join().expect("the peer ends");
+        assert_eq!(
+            observed,
+            (Some(200), b"ok".to_vec(), true),
+            "the peer saw the reader request's connection close"
+        );
+    }
+
+    #[test]
+    fn a_one_shot_request_refuses_session_parameters_the_drivers_cannot_honor() {
+        let error = run_on_worker(|context| {
+            Box::pin(async move {
+                let options = RequestOptions {
+                    server_address: Some(Box::from("127.0.0.1")),
+                    session: Some(SessionParams {
+                        ping_probes: Some(roxygen_session::experimental::PingProbeConfig {
+                            interval: Duration::from_secs(1),
+                            timeout: Duration::from_secs(1),
+                            ..roxygen_session::experimental::PingProbeConfig::default()
+                        }),
+                        ..SessionParams::default()
+                    }),
+                    ..RequestOptions::default()
+                };
+                // The port does not have a listener: a dial would fail to connect.
+                HttpClient::get(&context, b"http://example.test:9/", options)
+                    .await
+                    .err()
+                    .map(|error| (error.code(), error.message().to_vec()))
+            })
+        });
+        let (code, message) = error.expect("the parameters are refused");
+        assert_eq!(code, HttpErrorCode::INVALID_STATE_TRANSITION);
+        assert!(
+            String::from_utf8_lossy(&message).contains("ping_probes"),
+            "{}",
+            String::from_utf8_lossy(&message)
+        );
+    }
+
     #[test]
     fn reader_and_visitor_requests_reject_invalid_url_before_admission() {
         let (server, stats) = start_plain_server();
         let address = server.address().expect("server has an address");
         let rejected = run_on_worker(move |context| {
             Box::pin(async move {
-                let session = HttpConnector::connect(
+                let session = OwnedClientSession::connect(
                     &context,
                     socket_address(address),
                     Duration::from_secs(1),
@@ -4700,7 +5003,7 @@ mod request {
                 .await;
                 matches!(visitor, Err(error) if error.code() == HttpErrorCode::INVALID_STATE_TRANSITION)
                     && matches!(reader, Err(error) if error.code() == HttpErrorCode::INVALID_STATE_TRANSITION)
-                    && session.active_transactions() == 0
+                    && session.available_capacity() == 1
             })
         });
         assert!(rejected);
@@ -4750,8 +5053,8 @@ mod pool {
     use super::socket_address;
     use super::start_plain_server;
     use super::start_tls_server;
-    use crate::HttpClient;
     use crate::RequestSpec;
+    use crate::classic_client::ClassicHttpClient;
     use crate::connector::ClientSession;
     use crate::connector::ClientTransportOptions;
     use crate::connector::ConnectionParams;
@@ -4988,7 +5291,7 @@ mod pool {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(
+                ClassicHttpClient::request(
                     &first.session,
                     Some(first.reservation),
                     RequestSpec::get(url),
@@ -5069,7 +5372,7 @@ mod pool {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(
+                ClassicHttpClient::request(
                     &first.session,
                     Some(first.reservation),
                     RequestSpec::get(url),
@@ -5248,7 +5551,8 @@ mod pool {
                     UrlMode::StrictCompat,
                 ));
                 request.cancellation = cancellation.token();
-                let pending = HttpClient::request(&first.session, Some(first.reservation), request);
+                let pending =
+                    ClassicHttpClient::request(&first.session, Some(first.reservation), request);
                 tokio::pin!(pending);
                 tokio::select! {
                     _ = &mut pending => panic!("request completed before response headers"),
@@ -6137,7 +6441,7 @@ mod pool {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(
+                ClassicHttpClient::request(
                     &acquired.session,
                     Some(acquired.reservation),
                     RequestSpec::get(url),
@@ -6199,7 +6503,7 @@ mod pool {
                         .get_session_with_reservation(CancellationToken::never())
                         .await
                         .expect("source pool acquisition succeeds");
-                    HttpClient::request(
+                    ClassicHttpClient::request(
                         &acquired.session,
                         Some(acquired.reservation),
                         RequestSpec::get(url.clone()),
@@ -6260,7 +6564,7 @@ mod pool {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(
+                ClassicHttpClient::request(
                     &acquired.session,
                     Some(acquired.reservation),
                     RequestSpec::get(url),
@@ -6316,7 +6620,7 @@ mod pool {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(
+                ClassicHttpClient::request(
                     &acquired.session,
                     Some(acquired.reservation),
                     RequestSpec::get(url),
@@ -6376,7 +6680,7 @@ mod pool {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(
+                ClassicHttpClient::request(
                     &acquired.session,
                     Some(acquired.reservation),
                     RequestSpec::get(url),
@@ -6418,7 +6722,7 @@ mod pool {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(
+                ClassicHttpClient::request(
                     &acquired.session,
                     Some(acquired.reservation),
                     RequestSpec::get(url),
@@ -6472,12 +6776,12 @@ mod pool {
                     UrlMode::StrictCompat,
                 );
                 let second_url = first_url.clone();
-                let first_request = HttpClient::request(
+                let first_request = ClassicHttpClient::request(
                     &first.session,
                     Some(first.reservation),
                     RequestSpec::get(first_url),
                 );
-                let second_request = HttpClient::request(
+                let second_request = ClassicHttpClient::request(
                     &second.session,
                     Some(second.reservation),
                     RequestSpec::get(second_url),
@@ -6592,7 +6896,7 @@ mod pool {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(&idle, None, RequestSpec::get(url))
+                ClassicHttpClient::request(&idle, None, RequestSpec::get(url))
                     .await
                     .expect("HTTP/1 request makes the session idle");
                 tokio::task::yield_now().await;
@@ -6826,7 +7130,7 @@ mod pool {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(
+                ClassicHttpClient::request(
                     &acquired.session,
                     Some(acquired.reservation),
                     RequestSpec::get(url),
@@ -6986,7 +7290,7 @@ mod pool {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(
+                ClassicHttpClient::request(
                     &first.session,
                     Some(first.reservation),
                     RequestSpec::get(url),
@@ -7412,8 +7716,8 @@ mod cache {
     use super::socket_address;
     use super::start_plain_server;
     use super::start_tls_server;
-    use crate::HttpClient;
     use crate::RequestSpec;
+    use crate::classic_client::ClassicHttpClient;
     use crate::connector::CertVerifyResult;
     use crate::connector::ClientTransportOptions;
     use crate::connector::ConnectionParams;
@@ -7651,7 +7955,7 @@ mod cache {
                 )
                 .await
                 .expect("simple factory connects");
-                let cache = ClientConnectionCache::with_default_limit(context);
+                let cache = crate::owned::OwnedClientConnectionCache::new(context, 4);
                 let cached_result = HttpSessionFactory::get_session_with_reservation(
                     &cache,
                     Box::from("localhost"),
@@ -7978,9 +8282,13 @@ mod cache {
                     false,
                     UrlMode::StrictCompat,
                 );
-                HttpClient::request(&held.session, Some(held.reservation), RequestSpec::get(url))
-                    .await
-                    .expect("configured cached request succeeds");
+                ClassicHttpClient::request(
+                    &held.session,
+                    Some(held.reservation),
+                    RequestSpec::get(url),
+                )
+                .await
+                .expect("configured cached request succeeds");
                 no_capacity && full
             })
         });

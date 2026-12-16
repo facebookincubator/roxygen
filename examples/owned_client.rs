@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Fetches one URL with Roxygen's experimental owned client and prints the
+//! Fetches one URL with Roxygen's owned client and prints the
 //! response.
 //!
 //! ```sh
@@ -30,7 +30,7 @@ use roxygen_client::connector::ClientTransportOptions;
 use roxygen_client::connector::ConnectionParams;
 use roxygen_client::connector::IdentityValidation;
 use roxygen_client::connector::SessionParams;
-use roxygen_client::experimental::owned::OwnedClientSession;
+use roxygen_client::owned::OwnedClientSession;
 use roxygen_core::error::HttpError;
 use roxygen_core::events::HttpHeaderEvent;
 use roxygen_core::http::CodecProtocol;

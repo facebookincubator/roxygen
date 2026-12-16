@@ -17,27 +17,25 @@
 //!
 //! - [`HttpClient`] sends one request and collects the response into a [`Response`]. The
 //!   `_with_reader` variants and `request_with_visitor` let the caller handle the response as
-//!   it arrives. [`HttpClient::get`] and [`HttpClient::post`] dial a new connection for each
-//!   call, with a two-second timeout unless [`RequestOptions`] sets one.
-//!   [`HttpClient::request`] and its variants send a [`RequestSpec`] or a request source on a
-//!   session you already hold. `HttpClient` also sets the process-wide default CA paths,
-//!   certificate verifier and request logger.
-//! - [`HttpConnector`] dials an address and returns a [`ClientSession`]. [`ConnectionParams`]
-//!   configures TCP and TLS, and [`SessionParams`] configures the HTTP session. A
-//!   `ClientSession` is a cloneable handle, and dropping the last clone drains the connection.
-//!   [`ClientSession::attach_transport`] starts a session on a connection that the
-//!   application established.
-//! - [`HttpSessionPool`] reuses sessions to one address, and [`ClientConnectionCache`] keeps a
-//!   pool for each destination on a worker. Both return a session with a request
-//!   reservation, which [`HttpClient::request`] accepts.
-//! - [`experimental::owned`] runs client connections on the experimental owned session drivers,
-//!   one future per connection. With an [`OwnedClientSession`], or a session from an
-//!   [`OwnedHttpSessionPool`], the caller reserves a slot, submits a request head and body, and
-//!   reads the response from an `HttpResponseSource`. `OwnedClientSession::connect` and the pool
-//!   dial TCP or TLS through the connector's dial, a pool can also take attached sessions from a
-//!   factory, and a connection cache keeps an owned pool for each destination.
-//!   `OwnedClientSession::attach` takes a connection that the caller established. With the
-//!   `http3` feature, on Linux, `OwnedClientSession::connect_http3` dials HTTP/3 over QUIC.
+//!   it arrives. [`HttpClient::get`] and [`HttpClient::post`] dial a new owned connection for
+//!   each call, close it once its exchange retires, and use a two-second timeout
+//!   unless [`RequestOptions`] sets one. [`HttpClient::request`] and its variants send a
+//!   [`RequestSpec`] or a request source on an [`OwnedClientSession`] you already hold.
+//!   `HttpClient` also sets the process-wide default CA paths, certificate verifier and
+//!   request logger. Session parameters the owned drivers cannot support are refused before
+//!   a dial, except a TLS `ENABLE_PUSH` setting, which is checked after ALPN selects the
+//!   protocol, as [`owned`] lists.
+//! - [`owned`] runs client connections on the owned session drivers, one future per
+//!   connection. With an [`OwnedClientSession`], or a session from an
+//!   [`OwnedHttpSessionPool`], the caller reserves a slot, submits a request head and body or
+//!   a whole request source, and reads the response from an `HttpResponseSource`.
+//!   `OwnedClientSession::connect` and the pool dial TCP or TLS through the connector's dial,
+//!   a pool can also take attached sessions from a factory, and a connection cache keeps an
+//!   owned pool for each destination. `OwnedClientSession::attach` takes a connection that
+//!   the caller established. With the `http3` feature, on Linux,
+//!   `OwnedClientSession::connect_http3` dials HTTP/3 over QUIC.
+//! - [`HttpConnector`] and [`HttpSessionPool`] remain for the classic session that CONNECT
+//!   and the explicit, curl and Tower clients still run on. New code uses the owned session.
 //!
 //! TLS connections offer `h2` and `http/1.1` through ALPN by default. Plaintext connections use
 //! `ConnectionParams::plaintext_protocol`, which defaults to HTTP/1.1. The default
@@ -72,9 +70,9 @@
 //! }
 //! ```
 //!
-//! [`ClientConnectionCache`]: pool::ClientConnectionCache
-//! [`OwnedClientSession`]: experimental::owned::OwnedClientSession
-//! [`OwnedHttpSessionPool`]: experimental::owned::OwnedHttpSessionPool
+//! [`OwnedClientSession`]: owned::OwnedClientSession
+//! [`OwnedHttpSessionPool`]: owned::OwnedHttpSessionPool
+//! [`HttpConnector`]: connector::HttpConnector
 //! [`HttpSessionPool`]: pool::HttpSessionPool
 //! [`IdentityValidation::Enforcing`]: connector::IdentityValidation::Enforcing
 //! [`IdentityValidation::Logging`]: connector::IdentityValidation::Logging
@@ -83,7 +81,7 @@
 
 mod connect_session;
 pub mod connector;
-pub mod experimental;
+pub mod owned;
 pub mod pool;
 
 use std::cell::RefCell;
@@ -122,15 +120,15 @@ use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::wait::CancellableBaton;
 use roxygen_runtime::wait::WaitStatus;
 use roxygen_runtime::worker::WorkerContext;
-use roxygen_session::session::RequestReservation;
 pub use roxygen_transport::tls::TlsCertificateVerifier;
 
-use crate::connector::ClientSession;
 use crate::connector::ConnectionParams;
 use crate::connector::DnsResolver;
-use crate::connector::HttpConnector;
 use crate::connector::LocalClientFuture;
 use crate::connector::SessionParams;
+use crate::owned::OwnedClientReservation;
+use crate::owned::OwnedClientResponse;
+use crate::owned::OwnedClientSession;
 
 pub type RequestHeaderMap = BTreeMap<Box<[u8]>, Box<[u8]>>;
 
@@ -154,7 +152,7 @@ pub trait ClientRequestLog: 'static {
 }
 
 pub trait ClientRequestLogger: Send + Sync + 'static {
-    fn create(&self, session: &ClientSession) -> Box<dyn ClientRequestLog>;
+    fn create(&self, session: &OwnedClientSession) -> Box<dyn ClientRequestLog>;
 }
 
 struct NoopClientRequestLogger;
@@ -164,7 +162,7 @@ struct NoopClientRequestLog;
 impl ClientRequestLog for NoopClientRequestLog {}
 
 impl ClientRequestLogger for NoopClientRequestLogger {
-    fn create(&self, _session: &ClientSession) -> Box<dyn ClientRequestLog> {
+    fn create(&self, _session: &OwnedClientSession) -> Box<dyn ClientRequestLog> {
         Box::new(NoopClientRequestLog)
     }
 }
@@ -344,7 +342,7 @@ pub trait ResponseVisitor {
 /// An already-built request source and its response-reading policy.
 pub struct SourceRequest {
     pub source: HttpSourceHolder,
-    pub reservation: Option<RequestReservation>,
+    pub reservation: Option<OwnedClientReservation>,
     pub timeout: Duration,
     pub cancellation: CancellationToken,
     pub maximum_response_body: usize,
@@ -355,7 +353,7 @@ pub struct SourceRequest {
 /// An already-built request source and the source reader that owns its response.
 pub struct SourceReaderRequest {
     pub source: HttpSourceHolder,
-    pub reservation: Option<RequestReservation>,
+    pub reservation: Option<OwnedClientReservation>,
     pub timeout: Duration,
     pub cancellation: CancellationToken,
     pub maximum_read_size: u32,
@@ -564,6 +562,7 @@ impl HttpClient {
         let context = context.clone();
         Box::pin(async move {
             let session = connect_for_url(&context, &parsed, &options).await?;
+            let _close = CloseWhenIdle(session.clone());
             let timeout = options.timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
             let mut spec = match method {
                 HttpMethod::Get => RequestSpec::get(parsed),
@@ -606,6 +605,7 @@ impl HttpClient {
         let context = context.clone();
         Box::pin(async move {
             let session = connect_for_url(&context, &parsed, &options).await?;
+            let _close = CloseWhenIdle(session.clone());
             let timeout = options.timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
             let mut spec = match method {
                 HttpMethod::Get => RequestSpec::get(parsed),
@@ -631,7 +631,7 @@ impl HttpClient {
     }
 
     pub fn get_with_session(
-        session: &ClientSession,
+        session: &OwnedClientSession,
         url: Url,
         options: RequestOptions,
     ) -> LocalClientFuture<Result<Response, HttpError>> {
@@ -645,7 +645,7 @@ impl HttpClient {
     }
 
     pub fn post_with_session(
-        session: &ClientSession,
+        session: &OwnedClientSession,
         url: Url,
         body: impl AsRef<[u8]>,
         options: RequestOptions,
@@ -660,8 +660,8 @@ impl HttpClient {
     }
 
     pub fn request(
-        session: &ClientSession,
-        reservation: Option<RequestReservation>,
+        session: &OwnedClientSession,
+        reservation: Option<OwnedClientReservation>,
         spec: RequestSpec,
     ) -> LocalClientFuture<Result<Response, HttpError>> {
         let session = session.clone();
@@ -686,8 +686,8 @@ impl HttpClient {
     }
 
     pub fn request_with_visitor(
-        session: &ClientSession,
-        reservation: Option<RequestReservation>,
+        session: &OwnedClientSession,
+        reservation: Option<OwnedClientReservation>,
         spec: RequestSpec,
         visitor: Box<dyn ResponseVisitor>,
     ) -> LocalClientFuture<Result<Response, HttpError>> {
@@ -708,8 +708,8 @@ impl HttpClient {
     }
 
     pub fn request_with_reader(
-        session: &ClientSession,
-        reservation: Option<RequestReservation>,
+        session: &OwnedClientSession,
+        reservation: Option<OwnedClientReservation>,
         spec: RequestSpec,
         reader: HttpSourceReader,
     ) -> LocalClientFuture<Result<(), HttpError>> {
@@ -730,7 +730,7 @@ impl HttpClient {
     }
 
     pub fn request_source(
-        session: &ClientSession,
+        session: &OwnedClientSession,
         request: SourceRequest,
     ) -> LocalClientFuture<Result<Response, HttpError>> {
         let session = session.clone();
@@ -744,16 +744,15 @@ impl HttpClient {
                     None => request.source,
                 };
                 let response_cancellation = request.cancellation.clone();
-                let response = match request.reservation {
-                    Some(reservation) => {
-                        session
-                            .send_reserved_request(source, reservation, request.cancellation)
-                            .await
-                    }
-                    None => session.send_request(source, request.cancellation).await,
-                };
-                let response = response?;
-                let mut response_source = response.source;
+                let response = send_request_source(
+                    &session,
+                    source,
+                    request.reservation,
+                    request.cancellation,
+                    request.timeout,
+                )
+                .await?;
+                let mut response_source = response.source.into_source_owner().into_source_holder();
                 if request.timeout != Duration::ZERO {
                     response_source.set_read_timeout(request.timeout);
                 }
@@ -775,7 +774,7 @@ impl HttpClient {
     }
 
     pub fn request_source_with_reader(
-        session: &ClientSession,
+        session: &OwnedClientSession,
         request: SourceReaderRequest,
     ) -> LocalClientFuture<Result<(), HttpError>> {
         let session = session.clone();
@@ -789,16 +788,15 @@ impl HttpClient {
                     None => request.source,
                 };
                 let response_cancellation = request.cancellation.clone();
-                let response = match request.reservation {
-                    Some(reservation) => {
-                        session
-                            .send_reserved_request(source, reservation, request.cancellation)
-                            .await
-                    }
-                    None => session.send_request(source, request.cancellation).await,
-                };
-                let response = response?;
-                let mut response_source = response.source;
+                let response = send_request_source(
+                    &session,
+                    source,
+                    request.reservation,
+                    request.cancellation,
+                    request.timeout,
+                )
+                .await?;
+                let mut response_source = response.source.into_source_owner().into_source_holder();
                 if request.timeout != Duration::ZERO {
                     response_source.set_read_timeout(request.timeout);
                 }
@@ -822,6 +820,10 @@ impl HttpClient {
         })
     }
 
+    /// Dials an unpooled owned session for a destination, racing the other
+    /// family's fallback after 150 ms when the resolution has one. Dropping
+    /// the session's handles does not close it, as [`owned`] describes, so
+    /// the caller closes it with `close_when_idle` or `cancel`.
     pub fn get_session(
         context: &WorkerContext,
         host: impl Into<Box<str>>,
@@ -833,7 +835,7 @@ impl HttpClient {
         connection: Option<ConnectionParams>,
         resolver: Option<Rc<dyn DnsResolver>>,
         cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<ClientSession, HttpError>> {
+    ) -> LocalClientFuture<Result<OwnedClientSession, HttpError>> {
         let context = context.clone();
         let host = host.into();
         Box::pin(async move {
@@ -858,32 +860,15 @@ impl HttpClient {
                 .unwrap_or_default()
                 .for_destination(&host, secure);
             let session = SessionParams::http_client_defaults(Some(read_timeout));
-            match resolved.fallback {
-                Some(fallback) => {
-                    HttpConnector::happy_eyeballs_connect(
-                        &context,
-                        resolved.primary,
-                        fallback,
-                        timeout,
-                        Duration::from_millis(150),
-                        connection,
-                        session,
-                        cancellation,
-                    )
-                    .await
-                }
-                None => {
-                    HttpConnector::connect(
-                        &context,
-                        resolved.primary,
-                        timeout,
-                        connection,
-                        session,
-                        cancellation,
-                    )
-                    .await
-                }
-            }
+            connect_destination(
+                &context,
+                resolved,
+                timeout,
+                connection,
+                session,
+                cancellation,
+            )
+            .await
         })
     }
 }
@@ -892,7 +877,7 @@ async fn connect_for_url(
     context: &WorkerContext,
     url: &Url,
     options: &RequestOptions,
-) -> Result<ClientSession, HttpError> {
+) -> Result<OwnedClientSession, HttpError> {
     let timeout = options.timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
     let host = String::from_utf8_lossy(url.host())
         .into_owned()
@@ -920,31 +905,100 @@ async fn connect_for_url(
         .unwrap_or_default()
         .for_destination(&host, url.is_secure());
     let session = session_params_for_request(options);
-    match resolved.fallback {
-        Some(fallback) => {
-            HttpConnector::happy_eyeballs_connect(
-                context,
-                resolved.primary,
-                fallback,
-                timeout,
-                Duration::from_millis(150),
-                connection,
-                session,
-                options.cancellation.clone(),
-            )
-            .await
+    connect_destination(
+        context,
+        resolved,
+        timeout,
+        connection,
+        session,
+        options.cancellation.clone(),
+    )
+    .await
+}
+
+/// Dials a resolved destination's owned session, racing the fallback of the
+/// other family after 150 ms when the resolution has one.
+async fn connect_destination(
+    context: &WorkerContext,
+    resolved: crate::connector::ResolvedHost,
+    timeout: Duration,
+    connection: ConnectionParams,
+    session: SessionParams,
+    cancellation: CancellationToken,
+) -> Result<OwnedClientSession, HttpError> {
+    let Some(fallback) = resolved.fallback else {
+        return OwnedClientSession::connect(
+            context,
+            resolved.primary,
+            timeout,
+            connection,
+            session,
+            cancellation,
+        )
+        .await;
+    };
+    let primary = OwnedClientSession::connect(
+        context,
+        resolved.primary,
+        timeout,
+        connection.clone(),
+        session.clone(),
+        cancellation.clone(),
+    );
+    let context = context.clone();
+    crate::connector::happy_eyeballs(primary, Duration::from_millis(150), move || {
+        OwnedClientSession::connect(
+            &context,
+            fallback,
+            timeout,
+            connection,
+            session,
+            cancellation,
+        )
+    })
+    .await
+}
+
+/// Sends `source` on `reservation`, or on a slot the session reserves. A
+/// nonzero `timeout` bounds the wait for the driver to commit the request
+/// once its head is submitted; the caller gives the response source the same
+/// timeout for its reads. The head read is not bounded.
+async fn send_request_source(
+    session: &OwnedClientSession,
+    source: HttpSourceHolder,
+    reservation: Option<OwnedClientReservation>,
+    cancellation: CancellationToken,
+    timeout: Duration,
+) -> Result<OwnedClientResponse, HttpError> {
+    match reservation {
+        Some(reservation) => {
+            session
+                .send_reserved_request_with_commit_timeout(
+                    source,
+                    reservation,
+                    cancellation,
+                    timeout,
+                )
+                .await
         }
         None => {
-            HttpConnector::connect(
-                context,
-                resolved.primary,
-                timeout,
-                connection,
-                session,
-                options.cancellation.clone(),
-            )
-            .await
+            session
+                .send_request_with_commit_timeout(source, cancellation, timeout)
+                .await
         }
+    }
+}
+
+/// Closes a one-shot request's connection once its exchange retires, on
+/// success, failure or abandonment. Dropping an owned session's handles does
+/// not close it, and the request is the connection's only user. A panic in a
+/// cleanup callback the close runs is discarded, as on the last
+/// `ClientSession` drop.
+struct CloseWhenIdle(OwnedClientSession);
+
+impl Drop for CloseWhenIdle {
+    fn drop(&mut self) {
+        let _ = catch_unwind(AssertUnwindSafe(|| self.0.close_when_idle()));
     }
 }
 
@@ -1195,3 +1249,19 @@ mod non_abortive_close_tests;
 #[cfg(test)]
 #[path = "../tests/read_before_write.rs"]
 mod read_before_write_tests;
+
+#[cfg(test)]
+#[path = "../tests/classic_client.rs"]
+mod classic_client;
+
+#[cfg(test)]
+#[path = "../tests/owned_client.rs"]
+mod owned_client_tests;
+
+#[cfg(test)]
+#[path = "../tests/owned_pool.rs"]
+mod owned_pool_tests;
+
+#[cfg(test)]
+#[path = "../tests/owned_h1_egress.rs"]
+mod owned_h1_egress_tests;

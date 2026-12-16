@@ -69,13 +69,13 @@ use crate::connector::ResolvedHost;
 use crate::connector::SessionConnector;
 use crate::connector::SessionParams;
 use crate::connector::resolve_destination;
-use crate::experimental::owned::OwnedAttachedSessionFactory;
-use crate::experimental::owned::OwnedClientSession;
-use crate::experimental::owned::OwnedGetSessionResult;
-use crate::experimental::owned::OwnedPoolStats;
-use crate::experimental::owned::OwnedSessionSelection;
-use crate::experimental::owned::admission_closed_error;
-use crate::experimental::owned::worker_admits;
+use crate::owned::OwnedAttachedSessionFactory;
+use crate::owned::OwnedClientSession;
+use crate::owned::OwnedGetSessionResult;
+use crate::owned::OwnedPoolStats;
+use crate::owned::OwnedSessionSelection;
+use crate::owned::admission_closed_error;
+use crate::owned::worker_admits;
 use crate::pool::session_list::Class;
 use crate::pool::session_list::Linked;
 use crate::pool::session_list::SessionList;
@@ -571,6 +571,13 @@ impl DetachedClientSession {
     }
 }
 
+/// Acquires an owned session for a destination, with one reservation on it.
+///
+/// Who closes the session depends on the factory. A cache's sessions
+/// ([`OwnedClientConnectionCache`](crate::owned::OwnedClientConnectionCache))
+/// stay in its pools, which drain and retire them, while
+/// [`SimpleHttpSessionFactory`] hands over an unpooled session that the
+/// caller closes.
 pub trait HttpSessionFactory: 'static {
     fn get_session_with_reservation(
         &self,
@@ -580,13 +587,18 @@ pub trait HttpSessionFactory: 'static {
         connect_timeout: Duration,
         server_address: Option<Box<str>>,
         cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<GetSessionResult, PoolError>>;
+    ) -> LocalClientFuture<Result<OwnedGetSessionResult, PoolError>>;
 
     fn requires_absolute_urls(&self) -> bool {
         false
     }
 }
 
+/// Dials a new unpooled session for each acquisition, with a five-second
+/// read timeout. Dropping the session's handles does not close it, as for any
+/// owned session, so the caller closes it with `close_when_idle` or `cancel`.
+/// Left alone, it runs until the read timeout drains it, the peer closes it
+/// or the worker quiesces.
 pub struct SimpleHttpSessionFactory {
     context: WorkerContext,
 }
@@ -606,7 +618,7 @@ impl HttpSessionFactory for SimpleHttpSessionFactory {
         connect_timeout: Duration,
         server_address: Option<Box<str>>,
         cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<GetSessionResult, PoolError>> {
+    ) -> LocalClientFuture<Result<OwnedGetSessionResult, PoolError>> {
         let context = self.context.clone();
         Box::pin(async move {
             let session = crate::HttpClient::get_session(
@@ -623,10 +635,16 @@ impl HttpSessionFactory for SimpleHttpSessionFactory {
             )
             .await
             .map_err(|source| PoolError::ConnectFailed { source })?;
-            let reservation = session
-                .reserve_request()
-                .map_err(|source| PoolError::ReservationFailed { source })?;
-            Ok(GetSessionResult {
+            let reservation = match session.reserve_request() {
+                Ok(reservation) => reservation,
+                Err(source) => {
+                    // The dialed session does not have another holder, and
+                    // dropping its handles does not close it.
+                    let _ = session.close_when_idle();
+                    return Err(PoolError::ReservationFailed { source });
+                }
+            };
+            Ok(OwnedGetSessionResult {
                 reservation,
                 session,
             })
@@ -5039,28 +5057,6 @@ async fn await_cache_resolution(
         ));
     }
     result
-}
-
-impl HttpSessionFactory for ClientConnectionCache {
-    fn get_session_with_reservation(
-        &self,
-        host: Box<str>,
-        port: u16,
-        secure: bool,
-        connect_timeout: Duration,
-        server_address: Option<Box<str>>,
-        cancellation: CancellationToken,
-    ) -> LocalClientFuture<Result<GetSessionResult, PoolError>> {
-        ClientConnectionCache::get_session_with_reservation(
-            self,
-            host,
-            port,
-            secure,
-            connect_timeout,
-            server_address,
-            cancellation,
-        )
-    }
 }
 
 impl Drop for ClientConnectionCache {

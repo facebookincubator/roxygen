@@ -33,7 +33,7 @@
 //!   [`OwnedExchange`] from the application's [`OwnedApplication`], and
 //!   [`OwnedH1UpstreamSession`] and [`OwnedH2UpstreamSession`] send the requests that a caller
 //!   reserves and submits. `roxygen_server` serves on the downstream drivers, and
-//!   `roxygen_client::experimental::owned` runs client connections on the upstream ones.
+//!   `roxygen_client::owned` runs client connections on the upstream ones.
 //! - [`experimental`] holds unstable additions such as HTTP/2 PING probes and stream aborts.
 //!
 //! # Cargo features

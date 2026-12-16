@@ -4,8 +4,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)][license]
 
 Roxygen is an HTTP/1.1 and HTTP/2 client and server library for Rust. On Linux,
-its server can also serve [HTTP/3](#http3), and its experimental owned client
-can dial it. It brings the design of
+its server can also serve [HTTP/3](#http3), and its owned client can dial
+it. It brings the design of
 [Proxygen](https://github.com/facebook/proxygen), Meta's C++ HTTP library, to
 Rust: every connection belongs to one worker thread, and a request or response
 is a stream of header and body events that the connection pulls when it is
@@ -140,12 +140,14 @@ which skips the request source, the handler future and the response source. An
 application that implements `OwnedApplication` itself exchanges header and
 body events with the driver directly, through `HttpServer::start_owned`.
 
-The client still has two drivers. `ClientSession` runs `UniplexSession` by
-default. The experimental `roxygen_client::experimental::owned` provides
-`OwnedClientSession`, a pool, `OwnedHttpSessionPool`, and a connection cache,
-`OwnedClientConnectionCache`: you reserve a slot, submit a request head and
-body, and read the response from the `HttpResponseSource` that the submission
-returns. See [`examples/owned_client.rs`][owned-client].
+The client's simple request API, `HttpClient`, runs on the owned drivers,
+and `roxygen_client::owned` provides `OwnedClientSession`, a pool,
+`OwnedHttpSessionPool`, and a connection cache, `OwnedClientConnectionCache`:
+you reserve a slot, submit a request head and body or a whole request
+source, and read the response from the `HttpResponseSource` that the
+submission returns. See [`examples/owned_client.rs`][owned-client].
+`ClientSession`, on `UniplexSession`, remains for CONNECT and the explicit,
+curl and Tower clients.
 
 Current limits of the owned drivers:
 
@@ -168,7 +170,7 @@ The [`examples`][examples-dir] directory has complete programs. Run one with
 | [`streaming_server`][streaming-server] | A streamed response, and echoing a request body as it arrives |
 | [`tls_server`][tls-server] | HTTPS with ALPN choosing HTTP/2 or HTTP/1.1 |
 | [`client_get`][client-get] | Fetching a URL with the client |
-| [`owned_client`][owned-client] | Fetching a URL with the experimental owned client session |
+| [`owned_client`][owned-client] | Fetching a URL with the owned client session |
 | [`axum_router`][axum-router] | An Axum router served by Roxygen through the Tower adapter |
 
 The [`curl`][curl-dir] crate is a larger client: a command-line tool that accepts a
@@ -197,7 +199,7 @@ library: depend on `ferroxygen_server` and write `use roxygen_server::...`.
 | `ferroxygen_transport` | TCP and TLS byte streams, byte events, and adoption of connections you established |
 | `ferroxygen_session` | HTTP/1.1 and HTTP/2 connection state machines, including the owned server drivers |
 | `ferroxygen_h3` | HTTP/3 framing, and on Linux an experimental owned HTTP/3 client and an HTTP/3 server session over mvfstr that hosts Roxygen's owned applications |
-| `ferroxygen_client` | Connector, connection pool, a simple request API, and an experimental owned client, which dials HTTP/3 on Linux with the `http3` feature |
+| `ferroxygen_client` | Connector, connection pool, a simple request API and the owned client, which dials HTTP/3 on Linux with the `http3` feature |
 | `ferroxygen_server` | A multi-worker server with TLS, graceful drain and `100-continue`, and HTTP/3 on Linux with the `http3` feature |
 | `ferroxygen_connect` | HTTP CONNECT tunnels over a client session |
 | `ferroxygen_http_adapter` | Conversions to and from the `http` crate's types |
@@ -247,7 +249,7 @@ Each worker serves the QUIC connections of its own sockets with the
 `attach_http3`. The server does not add an `Alt-Svc` header that advertises
 HTTP/3, but a handler can add one to its responses.
 
-`ferroxygen_client`'s experimental owned client dials HTTP/3 on Linux with its
+`ferroxygen_client`'s owned client dials HTTP/3 on Linux with its
 `http3` feature, which is off by default: `OwnedClientSession::connect_http3`
 opens a session from a client endpoint of `ferroxygen_h3`.
 

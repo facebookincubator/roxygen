@@ -75,8 +75,8 @@ use tokio::io::DuplexStream;
 use tokio::io::ReadBuf;
 use tokio::sync::oneshot;
 
-use crate::HttpClient;
 use crate::RequestSpec;
+use crate::classic_client::ClassicHttpClient;
 use crate::connector::ClientAttachOptions;
 use crate::connector::ClientSession;
 use crate::connector::SessionRequestCancellation;
@@ -250,7 +250,7 @@ fn client_attachment() {
                 UrlMode::StrictCompat,
             );
             let mut response =
-                HttpClient::request(&session, None, RequestSpec::post(url, &payload))
+                ClassicHttpClient::request(&session, None, RequestSpec::post(url, &payload))
                     .await
                     .expect("exchange succeeds");
             assert_eq!(response.headers.status_code().expect("status"), 200);
@@ -1136,9 +1136,10 @@ fn client_attachment_quiescence_joins_pending_close_after_initializer() {
             let session = ClientSession::attach_transport(&context, transport, options)
                 .expect("attached session");
             let url = Url::parse("http://peer.example/", false, UrlMode::StrictCompat);
-            let _response = HttpClient::request(&session, None, RequestSpec::post(url, b"bytes"))
-                .await
-                .expect("exchange");
+            let _response =
+                ClassicHttpClient::request(&session, None, RequestSpec::post(url, b"bytes"))
+                    .await
+                    .expect("exchange");
             owner_trace.record(format!(
                 "response received: finished={}, draining={}, active_transactions={}",
                 session.is_finished(),

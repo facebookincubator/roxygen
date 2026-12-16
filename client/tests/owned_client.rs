@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! The experimental owned client session, over loopback TCP and
+//! The owned client session, over loopback TCP and
 //! adopted transports, against a hyper origin and scripted peers, on a
 //! `RuntimeOwner` worker that must quiesce without forcing.
 
@@ -19,9 +19,21 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::net::TcpListener;
 use std::net::TcpStream;
+#[cfg(panic = "unwind")]
+use std::panic::AssertUnwindSafe;
+#[cfg(panic = "unwind")]
+use std::panic::catch_unwind;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::rc::Weak;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::task::Context;
+use std::task::Poll;
+use std::task::Wake;
+use std::task::Waker;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -80,11 +92,11 @@ use crate::connector::ConnectionParams;
 use crate::connector::HttpConnector;
 use crate::connector::IdentityValidation;
 use crate::connector::SessionParams;
-use crate::experimental::owned::OwnedClientPullThroughBody;
-use crate::experimental::owned::OwnedClientReservation;
-use crate::experimental::owned::OwnedClientSession;
-use crate::experimental::owned::OwnedHttpSessionPool;
 use crate::integration_tests::start_tls_server;
+use crate::owned::OwnedClientPullThroughBody;
+use crate::owned::OwnedClientReservation;
+use crate::owned::OwnedClientSession;
+use crate::owned::OwnedHttpSessionPool;
 use crate::pool::PoolParams;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1205,6 +1217,1096 @@ fn a_drained_session_refuses_a_reserved_request_unprocessed() {
             "{protocol:?}"
         );
     }
+}
+
+/// A request source whose head read a test scripts: ready, failing, or
+/// pending until released, with the polls, stops and drops it saw.
+#[derive(Clone, Copy)]
+enum HeadMode {
+    Ready,
+    Failing,
+    Pending,
+}
+
+#[derive(Default)]
+struct HeadProbe {
+    polls: Cell<usize>,
+    stops: Cell<usize>,
+    drops: Cell<usize>,
+    released: Cell<bool>,
+    waker: std::cell::RefCell<Option<std::task::Waker>>,
+    on_poll: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+impl HeadProbe {
+    fn release(&self) {
+        self.released.set(true);
+        if let Some(waker) = self.waker.borrow_mut().take() {
+            waker.wake();
+        }
+    }
+}
+
+struct ScriptedHead {
+    probe: Rc<HeadProbe>,
+    mode: HeadMode,
+    head: Option<HttpHeaderEvent>,
+    body: HttpFixedSource,
+}
+
+fn request_head(method: HttpMethod, path: &str, body: Option<usize>) -> HttpHeaderEvent {
+    let mut message = roxygen_core::message::HttpMessage::new();
+    message.set_method(method).expect("method");
+    message.set_url(path, false).expect("path");
+    message.set_http_version(1, 1);
+    message.headers_mut().add("host", "origin.example");
+    if let Some(length) = body {
+        message
+            .headers_mut()
+            .add("content-length", length.to_string());
+    }
+    HttpHeaderEvent::new(message, body.is_none()).expect("head")
+}
+
+fn scripted_source(
+    mode: HeadMode,
+    method: HttpMethod,
+    path: &str,
+    body: Option<Vec<u8>>,
+) -> (HttpSourceHolder, Rc<HeadProbe>) {
+    let probe = Rc::new(HeadProbe::default());
+    let head = request_head(method, path, body.as_ref().map(Vec::len));
+    let bytes = body.unwrap_or_default();
+    let source = ScriptedHead {
+        probe: Rc::clone(&probe),
+        mode,
+        head: Some(head),
+        body: HttpFixedSource::make_fixed_body(
+            BufQueue::copy_from_slice(&bytes, bytes.len()).expect("bounded body"),
+        ),
+    };
+    (HttpSourceHolder::new(Box::new(source)), probe)
+}
+
+fn get_source(mode: HeadMode) -> (HttpSourceHolder, Rc<HeadProbe>) {
+    scripted_source(mode, HttpMethod::Get, "/fixed", None)
+}
+
+impl HttpSource for ScriptedHead {
+    fn read_header_event(&mut self) -> LocalSourceFuture<Result<HttpHeaderEvent, HttpError>> {
+        let probe = Rc::clone(&self.probe);
+        let mode = self.mode;
+        let mut head = self.head.take();
+        Box::pin(poll_fn(move |context| {
+            probe.polls.set(probe.polls.get() + 1);
+            if let Some(hook) = probe.on_poll.borrow_mut().take() {
+                hook();
+            }
+            match mode {
+                HeadMode::Ready => Poll::Ready(Ok(head.take().expect("one head"))),
+                HeadMode::Failing => Poll::Ready(Err(HttpError::with_message(
+                    HttpErrorCode::TRANSPORT_READ_ERROR,
+                    b"scripted head failure",
+                ))),
+                HeadMode::Pending if probe.released.get() => {
+                    Poll::Ready(Ok(head.take().expect("one head")))
+                }
+                HeadMode::Pending => {
+                    *probe.waker.borrow_mut() = Some(context.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }))
+    }
+
+    fn read_body_event(
+        &mut self,
+        maximum: u32,
+    ) -> LocalSourceFuture<Result<HttpBodyEvent, HttpError>> {
+        self.body.read_body_event(maximum)
+    }
+
+    fn stop_reading(&mut self, _error: Option<HttpErrorCode>) {
+        self.probe.stops.set(self.probe.stops.get() + 1);
+    }
+}
+
+impl Drop for ScriptedHead {
+    fn drop(&mut self) {
+        self.probe.drops.set(self.probe.drops.get() + 1);
+    }
+}
+
+/// Polls a submission once, outside the worker task that awaits it.
+fn poll_once<Work: Future + Unpin>(work: &mut Work) -> Poll<Work::Output> {
+    Pin::new(work).poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// A waker a test polls a submission with, apart from the task that runs the
+/// scenario: it counts its wakes, and it can panic when woken.
+struct HeadWake {
+    wakes: AtomicUsize,
+    panics: bool,
+}
+
+impl HeadWake {
+    fn counting() -> Arc<Self> {
+        Arc::new(Self {
+            wakes: AtomicUsize::new(0),
+            panics: false,
+        })
+    }
+
+    #[cfg(panic = "unwind")]
+    fn panicking() -> Arc<Self> {
+        Arc::new(Self {
+            wakes: AtomicUsize::new(0),
+            panics: true,
+        })
+    }
+
+    fn wakes(&self) -> usize {
+        self.wakes.load(Ordering::SeqCst)
+    }
+
+    fn woke(&self) {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        if self.panics {
+            panic!("the head waker panics");
+        }
+    }
+}
+
+impl Wake for HeadWake {
+    fn wake(self: Arc<Self>) {
+        self.woke();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woke();
+    }
+}
+
+/// Polls a submission with `wake`, so that a later wake is the submission's.
+fn poll_with<Work: Future + Unpin>(work: &mut Work, wake: &Arc<HeadWake>) -> Poll<Work::Output> {
+    Pin::new(work).poll(&mut Context::from_waker(&Waker::from(Arc::clone(wake))))
+}
+
+#[test]
+fn a_source_submission_reads_its_head_and_submits_its_body() {
+    for &protocol in DIALED {
+        let origin = Origin::start(protocol);
+        let address = origin.address;
+        let observed = run_on_worker(move |context| async move {
+            let session = connect_owned(&context, address, protocol, untimed()).await;
+            let (source, probe) = get_source(HeadMode::Ready);
+            let waits = crate::connector::head_wait_probe::snapshot();
+            let mut submission = reserve_owned(&session)
+                .await
+                .submit_source(source, CancellationToken::never());
+            let before = (
+                submission.request_unprocessed(),
+                submission.sequence_number(),
+                submission.completion().is_some(),
+                probe.polls.get(),
+            );
+            let response = (&mut submission).await.expect("request is committed");
+            assert_eq!(
+                submission.completion().is_some(),
+                response.request.completion().is_some(),
+                "the submission carries the exchange completion once submitted"
+            );
+            let built = crate::connector::head_wait_probe::snapshot().built - waits.built;
+            let received =
+                read(&mut response.source.into_source_owner().into_source_holder()).await;
+            let completion = response.request.completion();
+            if let Some(completion) = &completion {
+                completion.wait().await.expect("the exchange is cleaned up");
+            }
+            // The session's own entry point reserves the slot itself.
+            let (source, _) = get_source(HeadMode::Ready);
+            let second = session
+                .send_request(source, CancellationToken::never())
+                .await
+                .expect("the second request is committed");
+            let second_sequence = second.sequence;
+            let second_status = read(&mut second.source.into_source_owner().into_source_holder())
+                .await
+                .status;
+            close(&session).await;
+            (
+                before,
+                built,
+                received.status,
+                received.body,
+                response.sequence,
+                second_sequence,
+                second_status,
+                completion.is_some(),
+            )
+        });
+        assert_eq!(
+            observed,
+            (
+                (false, None, false, 0),
+                0,
+                Some(200),
+                b"fixed body".to_vec(),
+                0,
+                1,
+                Some(200),
+                protocol != CodecProtocol::Http3
+            ),
+            "{protocol:?}: a ready head's first poll does not build a cancellation wait"
+        );
+    }
+    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+        let origin = Origin::start(protocol);
+        let address = origin.address;
+        let received = run_on_worker(move |context| async move {
+            let session = connect_owned(&context, address, protocol, untimed()).await;
+            let (source, probe) = scripted_source(
+                HeadMode::Pending,
+                HttpMethod::Post,
+                "/echo",
+                Some(vec![0x5a; UPLOAD]),
+            );
+            let mut submission = reserve_owned(&session)
+                .await
+                .submit_source(source, CancellationToken::never());
+            assert!(poll_once(&mut submission).is_pending());
+            probe.release();
+            let response = submission.await.expect("the released head is submitted");
+            let received =
+                read(&mut response.source.into_source_owner().into_source_holder()).await;
+            close(&session).await;
+            (received.status, received.body.len(), probe.polls.get())
+        });
+        assert_eq!(received, (Some(201), UPLOAD, 2), "{protocol:?}");
+    }
+}
+
+/// A caller cancellation while the head is pending, a head that fails, and a
+/// cancellation requested inside the head's own poll, ready or failing: they
+/// do not reach the driver, so they are not unprocessed, the source is
+/// retired and the session serves the next request at the sequence the
+/// failed one would have taken.
+#[test]
+fn a_source_head_that_fails_or_is_cancelled_was_never_submitted() {
+    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+        let origin = Origin::start(protocol);
+        let address = origin.address;
+        let observed = run_on_worker(move |context| async move {
+            let session = connect_owned(&context, address, protocol, untimed()).await;
+            let mut observed = Vec::new();
+            // The caller's token, while the head is pending.
+            let cancellation = CancellationSource::new();
+            let (source, probe) = get_source(HeadMode::Pending);
+            let mut submission = reserve_owned(&session)
+                .await
+                .submit_source(source, cancellation.token());
+            assert!(poll_once(&mut submission).is_pending());
+            cancellation.request_cancellation();
+            let error = (&mut submission)
+                .await
+                .err()
+                .expect("the head is cancelled");
+            observed.push((
+                error.code(),
+                error.message().to_vec(),
+                submission.request_unprocessed(),
+                submission.sequence_number(),
+                probe.polls.get(),
+                probe.stops.get(),
+                probe.drops.get(),
+            ));
+            // A head that fails, returned unchanged.
+            let (source, probe) = get_source(HeadMode::Failing);
+            let mut submission = reserve_owned(&session)
+                .await
+                .submit_source(source, CancellationToken::never());
+            let error = (&mut submission).await.err().expect("the head fails");
+            observed.push((
+                error.code(),
+                error.message().to_vec(),
+                submission.request_unprocessed(),
+                submission.sequence_number(),
+                probe.polls.get(),
+                probe.stops.get(),
+                probe.drops.get(),
+            ));
+            // The caller's token requested inside the head's poll wins over a
+            // head that arrives and over one that fails.
+            for mode in [HeadMode::Ready, HeadMode::Failing] {
+                let cancellation = Rc::new(CancellationSource::new());
+                let (source, probe) = get_source(mode);
+                let cancel = Rc::clone(&cancellation);
+                *probe.on_poll.borrow_mut() = Some(Box::new(move || {
+                    cancel.request_cancellation();
+                }));
+                let mut submission = reserve_owned(&session)
+                    .await
+                    .submit_source(source, cancellation.token());
+                let error = (&mut submission)
+                    .await
+                    .err()
+                    .expect("the cancellation in the poll wins");
+                observed.push((
+                    error.code(),
+                    error.message().to_vec(),
+                    submission.request_unprocessed(),
+                    submission.sequence_number(),
+                    probe.polls.get(),
+                    probe.stops.get(),
+                    probe.drops.get(),
+                ));
+            }
+            // A head abandoned while pending.
+            let (source, probe) = get_source(HeadMode::Pending);
+            let mut submission = reserve_owned(&session)
+                .await
+                .submit_source(source, CancellationToken::never());
+            assert!(poll_once(&mut submission).is_pending());
+            drop(submission);
+            let abandoned = (probe.polls.get(), probe.stops.get(), probe.drops.get());
+            let next = exchange(&session, Exchange::Fixed).await;
+            close(&session).await;
+            (observed, abandoned, next.status, next.sequence)
+        });
+        // A pending head is polled once more before the caller's wait
+        // reports the cancellation, as a classic send polls it. A head that
+        // arrived or failed has already retired its source in the holder, so
+        // it is not stopped again.
+        let cancelled = |polls, stops| {
+            (
+                HttpErrorCode::CORO_CANCELLED,
+                b"request header read cancelled".to_vec(),
+                false,
+                None,
+                polls,
+                stops,
+                1,
+            )
+        };
+        assert_eq!(
+            observed,
+            (
+                vec![
+                    cancelled(2, 1),
+                    (
+                        HttpErrorCode::TRANSPORT_READ_ERROR,
+                        b"scripted head failure".to_vec(),
+                        false,
+                        None,
+                        1,
+                        0,
+                        1
+                    ),
+                    cancelled(1, 0),
+                    cancelled(1, 0),
+                ],
+                (1, 1, 1),
+                Some(200),
+                0
+            ),
+            "{protocol:?}"
+        );
+    }
+}
+
+/// A pending head polled with a waker of its own is woken by the caller's
+/// cancellation and by the session's cancel, without the head arriving and
+/// before the test polls it again. Its first poll builds the session's two
+/// cancellation waits and the caller's.
+#[test]
+fn a_pending_source_head_wakes_for_cancellation() {
+    let origin = Origin::start(CodecProtocol::Http11);
+    let address = origin.address;
+    let codes = run_on_worker(move |context| async move {
+        let session = connect_owned(&context, address, CodecProtocol::Http11, untimed()).await;
+        let cancellation = CancellationSource::new();
+        let (source, _probe) = get_source(HeadMode::Pending);
+        let mut submission = reserve_owned(&session)
+            .await
+            .submit_source(source, cancellation.token());
+        let waits = crate::connector::head_wait_probe::snapshot();
+        let wake = HeadWake::counting();
+        assert!(poll_with(&mut submission, &wake).is_pending());
+        assert_eq!(wake.wakes(), 0);
+        assert_eq!(
+            crate::connector::head_wait_probe::snapshot().built - waits.built,
+            3,
+            "the session's two waits and the caller's"
+        );
+        cancellation.request_cancellation();
+        assert!(wake.wakes() > 0, "the caller's cancellation wakes the head");
+        let Poll::Ready(caller) = poll_with(&mut submission, &wake) else {
+            panic!("the cancelled head resolves");
+        };
+        let (source, _probe) = get_source(HeadMode::Pending);
+        let mut submission = reserve_owned(&session)
+            .await
+            .submit_source(source, CancellationToken::never());
+        let wake = HeadWake::counting();
+        assert!(poll_with(&mut submission, &wake).is_pending());
+        assert_eq!(wake.wakes(), 0);
+        session.cancel();
+        assert!(wake.wakes() > 0, "the session's cancel wakes the head");
+        assert_eq!(
+            (
+                session.available_capacity(),
+                session.reserve_request().err().map(|error| error.code())
+            ),
+            (0, Some(HttpErrorCode::DROPPED)),
+            "the cancel closes admission before any yield to the driver"
+        );
+        let Poll::Ready(session_result) = poll_with(&mut submission, &wake) else {
+            panic!("the cancelled head resolves");
+        };
+        let _ = session.wait_closed().await;
+        [caller, session_result].map(|result| {
+            result
+                .err()
+                .map(|error| (error.code(), error.message().to_vec()))
+        })
+    });
+    assert_eq!(
+        codes,
+        [
+            Some((
+                HttpErrorCode::CORO_CANCELLED,
+                b"request header read cancelled".to_vec()
+            )),
+            Some((
+                HttpErrorCode::CORO_CANCELLED,
+                b"client session cancelled".to_vec()
+            )),
+        ]
+    );
+}
+
+/// A pending head read registers its caller's waker on the session's token,
+/// and that waker panics when the session is cancelled. The panic leaves
+/// `cancel`, but the driver is cancelled first: admission is closed at once,
+/// the live exchange fails and the session closes, with every timer disabled
+/// so that a timeout cannot end it instead. The pooled HTTP/2 session holds
+/// the live exchange and the pending head at once.
+#[cfg(panic = "unwind")]
+#[test]
+fn a_panicking_head_waker_does_not_skip_the_driver_cancel() {
+    let origin = Origin::start(CodecProtocol::Http2);
+    let address = origin.address;
+    let observed = run_on_worker(move |context| async move {
+        let pool = OwnedHttpSessionPool::new(
+            context.clone(),
+            socket_address(address),
+            one_connection(),
+            plaintext(CodecProtocol::Http2),
+            untimed(),
+        )
+        .expect("the pool accepts its parameters");
+        let first = pool
+            .get_session_with_reservation(CancellationToken::never())
+            .await
+            .expect("first acquisition");
+        let session = first.session.clone();
+        let (head, body) = Exchange::Hang.request().await;
+        let response = first
+            .reservation
+            .submit(head, body, CancellationToken::never())
+            .await
+            .expect("request is committed");
+        let (source, _probe) = get_source(HeadMode::Pending);
+        let mut submission = reserve_owned(&session)
+            .await
+            .submit_source(source, CancellationToken::never());
+        let wake = HeadWake::panicking();
+        assert!(poll_with(&mut submission, &wake).is_pending());
+        assert_eq!(wake.wakes(), 0);
+        let payload = catch_unwind(AssertUnwindSafe(|| session.cancel()))
+            .expect_err("the head waker's panic leaves the cancel");
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"the head waker panics")
+        );
+        // Before any await can yield to the driver.
+        let immediate = (
+            session.available_capacity(),
+            session.selectable_capacity(),
+            session.is_admission_closed(),
+            session.reserve_request().err().map(|error| error.code()),
+        );
+        let head_error = (&mut submission)
+            .await
+            .err()
+            .map(|error| (error.code(), error.message().to_vec()));
+        let live_error = read(&mut response.source.into_source_owner().into_source_holder())
+            .await
+            .error;
+        let outcome = session.wait_closed().await.err().map(|error| error.code());
+        (
+            wake.wakes(),
+            immediate,
+            head_error,
+            live_error,
+            outcome,
+            session.is_finished(),
+        )
+    });
+    assert_eq!(
+        observed,
+        (
+            1,
+            (0, 0, true, Some(HttpErrorCode::DROPPED)),
+            Some((
+                HttpErrorCode::CORO_CANCELLED,
+                b"client session cancelled".to_vec()
+            )),
+            Some(HttpErrorCode::CORO_CANCELLED),
+            Some(HttpErrorCode::CORO_CANCELLED),
+            true
+        )
+    );
+}
+
+/// The session's cancel and its attachment's cancellation fail a head read
+/// that has not reached the driver, pending or not yet polled, with the
+/// source unpolled in the second case.
+#[test]
+fn a_cancelled_session_fails_its_source_head_read() {
+    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+        let origin = Origin::start(protocol);
+        let address = origin.address;
+        let observed = run_on_worker(move |context| async move {
+            let mut observed = Vec::new();
+            for polled in [true, false] {
+                let session = connect_owned(&context, address, protocol, untimed()).await;
+                let (source, probe) = get_source(HeadMode::Pending);
+                let mut submission = reserve_owned(&session)
+                    .await
+                    .submit_source(source, CancellationToken::never());
+                if polled {
+                    assert!(poll_once(&mut submission).is_pending());
+                }
+                session.cancel();
+                let error = (&mut submission)
+                    .await
+                    .err()
+                    .expect("the session is cancelled");
+                observed.push((
+                    error.code(),
+                    error.message().to_vec(),
+                    submission.request_unprocessed(),
+                    submission.sequence_number(),
+                    probe.polls.get(),
+                    probe.drops.get(),
+                ));
+                let _ = session.wait_closed().await;
+            }
+            // A reservation submitted after the session's cancel: the source
+            // is dropped by the send itself, before any poll.
+            let session = connect_owned(&context, address, protocol, untimed()).await;
+            let reservation = reserve_owned(&session).await;
+            session.cancel();
+            let (source, probe) = get_source(HeadMode::Ready);
+            let mut submission = reservation.submit_source(source, CancellationToken::never());
+            assert_eq!(probe.drops.get(), 1, "the send dropped the source");
+            let error = (&mut submission)
+                .await
+                .err()
+                .expect("the session is cancelled");
+            observed.push((
+                error.code(),
+                error.message().to_vec(),
+                submission.request_unprocessed(),
+                submission.sequence_number(),
+                probe.polls.get(),
+                probe.drops.get(),
+            ));
+            let _ = session.wait_closed().await;
+            // An attached session's attachment, while the head is pending.
+            let stream = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("application connector");
+            let local = endpoint(stream.local_addr().expect("local address"));
+            let transport = adopt_local(
+                &context,
+                EstablishedIo::new(stream, local, endpoint(address), None),
+                ByteStreamLimits::new(64 * 1024, 64 * 1024, 8).expect("bounded transport"),
+            )
+            .expect("I/O adopted");
+            let attachment = CancellationSource::new();
+            let mut options = ClientAttachOptions::new(protocol, TransportSecurity::Plaintext);
+            options.session = untimed();
+            options.cancellation = attachment.token();
+            let session =
+                OwnedClientSession::attach(&context, transport, options).expect("attached");
+            let (source, probe) = get_source(HeadMode::Pending);
+            let mut submission = reserve_owned(&session)
+                .await
+                .submit_source(source, CancellationToken::never());
+            assert!(poll_once(&mut submission).is_pending());
+            attachment.request_cancellation();
+            let error = (&mut submission)
+                .await
+                .err()
+                .expect("the attachment is cancelled");
+            observed.push((
+                error.code(),
+                error.message().to_vec(),
+                submission.request_unprocessed(),
+                submission.sequence_number(),
+                probe.polls.get(),
+                probe.drops.get(),
+            ));
+            let _ = session.wait_closed().await;
+            observed
+        });
+        let cancelled = |polls| {
+            (
+                HttpErrorCode::CORO_CANCELLED,
+                b"client session cancelled".to_vec(),
+                false,
+                None,
+                polls,
+                1,
+            )
+        };
+        assert_eq!(
+            observed,
+            vec![cancelled(1), cancelled(0), cancelled(0), cancelled(1)],
+            "{protocol:?}"
+        );
+    }
+}
+
+/// A connection that drains while the head is being read refuses the request
+/// when the head arrives, unprocessed at the sequence its earlier requests
+/// fix, and a caller cancellation after that refusal does not replace it. A
+/// caller cancellation requested in the released head's poll wins over the
+/// refusal instead, because the request was never submitted.
+#[test]
+fn a_drain_during_the_source_head_refuses_the_request_unprocessed() {
+    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+        let origin = Origin::start(protocol);
+        let address = origin.address;
+        let observed = run_on_worker(move |context| async move {
+            let mut observed = Vec::new();
+            for cancel_in_poll in [false, true] {
+                let session = connect_owned(&context, address, protocol, untimed()).await;
+                assert_eq!(exchange(&session, Exchange::Fixed).await.status, Some(200));
+                let cancellation = Rc::new(CancellationSource::new());
+                let (source, probe) = get_source(HeadMode::Pending);
+                let mut submission = reserve_owned(&session)
+                    .await
+                    .submit_source(source, cancellation.token());
+                assert!(poll_once(&mut submission).is_pending());
+                session.close_when_idle().expect("owned session drains");
+                if cancel_in_poll {
+                    let cancel = Rc::clone(&cancellation);
+                    *probe.on_poll.borrow_mut() = Some(Box::new(move || {
+                        cancel.request_cancellation();
+                    }));
+                }
+                probe.release();
+                let error = (&mut submission)
+                    .await
+                    .err()
+                    .expect("the request is refused");
+                // A cancellation that follows the refusal does not replace it.
+                cancellation.request_cancellation();
+                let completion = submission.completion();
+                if let Some(completion) = &completion {
+                    completion
+                        .wait()
+                        .await
+                        .expect("the refused exchange is cleaned up");
+                }
+                observed.push((
+                    error.code(),
+                    submission.request_unprocessed(),
+                    submission.sequence_number(),
+                    completion.is_some(),
+                    probe.drops.get(),
+                ));
+                session
+                    .wait_closed()
+                    .await
+                    .expect("the drained session closes");
+            }
+            observed
+        });
+        assert_eq!(
+            observed,
+            vec![
+                (HttpErrorCode::REFUSED_STREAM, true, Some(1), true, 1),
+                (HttpErrorCode::CORO_CANCELLED, false, None, false, 1),
+            ],
+            "{protocol:?}"
+        );
+    }
+}
+
+/// A peer that closes the connection while the head is being read refuses
+/// the request unprocessed when the head arrives.
+#[test]
+fn a_peer_close_during_the_source_head_refuses_the_request_unprocessed() {
+    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("peer binds");
+        let address = listener.local_addr().expect("peer address");
+        let (close_now, closes) = mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("peer accepts");
+            closes.recv().expect("the test signals the close");
+            // Closing with the HTTP/2 preface unread would reset the
+            // connection, so end the write side and drain what the client
+            // sent. That leaves the clean close this test is about.
+            stream
+                .shutdown(std::net::Shutdown::Write)
+                .expect("the peer ends its write side");
+            let _ = stream.read_to_end(&mut Vec::new());
+        });
+        let observed = run_on_worker(move |context| async move {
+            let session = connect_owned(&context, address, protocol, untimed()).await;
+            let (source, probe) = get_source(HeadMode::Pending);
+            let mut submission = reserve_owned(&session)
+                .await
+                .submit_source(source, CancellationToken::never());
+            assert!(poll_once(&mut submission).is_pending());
+            close_now.send(()).expect("the peer listens");
+            until(|| session.is_finished()).await;
+            probe.release();
+            let error = (&mut submission)
+                .await
+                .err()
+                .expect("the request is refused");
+            let completion = submission.completion();
+            if let Some(completion) = &completion {
+                completion
+                    .wait()
+                    .await
+                    .expect("the refused exchange is cleaned up");
+            }
+            (
+                error.code(),
+                submission.request_unprocessed(),
+                submission.sequence_number(),
+                completion.is_some(),
+            )
+        });
+        peer.join().expect("peer finishes");
+        assert_eq!(
+            observed,
+            (HttpErrorCode::TRANSPORT_EOF, true, Some(0), true),
+            "{protocol:?}"
+        );
+    }
+}
+
+/// A peer GOAWAY while the head is being read closes admission, and the
+/// request is refused unprocessed when the head arrives. The driver does not
+/// open a stream for it.
+#[test]
+fn a_peer_goaway_during_the_source_head_refuses_the_request_unprocessed() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("peer binds");
+    let address = listener.local_addr().expect("peer address");
+    let (goaway_now, goaways) = mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("peer accepts");
+        let mut preface = [0; 24];
+        stream.read_exact(&mut preface).expect("client preface");
+        while read_frame(&mut stream).expect("client SETTINGS").0 != SETTINGS {}
+        stream
+            .write_all(&frame(SETTINGS, ACK, &[]))
+            .expect("peer acknowledges");
+        goaways.recv().expect("the test signals the GOAWAY");
+        // Last stream 0, NO_ERROR: the client has not opened a stream.
+        stream
+            .write_all(&frame(GOAWAY, 0, &[0; 8]))
+            .expect("peer sends GOAWAY");
+        while let Some((kind, _, _)) = read_frame(&mut stream) {
+            assert_ne!(kind, 1, "the refused request did not open a HEADERS stream");
+            if kind == GOAWAY {
+                break;
+            }
+        }
+    });
+    let observed = run_on_worker(move |context| async move {
+        let session = connect_owned(&context, address, CodecProtocol::Http2, untimed()).await;
+        let (source, probe) = get_source(HeadMode::Pending);
+        let mut submission = reserve_owned(&session)
+            .await
+            .submit_source(source, CancellationToken::never());
+        assert!(poll_once(&mut submission).is_pending());
+        goaway_now.send(()).expect("the peer listens");
+        until(|| session.available_capacity() == 0).await;
+        probe.release();
+        let error = (&mut submission)
+            .await
+            .err()
+            .expect("the request is refused");
+        let completion = submission.completion();
+        if let Some(completion) = &completion {
+            completion
+                .wait()
+                .await
+                .expect("the refused exchange is cleaned up");
+        }
+        let observed = (
+            error.code(),
+            submission.request_unprocessed(),
+            submission.sequence_number(),
+            completion.is_some(),
+            probe.drops.get(),
+        );
+        let _ = session.close_when_idle();
+        let _ = session.wait_closed().await;
+        observed
+    });
+    peer.join().expect("peer finishes");
+    assert_eq!(
+        observed,
+        (HttpErrorCode::REFUSED_STREAM, true, Some(0), true, 1)
+    );
+}
+
+/// The caller's token stays attached after the head is submitted: cancelling
+/// it before the driver commits the request fails the request, not
+/// unprocessed.
+#[test]
+fn a_caller_cancellation_after_the_source_head_fails_the_request() {
+    for protocol in [CodecProtocol::Http11, CodecProtocol::Http2] {
+        let origin = Origin::start(protocol);
+        let address = origin.address;
+        let observed = run_on_worker(move |context| async move {
+            let session = connect_owned(&context, address, protocol, untimed()).await;
+            let cancellation = CancellationSource::new();
+            let (source, _probe) = get_source(HeadMode::Ready);
+            let mut submission = reserve_owned(&session)
+                .await
+                .submit_source(source, cancellation.token());
+            // The head is read and the body submitted in this poll. The driver
+            // runs on its own scope, which this task has not yielded to.
+            assert!(poll_once(&mut submission).is_pending());
+            cancellation.request_cancellation();
+            let error = (&mut submission)
+                .await
+                .err()
+                .expect("the request is cancelled");
+            let progress = (
+                error.code(),
+                submission.request_unprocessed(),
+                submission.sequence_number(),
+            );
+            session.cancel();
+            let _ = session.wait_closed().await;
+            progress
+        });
+        assert_eq!(
+            observed,
+            (HttpErrorCode::CORO_CANCELLED, false, None),
+            "{protocol:?}"
+        );
+    }
+}
+
+/// A request timeout bounds the wait for the driver to commit a source
+/// request whose head is ready. The peer stops reading a bounded transport,
+/// so an upload fills the HTTP/2 driver's output on a stalled write, with
+/// every session timer disabled, and the next request stays queued. It fails
+/// with the response read timeout's error, and it does not commit once the
+/// peer drains the connection.
+#[test]
+fn a_request_timeout_bounds_a_queued_source_submission() {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    const DATA: u8 = 0;
+    const HEADERS: u8 = 1;
+    const END_STREAM: u8 = 1;
+    const END_HEADERS: u8 = 4;
+    const UPLOADED: usize = 48 * 1024;
+
+    /// One frame from the client: its type, flags, stream and payload.
+    async fn peer_frame(peer: &mut tokio::io::DuplexStream) -> (u8, u8, u32, Vec<u8>) {
+        let mut header = [0; 9];
+        peer.read_exact(&mut header).await.expect("frame header");
+        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        let mut payload = vec![0; length];
+        peer.read_exact(&mut payload).await.expect("frame payload");
+        (
+            header[3],
+            header[4],
+            u32::from_be_bytes([header[5], header[6], header[7], header[8]]),
+            payload,
+        )
+    }
+
+    let observed = run_on_worker(move |context| async move {
+        let (client, mut peer) = tokio::io::duplex(2048);
+        let transport = adopt_local(
+            &context,
+            EstablishedIo::new(
+                client,
+                TransportEndpoint::Socket(SocketAddress::new("127.0.0.1", 1)),
+                TransportEndpoint::Socket(SocketAddress::new("127.0.0.1", 2)),
+                None,
+            ),
+            ByteStreamLimits::new(4096, 4096, 8).expect("bounded transport"),
+        )
+        .expect("I/O adopted");
+        let mut options =
+            ClientAttachOptions::new(CodecProtocol::Http2, TransportSecurity::Plaintext);
+        options.session = untimed();
+        let session = OwnedClientSession::attach(&context, transport, options)
+            .expect("owned session attaches");
+        let mut preface = [0; 24];
+        peer.read_exact(&mut preface).await.expect("client preface");
+        while peer_frame(&mut peer).await.0 != SETTINGS {}
+        peer.write_all(&frame(SETTINGS, 0, &[]))
+            .await
+            .expect("peer settings");
+
+        // The peer does not read again until the timed request has failed, so
+        // the upload's write stalls and the output behind it stays full.
+        let (source, _probe) = scripted_source(
+            HeadMode::Ready,
+            HttpMethod::Post,
+            "/upload",
+            Some(vec![0x5a; UPLOADED]),
+        );
+        let response = session
+            .send_request(source, CancellationToken::never())
+            .await
+            .expect("the upload is committed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (source, _probe) = get_source(HeadMode::Ready);
+        let mut request = crate::SourceRequest::new(source);
+        request.timeout = Duration::from_millis(250);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::HttpClient::request_source(&session, request),
+        )
+        .await
+        .expect("the request timeout bounds the queued submission")
+        .err()
+        .map(|error| (error.code(), error.message().to_vec()));
+
+        // Draining the upload unblocks the output. The frames through the
+        // session's GOAWAY show whether the timed request committed then.
+        let mut headers = Vec::new();
+        let mut uploaded = 0;
+        loop {
+            let (kind, flags, stream, payload) = peer_frame(&mut peer).await;
+            if kind == HEADERS {
+                headers.push(stream);
+            }
+            if kind == DATA && stream == 1 {
+                uploaded += payload.len();
+                if flags & END_STREAM != 0 {
+                    break;
+                }
+            }
+        }
+        // `:status: 200` as HPACK static index 8.
+        peer.write_all(&stream_frame(HEADERS, END_HEADERS | END_STREAM, 1, &[0x88]))
+            .await
+            .expect("peer replies");
+        let status = read(&mut response.source.into_source_owner().into_source_holder())
+            .await
+            .status;
+        session.close_when_idle().expect("owned session drains");
+        loop {
+            let (kind, _flags, stream, _payload) = peer_frame(&mut peer).await;
+            if kind == GOAWAY {
+                break;
+            }
+            if kind == HEADERS {
+                headers.push(stream);
+                peer.write_all(&stream_frame(
+                    HEADERS,
+                    END_HEADERS | END_STREAM,
+                    stream,
+                    &[0x88],
+                ))
+                .await
+                .expect("peer replies");
+            }
+        }
+        session.wait_closed().await.expect("the session closes");
+        (error, uploaded, status, headers)
+    });
+    assert_eq!(
+        observed,
+        (
+            Some((
+                HttpErrorCode::READ_TIMEOUT,
+                b"Read timeout after 250".to_vec()
+            )),
+            UPLOADED,
+            Some(200),
+            vec![1]
+        ),
+        "the queued request times out and only the upload reaches the peer"
+    );
+}
+
+/// A session that does not have a slot available, one whose admission is
+/// closed, and a reservation of another session fail a source request and
+/// drop the source unpolled.
+#[test]
+fn a_source_request_with_no_slot_or_a_foreign_reservation_drops_its_source() {
+    let origin = Origin::start(CodecProtocol::Http11);
+    let address = origin.address;
+    let observed = run_on_worker(move |context| async move {
+        let session = connect_owned(&context, address, CodecProtocol::Http11, untimed()).await;
+        let held = reserve_owned(&session).await;
+        let (source, probe) = get_source(HeadMode::Ready);
+        let mut submission = session.send_request(source, CancellationToken::never());
+        let full = (
+            (&mut submission).await.err().map(|error| error.code()),
+            submission.request_unprocessed(),
+            probe.polls.get(),
+            probe.drops.get(),
+        );
+        drop(held);
+        let other = connect_owned(&context, address, CodecProtocol::Http11, untimed()).await;
+        let (source, probe) = get_source(HeadMode::Ready);
+        let mut submission = other.send_reserved_request(
+            source,
+            reserve_owned(&session).await,
+            CancellationToken::never(),
+        );
+        let foreign = (
+            (&mut submission).await.err().map(|error| error.code()),
+            submission.request_unprocessed(),
+            probe.polls.get(),
+            probe.drops.get(),
+        );
+        close(&other).await;
+        session.close_when_idle().expect("owned session drains");
+        let (source, probe) = get_source(HeadMode::Ready);
+        let mut submission = session.send_request(source, CancellationToken::never());
+        let drained = (
+            (&mut submission).await.err().map(|error| error.code()),
+            submission.request_unprocessed(),
+            probe.polls.get(),
+            probe.drops.get(),
+        );
+        session
+            .wait_closed()
+            .await
+            .expect("the drained session closes");
+        (full, foreign, drained)
+    });
+    assert_eq!(
+        observed,
+        (
+            (Some(HttpErrorCode::REFUSED_STREAM), false, 0, 1),
+            (Some(HttpErrorCode::INTERNAL_ERROR), false, 0, 1),
+            (Some(HttpErrorCode::REFUSED_STREAM), false, 0, 1)
+        )
+    );
 }
 
 /// A response-interest submission stays pending while the origin holds the
@@ -3362,7 +4464,7 @@ mod http3 {
     use rustls::pki_types::ServerName;
 
     use super::*;
-    use crate::experimental::owned::Http3ConnectParams;
+    use crate::owned::Http3ConnectParams;
 
     /// How soon a silent peer must receive a connection's close: well before the client would
     /// resend its Initial, three times the default 333 ms initial RTT after sending it.

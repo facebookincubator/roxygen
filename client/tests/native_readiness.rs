@@ -90,11 +90,11 @@ use tokio::time::timeout;
 use tokio::time::timeout_at;
 use tokio_rustls::TlsAcceptor;
 
-use crate::HttpClient;
 use crate::Response;
 use crate::ResponseVisitor;
 use crate::SourceRequest;
 use crate::VisitAction;
+use crate::classic_client::ClassicHttpClient;
 use crate::connector::ClientSession;
 use crate::connector::ClientTransportOptions;
 use crate::connector::ConnectionParams;
@@ -498,7 +498,7 @@ fn exchange(
         proof: Arc::clone(&context.proof),
     }));
     Ok(Exchange {
-        response: HttpClient::request_source(session, request),
+        response: ClassicHttpClient::request_source(session, request),
         prefix_ready: prefix_observed,
         release: Some(channels.response_release),
         observation,

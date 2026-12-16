@@ -134,8 +134,8 @@ use tokio::time::timeout;
 use tokio::time::timeout_at;
 use tokio_rustls::TlsAcceptor;
 
-use crate::HttpClient;
 use crate::SourceRequest;
+use crate::classic_client::ClassicHttpClient;
 use crate::connector::ClientAttachOptions;
 use crate::connector::ClientSession;
 use crate::connector::ClientTransportOptions;
@@ -2888,7 +2888,7 @@ async fn native_operation(
         let mut request = SourceRequest::new(source);
         request.cancellation = cancellation.token();
         request.maximum_response_body = CHUNK;
-        let mut response = HttpClient::request_source(session, request);
+        let mut response = ClassicHttpClient::request_source(session, request);
         let positive_stage = async {
             signals.wait(&signals.upload).await?;
             if stage == Stage::UploadCancel {
@@ -7566,7 +7566,7 @@ async fn accounting_ingress_native(
         let mut request = SourceRequest::new(source);
         request.cancellation = cancellation.token();
         request.maximum_response_body = CHUNK;
-        let mut response = HttpClient::request_source(&session, request);
+        let mut response = ClassicHttpClient::request_source(&session, request);
         let checkpoint = async {
             signals.wait(&signals.upload).await?;
             signals.wait(&signals.upload_pending).await?;

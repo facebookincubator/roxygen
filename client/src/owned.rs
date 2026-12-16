@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//! Experimental owned client sessions.
+//! Owned client sessions and their pools.
 //!
 //! [`OwnedClientSession`] runs one client connection on an owned upstream driver,
 //! `OwnedH1UpstreamSession` for HTTP/1.1 or `OwnedH2UpstreamSession` for HTTP/2. The driver
@@ -31,8 +31,10 @@
 //! Both kinds are counted in the worker's `WorkerPollStats`, and the worker keeps serving.
 //!
 //! A reservation's submission resolves when the driver commits the request, or at the first
-//! response head, with the response's fresh [`HttpResponseSource`]. Submissions and requests
-//! report progress through `OwnedRequestProgressExt`.
+//! response head, with the response's fresh [`HttpResponseSource`]. A caller that holds a
+//! whole request source submits it with [`OwnedClientReservation::submit_source`] or
+//! [`OwnedClientSession::send_request`], which read its head under cancellation first.
+//! Submissions and requests report progress through `OwnedRequestProgressExt`.
 //!
 //! Unlike with a `ClientSession`, dropping every handle does not drain the session, because a
 //! drain would reject a submission the driver has not committed yet. The connection stays
@@ -90,6 +92,7 @@ use std::future::Future;
 use std::future::poll_fn;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::panic::resume_unwind;
 use std::pin::Pin;
 use std::pin::pin;
 use std::rc::Rc;
@@ -108,9 +111,11 @@ use roxygen_core::error::HttpError;
 use roxygen_core::error::HttpErrorCode;
 use roxygen_core::events::HttpBodyEvent;
 use roxygen_core::events::HttpHeaderEvent;
+use roxygen_core::exchange::ExchangeCompletion;
 use roxygen_core::http::CodecProtocol;
 use roxygen_core::ingress_completion::IngressCompletion;
 use roxygen_core::message::SocketAddress;
+use roxygen_core::source_holder::HttpSourceHolder;
 use roxygen_core::stream_source::HttpResponseSource;
 #[cfg(all(target_os = "linux", feature = "http3"))]
 use roxygen_h3::client::OwnedH3ExclusiveSubmission;
@@ -120,6 +125,7 @@ use roxygen_h3::client::OwnedH3UpstreamHandle;
 use roxygen_h3::client::OwnedH3UpstreamRequest;
 #[cfg(all(target_os = "linux", feature = "http3"))]
 use roxygen_h3::client::OwnedH3UpstreamReservation;
+use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::cancellation::CancellationWakeRegistration;
 use roxygen_runtime::panic::discard_panic;
@@ -159,6 +165,7 @@ use crate::connector::LocalClientFuture;
 use crate::connector::SessionCompletion;
 use crate::connector::SessionCompletionPublisher;
 use crate::connector::SessionParams;
+use crate::connector::SessionRequestCancellation;
 use crate::connector::check_attachment_admission;
 use crate::connector::client_error;
 use crate::connector::connection_context;
@@ -180,6 +187,7 @@ use crate::pool::record_returning;
 #[cfg(all(target_os = "linux", feature = "http3"))]
 mod http3;
 mod pool;
+mod source;
 
 #[cfg(all(target_os = "linux", feature = "http3"))]
 pub use http3::Http3ConnectParams;
@@ -190,6 +198,7 @@ pub use pool::OwnedHttpSessionPool;
 pub use pool::OwnedPoolStats;
 pub use pool::OwnedSessionAcquisition;
 pub use pool::OwnedSessionSelection;
+pub use source::OwnedClientSourceSubmission;
 
 /// HTTP/2 `SETTINGS_ENABLE_PUSH`.
 const ENABLE_PUSH: u16 = 2;
@@ -201,6 +210,8 @@ pub struct OwnedClientSession {
     inner: Rc<SessionInner>,
 }
 
+/// `cancellation` is requested by `cancel`, so a request head read that has
+/// not reached the driver fails as a `ClientSession`'s does.
 struct SessionInner {
     upstream: Upstream,
     connection: Arc<ConnectionContext>,
@@ -210,6 +221,7 @@ struct SessionInner {
     transport_retirement: Option<TransportRetirement>,
     completion: SessionCompletion,
     attachment: CancellationToken,
+    cancellation: CancellationSource,
     worker: WorkerHandle,
     worker_id: WorkerId,
     started: Instant,
@@ -585,13 +597,14 @@ impl OwnedClientSession {
 
     /// The number of requests the connection can take now.
     ///
-    /// This is 0 once the attachment is cancelled, the worker stops accepting work or the
-    /// session's pool closes its admission. Otherwise, on HTTP/1.1 it is 1 while the one
-    /// slot is free or returning and the driver's admission is open. On HTTP/2 it is the
-    /// lower of the local and the peer's `MAX_CONCURRENT_STREAMS`, less the reserved and
-    /// active streams. On HTTP/3 it is the local limit less the active requests, or the
-    /// request streams that the peer's limit lets the connection open if fewer, less the
-    /// reservations.
+    /// This is 0 once the session or its attachment is cancelled, the worker
+    /// stops accepting work or the session's pool closes its admission.
+    /// Otherwise, on HTTP/1.1 it is 1 while the one slot is free or returning
+    /// and the driver's admission is open. On HTTP/2 it is the lower of the
+    /// local and the peer's `MAX_CONCURRENT_STREAMS`, less the reserved and
+    /// active streams. On HTTP/3 it is the local limit less the active
+    /// requests, or the request streams that the peer's limit lets the
+    /// connection open if fewer, less the reservations.
     pub fn available_capacity(&self) -> u32 {
         if self.admission_closed() {
             return 0;
@@ -617,8 +630,8 @@ impl OwnedClientSession {
 
     /// Takes one admission slot.
     ///
-    /// Fails with `DROPPED`, as `ClientSession::reserve_request` does, once the attachment
-    /// is cancelled, the worker stops accepting work or the session's pool closes its
+    /// Fails with `DROPPED`, as `ClientSession::reserve_request` does, once the session
+    /// or its attachment is cancelled, the worker stops accepting work or the pool closes its
     /// admission, even before the run observes it. Otherwise fails with `REFUSED_STREAM`
     /// when no slot is available. A pooled session's pool records the reservation as if
     /// its own acquisition made it.
@@ -637,6 +650,73 @@ impl OwnedClientSession {
             Some(pool) => self.reserve_for_pool(&pool),
             None => self.reserve_upstream(),
         }
+    }
+
+    /// Reserves a slot and sends `source` on it, reading its head under
+    /// `cancellation` first ([`OwnedClientSourceSubmission`]). A session that
+    /// does not have a slot available, or whose admission is closed, fails the
+    /// submission with `reserve_request`'s error and drops the source.
+    pub fn send_request(
+        &self,
+        source: HttpSourceHolder,
+        cancellation: CancellationToken,
+    ) -> OwnedClientSourceSubmission {
+        self.send_request_with_commit_timeout(source, cancellation, Duration::ZERO)
+    }
+
+    /// Like [`send_request`](Self::send_request), but a nonzero `commit_timeout`
+    /// bounds the wait for the driver to commit the request, from the poll that
+    /// submits its head. `HttpClient` passes its request timeout, so a request
+    /// queued on a connection that cannot commit it fails as a response read
+    /// that times out does.
+    pub(crate) fn send_request_with_commit_timeout(
+        &self,
+        source: HttpSourceHolder,
+        cancellation: CancellationToken,
+        commit_timeout: Duration,
+    ) -> OwnedClientSourceSubmission {
+        match self.reserve_request() {
+            Ok(reservation) => {
+                reservation.submit_source_with_commit_timeout(source, cancellation, commit_timeout)
+            }
+            Err(error) => OwnedClientSourceSubmission::failed(error),
+        }
+    }
+
+    /// Sends `source` on `reservation`, reading its head under
+    /// `cancellation` first ([`OwnedClientSourceSubmission`]). A reservation
+    /// of another session fails the submission with `INTERNAL_ERROR` and
+    /// drops the source unpolled.
+    pub fn send_reserved_request(
+        &self,
+        source: HttpSourceHolder,
+        reservation: OwnedClientReservation,
+        cancellation: CancellationToken,
+    ) -> OwnedClientSourceSubmission {
+        self.send_reserved_request_with_commit_timeout(
+            source,
+            reservation,
+            cancellation,
+            Duration::ZERO,
+        )
+    }
+
+    /// Like [`send_reserved_request`](Self::send_reserved_request), with
+    /// `send_request_with_commit_timeout`'s bound on the commit.
+    pub(crate) fn send_reserved_request_with_commit_timeout(
+        &self,
+        source: HttpSourceHolder,
+        reservation: OwnedClientReservation,
+        cancellation: CancellationToken,
+        commit_timeout: Duration,
+    ) -> OwnedClientSourceSubmission {
+        if !Weak::ptr_eq(&reservation.session, &Rc::downgrade(&self.inner)) {
+            return OwnedClientSourceSubmission::failed(client_error(
+                HttpErrorCode::INTERNAL_ERROR,
+                b"reservation does not belong to this session",
+            ));
+        }
+        reservation.submit_source_with_commit_timeout(source, cancellation, commit_timeout)
     }
 
     /// Like `reserve_request` on a session of `pool`, but skips the worker
@@ -682,6 +762,8 @@ impl OwnedClientSession {
                 Upstream::Http3(handle) => Reservation::Http3(handle.reserve_request()?),
             },
             dialed_for_acquisition: false,
+            session_cancellation: self.request_cancellation(),
+            session: Rc::downgrade(&self.inner),
         })
     }
 
@@ -693,10 +775,33 @@ impl OwnedClientSession {
 
     /// Fails the connection with `CORO_CANCELLED`: admission closes, live
     /// exchanges fail and the transport resets, or on HTTP/3 the connection
-    /// closes.
+    /// closes. A waker that a pending head read registered can panic when it
+    /// is woken. The driver is cancelled either way, and the first panic then
+    /// resumes.
     pub fn cancel(&self) {
         self.inner.unsettle_pool();
-        self.inner.upstream.cancel();
+        let mut panic = catch_unwind(AssertUnwindSafe(|| {
+            self.inner.cancellation.request_cancellation()
+        }))
+        .err();
+        if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| self.inner.upstream.cancel())) {
+            match panic {
+                None => panic = Some(secondary),
+                Some(_) => discard_panic(secondary),
+            }
+        }
+        if let Some(panic) = panic {
+            resume_unwind(panic);
+        }
+    }
+
+    /// The tokens a request head read is gated on: this session's cancel and
+    /// its attachment's.
+    fn request_cancellation(&self) -> SessionRequestCancellation {
+        SessionRequestCancellation::new(
+            self.inner.cancellation.token(),
+            self.inner.attachment.clone(),
+        )
     }
 
     /// Waits for the driver's outcome once its run, including I/O cleanup, has
@@ -712,10 +817,12 @@ impl OwnedClientSession {
     }
 
     /// `admission_closed` without the worker admission check. True when the
-    /// attachment is cancelled, or when the pool closed the session's admission
-    /// or recorded that the driver closed it.
+    /// session or its attachment is cancelled, or when the pool closed the
+    /// session's admission or recorded that the driver closed it.
     fn session_admission_closed(&self) -> bool {
-        self.is_draining() || self.inner.attachment.is_cancellation_requested()
+        self.is_draining()
+            || self.inner.attachment.is_cancellation_requested()
+            || self.inner.cancellation.is_cancellation_requested()
     }
 
     /// Whether the pool closed admission, or the driver reported that it closed.
@@ -728,6 +835,7 @@ impl OwnedClientSession {
     /// draining flag does not record a drain or a GOAWAY that already happened.
     pub(crate) fn is_admission_closed(&self) -> bool {
         self.inner.attachment.is_cancellation_requested()
+            || self.inner.cancellation.is_cancellation_requested()
             || match &self.inner.upstream {
                 Upstream::Http1(handle) => handle.is_admission_closed(),
                 Upstream::Http2(handle) => handle.is_admission_closed(),
@@ -1114,6 +1222,7 @@ fn register(
         transport_retirement,
         completion,
         attachment,
+        cancellation: CancellationSource::new(),
         worker: context.handle().clone(),
         worker_id: context.worker_id(),
         started: Instant::now(),
@@ -1251,6 +1360,8 @@ fn drain(worker: &WorkerContext, upstream: &Upstream) -> Option<HttpError> {
 pub struct OwnedClientReservation {
     upstream: Reservation,
     dialed_for_acquisition: bool,
+    session_cancellation: SessionRequestCancellation,
+    session: Weak<SessionInner>,
 }
 
 enum Reservation {
@@ -1299,6 +1410,27 @@ impl OwnedClientReservation {
                 Submission::Http3(reservation.submit_exclusive(headers, source, cancellation))
             }
         })
+    }
+
+    /// Reads `source`'s head under `cancellation` and submits its body on
+    /// this reservation, for a caller that holds a request source rather
+    /// than a head it already read. See [`OwnedClientSourceSubmission`] for
+    /// the cancellation and unprocessed rules.
+    pub fn submit_source(
+        self,
+        source: HttpSourceHolder,
+        cancellation: CancellationToken,
+    ) -> OwnedClientSourceSubmission {
+        self.submit_source_with_commit_timeout(source, cancellation, Duration::ZERO)
+    }
+
+    pub(crate) fn submit_source_with_commit_timeout(
+        self,
+        source: HttpSourceHolder,
+        cancellation: CancellationToken,
+        commit_timeout: Duration,
+    ) -> OwnedClientSourceSubmission {
+        OwnedClientSourceSubmission::new(self, source, cancellation, commit_timeout)
     }
 
     /// Like [`submit`](Self::submit), but the submission resolves at the first
@@ -1386,6 +1518,20 @@ impl OwnedClientSubmission {
             Submission::Http2(submission) => submission.cancel(error),
             #[cfg(all(target_os = "linux", feature = "http3"))]
             Submission::Http3(submission) => submission.cancel(error),
+        }
+    }
+
+    /// The request's exchange completion, signalled when the driver removes
+    /// its stream or refuses the submission before commit. A panic that the
+    /// driver observes in the request's upload or retirement cleanup, or in a
+    /// response observer that the driver runs, leaves the cleanup
+    /// unconfirmed. HTTP/3 sessions do not have one.
+    pub fn completion(&self) -> Option<ExchangeCompletion> {
+        match &self.0 {
+            Submission::Http1(submission) => Some(submission.completion()),
+            Submission::Http2(submission) => Some(submission.completion()),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Submission::Http3(_) => None,
         }
     }
 }
@@ -1482,6 +1628,15 @@ impl OwnedClientPullThroughSubmission {
     pub fn cancel(&self, error: HttpError) {
         if let PullThroughSubmission::Http1(submission) = &self.0 {
             submission.cancel(error);
+        }
+    }
+
+    /// The request's exchange completion, as on an [`OwnedClientSubmission`].
+    /// A submission refused before it reached a driver does not have one.
+    pub fn completion(&self) -> Option<ExchangeCompletion> {
+        match &self.0 {
+            PullThroughSubmission::Http1(submission) => Some(submission.completion()),
+            PullThroughSubmission::Refused(_) => None,
         }
     }
 }
@@ -1599,6 +1754,17 @@ impl OwnedClientRequest {
             Request::Http2(request) => request.cancel(error),
             #[cfg(all(target_os = "linux", feature = "http3"))]
             Request::Http3(request) => request.cancel(error),
+        }
+    }
+
+    /// The request's exchange completion, as on its submission. HTTP/3
+    /// sessions do not have one.
+    pub fn completion(&self) -> Option<ExchangeCompletion> {
+        match &self.0 {
+            Request::Http1(request) => Some(request.completion()),
+            Request::Http2(request) => Some(request.completion()),
+            #[cfg(all(target_os = "linux", feature = "http3"))]
+            Request::Http3(_) => None,
         }
     }
 }
