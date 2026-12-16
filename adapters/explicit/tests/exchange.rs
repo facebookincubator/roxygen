@@ -631,6 +631,18 @@ pub(crate) mod support {
         })
     }
 
+    /// Waits until every cleanup on `worker` has finished, its session scopes, adopted streams
+    /// and retirement tasks, without the worker shutting down.
+    pub(crate) async fn wait_for_cleanups(worker: &WorkerHandle) {
+        tokio::time::timeout(HANG_GUARD, async {
+            while worker.poll_stats().cleanups_active != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker cleanups finish");
+    }
+
     struct Timer {
         deadline: Instant,
         waker: RefCell<Option<Waker>>,
@@ -822,6 +834,7 @@ mod exchange {
     use super::support::start;
     use super::support::tls_fixture;
     use super::support::tls_target;
+    use super::support::wait_for_cleanups;
     use super::support::wait_until;
     use crate::error::ErrorKind;
     use crate::error::Phase;
@@ -966,7 +979,9 @@ mod exchange {
         assert_eq!(snapshot.unconfirmed_retirements, 0);
 
         // Claimed before the hand-off: the request never reaches the session, and the exchange
-        // tears down the connection it adopted and attached.
+        // tears down the connection it adopted and attached. Dropping an owned session's
+        // handles does not close it, so the session's scope finishing here, without a request
+        // ever submitted and with the worker still open, is the exchange's own close.
         let (closed_tx, closed_rx) = mpsc::channel();
         let peer = TestServer::plain(move |mut conn| {
             let _ = closed_tx.send(conn.read_end(HANG_GUARD));
@@ -977,10 +992,10 @@ mod exchange {
         let progress = started_progress();
         assert!(progress.claim());
         let core_progress = Arc::clone(&progress);
-        let error = run_on_tokio_driver(move |context, _| async move {
+        let error = run_on_tokio_driver(move |context, worker| async move {
             let tcp = tokio::net::TcpStream::connect(address).await.expect("dial");
             let io = EstablishedIo::new(tcp, endpoint(address), endpoint(address), None);
-            exchange(ExchangeInput {
+            let error = exchange(ExchangeInput {
                 worker: context.clone(),
                 io,
                 security: TransportSecurity::Plaintext,
@@ -991,7 +1006,9 @@ mod exchange {
                 stats: core_stats,
             })
             .await
-            .expect_err("claimed exchange")
+            .expect_err("claimed exchange");
+            wait_for_cleanups(&worker).await;
+            error
         });
         assert_eq!(
             (error.phase, error.kind, error.reached_wire),
@@ -1115,6 +1132,93 @@ mod exchange {
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.pending_teardowns, 0);
         assert_eq!(snapshot.unconfirmed_retirements, 0);
+    }
+
+    #[test]
+    fn dropped_core_exchange_closes_its_session() {
+        // Held after the session committed the request and before the head read, with the peer
+        // silent and without a cancellation: dropping the exchange future closes the owned
+        // session and cancels its stream, so every cleanup on the still-open worker finishes.
+        let stats = Arc::new(ExplicitStats::new());
+        let core_stats = Arc::clone(&stats);
+        run_on_tokio_driver(move |context, worker| async move {
+            let (client_io, _peer_io) = tokio::io::duplex(64 * 1024);
+            let pause = TestPause::new();
+            let hooks = ExchangeHooks {
+                before_head: Some(pause.clone()),
+                ..ExchangeHooks::default()
+            };
+            let address = "127.0.0.1:80".parse().expect("address");
+            let input = ExchangeInput {
+                worker: context.clone(),
+                io: EstablishedIo::new(client_io, endpoint(address), endpoint(address), None),
+                security: TransportSecurity::Plaintext,
+                request: request("peer.example", "/", HANG_GUARD),
+                cancellation: CancellationToken::never(),
+                progress: started_progress(),
+                started: context.host().now(),
+                stats: core_stats,
+            };
+            let exchange =
+                tokio::task::spawn_local(async move { run_exchange(input, &hooks).await });
+            pause.reached_async(1).await;
+            exchange.abort();
+            assert!(exchange.await.expect_err("aborted").is_cancelled());
+            wait_for_cleanups(&worker).await;
+        });
+        assert_eq!(stats.snapshot().pending_teardowns, 0);
+    }
+
+    #[test]
+    fn peer_eof_or_bytes_before_the_request_fail_in_read() {
+        // The owned driver reads before it commits a queued request, so a peer that already
+        // closed refuses the submission itself, and bytes that arrived before any request
+        // fail the connection. Both reach the exchange where a failed head read does, with
+        // the request handed to the session.
+        let cases = [
+            (None, ErrorKind::RemoteClosed, HttpErrorCode::TRANSPORT_EOF),
+            (
+                Some(&b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..]),
+                ErrorKind::Protocol,
+                HttpErrorCode::PROTOCOL_ERROR,
+            ),
+        ];
+        for (bytes, kind, code) in cases {
+            let error = run_on_tokio_driver(move |context, worker| async move {
+                let (client_io, mut peer_io) = tokio::io::duplex(64 * 1024);
+                let peer_io = match bytes {
+                    Some(bytes) => {
+                        peer_io.write_all(bytes).await.expect("unsolicited bytes");
+                        Some(peer_io)
+                    }
+                    None => {
+                        drop(peer_io);
+                        None
+                    }
+                };
+                let address = "127.0.0.1:80".parse().expect("address");
+                let error = exchange(ExchangeInput {
+                    worker: context.clone(),
+                    io: EstablishedIo::new(client_io, endpoint(address), endpoint(address), None),
+                    security: TransportSecurity::Plaintext,
+                    request: request("peer.example", "/", HANG_GUARD),
+                    cancellation: CancellationToken::never(),
+                    progress: started_progress(),
+                    started: context.host().now(),
+                    stats: Arc::new(ExplicitStats::new()),
+                })
+                .await
+                .expect_err("peer failed before the request");
+                drop(peer_io);
+                wait_for_cleanups(&worker).await;
+                error
+            });
+            assert_eq!(
+                (error.phase, error.kind, error.code, error.reached_wire),
+                (Phase::Read, kind, Some(code.as_u16()), true),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -1500,7 +1604,7 @@ mod exchange {
         truncated(&response, None);
         assert_eq!(runtime.stats().truncated_bodies, 3);
 
-        // Uniplex's HTTP/1.1 codec does not validate strictly, so a trailer that fails
+        // The session's HTTP/1.1 codec does not validate strictly, so a trailer that fails
         // validation fails the stream as a body error, and the head that came with it stands.
         let (_, response) = send_held(client, "/bad-trailer", trailer_rx);
         let response = response.expect("final head arrived");

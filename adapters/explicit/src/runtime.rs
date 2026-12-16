@@ -56,6 +56,7 @@ use futures::executor::block_on;
 use futures::future::select;
 use roxygen_client::connector::ClientAttachOptions;
 use roxygen_client::connector::ClientSession;
+use roxygen_client::owned::OwnedClientSession;
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::connection::TransportSecurity;
 use roxygen_core::http::CodecProtocol;
@@ -100,6 +101,7 @@ use crate::exchange::Dialed;
 use crate::exchange::ExchangeHooks;
 use crate::exchange::ExchangeInput;
 use crate::exchange::ExchangeProgress;
+use crate::exchange::ExchangeSession;
 use crate::exchange::Handoff;
 use crate::exchange::HeaderForm;
 use crate::exchange::Request;
@@ -1720,7 +1722,9 @@ fn dial_and_exchange<H: Hop>(
             hold: None,
             _teardown: teardown_watch.guard(&shared.stats),
         };
-        let mut result = core.run(io, H::SECURITY, &hooks, &mut sleep, None).await;
+        let mut result = core
+            .run::<OwnedClientSession, _>(io, H::SECURITY, &hooks, &mut sleep, None)
+            .await;
         match &mut result {
             Ok(response) => {
                 add_dial_timings(&timings, &mut response.timings);
@@ -1967,7 +1971,7 @@ fn tunnel_dial_and_exchange(
             _teardown: teardown_watch.guard(&shared.stats),
         };
         let mut result = core
-            .run(
+            .run::<ClientSession, _>(
                 inner,
                 TransportSecurity::Tls,
                 &hooks,
@@ -2113,7 +2117,7 @@ pub(crate) fn attach_proxy_leg(
     let mut options = ClientAttachOptions::new(CodecProtocol::Http11, TransportSecurity::Plaintext);
     options.cancellation = cancellation.clone();
     options.session = session_params(host, deadline);
-    exchange_hooks.attaching(&options.session);
+    exchange_hooks.attaching(&options.session, false);
     let session = match ClientSession::attach_transport(context, transport, options) {
         Ok(session) => session,
         Err(error) => {
@@ -2285,7 +2289,7 @@ struct CoreJob<'a> {
 }
 
 impl<'a> CoreJob<'a> {
-    fn run<Io>(
+    fn run<S, Io>(
         self,
         io: Io,
         security: TransportSecurity,
@@ -2294,11 +2298,12 @@ impl<'a> CoreJob<'a> {
         tunnel: Option<TunnelLink>,
     ) -> impl Future<Output = Result<Response, ExplicitError>> + 'a
     where
+        S: ExchangeSession,
         Io: AsyncRead + AsyncWrite + 'static,
     {
         let (local_endpoint, local) = dialed_endpoint(self.local);
         let (peer_endpoint, peer) = dialed_endpoint(self.peer);
-        run_dialed_exchange(
+        run_dialed_exchange::<S, _>(
             ExchangeInput {
                 worker: self.context.clone(),
                 io: EstablishedIo::new(io, local_endpoint, peer_endpoint, None),

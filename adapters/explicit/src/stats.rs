@@ -260,10 +260,10 @@ pub struct RuntimeStats {
     /// returned future, or an output that its caller did not take, but not one from a job future
     /// that its worker drops at shutdown or restart.
     pub panics: u64,
-    /// Count of panics contained on the runtime's workers by owned connection drivers, such as
-    /// those of a job's sessions: the sum of the workers' `WorkerPollStats` contained-panic
-    /// counters, including those of workers that restarts replaced, which count until their
-    /// runtimes and tasks have been dropped.
+    /// Count of panics that owned connection drivers contained on the runtime's workers, for
+    /// direct sends and a job's sessions: the sum of the workers' `WorkerPollStats`
+    /// contained-panic counters. Workers that restarts replaced count until their runtimes and
+    /// tasks have been dropped.
     pub contained_panics: u64,
     /// Count of sends and jobs that returned `ErrorKind::Overloaded`.
     pub overloads: u64,

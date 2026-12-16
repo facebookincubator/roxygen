@@ -4354,6 +4354,7 @@ mod runtime {
     #[test]
     fn attached_session_timeouts_stay_the_remaining_deadline() {
         let record = |timeout| AttachRecord {
+            owned: true,
             max_concurrent_outgoing_streams: Some(1),
             stream_read_timeout: Some(timeout),
             connection_read_timeout: Some(timeout),
@@ -4375,9 +4376,9 @@ mod runtime {
             );
         }
 
-        // Runtime sends whose budget is beyond Uniplex's 5 s default. The worker holds each before
-        // it dials until `held` has passed since the send's deadline was set, so the time left
-        // when it attaches is at most the budget less `held`.
+        // Runtime sends whose budget is beyond the session's 5 s default. The worker holds each
+        // before it dials until `held` has passed since the send's deadline was set, so the time
+        // left when it attaches is at most the budget less `held`.
         let fixture = tls_fixture();
         let plain = ok_server();
         let secure = TestServer::tls(Arc::clone(&fixture.server), |mut conn| {

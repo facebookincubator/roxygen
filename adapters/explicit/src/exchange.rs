@@ -14,6 +14,9 @@ use std::future::poll_fn;
 use std::future::ready;
 use std::net::IpAddr;
 use std::net::SocketAddr;
+use std::ops::Deref;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -43,6 +46,7 @@ use http::uri::PathAndQuery;
 use roxygen_client::connector::ClientAttachOptions;
 use roxygen_client::connector::ClientSession;
 use roxygen_client::connector::SessionParams;
+use roxygen_client::owned::OwnedClientSession;
 use roxygen_core::connection::TransportEndpoint;
 use roxygen_core::connection::TransportSecurity;
 use roxygen_core::error::HttpError;
@@ -64,6 +68,7 @@ use roxygen_runtime::host::LocalFuture;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerState;
 use roxygen_transport::byte_stream::ByteStreamLimits;
+use roxygen_transport::byte_stream::OwnedByteStream;
 use roxygen_transport::established::AdoptedIoCompletion;
 use roxygen_transport::established::AdoptedIoControl;
 use roxygen_transport::established::EstablishedIo;
@@ -456,8 +461,9 @@ pub struct ExchangeInput<Io> {
     pub stats: Arc<ExplicitStats>,
 }
 
-/// Runs one HTTP/1.1 GET over `input.io` on its worker, drains and counts the body, and closes
-/// the connection with `ClientSession::close_when_idle`.
+/// Runs one HTTP/1.1 GET over `input.io` on its worker, on an
+/// [`OwnedClientSession`], drains and counts the
+/// body, and closes the connection with `OwnedClientSession::close_when_idle`.
 ///
 /// A worker cleanup task awaits the connection's retirement, so teardown outlives the result.
 /// This does not catch panics.
@@ -477,7 +483,7 @@ pub(crate) fn run_exchange<Io>(
 where
     Io: AsyncRead + AsyncWrite + 'static,
 {
-    start(input, hooks, None)
+    start::<OwnedClientSession, _>(input, hooks, None)
 }
 
 /// What the runtime's dial passes to the exchange with the stream it dialed.
@@ -499,24 +505,27 @@ pub(crate) struct Dialed<'a> {
     pub(crate) teardown_watch: TeardownWatch,
 }
 
-/// `run_exchange` over a stream that the runtime dialed.
-pub(crate) fn run_dialed_exchange<'a, Io>(
+/// `run_exchange` over a stream that the runtime dialed, on `S`: the owned session for a direct
+/// target, and the classic session for a tunnel's inner stream.
+pub(crate) fn run_dialed_exchange<'a, S, Io>(
     input: ExchangeInput<Io>,
     hooks: &'a ExchangeHooks,
     dialed: Dialed<'a>,
 ) -> impl Future<Output = Result<Response, ExplicitError>> + 'a
 where
+    S: ExchangeSession,
     Io: AsyncRead + AsyncWrite + 'static,
 {
-    start(input, hooks, Some(dialed))
+    start::<S, _>(input, hooks, Some(dialed))
 }
 
-fn start<'a, Io>(
+fn start<'a, S, Io>(
     input: ExchangeInput<Io>,
     hooks: &'a ExchangeHooks,
     dialed: Option<Dialed<'a>>,
 ) -> impl Future<Output = Result<Response, ExplicitError>> + 'a
 where
+    S: ExchangeSession,
     Io: AsyncRead + AsyncWrite + 'static,
 {
     let progress = Arc::clone(&input.progress);
@@ -528,7 +537,7 @@ where
         ))));
     }
     Either::Right(
-        attempt(input, hooks, dialed).map(move |result| match result {
+        attempt::<S, _>(input, hooks, dialed).map(move |result| match result {
             Ok(response) => Ok(response),
             Err(error) if progress.finish() => Err(error),
             Err(error) => Err(ExplicitError {
@@ -546,8 +555,8 @@ pub(crate) fn stream_limits() -> ByteStreamLimits {
 }
 
 /// The parameters of a session attached at `host.now()`: one stream, and read and write
-/// timeouts of the time left. Each timeout is at least 1 ms, since Uniplex treats a zero timeout
-/// as no timeout.
+/// timeouts of the time left. Each timeout is at least 1 ms, since a session treats a zero
+/// timeout as no timeout.
 pub(crate) fn session_params(host: &Host, deadline: Instant) -> SessionParams {
     let remaining = deadline
         .saturating_duration_since(host.now())
@@ -639,6 +648,144 @@ impl Drop for ControlGuard {
     }
 }
 
+/// The session that an exchange runs on. A direct connection runs on the owned driver. A
+/// tunnel's inner stream runs on the classic session, as its CONNECT does.
+pub(crate) trait ExchangeSession: 'static {
+    /// Whether this is the owned session.
+    const OWNED: bool;
+
+    fn attach(
+        worker: &WorkerContext,
+        transport: OwnedByteStream,
+        options: ClientAttachOptions,
+    ) -> Result<Self, HttpError>
+    where
+        Self: Sized;
+
+    /// Sends the exchange's one request, and resolves to its response source once the session
+    /// has committed the request.
+    fn send(
+        &self,
+        source: HttpSourceHolder,
+        cancellation: CancellationToken,
+    ) -> impl Future<Output = Result<HttpSourceHolder, HttpError>>;
+
+    fn cancel(&self);
+
+    fn close_when_idle(&self) -> Result<bool, HttpError>;
+
+    /// Closes the session when its guard drops without a `close_when_idle` that succeeded.
+    fn dropping(&self);
+}
+
+impl ExchangeSession for OwnedClientSession {
+    const OWNED: bool = true;
+
+    fn attach(
+        worker: &WorkerContext,
+        transport: OwnedByteStream,
+        options: ClientAttachOptions,
+    ) -> Result<Self, HttpError> {
+        OwnedClientSession::attach(worker, transport, options)
+    }
+
+    fn send(
+        &self,
+        source: HttpSourceHolder,
+        cancellation: CancellationToken,
+    ) -> impl Future<Output = Result<HttpSourceHolder, HttpError>> {
+        let send = self.send_request(source, cancellation);
+        async move { Ok(send.await?.source.into_source_owner().into_source_holder()) }
+    }
+
+    fn cancel(&self) {
+        OwnedClientSession::cancel(self);
+    }
+
+    fn close_when_idle(&self) -> Result<bool, HttpError> {
+        OwnedClientSession::close_when_idle(self)
+    }
+
+    fn dropping(&self) {
+        // Dropping an owned session's handles does not close it, and this exchange is the
+        // connection's only user. A panic in a cleanup callback that the close runs is
+        // discarded, as on the last classic session drop.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            OwnedClientSession::close_when_idle(self)
+        }));
+    }
+}
+
+impl ExchangeSession for ClientSession {
+    const OWNED: bool = false;
+
+    fn attach(
+        worker: &WorkerContext,
+        transport: OwnedByteStream,
+        options: ClientAttachOptions,
+    ) -> Result<Self, HttpError> {
+        ClientSession::attach_transport(worker, transport, options)
+    }
+
+    fn send(
+        &self,
+        source: HttpSourceHolder,
+        cancellation: CancellationToken,
+    ) -> impl Future<Output = Result<HttpSourceHolder, HttpError>> {
+        let send = self.send_request(source, cancellation);
+        async move { Ok(send.await?.source) }
+    }
+
+    fn cancel(&self) {
+        ClientSession::cancel(self);
+    }
+
+    fn close_when_idle(&self) -> Result<bool, HttpError> {
+        ClientSession::close_when_idle(self)
+    }
+
+    fn dropping(&self) {
+        // The guard holds the session's only handle, and dropping it drains the session.
+    }
+}
+
+/// An exchange's session. It closes the session when dropped, unless the exchange already closed
+/// it when idle, so a claimed, panicking or dropped exchange does not leave a driver running on
+/// a connection that its `ControlGuard` has cancelled.
+struct SessionGuard<S: ExchangeSession> {
+    session: S,
+    armed: bool,
+}
+
+impl<S: ExchangeSession> SessionGuard<S> {
+    fn new(session: S) -> Self {
+        Self {
+            session,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<S: ExchangeSession> Deref for SessionGuard<S> {
+    type Target = S;
+
+    fn deref(&self) -> &S {
+        &self.session
+    }
+}
+
+impl<S: ExchangeSession> Drop for SessionGuard<S> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.session.dropping();
+        }
+    }
+}
+
 enum Raced<T> {
     Done(T),
     Expired,
@@ -707,12 +854,13 @@ impl Observer<'_> {
 /// The exchange runs as two futures, the second replacing the first. The first adopts the stream
 /// and hands the request to its session. The second holds the attached session until the
 /// exchange ends, and never holds the stream.
-fn attempt<'a, Io>(
+fn attempt<'a, S, Io>(
     input: ExchangeInput<Io>,
     hooks: &'a ExchangeHooks,
     dialed: Option<Dialed<'a>>,
 ) -> impl Future<Output = Result<Response, ExplicitError>> + 'a
 where
+    S: ExchangeSession,
     Io: AsyncRead + AsyncWrite + 'static,
 {
     let ExchangeInput {
@@ -772,8 +920,8 @@ where
             peer,
             tls_version: None,
         };
-        // Uniplex treats a zero timeout as no timeout, so a stream with no time left must not be
-        // attached.
+        // A session treats a zero timeout as no timeout, so a stream with no time left must not
+        // be attached.
         if host.now() >= deadline {
             let phase = if security == TransportSecurity::Tls {
                 Phase::Tls
@@ -836,9 +984,11 @@ where
         let mut options = ClientAttachOptions::new(CodecProtocol::Http11, security);
         options.cancellation = cancellation.clone();
         options.session = session_params(&host, deadline);
-        hooks.attaching(&options.session);
-        let session = ClientSession::attach_transport(&worker, transport, options)
-            .map_err(|error| observer.classify(&error, attach))?;
+        hooks.attaching(&options.session, S::OWNED);
+        let session = SessionGuard::new(
+            S::attach(&worker, transport, options)
+                .map_err(|error| observer.classify(&error, attach))?,
+        );
 
         hooks.before_handoff();
         if !progress.hand_off() {
@@ -870,8 +1020,8 @@ where
 
 /// An exchange whose request is handed to its attached session. Fields drop in declaration
 /// order, so the session drops before the guard that cancels its stream.
-struct Attached<'a> {
-    session: ClientSession,
+struct Attached<'a, S: ExchangeSession> {
+    session: SessionGuard<S>,
     control: ControlGuard,
     /// When `close_when_idle` was called, for the cleanup task of `TeardownWatch::CleanupTask`.
     closed_at: Option<Rc<Cell<Option<Instant>>>>,
@@ -894,8 +1044,8 @@ struct Attached<'a> {
     clippy::manual_async_fn,
     reason = "an `async fn` keeps a `mut` parameter twice, once as moved into its body"
 )]
-fn read_and_close<'a>(
-    mut attached: Attached<'a>,
+fn read_and_close<'a, S: ExchangeSession>(
+    mut attached: Attached<'a, S>,
     hooks: &'a ExchangeHooks,
 ) -> impl Future<Output = Result<Response, ExplicitError>> + 'a {
     async move {
@@ -915,7 +1065,7 @@ fn read_and_close<'a>(
             }
         };
         let read = read_response(
-            &attached.session,
+            &*attached.session,
             attached.source,
             &observer,
             sleep,
@@ -975,6 +1125,7 @@ fn read_and_close<'a>(
             closed_at.set(Some(attached.host.now()));
         }
         if attached.session.close_when_idle().is_ok() {
+            attached.session.disarm();
             attached.control.disarm();
         }
         Ok(response)
@@ -991,8 +1142,8 @@ struct ReadOutcome {
     last_byte: Option<Duration>,
 }
 
-async fn read_response(
-    session: &ClientSession,
+async fn read_response<S: ExchangeSession>(
+    session: &S,
     source: HttpSourceHolder,
     observer: &Observer<'_>,
     sleep: &mut LocalFuture,
@@ -1005,7 +1156,7 @@ async fn read_response(
     let response = match race(
         observer,
         sleep,
-        session.send_request(source, observer.cancellation.clone()),
+        session.send(source, observer.cancellation.clone()),
     )
     .await
     {
@@ -1013,7 +1164,7 @@ async fn read_response(
         Raced::Done(Err(error)) => return Err(observer.classify(&error, Position::BeforeHead)),
         Raced::Done(Ok(response)) => response,
     };
-    let mut source = response.source;
+    let mut source = response;
     hooks.before_head().await;
 
     let mut first_byte = None;
@@ -1109,9 +1260,9 @@ enum HeadEnding {
 /// Codec errors also carry the message being parsed, which may already hold a status. The
 /// HTTP/1.1 codec rejects a head with `HEADER_PARSE_ERROR` or `PROTOCOL_ERROR`, so the message on
 /// those errors is a partial head. A head that a close cuts short has no ingress size, which the
-/// codec sets only when a head is complete. Uniplex builds the codec without strict validation
-/// (`Http1xCodec::new`), so a bad trailer is a `BODY_PARSE_ERROR` rather than a `PROTOCOL_ERROR`
-/// after a head.
+/// codec sets only when a head is complete. Both sessions build the codec without strict
+/// validation, so a bad trailer is a `BODY_PARSE_ERROR` rather than a `PROTOCOL_ERROR` after a
+/// head.
 fn final_head(mut error: HttpError) -> Result<(HttpMessage, HttpError), HttpError> {
     let rejected = error.code() == HttpErrorCode::HEADER_PARSE_ERROR
         || error.code() == HttpErrorCode::PROTOCOL_ERROR;
@@ -1490,17 +1641,18 @@ pub(crate) struct ExchangeProbe {
     pub(crate) deadline_sleeps: AtomicUsize,
     /// Calls to `validate_request`.
     pub(crate) validations: AtomicUsize,
-    /// The session parameters of each attach.
+    /// The session and parameters of each attach.
     pub(crate) attach_records: Mutex<Vec<AttachRecord>>,
     /// The limits of each adoption.
     pub(crate) adoption_limits: Mutex<Vec<ByteStreamLimits>>,
 }
 
-/// The session parameters that an exchange attaches its session with, other than its
-/// observers.
+/// The session that an exchange attaches and the parameters it attaches it with, other than
+/// its observers.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AttachRecord {
+    pub(crate) owned: bool,
     pub(crate) max_concurrent_outgoing_streams: Option<u32>,
     pub(crate) stream_read_timeout: Option<Duration>,
     pub(crate) connection_read_timeout: Option<Duration>,
@@ -1580,10 +1732,11 @@ impl ExchangeHooks {
         let _ = limits;
     }
 
-    pub(crate) fn attaching(&self, session: &SessionParams) {
+    pub(crate) fn attaching(&self, session: &SessionParams, owned: bool) {
         #[cfg(test)]
         if let Some(probe) = &self.probe {
             probe.attach_records.lock().unwrap().push(AttachRecord {
+                owned,
                 max_concurrent_outgoing_streams: session.max_concurrent_outgoing_streams,
                 stream_read_timeout: session.stream_read_timeout,
                 connection_read_timeout: session.connection_read_timeout,
@@ -1591,7 +1744,7 @@ impl ExchangeHooks {
             });
         }
         #[cfg(not(test))]
-        let _ = session;
+        let _ = (session, owned);
     }
 
     /// Whether the cleanup may confirm a retirement that `wait_retired` reports. A test build can

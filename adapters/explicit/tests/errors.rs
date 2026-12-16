@@ -909,7 +909,7 @@ mod errors {
     }
 
     #[test]
-    fn body_pause_beyond_uniplex_default_completes_within_deadline() {
+    fn body_pause_beyond_the_session_default_completes_within_deadline() {
         let response = run_on_paused_clock(
             Duration::from_secs(30),
             TransportSecurity::Plaintext,

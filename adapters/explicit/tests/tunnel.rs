@@ -1840,6 +1840,10 @@ mod tunnel {
         );
         for record in &records {
             let timeout = record.stream_read_timeout.expect("stream read timeout");
+            assert!(
+                !record.owned,
+                "a tunnel runs on the classic session: {record:?}"
+            );
             assert_eq!(record.max_concurrent_outgoing_streams, Some(1));
             assert_eq!(record.connection_read_timeout, Some(timeout));
             assert_eq!(record.write_timeout, Some(timeout));
