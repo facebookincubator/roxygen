@@ -191,6 +191,34 @@ fn post(path: &str) -> HttpMessage {
     message
 }
 
+/// A plain CONNECT to `example.com:443`.
+fn plain_connect() -> HttpMessage {
+    let mut message = HttpMessage::new();
+    message.set_method("CONNECT").unwrap();
+    message.set_url("example.com:443", false).unwrap();
+    message
+        .headers_mut()
+        .add(HttpHeaderCode::Host, "example.com:443");
+    message
+}
+
+/// A secure Extended CONNECT for the `websocket` protocol, whose authority does not carry
+/// a port.
+fn extended_connect() -> HttpMessage {
+    let mut message = get("/chat");
+    message.set_method("CONNECT").unwrap();
+    message.set_upgrade_protocol(b"websocket");
+    message.set_secure(true);
+    message
+}
+
+/// Peer SETTINGS that offer Extended CONNECT.
+fn offering_settings() -> Settings {
+    let mut settings = Settings::new();
+    settings.set(SettingId::ENABLE_CONNECT_PROTOCOL, 1).unwrap();
+    settings
+}
+
 fn bytes(data: &[u8]) -> BufQueue {
     BufQueue::from_vec(data.to_vec(), usize::MAX).unwrap()
 }
@@ -271,6 +299,14 @@ impl Harness {
         let mut harness = Self::with(settings);
         harness.event(ConnEvent::Connected);
         harness.receive(server_uni(0), &control_stream(&Settings::new()), false);
+        harness
+    }
+
+    /// Builds a harness whose peer offered Extended CONNECT.
+    fn offering_extended_connect() -> Self {
+        let mut harness = Self::new();
+        harness.event(ConnEvent::Connected);
+        harness.receive(server_uni(0), &control_stream(&offering_settings()), false);
         harness
     }
 
@@ -491,6 +527,21 @@ impl Harness {
 
     /// Decodes the head of a request that carries a body on stream `id`.
     fn request_head(&mut self, id: StreamId) -> RequestHead {
+        self.request_head_with(id, fields::ConnectForms::default())
+    }
+
+    /// Decodes the head of an Extended CONNECT on stream `id`, as a server that offered it does.
+    fn extended_request_head(&mut self, id: StreamId) -> RequestHead {
+        self.request_head_with(
+            id,
+            fields::ConnectForms {
+                extended: true,
+                scheme_and_path: false,
+            },
+        )
+    }
+
+    fn request_head_with(&mut self, id: StreamId, forms: fields::ConnectForms) -> RequestHead {
         let Some(Frame::Headers(block)) = self.sent_frames(id).into_iter().next() else {
             panic!("the request stream starts with HEADERS");
         };
@@ -500,7 +551,7 @@ impl Harness {
             &block,
             u64::MAX,
             Instant::now(),
-            fields::ConnectForms::default(),
+            forms,
         )
         .expect("the server accepts the request head")
     }
@@ -549,6 +600,19 @@ impl Reader {
     fn status(&mut self) -> u16 {
         let mut head = ready(self.head()).expect("a head arrives");
         head.headers_mut().status_code().unwrap()
+    }
+
+    /// Reads the next head and checks that the delivered head does not carry a content-length.
+    fn tunnel_head(&mut self) -> HttpHeaderEvent {
+        let mut head = ready(self.head()).expect("a tunnel head arrives");
+        assert_eq!(
+            head.headers_mut()
+                .headers()
+                .number_of_values(HttpHeaderCode::ContentLength),
+            0,
+            "the delivered tunnel head does not carry a content-length"
+        );
+        head
     }
 
     fn body(&mut self, maximum: u32) -> Poll<Result<HttpBodyEvent, HttpError>> {
@@ -942,6 +1006,8 @@ fn settings_go_first_on_the_control_stream_once_the_handshake_completes() {
         Some(16 << 10)
     );
     assert_eq!(settings.iter().filter(|(id, _)| id.is_grease()).count(), 1);
+    // The client does not accept requests, so it does not advertise Extended CONNECT.
+    assert_eq!(settings.get(SettingId::ENABLE_CONNECT_PROTOCOL), None);
     assert_eq!(settings.len(), 4);
     let order = h.conn.get(client_uni(0)).order.unwrap();
     assert_eq!((order.class, order.urgency), (0, 0));
@@ -2818,6 +2884,1022 @@ fn a_peer_rejection_leaves_a_request_unprocessed_only_before_any_head() {
             "interim: {interim}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extended CONNECT and tunnels.
+
+/// SETTINGS_ENABLE_CONNECT_PROTOCOL and SETTINGS_H3_DATAGRAM may only be 0 or 1, whether or not
+/// the connection uses either. A larger value closes a bare connection, and it also fails a
+/// held tunnel unprocessed rather than leaving the tunnel pending.
+#[test]
+fn a_peer_setting_above_one_is_a_settings_error() {
+    for id in [SettingId::ENABLE_CONNECT_PROTOCOL, SettingId::H3_DATAGRAM] {
+        for value in [0, 1] {
+            let mut h = Harness::new();
+            h.event(ConnEvent::Connected);
+            let mut settings = Settings::new();
+            settings.set(id, value).unwrap();
+            h.receive(server_uni(0), &control_stream(&settings), false);
+            assert_eq!(h.closed(), None, "{id:?} = {value}");
+        }
+
+        let mut h = Harness::new();
+        h.event(ConnEvent::Connected);
+        let mut settings = Settings::new();
+        settings.set(id, 2).unwrap();
+        h.receive(server_uni(0), &control_stream(&settings), false);
+        assert_eq!(
+            h.closed(),
+            Some(H3ErrorCode::SETTINGS_ERROR.as_u64()),
+            "{id:?} = 2 on a bare connection"
+        );
+        assert_eq!(h.requests_opened(), 0, "{id:?}");
+
+        let mut h = Harness::new();
+        let mut tunnel = pin!(h.submit(extended_connect()));
+        h.event(ConnEvent::Connected);
+        assert!(poll(tunnel.as_mut()).is_pending(), "{id:?}");
+        let mut settings = offering_settings();
+        settings.set(id, 2).unwrap();
+        h.receive(server_uni(0), &control_stream(&settings), false);
+        assert_eq!(
+            h.closed(),
+            Some(H3ErrorCode::SETTINGS_ERROR.as_u64()),
+            "{id:?} = 2"
+        );
+        assert_eq!(h.requests_opened(), 0, "{id:?}");
+        let error = ready(poll(tunnel.as_mut()))
+            .err()
+            .expect("the held tunnel fails");
+        assert_eq!(error.code(), HttpErrorCode::PROTOCOL_ERROR, "{id:?}");
+        assert!(tunnel.request_unprocessed(), "{id:?}");
+    }
+}
+
+/// The session holds an Extended CONNECT at the front of the queue until the peer's SETTINGS
+/// arrive whole. A request submitted before it commits at the handshake, and one submitted
+/// after it waits too, so the three keep their submission order and sequence numbers.
+#[test]
+fn an_extended_connect_waits_for_the_peer_settings_and_holds_what_follows_it() {
+    in_each_edge_mode(|edges| {
+        let mut h = Harness::new();
+        h.conn.data_edges = edges;
+        let mut first = pin!(h.submit(get("/a")));
+        let mut tunnel = pin!(h.submit(extended_connect()));
+        let mut last = pin!(h.submit(get("/b")));
+        h.event(ConnEvent::Connected);
+        let first = ready(poll(first.as_mut())).expect("the earlier request is committed");
+        assert_eq!(first.control.sequence_number(), Some(0));
+        assert!(poll(tunnel.as_mut()).is_pending(), "the tunnel waits");
+        assert!(
+            poll(last.as_mut()).is_pending(),
+            "the later request waits too"
+        );
+        assert_eq!(h.requests_opened(), 1);
+        h.poll_session();
+        assert_eq!(
+            h.requests_opened(),
+            1,
+            "a session poll does not send it early"
+        );
+
+        let control = control_stream(&offering_settings());
+        let (part, rest) = control.split_at(control.len() - 1);
+        h.receive(server_uni(0), part, false);
+        assert_eq!(h.requests_opened(), 1, "the SETTINGS frame is not whole");
+        h.receive(server_uni(0), rest, false);
+
+        let tunnel = ready(poll(tunnel.as_mut())).expect("the tunnel is committed");
+        let last = ready(poll(last.as_mut())).expect("the later request is committed");
+        assert_eq!(h.requests_opened(), 3);
+        assert_eq!(tunnel.control.sequence_number(), Some(1));
+        assert_eq!(last.control.sequence_number(), Some(2));
+        assert_eq!(h.closed(), None);
+        let id = client_bidi(1);
+        h.pull(id);
+        let head = h.extended_request_head(id);
+        assert!(head.connect);
+        assert_eq!(head.message.upgrade_protocol(), Some(&b"websocket"[..]));
+        assert!(head.message.is_secure());
+        assert_eq!(head.message.request_url(), Some(&b"/chat"[..]));
+        assert_eq!(
+            head.message
+                .headers()
+                .get_single_or_empty(HttpHeaderCode::Host),
+            b"example.com"
+        );
+    });
+}
+
+/// SETTINGS that do not offer Extended CONNECT, with the setting absent or 0, refuse a held
+/// tunnel unprocessed and let the request behind it commit on the first stream. A tunnel
+/// submitted once the SETTINGS are in fails the same way, without a stream.
+#[test]
+fn an_extended_connect_the_peer_did_not_offer_is_refused_unprocessed() {
+    for settings in [Settings::new(), {
+        let mut settings = Settings::new();
+        settings.set(SettingId::ENABLE_CONNECT_PROTOCOL, 0).unwrap();
+        settings
+    }] {
+        let mut h = Harness::new();
+        let mut tunnel = pin!(h.submit(extended_connect()));
+        let mut last = pin!(h.submit(get("/b")));
+        h.event(ConnEvent::Connected);
+        assert_eq!(h.requests_opened(), 0);
+        h.receive(server_uni(0), &control_stream(&settings), false);
+
+        let error = ready(poll(tunnel.as_mut()))
+            .err()
+            .expect("the tunnel is refused");
+        assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+        let failure = failure_of(&error);
+        assert_eq!(
+            (
+                failure.kind(),
+                failure.scope(),
+                failure.initiator(),
+                failure.code()
+            ),
+            (
+                H3FailureKind::ExtendedConnectNotOffered,
+                H3FailureScope::Stream,
+                Initiator::Local,
+                None
+            )
+        );
+        assert!(tunnel.request_unprocessed());
+        assert_eq!(tunnel.sequence_number(), Some(0));
+        let last = ready(poll(last.as_mut())).expect("the later request is committed");
+        assert_eq!(last.control.sequence_number(), Some(0));
+        assert_eq!(
+            h.requests_opened(),
+            1,
+            "only the ordinary request opened a stream"
+        );
+        assert_eq!(
+            h.handle.admitted_streams(),
+            1,
+            "the tunnel's slot came back"
+        );
+        assert_eq!(h.closed(), None);
+
+        let mut late = pin!(h.submit(extended_connect()));
+        h.poll_session();
+        let error = ready(poll(late.as_mut()))
+            .err()
+            .expect("a later tunnel is refused too");
+        assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+        assert_eq!(
+            failure_of(&error).kind(),
+            H3FailureKind::ExtendedConnectNotOffered
+        );
+        assert!(late.request_unprocessed());
+        assert_eq!(late.sequence_number(), Some(1));
+        assert_eq!(h.requests_opened(), 1);
+    }
+}
+
+/// Only `:protocol` waits for the peer's offer: a plain CONNECT commits at the handshake, and a
+/// head that HTTP/3 cannot carry fails at once, so neither holds the request behind it.
+#[test]
+fn a_plain_connect_and_a_head_http3_cannot_carry_do_not_wait_for_settings() {
+    let mut h = Harness::new();
+    let mut plain = pin!(h.submit(plain_connect()));
+    h.event(ConnEvent::Connected);
+    assert!(
+        ready(poll(plain.as_mut())).is_ok(),
+        "the plain CONNECT commits"
+    );
+    assert_eq!(h.requests_opened(), 1);
+
+    let mut h = Harness::new();
+    let mut malformed = extended_connect();
+    malformed.set_upgrade_protocol(b"web socket");
+    let mut malformed = pin!(h.submit(malformed));
+    let mut last = pin!(h.submit(get("/b")));
+    h.event(ConnEvent::Connected);
+    let error = ready(poll(malformed.as_mut()))
+        .err()
+        .expect("the malformed head fails");
+    assert_eq!(error.code(), HttpErrorCode::HEADER_PARSE_ERROR);
+    assert!(!malformed.request_unprocessed());
+    assert!(
+        ready(poll(last.as_mut())).is_ok(),
+        "the later request commits"
+    );
+    assert_eq!(h.requests_opened(), 1);
+}
+
+/// The SETTINGS that offer a held tunnel also bring the peer's field section limit, and a head
+/// over that limit fails as any other request's does, on the encoding that
+/// happens once that limit is in.
+#[test]
+fn a_held_extended_connect_over_the_peer_field_section_limit_is_refused() {
+    let mut h = Harness::new();
+    let mut large = extended_connect();
+    large.headers_mut().add("x-pad", "a".repeat(200));
+    let mut tunnel = pin!(h.submit(large));
+    let mut last = pin!(h.submit(get("/b")));
+    h.event(ConnEvent::Connected);
+    assert_eq!(h.requests_opened(), 0);
+    let mut settings = offering_settings();
+    settings
+        .set(SettingId::MAX_FIELD_SECTION_SIZE, 200)
+        .unwrap();
+    h.receive(server_uni(0), &control_stream(&settings), false);
+    let error = ready(poll(tunnel.as_mut()))
+        .err()
+        .expect("the tunnel fails");
+    assert_eq!(error.code(), HttpErrorCode::HEADER_PARSE_ERROR);
+    assert!(!tunnel.request_unprocessed());
+    assert!(
+        ready(poll(last.as_mut())).is_ok(),
+        "the later request commits"
+    );
+    assert_eq!(h.requests_opened(), 1);
+}
+
+/// A caller with a deadline cancels a held tunnel, which lets the request behind it commit
+/// while the peer's SETTINGS still have not arrived.
+#[test]
+fn cancelling_a_held_extended_connect_lets_the_request_behind_it_commit() {
+    let mut h = Harness::new();
+    let cancellation = CancellationSource::new();
+    let head = HttpHeaderEvent::new(extended_connect(), true).unwrap();
+    let mut tunnel = pin!(h.submit_head(head, cancellation.token()));
+    let mut last = pin!(h.submit(get("/b")));
+    h.event(ConnEvent::Connected);
+    assert_eq!(h.requests_opened(), 0);
+    cancellation.request_cancellation();
+    h.poll_session();
+    let error = ready(poll(tunnel.as_mut()))
+        .err()
+        .expect("the tunnel is cancelled");
+    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+    assert!(!tunnel.request_unprocessed());
+    assert!(
+        ready(poll(last.as_mut())).is_ok(),
+        "the later request commits"
+    );
+    assert_eq!(h.requests_opened(), 1);
+}
+
+/// SETTINGS that arrive before the handshake event, or while the peer's stream limit blocks the
+/// queue, take effect when the queue can run. A GOAWAY in the same control-stream read still
+/// closes admission first.
+#[test]
+fn settings_take_effect_when_stream_credit_rises_and_a_goaway_wins() {
+    let mut h = Harness::new();
+    let mut tunnel = pin!(h.submit(extended_connect()));
+    h.receive(server_uni(0), &control_stream(&offering_settings()), false);
+    assert_eq!(h.requests_opened(), 0, "the handshake has not completed");
+    h.event(ConnEvent::Connected);
+    assert!(ready(poll(tunnel.as_mut())).is_ok(), "the tunnel commits");
+    assert_eq!(h.requests_opened(), 1);
+
+    let mut h = Harness::new();
+    h.conn.bi_limit = 0;
+    let mut tunnel = pin!(h.submit(extended_connect()));
+    h.event(ConnEvent::Connected);
+    h.receive(server_uni(0), &control_stream(&offering_settings()), false);
+    assert!(
+        poll(tunnel.as_mut()).is_pending(),
+        "the stream limit still blocks it"
+    );
+    h.poll_session();
+    h.receive(server_uni(3), b"", false);
+    assert_eq!(
+        h.conn.open_refusals, 1,
+        "the session does not retry the refused open before the limit rises"
+    );
+    h.conn.bi_limit = 1;
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Bi });
+    assert!(ready(poll(tunnel.as_mut())).is_ok(), "the tunnel commits");
+    assert_eq!(h.requests_opened(), 1);
+
+    let mut h = Harness::new();
+    let mut tunnel = pin!(h.submit(extended_connect()));
+    let mut last = pin!(h.submit(get("/b")));
+    h.event(ConnEvent::Connected);
+    let mut control = control_stream(&offering_settings());
+    control.extend(encoded(Frame::Goaway(0)));
+    h.receive(server_uni(0), &control, false);
+    for submission in [&mut tunnel, &mut last] {
+        let error = ready(poll(submission.as_mut()))
+            .err()
+            .expect("admission closed before the queue ran");
+        assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+        assert_eq!(failure_of(&error).kind(), H3FailureKind::Goaway);
+    }
+    assert!(tunnel.request_unprocessed() && last.request_unprocessed());
+    assert_eq!(h.requests_opened(), 0);
+    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+
+    // The same GOAWAY wins without stream credit, where refusing the tunnel on its
+    // own would have left the ordinary request behind it pending.
+    let mut h = Harness::new();
+    h.conn.bi_limit = 0;
+    let mut tunnel = pin!(h.submit(extended_connect()));
+    let mut last = pin!(h.submit(get("/b")));
+    h.event(ConnEvent::Connected);
+    let mut control = control_stream(&Settings::new());
+    control.extend(encoded(Frame::Goaway(0)));
+    h.receive(server_uni(0), &control, false);
+    for submission in [&mut tunnel, &mut last] {
+        let error = ready(poll(submission.as_mut()))
+            .err()
+            .expect("admission closed before the queue ran");
+        assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+        assert_eq!(failure_of(&error).kind(), H3FailureKind::Goaway);
+    }
+    assert!(tunnel.request_unprocessed() && last.request_unprocessed());
+    assert_eq!(h.requests_opened(), 0);
+    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+}
+
+/// Stream credit does not delay the refusal of a tunnel the peer did not offer,
+/// with the setting absent or 0. Consecutive tunnels refuse in turn and return
+/// their slots, while the ordinary request behind them waits for credit and then
+/// commits in order.
+#[test]
+fn an_extended_connect_the_peer_did_not_offer_is_refused_without_stream_credit() {
+    for settings in [Settings::new(), {
+        let mut settings = Settings::new();
+        settings.set(SettingId::ENABLE_CONNECT_PROTOCOL, 0).unwrap();
+        settings
+    }] {
+        let mut h = Harness::new();
+        h.conn.bi_limit = 0;
+        let mut first = pin!(h.submit(extended_connect()));
+        let mut second = pin!(h.submit(extended_connect()));
+        let mut last = pin!(h.submit(get("/b")));
+        h.event(ConnEvent::Connected);
+        assert!(poll(first.as_mut()).is_pending(), "the tunnel waits");
+        assert_eq!(h.conn.open_refusals, 1);
+        h.receive(server_uni(0), &control_stream(&settings), false);
+
+        for tunnel in [&mut first, &mut second] {
+            let error = ready(poll(tunnel.as_mut()))
+                .err()
+                .expect("the tunnel is refused");
+            assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+            assert!(tunnel.request_unprocessed());
+            assert_eq!(tunnel.sequence_number(), Some(0));
+        }
+        assert!(
+            poll(last.as_mut()).is_pending(),
+            "the ordinary request still waits for credit"
+        );
+        assert_eq!(h.requests_opened(), 0);
+        assert_eq!(
+            h.handle.admitted_streams(),
+            1,
+            "both tunnels' slots came back"
+        );
+        h.poll_session();
+        h.receive(server_uni(3), b"", false);
+        assert_eq!(
+            h.conn.open_refusals, 1,
+            "repeated service passes do not retry the refused open"
+        );
+
+        h.conn.bi_limit = 1;
+        h.event(ConnEvent::StreamsAvailable { dir: Dir::Bi });
+        let last = ready(poll(last.as_mut())).expect("the later request is committed");
+        assert_eq!(last.control.sequence_number(), Some(0));
+        assert_eq!(h.requests_opened(), 1);
+        h.pull(client_bidi(0));
+        assert_eq!(
+            h.request(client_bidi(0)).message.request_url(),
+            Some(&b"/b"[..])
+        );
+        assert_eq!(h.closed(), None);
+    }
+}
+
+/// The refusal is not tied to the arrival of SETTINGS. A blocked queue does not
+/// reach past an ordinary request, but it refuses a tunnel that cancelling that
+/// request promotes, or one that the caller submits later from an earlier
+/// reservation.
+#[test]
+fn a_tunnel_that_reaches_the_front_of_a_blocked_queue_is_refused() {
+    let mut h = Harness::new();
+    h.conn.bi_limit = 0;
+    let cancellation = CancellationSource::new();
+    let head = HttpHeaderEvent::new(get("/a"), true).unwrap();
+    let mut first = pin!(h.submit_head(head, cancellation.token()));
+    let mut tunnel = pin!(h.submit(extended_connect()));
+    let mut last = pin!(h.submit(get("/b")));
+    h.event(ConnEvent::Connected);
+    h.receive(server_uni(0), &control_stream(&Settings::new()), false);
+    assert!(
+        poll(tunnel.as_mut()).is_pending(),
+        "the blocked ordinary request keeps its place"
+    );
+    assert_eq!(h.conn.open_refusals, 1);
+
+    cancellation.request_cancellation();
+    h.poll_session();
+    let error = ready(poll(first.as_mut()))
+        .err()
+        .expect("the earlier request is cancelled");
+    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+    let error = ready(poll(tunnel.as_mut()))
+        .err()
+        .expect("the promoted tunnel is refused");
+    assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+    assert!(tunnel.request_unprocessed());
+    assert_eq!(tunnel.sequence_number(), Some(0));
+    assert!(poll(last.as_mut()).is_pending());
+    assert_eq!(h.handle.admitted_streams(), 1);
+    assert_eq!(h.conn.open_refusals, 1);
+    h.conn.bi_limit = 1;
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Bi });
+    let last = ready(poll(last.as_mut())).expect("the later request is committed");
+    assert_eq!(last.control.sequence_number(), Some(0));
+
+    let mut h = Harness::new();
+    h.conn.bi_limit = 0;
+    let tunnel_reservation = h.handle.reserve_request().unwrap();
+    let last_reservation = h.handle.reserve_request().unwrap();
+    h.event(ConnEvent::Connected);
+    h.receive(server_uni(0), &control_stream(&Settings::new()), false);
+    assert_eq!(h.conn.open_refusals, 1);
+    let mut tunnel = pin!(tunnel_reservation.submit_exclusive(
+        HttpHeaderEvent::new(extended_connect(), true).unwrap(),
+        HttpIngressBody::header_only(),
+        CancellationToken::never(),
+    ));
+    let mut last = pin!(last_reservation.submit_exclusive(
+        HttpHeaderEvent::new(get("/b"), true).unwrap(),
+        HttpIngressBody::header_only(),
+        CancellationToken::never(),
+    ));
+    h.poll_session();
+    let error = ready(poll(tunnel.as_mut()))
+        .err()
+        .expect("the later tunnel is refused");
+    assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+    assert!(tunnel.request_unprocessed());
+    assert_eq!(tunnel.sequence_number(), Some(0));
+    assert!(poll(last.as_mut()).is_pending());
+    assert_eq!(h.handle.admitted_streams(), 1);
+    assert_eq!(h.conn.open_refusals, 1);
+}
+
+/// Encoding still comes first on a blocked queue, so a head HTTP/3 cannot carry
+/// is not marked unprocessed. The field section limit that arrives with SETTINGS
+/// also still applies to a tunnel the session checked before those SETTINGS.
+#[test]
+fn encoding_and_the_field_section_limit_still_gate_a_blocked_tunnel() {
+    let mut h = Harness::new();
+    h.conn.bi_limit = 0;
+    let tunnel_reservation = h.handle.reserve_request().unwrap();
+    let last_reservation = h.handle.reserve_request().unwrap();
+    h.event(ConnEvent::Connected);
+    h.receive(server_uni(0), &control_stream(&Settings::new()), false);
+    let mut malformed = extended_connect();
+    malformed.set_upgrade_protocol(b"web socket");
+    let mut malformed = pin!(tunnel_reservation.submit_exclusive(
+        HttpHeaderEvent::new(malformed, true).unwrap(),
+        HttpIngressBody::header_only(),
+        CancellationToken::never(),
+    ));
+    let mut last = pin!(last_reservation.submit_exclusive(
+        HttpHeaderEvent::new(get("/b"), true).unwrap(),
+        HttpIngressBody::header_only(),
+        CancellationToken::never(),
+    ));
+    h.poll_session();
+    let error = ready(poll(malformed.as_mut()))
+        .err()
+        .expect("the malformed head fails");
+    assert_eq!(error.code(), HttpErrorCode::HEADER_PARSE_ERROR);
+    assert!(!malformed.request_unprocessed());
+    assert_eq!(malformed.sequence_number(), None);
+    assert!(poll(last.as_mut()).is_pending());
+    assert_eq!(h.conn.open_refusals, 1);
+
+    let mut h = Harness::new();
+    h.conn.bi_limit = 0;
+    let mut large = extended_connect();
+    large.headers_mut().add("x-pad", "a".repeat(200));
+    let mut tunnel = pin!(h.submit(large));
+    let mut last = pin!(h.submit(get("/b")));
+    h.event(ConnEvent::Connected);
+    assert!(poll(tunnel.as_mut()).is_pending(), "the tunnel is held");
+    let mut settings = offering_settings();
+    settings
+        .set(SettingId::MAX_FIELD_SECTION_SIZE, 200)
+        .unwrap();
+    h.receive(server_uni(0), &control_stream(&settings), false);
+    let error = ready(poll(tunnel.as_mut()))
+        .err()
+        .expect("the tunnel fails");
+    assert_eq!(error.code(), HttpErrorCode::HEADER_PARSE_ERROR);
+    assert!(!tunnel.request_unprocessed());
+    assert!(
+        poll(last.as_mut()).is_pending(),
+        "the ordinary request still waits for credit"
+    );
+    assert_eq!(h.requests_opened(), 0);
+    assert_eq!(h.conn.open_refusals, 1);
+    h.conn.bi_limit = 1;
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Bi });
+    assert!(
+        ready(poll(last.as_mut())).is_ok(),
+        "the later request commits"
+    );
+}
+
+/// A 2xx makes the stream a tunnel, and the session drops the head's content-length, so more
+/// or fewer bytes than the head declared arrive whole, a 204 carries bytes too, and a FIN at
+/// the head ends the tunnel empty. The rule covers a plain CONNECT as it covers an extended
+/// one, and an unknown frame in the tunnel stays ignored.
+#[test]
+fn a_2xx_tunnel_is_not_bound_by_its_content_length() {
+    let cases: &[(&str, &[(&str, &str)], &[u8])] = &[
+        (
+            "more than declared",
+            &[(":status", "200"), ("content-length", "3")],
+            b"hello",
+        ),
+        (
+            "fewer than declared",
+            &[(":status", "200"), ("content-length", "10")],
+            b"ab",
+        ),
+        (
+            "a 204",
+            &[(":status", "204"), ("content-length", "0")],
+            b"tunnel",
+        ),
+        ("a 299", &[(":status", "299")], b"tunnel"),
+    ];
+    for &(what, head, body) in cases {
+        let mut h = Harness::offering_extended_connect();
+        let (id, response, _producer) = h.commit_upload(extended_connect());
+        h.pull(id);
+        let mut wire = headers_frame(&[(":status", "103")]);
+        wire.extend(headers_frame(head));
+        wire.extend(encoded(Frame::Grease {
+            frame_type: FrameType::grease(9),
+            payload: Bytes::from_static(b"x"),
+        }));
+        wire.extend(data_frame(body));
+        h.receive(id, &wire, true);
+        let mut reader = Reader::new(response);
+        assert_eq!(reader.status(), 103, "{what}");
+        let mut delivered = reader.tunnel_head();
+        assert_eq!(
+            delivered.headers_mut().status_code().ok(),
+            Some(head[0].1.parse::<u16>().unwrap()),
+            "{what}"
+        );
+        assert_eq!(reader.chunk(100), (body.to_vec(), true), "{what}");
+        assert_eq!(h.closed(), None, "{what}");
+        assert_eq!(h.conn.get(id).reset, None, "{what}");
+    }
+
+    let mut h = Harness::connected();
+    let (id, response, _producer) = h.commit_upload(plain_connect());
+    h.pull(id);
+    let mut wire = headers_frame(&[(":status", "200"), ("content-length", "3")]);
+    wire.extend(data_frame(b"hello"));
+    h.receive(id, &wire, true);
+    let mut reader = Reader::new(response);
+    assert_eq!(
+        reader.tunnel_head().headers_mut().status_code().ok(),
+        Some(200)
+    );
+    assert_eq!(
+        reader.chunk(100),
+        (b"hello".to_vec(), true),
+        "a plain CONNECT"
+    );
+
+    // The FIN follows the head at once, so the head itself ends the message whatever length it
+    // declared.
+    let mut h = Harness::offering_extended_connect();
+    let (id, response, _producer) = h.commit_upload(extended_connect());
+    h.receive(
+        id,
+        &headers_frame(&[(":status", "200"), ("content-length", "5")]),
+        true,
+    );
+    let head = Reader::new(response).tunnel_head();
+    assert!(head.eom(), "the tunnel ended at its head");
+    assert_eq!(h.closed(), None);
+    assert_eq!(h.conn.get(id).reset, None);
+}
+
+/// The session ignores a content-length in a successful CONNECT head. A length that does not
+/// fit a `u64`, lengths that differ, and a value that is not digits all drop from the delivered
+/// head, for a plain CONNECT as for an extended one. Bytes longer than the small declared
+/// lengths arrive whole, every tunnel ends cleanly at its FIN, and a FIN at a head with a
+/// bad length ends the tunnel there.
+#[test]
+fn a_2xx_tunnel_ignores_and_drops_a_bad_content_length() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "a length that does not fit a u64",
+            &[
+                (":status", "200"),
+                ("content-length", "18446744073709551616"),
+            ],
+        ),
+        (
+            "lengths that differ",
+            &[
+                (":status", "200"),
+                ("content-length", "3"),
+                ("content-length", "5"),
+            ],
+        ),
+        (
+            "a length that is not digits",
+            &[(":status", "204"), ("content-length", "abc")],
+        ),
+    ];
+    for extended in [false, true] {
+        for &(what, head) in cases {
+            let what = format!(
+                "{what} on a {} CONNECT",
+                if extended { "extended" } else { "plain" }
+            );
+            let (mut h, request) = if extended {
+                (Harness::offering_extended_connect(), extended_connect())
+            } else {
+                (Harness::connected(), plain_connect())
+            };
+            let (id, response, _producer) = h.commit_upload(request);
+            h.pull(id);
+            let mut wire = headers_frame(head);
+            wire.extend(data_frame(b"tunnel bytes"));
+            h.receive(id, &wire, true);
+            let mut reader = Reader::new(response);
+            let mut delivered = reader.tunnel_head();
+            assert_eq!(
+                delivered.headers_mut().status_code().ok(),
+                Some(head[0].1.parse::<u16>().unwrap()),
+                "{what}"
+            );
+            assert_eq!(
+                reader.chunk(100),
+                (b"tunnel bytes".to_vec(), true),
+                "{what}"
+            );
+            assert_eq!(h.closed(), None, "{what}");
+            assert_eq!(h.conn.get(id).reset, None, "{what}");
+        }
+    }
+
+    let mut h = Harness::offering_extended_connect();
+    let (id, response, _producer) = h.commit_upload(extended_connect());
+    h.pull(id);
+    h.receive(
+        id,
+        &headers_frame(&[
+            (":status", "200"),
+            ("content-length", "3"),
+            ("content-length", "5"),
+        ]),
+        true,
+    );
+    let head = Reader::new(response).tunnel_head();
+    assert!(head.eom(), "the tunnel ended at its head");
+    assert_eq!(h.closed(), None);
+    assert_eq!(h.conn.get(id).reset, None);
+}
+
+/// The decoder keeps its length checks outside a successful CONNECT head. Lengths that differ
+/// reset the stream of a non-2xx answer to CONNECT, of an interim head for a CONNECT, and of
+/// an ordinary response, while the connection stays up in each case.
+#[test]
+fn content_lengths_that_differ_still_reset_a_response_that_is_not_a_tunnel() {
+    let cases: &[(&str, bool, &[(&str, &str)])] = &[
+        (
+            "a non-2xx answer to CONNECT",
+            true,
+            &[
+                (":status", "403"),
+                ("content-length", "3"),
+                ("content-length", "5"),
+            ],
+        ),
+        (
+            "an interim head for a CONNECT",
+            true,
+            &[
+                (":status", "103"),
+                ("content-length", "3"),
+                ("content-length", "5"),
+            ],
+        ),
+        (
+            "an ordinary response",
+            false,
+            &[
+                (":status", "200"),
+                ("content-length", "3"),
+                ("content-length", "5"),
+            ],
+        ),
+    ];
+    for &(what, connect, head) in cases {
+        let (mut h, id, response, _producer) = if connect {
+            let mut h = Harness::offering_extended_connect();
+            let (id, response, producer) = h.commit_upload(extended_connect());
+            (h, id, response, Some(producer))
+        } else {
+            let mut h = Harness::connected();
+            let (id, response) = h.commit(get("/"));
+            (h, id, response, None)
+        };
+        h.pull(id);
+        h.receive(id, &headers_frame(head), false);
+        assert_eq!(
+            h.conn.get(id).reset,
+            Some(H3ErrorCode::MESSAGE_ERROR.as_u64()),
+            "{what}"
+        );
+        assert_eq!(h.closed(), None, "{what}");
+        assert!(Reader::new(response).failed(), "{what}");
+    }
+}
+
+/// HEADERS after a tunnel's final head is a connection error, with or without DATA before it,
+/// because the stream carries only DATA from then on.
+#[test]
+fn headers_in_a_tunnel_close_the_connection() {
+    for body in [&b""[..], b"tunnel"] {
+        let mut h = Harness::offering_extended_connect();
+        let (id, _response, _producer) = h.commit_upload(extended_connect());
+        h.pull(id);
+        let mut wire = headers_frame(OK);
+        if !body.is_empty() {
+            wire.extend(data_frame(body));
+        }
+        wire.extend(headers_frame(&[("x-trailer", "1")]));
+        h.receive(id, &wire, false);
+        assert_eq!(
+            h.closed(),
+            Some(H3ErrorCode::FRAME_UNEXPECTED.as_u64()),
+            "body {body:?}"
+        );
+    }
+}
+
+/// A non-2xx answer to CONNECT is an ordinary response: its content-length bounds it, its
+/// trailers reach the reader, and too many bytes reset only its stream.
+#[test]
+fn a_non_2xx_answer_to_connect_is_an_ordinary_response() {
+    let mut h = Harness::offering_extended_connect();
+    let (id, response, _producer) = h.commit_upload(extended_connect());
+    h.pull(id);
+    let mut wire = headers_frame(&[(":status", "403"), ("content-length", "2")]);
+    wire.extend(data_frame(b"ab"));
+    wire.extend(headers_frame(&[("x-checksum", "1")]));
+    h.receive(id, &wire, true);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 403);
+    assert_eq!(reader.chunk(100), (b"ab".to_vec(), false));
+    let event = ready(reader.body(100)).expect("the trailers arrive");
+    let HttpBodyEventKind::Trailers(trailers) = event.into_kind() else {
+        panic!("the response ends with trailers");
+    };
+    assert_eq!(trailers.get_single_or_empty("x-checksum"), b"1");
+    assert_eq!(h.closed(), None);
+
+    for (status, length) in [("503", "3"), ("304", "0")] {
+        let mut h = Harness::offering_extended_connect();
+        let (id, response, _producer) = h.commit_upload(extended_connect());
+        let mut wire = headers_frame(&[(":status", status), ("content-length", length)]);
+        wire.extend(data_frame(b"hello"));
+        h.receive(id, &wire, false);
+        assert_eq!(
+            h.conn.get(id).reset,
+            Some(H3ErrorCode::MESSAGE_ERROR.as_u64()),
+            "{status}"
+        );
+        assert_eq!(h.closed(), None, "{status}");
+        assert!(Reader::new(response).failed(), "{status}");
+    }
+}
+
+/// The request stream of a CONNECT carries only DATA after its head, so the session drops the
+/// trailers of its upload and sends only the FIN that ends it. The trailers may come before the
+/// response, in a tunnel, or after an ordinary error response, and a section over the peer's
+/// field section limit does not fail a stream that the section never reaches.
+#[test]
+fn a_connect_upload_sends_no_trailers() {
+    for (what, response) in [
+        ("before the response", None),
+        ("in a tunnel", Some("200")),
+        ("after an error", Some("403")),
+    ] {
+        let mut h = Harness::new();
+        h.event(ConnEvent::Connected);
+        let mut settings = offering_settings();
+        settings
+            .set(SettingId::MAX_FIELD_SECTION_SIZE, 300)
+            .unwrap();
+        h.receive(server_uni(0), &control_stream(&settings), false);
+        let (id, _response, producer) = h.commit_upload(extended_connect());
+        if let Some(status) = response {
+            h.receive(id, &headers_frame(&[(":status", status)]), false);
+        }
+        producer.body(bytes(b"up"), 0, false);
+        let mut trailers = HttpHeaders::new();
+        trailers.add("x-big", "a".repeat(400));
+        assert!(producer.trailers(trailers), "{what}");
+        assert!(producer.eom(), "{what}");
+        h.pull(id);
+        h.poll_session();
+        let frames = h.sent_frames(id);
+        let [Frame::Headers(_), Frame::Data(data)] = frames.as_slice() else {
+            panic!("HEADERS and DATA only, {what}: {frames:?}");
+        };
+        assert_eq!(&data[..], b"up", "{what}");
+        assert!(h.conn.get(id).finished, "{what}");
+        assert_eq!(h.conn.get(id).reset, None, "{what}");
+    }
+
+    let mut h = Harness::connected();
+    let (id, _response, producer) = h.commit_upload(plain_connect());
+    producer.body(bytes(b"up"), 0, false);
+    let mut trailers = HttpHeaders::new();
+    trailers.add("x-checksum", "1");
+    assert!(producer.trailers(trailers));
+    assert!(producer.eom());
+    h.pull(id);
+    assert!(
+        matches!(
+            h.sent_frames(id).as_slice(),
+            [Frame::Headers(_), Frame::Data(_)]
+        ),
+        "a plain CONNECT sends no trailers either"
+    );
+    assert!(h.conn.get(id).finished);
+}
+
+/// The halves of a tunnel end on their own: the upload goes on after the peer's FIN, and the
+/// response goes on after the upload's FIN.
+#[test]
+fn a_tunnels_halves_end_independently() {
+    let mut h = Harness::offering_extended_connect();
+    let (id, response, producer) = h.commit_upload(extended_connect());
+    h.pull(id);
+    let mut wire = headers_frame(OK);
+    wire.extend(data_frame(b"down"));
+    h.receive(id, &wire, true);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    assert_eq!(reader.chunk(100), (b"down".to_vec(), true));
+    assert_eq!(h.conn.get(id).stop_sending, None);
+    producer.body(bytes(b"still up"), 0, true);
+    h.pull(id);
+    assert_eq!(sent_data(&mut h, id), b"still up");
+    assert!(h.conn.get(id).finished);
+    assert_eq!(h.conn.get(id).reset, None);
+
+    let mut h = Harness::offering_extended_connect();
+    let (id, response, producer) = h.commit_upload(extended_connect());
+    producer.body(bytes(b"up"), 0, true);
+    h.pull(id);
+    assert!(h.conn.get(id).finished, "the upload ended");
+    let mut wire = headers_frame(OK);
+    wire.extend(data_frame(b"still down"));
+    h.receive(id, &wire, true);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    assert_eq!(reader.chunk(100), (b"still down".to_vec(), true));
+}
+
+/// A GOAWAY keeps a tunnel on a stream it includes, exactly as it keeps a live exchange: bytes
+/// go both ways on the draining connection, which closes only once the tunnel has ended and the
+/// peer has acknowledged its upload. The later request the GOAWAY excludes still fails
+/// unprocessed.
+#[test]
+fn a_goaway_keeps_an_included_tunnel_open_until_it_ends() {
+    let mut h = Harness::offering_extended_connect();
+    let (id, response, producer) = h.commit_upload(extended_connect());
+    let (later, later_response) = h.commit(get("/b"));
+    let later_control = later_response.control.clone();
+    h.pull(id);
+    h.pull(later);
+    let mut wire = headers_frame(OK);
+    wire.extend(data_frame(b"down"));
+    h.receive(id, &wire, false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    assert_eq!(reader.chunk(100), (b"down".to_vec(), false));
+
+    // The peer processes stream 0, the tunnel, and not stream 4.
+    h.receive(server_uni(0), &encoded(Frame::Goaway(4)), false);
+    assert!(later_control.request_unprocessed());
+    assert_eq!(h.conn.get(id).reset, None);
+    assert_eq!(h.conn.get(id).stop_sending, None);
+    assert_eq!(
+        h.closed(),
+        None,
+        "the tunnel keeps the draining connection open"
+    );
+    assert_eq!(h.handle.available_capacity(), 0, "admission is closed");
+
+    producer.body(bytes(b"up"), 0, false);
+    h.pull(id);
+    assert_eq!(sent_data(&mut h, id), b"up");
+    h.receive(id, &data_frame(b"more"), true);
+    assert_eq!(reader.chunk(100), (b"more".to_vec(), true));
+    assert_eq!(h.closed(), None, "the upload has not ended");
+    producer.body(bytes(b""), 0, true);
+    h.pull(id);
+    assert!(h.conn.get(id).finished);
+    h.poll_session();
+    assert_eq!(h.closed(), None, "the peer has not acknowledged the upload");
+    h.ready_edge(id, StreamReady::Progress);
+    assert_eq!(
+        h.closed(),
+        Some(H3ErrorCode::NO_ERROR.as_u64()),
+        "the tunnel ended, so the draining connection closes"
+    );
+}
+
+/// An upload that fails with CONNECT_ERROR in a tunnel resets the stream with H3_CONNECT_ERROR,
+/// as the server resets a tunnel whose TCP connection failed. The same failure before a 2xx, or
+/// with another code, keeps H3_REQUEST_CANCELLED.
+#[test]
+fn a_tunnel_upload_failure_resets_with_connect_error() {
+    for (what, status, code, reset) in [
+        (
+            "in a tunnel",
+            Some("200"),
+            HttpErrorCode::CONNECT_ERROR,
+            H3ErrorCode::CONNECT_ERROR,
+        ),
+        (
+            "before the response",
+            None,
+            HttpErrorCode::CONNECT_ERROR,
+            H3ErrorCode::REQUEST_CANCELLED,
+        ),
+        (
+            "after an error",
+            Some("403"),
+            HttpErrorCode::CONNECT_ERROR,
+            H3ErrorCode::REQUEST_CANCELLED,
+        ),
+        (
+            "another failure",
+            Some("200"),
+            HttpErrorCode::READ_TIMEOUT,
+            H3ErrorCode::REQUEST_CANCELLED,
+        ),
+    ] {
+        let mut h = Harness::offering_extended_connect();
+        let (id, _response, producer) = h.commit_upload(extended_connect());
+        h.pull(id);
+        if let Some(status) = status {
+            h.receive(id, &headers_frame(&[(":status", status)]), false);
+        }
+        producer.abort(code, b"the tunnel failed");
+        h.pull(id);
+        h.poll_session();
+        let stream = h.conn.get(id);
+        assert_eq!(
+            (stream.reset, stream.stop_sending),
+            (Some(reset.as_u64()), Some(reset.as_u64())),
+            "{what}"
+        );
+    }
+}
+
+/// A peer reset ends a tunnel's upload also after its response reached its FIN, and the whole
+/// response stays readable.
+#[test]
+fn a_peer_reset_of_a_tunnel_after_its_fin_ends_the_upload() {
+    let mut h = Harness::offering_extended_connect();
+    let (id, response, producer) = h.commit_upload(extended_connect());
+    h.pull(id);
+    let mut wire = headers_frame(OK);
+    wire.extend(data_frame(b"down"));
+    h.receive(id, &wire, true);
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::CONNECT_ERROR),
+            final_size: wire.len() as u64,
+        },
+    );
+    assert!(!producer.is_live(), "the upload's source is cleared");
+    let sent = h.conn.get(id).sent.len();
+    h.pull(id);
+    assert_eq!(h.conn.get(id).sent.len(), sent, "the upload does not go on");
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    assert_eq!(reader.chunk(100), (b"down".to_vec(), true));
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -46,6 +46,7 @@ use roxygen_core::source_holder::HttpSourceHolder;
 use roxygen_core::stream_source::HttpIngressBody;
 use roxygen_core::stream_source::HttpStreamSourceCallback;
 use roxygen_core::stream_source::HttpStreamSourceProducer;
+use roxygen_h3::H3ApplicationBuilder;
 use roxygen_h3::client::H3ClientEndpoint;
 use roxygen_h3::client::H3ClientSettings;
 use roxygen_h3::client::H3Failure;
@@ -372,6 +373,81 @@ async fn connect_with(
 
 fn kind_of(error: &HttpError) -> Option<H3FailureKind> {
     H3Failure::of(error).map(H3Failure::kind)
+}
+
+/// An Extended CONNECT submitted before the handshake completes goes out on its own once the
+/// server's SETTINGS offer it: the caller does not wait for the control stream, and the request
+/// behind the tunnel follows it in submission order. When the server's SETTINGS do not offer
+/// Extended CONNECT, the client refuses the tunnel locally and does not open a stream for it,
+/// and the ordinary request behind it still succeeds.
+#[test]
+fn an_extended_connect_goes_out_when_the_server_settings_offer_it() {
+    for offered in [true, false] {
+        let mut quic = quic_listener(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
+        quic.h3 = H3ApplicationBuilder::new().enable_extended_connect(offered);
+        let server = start(quic, 1);
+        let addr = server.quic_addresses()[0];
+        let worker = ManagedWorker::new(64).expect("a client worker");
+        let (tunnel, unprocessed, fetched) = run(&worker.handle(), move |context| async move {
+            let settings = H3ClientSettings::default();
+            let (_endpoint, handle) =
+                connect_with(&context, addr, client_config(), &settings).await?;
+            // Both requests go in before the handshake, so only the session orders the tunnel
+            // against the server's control stream.
+            let mut head = request("CONNECT", "/.well-known/masque/udp/192.0.2.6/443/", false);
+            head.headers_mut().set_upgrade_protocol(b"connect-udp");
+            head.headers_mut().set_secure(true);
+            head.headers_mut()
+                .headers_mut()
+                .add("capsule-protocol", "?1");
+            let (upload, _producer) = upload_with(&mut head, b"capsule".to_vec(), true)?;
+            let mut tunnel = std::pin::pin!(handle.reserve_request()?.submit_exclusive(
+                head,
+                upload,
+                CancellationToken::never(),
+            ));
+            let get = handle.reserve_request()?.submit_exclusive(
+                request("GET", "/after", true),
+                HttpIngressBody::header_only(),
+                CancellationToken::never(),
+            );
+            let result = match tunnel.as_mut().await {
+                Ok(response) => Ok(read(response).await?),
+                Err(error) => Err(error),
+            };
+            let unprocessed = tunnel.request_unprocessed();
+            let fetched = read(get.await?).await?;
+            handle.close_when_idle()?;
+            handle.closed().await?;
+            Ok::<_, HttpError>((result, unprocessed, fetched))
+        })
+        .expect("the connection finishes");
+        if offered {
+            let tunnel = tunnel.expect("the tunnel succeeds");
+            assert_eq!(tunnel.status, 200);
+            assert_eq!(
+                tunnel.body,
+                b"CONNECT /.well-known/masque/udp/192.0.2.6/443/ capsule"
+            );
+            assert_eq!(tunnel.sequence, Some(0));
+            assert_eq!(fetched.sequence, Some(1), "the GET followed the tunnel");
+        } else {
+            let error = tunnel.expect_err("the tunnel is refused");
+            assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+            assert_eq!(
+                kind_of(&error),
+                Some(H3FailureKind::ExtendedConnectNotOffered)
+            );
+            assert!(unprocessed, "the server did not process the tunnel");
+            assert_eq!(fetched.sequence, Some(0), "only the GET committed");
+        }
+        assert_eq!(fetched.status, 200, "offered: {offered}");
+        assert_eq!(fetched.body, b"GET /after ");
+        worker
+            .shutdown()
+            .expect("the client worker shuts down cleanly");
+        server.force_stop().expect("the server stops");
+    }
 }
 
 #[test]

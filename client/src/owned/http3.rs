@@ -70,12 +70,16 @@ impl OwnedClientSession {
     /// the call with `CORO_CANCELLED`. It does not affect the session. Dropping the future before
     /// it resolves also closes the connection.
     ///
-    /// An error that the wire or the connection caused carries a `roxygen_h3::client::H3Failure`
-    /// as its cause, read with `H3Failure::of`, and its code is the Roxygen code that the raw
-    /// code maps to. An IPv4-mapped IPv6 `params.remote` is dialed as its IPv4 address. The
-    /// connection context records the server's address, TLS and HTTP/3 as `HttpServer` records
-    /// them for a QUIC connection, but its local endpoint is unknown, since the connection's
-    /// socket binds the unspecified address.
+    /// An error that the wire or the connection caused generally carries a
+    /// `roxygen_h3::client::H3Failure` as its cause, read with `H3Failure::of`, with the
+    /// raw error code when the event had one. Where there is a raw code, the error's code is
+    /// the Roxygen code that the raw code maps to. The failure of a GOAWAY does not have a
+    /// raw code, and neither does the refusal of a tunnel that the peer did not offer, whose
+    /// kind is `H3FailureKind::ExtendedConnectNotOffered`. An IPv4-mapped IPv6
+    /// `params.remote` is dialed as its IPv4 address.
+    /// The connection context records the server's address, TLS and HTTP/3 as `HttpServer`
+    /// records them for a QUIC connection, but its local endpoint is unknown, since the
+    /// connection's socket binds the unspecified address.
     pub async fn connect_http3(
         context: &WorkerContext,
         endpoint: &H3ClientEndpoint,

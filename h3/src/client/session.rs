@@ -146,7 +146,7 @@ impl OwnedH3UpstreamSession {
                 peer_control: false,
                 peer_encoder: false,
                 peer_decoder: false,
-                peer_max_field_section_size: None,
+                peer_settings: None,
                 goaway: None,
                 uni: Vec::new(),
                 qpack_decoder: roxygen_qpack::Decoder::new(),
@@ -239,8 +239,9 @@ struct State {
     peer_control: bool,
     peer_encoder: bool,
     peer_decoder: bool,
-    /// The largest field section the peer accepts, once its SETTINGS arrive.
-    peer_max_field_section_size: Option<u64>,
+    /// The peer's SETTINGS, once they arrive. The control stream carries them once, as its
+    /// first frame.
+    peer_settings: Option<PeerSettings>,
     /// The stream ID of a GOAWAY that the control stream carried and the session has not acted on.
     goaway: Option<u64>,
     /// The peer's unidirectional streams still being read.
@@ -254,6 +255,24 @@ struct State {
     scratch: Vec<u8>,
     names: Vec<u8>,
     out: BytesMut,
+}
+
+impl State {
+    /// Returns the largest field section the peer accepts, once its SETTINGS have arrived and
+    /// set one.
+    fn peer_max_field_section_size(&self) -> Option<u64> {
+        self.peer_settings
+            .as_ref()
+            .and_then(|settings| settings.max_field_section_size)
+    }
+}
+
+/// What the peer's SETTINGS change about what this client sends.
+struct PeerSettings {
+    /// The largest field section the peer accepts, or `None` for the default, unlimited.
+    max_field_section_size: Option<u64>,
+    /// Whether the peer offered Extended CONNECT with SETTINGS_ENABLE_CONNECT_PROTOCOL = 1.
+    extended_connect: bool,
 }
 
 struct UniStream {
@@ -324,6 +343,10 @@ struct Exchange {
     cancellation_wake: Option<CancellationWakeRegistration>,
     response: Response,
     head_request: bool,
+    /// Whether the request is a CONNECT, whose stream carries only DATA after its head.
+    connect: bool,
+    /// Whether a 2xx response to a CONNECT made the stream a tunnel (RFC 9114).
+    tunnel: bool,
     content: Content,
     /// The size of the interim heads so far, as RFC 9114 counts a field section.
     interim: u64,
@@ -679,9 +702,7 @@ impl Core {
         }
         self.state.shared.reject_cancelled();
         if self.state.connected {
-            if !self.state.bidi_blocked {
-                self.commit_queued(t);
-            }
+            self.commit_queued(t);
             self.refresh_credit(t);
         }
         if self.state.shared.draining.get() && !self.busy() {
@@ -811,16 +832,33 @@ impl Core {
         }
     }
 
-    /// Opens a stream for each queued request while the peer's stream limit allows, in the order
-    /// the requests were submitted.
+    /// Opens a stream for each queued request while the peer's stream limit allows, in the
+    /// order the requests were submitted. An Extended CONNECT stops the queue where it
+    /// stands until the peer's SETTINGS arrive. One at the front fails unprocessed when
+    /// those SETTINGS do not offer it, whether or not stream credit is available, since
+    /// the session will not open a stream for it.
     fn commit_queued<T: Transport>(&mut self, t: &mut T) {
         loop {
-            let Some(submission) = self.state.shared.queued.borrow_mut().pop_front() else {
+            let Some(mut submission) = self.state.shared.queued.borrow_mut().pop_front() else {
                 return;
             };
             if let Some(error) = submission.status.selected_error() {
                 submission.reject(error);
                 continue;
+            }
+            // Without stream credit, the checks below run only for an Extended CONNECT
+            // that is not already waiting for credit. Any other head keeps its place, so
+            // the queue does not reach past it or encode it again.
+            if self.state.bidi_blocked
+                && (submission.headers.headers().upgrade_protocol().is_none()
+                    || submission.waiting_for_stream_credit)
+            {
+                self.state.shared.queued.borrow_mut().push_front(submission);
+                return;
+            }
+            if submission.held_for_peer_settings && self.state.peer_settings.is_none() {
+                self.state.shared.queued.borrow_mut().push_front(submission);
+                return;
             }
             let state = &mut self.state;
             let head = submission.headers.headers();
@@ -837,8 +875,44 @@ impl Core {
                 ));
                 continue;
             };
+            // RFC 9220 does not let a client send `:protocol` before the server has offered it.
+            // A head that HTTP/3 cannot carry has already failed above; a tunnel waits here, and
+            // the control-stream read that brings the SETTINGS ends in `service`.
+            let extended = head.upgrade_protocol().is_some();
+            if extended {
+                match state
+                    .peer_settings
+                    .as_ref()
+                    .map(|settings| settings.extended_connect)
+                {
+                    None => {
+                        state.out.clear();
+                        submission.held_for_peer_settings = true;
+                        state.shared.queued.borrow_mut().push_front(submission);
+                        return;
+                    }
+                    Some(false) => {
+                        state.out.clear();
+                        submission.refuse(
+                            H3Failure::new(
+                                H3FailureKind::ExtendedConnectNotOffered,
+                                H3FailureScope::Stream,
+                                Initiator::Local,
+                                None,
+                            )
+                            .error(
+                                HttpErrorCode::REFUSED_STREAM,
+                                b"the peer did not offer Extended CONNECT",
+                            ),
+                            state.shared.committed.get(),
+                        );
+                        continue;
+                    }
+                    Some(true) => {}
+                }
+            }
             if state
-                .peer_max_field_section_size
+                .peer_max_field_section_size()
                 .is_some_and(|limit| u64::from(size.uncompressed) > limit)
             {
                 state.out.clear();
@@ -847,6 +921,14 @@ impl Core {
                     b"request head exceeds the peer's field section limit",
                 ));
                 continue;
+            }
+            // The refused open that set `bidi_blocked` already registered this session for
+            // `StreamsAvailable`, so trying again here would not add anything.
+            if state.bidi_blocked {
+                state.out.clear();
+                submission.waiting_for_stream_credit = extended;
+                state.shared.queued.borrow_mut().push_front(submission);
+                return;
             }
             match t.open_bi(fields::request_order(head)) {
                 Ok(id) => {
@@ -857,6 +939,7 @@ impl Core {
                 Err(OpenError::StreamLimit) => {
                     self.state.out.clear();
                     self.state.bidi_blocked = true;
+                    submission.waiting_for_stream_credit = extended;
                     self.state.shared.queued.borrow_mut().push_front(submission);
                     return;
                 }
@@ -907,6 +990,7 @@ impl Core {
             .expect("a field section's length fits a frame header");
         let headers = &submission.headers;
         let head_request = headers.headers().request_method() == Some("HEAD");
+        let connect = headers.headers().request_method() == Some("CONNECT");
         let source = submission
             .source
             .take()
@@ -971,6 +1055,8 @@ impl Core {
                 cancellation_wake,
                 response: Response::Head,
                 head_request,
+                connect,
+                tunnel: false,
                 content: Content::Unbounded,
                 interim: 0,
                 trailers: None,
@@ -1071,8 +1157,11 @@ impl Core {
         }
     }
 
-    /// Acts on the peer's GOAWAY: admission closes, the requests on the streams from `last` on
-    /// fail unprocessed, and the connection closes once the others end.
+    /// Acts on the peer's GOAWAY: admission closes, the queued requests fail, and so does a
+    /// request on a stream from `last` on whose response is still open, which `peer_refused`
+    /// marks unprocessed only when a head had not arrived, interim heads included. A stream
+    /// whose response has ended is not reset, so its upload can keep the draining connection
+    /// open.
     fn on_goaway<T: Transport>(&mut self, t: &mut T, last: u64) {
         let failure = H3Failure::new(
             H3FailureKind::Goaway,
@@ -1119,7 +1208,13 @@ impl Core {
         let exchange = self.exchanges.get_mut(&id)?;
         if let Some(error) = exchange.upload_failure.take() {
             let error = exchange.producer_failure().unwrap_or(error);
-            self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
+            // RFC 9114: an error in a tunnel's TCP connection is H3_CONNECT_ERROR.
+            let code = if exchange.tunnel && error.code() == HttpErrorCode::CONNECT_ERROR {
+                H3ErrorCode::CONNECT_ERROR
+            } else {
+                H3ErrorCode::REQUEST_CANCELLED
+            };
+            self.reset_exchange(t, id, code, &error);
             return None;
         }
         if exchange.busy()
@@ -1513,6 +1608,9 @@ fn send_request<S: PullSink>(
             }
             HttpBodyEventKind::Body(body) if body.is_empty() => None,
             HttpBodyEventKind::Body(body) => Some((FrameType::DATA, body)),
+            // RFC 9114: a CONNECT stream carries only DATA after its head, whenever the
+            // response comes, so its trailers do not go out and their FIN still ends the upload.
+            HttpBodyEventKind::Trailers(_) if exchange.connect => None,
             HttpBodyEventKind::Trailers(trailers) => {
                 let size = fields::encode_trailers(
                     &state.qpack_encoder,
@@ -1521,7 +1619,7 @@ fn send_request<S: PullSink>(
                     &mut state.out,
                 );
                 if state
-                    .peer_max_field_section_size
+                    .peer_max_field_section_size()
                     .is_some_and(|limit| u64::from(size.uncompressed) > limit)
                 {
                     state.out.clear();
@@ -1669,8 +1767,22 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
                             verdict = Verdict::Connection(H3ErrorCode::ID_ERROR);
                             break 'segments;
                         }
+                        // SETTINGS_ENABLE_CONNECT_PROTOCOL and SETTINGS_H3_DATAGRAM may only
+                        // be 0 or 1 (RFC 9220, RFC 9297), whether or not this connection uses
+                        // either. The decoder allows SETTINGS only once, first on the stream.
                         Ok(Some(Frame::Settings(settings))) => {
-                            state.peer_max_field_section_size = settings.max_field_section_size();
+                            let above_one =
+                                |id: SettingId| settings.get(id).is_some_and(|value| value > 1);
+                            if above_one(SettingId::ENABLE_CONNECT_PROTOCOL)
+                                || above_one(SettingId::H3_DATAGRAM)
+                            {
+                                verdict = Verdict::Connection(H3ErrorCode::SETTINGS_ERROR);
+                                break 'segments;
+                            }
+                            state.peer_settings = Some(PeerSettings {
+                                max_field_section_size: settings.max_field_section_size(),
+                                extended_connect: settings.enable_connect_protocol(),
+                            });
                         }
                         Ok(Some(Frame::Goaway(id))) => state.goaway = Some(id),
                         Ok(Some(_)) => {}
@@ -1864,8 +1976,14 @@ fn on_headers(
     let decoder = &mut state.qpack_decoder;
     match exchange.response {
         Response::Head => {
-            let head = match fields::decode_response(decoder, id.into_inner(), block, max_size, now)
-            {
+            let head = match fields::decode_response(
+                decoder,
+                id.into_inner(),
+                block,
+                max_size,
+                now,
+                exchange.connect,
+            ) {
                 Ok(head) => head,
                 Err(error) => return field_verdict(error),
             };
@@ -1881,7 +1999,17 @@ fn on_headers(
                 exchange.deliver();
                 return Verdict::Continue;
             }
-            exchange.content = if exchange.head_request || matches!(status, Some(204 | 304)) {
+            // A 2xx makes a CONNECT stream a tunnel, and the decoder has already dropped any
+            // content-length from its head (RFC 9114). A non-2xx is an ordinary response,
+            // trailers included.
+            exchange.tunnel =
+                exchange.connect && status.is_some_and(|status| (200..300).contains(&status));
+            if exchange.tunnel {
+                exchange.producer.skip_content_length_validation();
+            }
+            exchange.content = if exchange.tunnel {
+                Content::Unbounded
+            } else if exchange.head_request || matches!(status, Some(204 | 304)) {
                 Content::Forbidden
             } else {
                 fields::content_length(&head).map_or(Content::Unbounded, Content::Remaining)
@@ -1896,6 +2024,8 @@ fn on_headers(
             }
             Verdict::Continue
         }
+        // RFC 9114: a tunnel carries only DATA, so it does not carry trailers.
+        Response::Body if exchange.tunnel => Verdict::Connection(H3ErrorCode::FRAME_UNEXPECTED),
         Response::Body => {
             match fields::decode_trailers(decoder, id.into_inner(), block, max_size) {
                 Ok(trailers) => {

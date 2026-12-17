@@ -486,10 +486,12 @@ impl OwnedH3UpstreamReservation {
     /// Cancelling `cancellation`, cancelling the submission, or dropping it before the request
     /// is committed fails it. After commit, cancelling `cancellation` or the request, dropping
     /// the submission before it resolves, dropping or stopping the response source before the
-    /// response ends, or a failed upload resets the request's stream with H3_REQUEST_CANCELLED.
-    /// Once the response has ended, dropping its source does not stop an unfinished upload, as
-    /// RFC 9114 lets a client go on sending after a whole response: the upload ends with its
-    /// source or with a cancellation.
+    /// response ends, or a failed upload resets the request's stream with H3_REQUEST_CANCELLED,
+    /// except that an upload that fails with `CONNECT_ERROR` in a CONNECT tunnel resets it with
+    /// H3_CONNECT_ERROR. The [module documentation](super) covers what a tunnel needs from its
+    /// head and its sources. Once the response has ended, dropping its source does not stop an
+    /// unfinished upload, as RFC 9114 lets a client go on sending after a whole response: the
+    /// upload ends with its source or with a cancellation.
     ///
     /// The session sends the body's bytes as `source` gives them, and does not check them
     /// against the head's Content-Length.
@@ -553,6 +555,8 @@ impl OwnedH3UpstreamReservation {
             producer,
             status: Rc::clone(&status),
             cancellation_wake,
+            held_for_peer_settings: false,
+            waiting_for_stream_credit: false,
         };
         let closed = shared.closed.borrow().clone();
         if let Some(error) = closed {
@@ -596,7 +600,7 @@ pub(super) struct RequestStatus {
     error: RefCell<Option<HttpError>>,
     response: RefCell<Response>,
     waiter: RefCell<Option<Waker>>,
-    /// The connection did not process the request: admission closed before commit, or the peer
+    /// The peer did not process the request: it was refused before commit, or the peer
     /// refused its stream before any response head.
     unprocessed: Cell<bool>,
     /// The number of earlier commits on the connection, fixed at commit or at a refusal.
@@ -743,11 +747,20 @@ pub(super) struct Submission {
     pub(super) producer: Option<IngressCompletion>,
     pub(super) status: Rc<RequestStatus>,
     pub(super) cancellation_wake: Option<CancellationWakeRegistration>,
+    /// Whether the session has encoded this Extended CONNECT and held it for the peer's
+    /// SETTINGS, which it does not encode again while those SETTINGS are still missing.
+    pub(super) held_for_peer_settings: bool,
+    /// Whether the session has encoded this Extended CONNECT against the peer's SETTINGS
+    /// and found that it can commit, which it does not encode again while stream credit
+    /// is still missing.
+    pub(super) waiting_for_stream_credit: bool,
 }
 
 impl Submission {
-    /// Refuses the submission because admission closed before commit. Unless its consumer selected
-    /// a cause, the request failed unprocessed, after `committed` earlier commits.
+    /// Refuses the submission before commit. This does not close admission, as
+    /// `Shared::refuse_all` does, so the connection may still admit requests. Unless its
+    /// consumer selected a cause, the request failed unprocessed, after `committed`
+    /// earlier commits.
     pub(super) fn refuse(self, error: HttpError, committed: u64) {
         let error = self.status.selected_error().unwrap_or_else(|| {
             self.status.unprocessed.set(true);

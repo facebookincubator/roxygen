@@ -11,7 +11,6 @@
 //! encodes the field lines of responses and trailers. A client encodes request heads and decodes
 //! response heads.
 
-use std::mem;
 use std::net::Ipv6Addr;
 use std::time::Instant;
 
@@ -260,15 +259,19 @@ pub(crate) fn decode_trailers(
 }
 
 /// Decodes and validates a response head, final or interim, in `block`, sent on the request
-/// stream with QUIC stream ID `stream_id`. The head starts at `start_time`.
+/// stream with QUIC stream ID `stream_id`. The head starts at `start_time`, and `connect` is
+/// whether the request was a CONNECT. The decoder ignores and drops a `content-length` in a
+/// 2xx head for a CONNECT, valid or not, because a client must ignore any length that a
+/// successful CONNECT response carries.
 pub(crate) fn decode_response(
     decoder: &mut Decoder,
     stream_id: u64,
     block: &[u8],
     max_size: u64,
     start_time: Instant,
+    connect: bool,
 ) -> Result<Box<HttpMessage>, FieldError> {
-    let mut builder = ResponseBuilder::new(max_size, start_time);
+    let mut builder = ResponseBuilder::new(max_size, start_time, connect);
     decoder
         .decode_checked_section(stream_id, block, |line, static_ref, checked| {
             builder.field(line, static_ref, checked)
@@ -600,12 +603,16 @@ pub(crate) fn encode_response(
 }
 
 /// Encodes the field section of a request head into `dst` and returns its size, or `None` if
-/// HTTP/3 cannot carry the request. The request must not set an upgrade protocol, and needs a
-/// method and one `host` with a host and without userinfo, which goes out as `:authority`. A
-/// CONNECT also needs a port in its authority, and carries neither `:scheme` nor `:path`. Any
-/// other request needs an origin-form target, or `*` for OPTIONS, where an empty target is `/`,
-/// and goes out with `:scheme` `https` whatever the message's scheme, because HTTP/3 runs only
-/// over TLS. A `te` header goes out only as `te: trailers`, the one value a request may carry.
+/// HTTP/3 cannot carry the request. The request needs a method and one `host` with a host and
+/// without userinfo, which goes out as `:authority`. A plain CONNECT also needs a port in its
+/// authority, and carries neither `:scheme` nor `:path`. A request with an upgrade protocol is
+/// Extended CONNECT (RFC 9220): its method must be CONNECT, the protocol must be one token, and
+/// it names a target URI, so its authority does not need a port. Every request that names a
+/// target needs an origin-form target, or `*` for OPTIONS, where an empty target is `/`. An
+/// ordinary request goes out with `:scheme` `https` whatever the message's scheme, because
+/// HTTP/3 runs only over TLS. Extended CONNECT follows the message instead, with `https` when
+/// `is_secure` holds and `http` otherwise, so a masque message goes out as `https`. A `te`
+/// header goes out only as `te: trailers`, the one value a request may carry.
 pub(crate) fn encode_request(
     encoder: &Encoder,
     message: &HttpMessage,
@@ -616,20 +623,25 @@ pub(crate) fn encode_request(
         .request_method()
         .filter(|method| !method.is_empty())?;
     let headers = message.headers();
-    if message.upgrade_protocol().is_some() || headers.number_of_values(HttpHeaderCode::Host) != 1 {
+    if headers.number_of_values(HttpHeaderCode::Host) != 1 {
         return None;
     }
     let authority = headers.get_single_or_empty(HttpHeaderCode::Host);
     let parts = check_authority(authority).filter(|parts| parts.host && !parts.userinfo)?;
     let connect = method == HttpMethod::Connect.as_str();
+    let protocol = message.upgrade_protocol();
+    if protocol.is_some_and(|protocol| !connect || !valid_token(protocol)) {
+        return None;
+    }
+    let plain_connect = connect && protocol.is_none();
     let path: &[u8] = match message.request_url()? {
-        _ if connect => b"",
+        _ if plain_connect => b"",
         b"" => b"/",
         b"*" if method == HttpMethod::Options.as_str() => b"*",
         target @ [b'/', ..] if check_path(target).is_some() => target,
         _ => return None,
     };
-    if connect && !parts.port {
+    if plain_connect && !parts.port {
         return None;
     }
     let line = |name: &'static [u8], value, code: HttpHeaderCode| {
@@ -644,13 +656,21 @@ pub(crate) fn encode_request(
             method.as_bytes(),
             HttpHeaderCode::ColonMethod,
         )),
-        (!connect).then(|| line(b":scheme", b"https", HttpHeaderCode::ColonScheme)),
+        protocol.map(|protocol| line(b":protocol", protocol, HttpHeaderCode::ColonProtocol)),
+        (!plain_connect).then(|| {
+            let scheme: &[u8] = if protocol.is_some() && !message.is_secure() {
+                b"http"
+            } else {
+                b"https"
+            };
+            line(b":scheme", scheme, HttpHeaderCode::ColonScheme)
+        }),
         Some(line(
             b":authority",
             authority,
             HttpHeaderCode::ColonAuthority,
         )),
-        (!connect).then(|| line(b":path", path, HttpHeaderCode::ColonPath)),
+        (!plain_connect).then(|| line(b":path", path, HttpHeaderCode::ColonPath)),
     ];
     let te = headers
         .iter()
@@ -1231,22 +1251,24 @@ struct ResponseBuilder {
     message: Box<HttpMessage>,
     max_size: u64,
     size: u64,
-    status: bool,
+    status: Option<u16>,
     regular: bool,
     content_length: Option<u64>,
     malformed: bool,
+    connect: bool,
 }
 
 impl ResponseBuilder {
-    fn new(max_size: u64, start_time: Instant) -> Self {
+    fn new(max_size: u64, start_time: Instant, connect: bool) -> Self {
         Self {
             message: Box::new(HttpMessage::with_start_time(start_time)),
             max_size,
             size: 0,
-            status: false,
+            status: None,
             regular: false,
             content_length: None,
             malformed: false,
+            connect,
         }
     }
 
@@ -1296,7 +1318,7 @@ impl ResponseBuilder {
             // A response has one pseudo-header field, `:status`, before every other field.
             return code == HttpHeaderCode::ColonStatus
                 && !self.regular
-                && !mem::replace(&mut self.status, true)
+                && self.status.is_none()
                 && self.set_status(value);
         }
         self.regular = true;
@@ -1304,6 +1326,16 @@ impl ResponseBuilder {
             return false;
         }
         if code == HttpHeaderCode::ContentLength {
+            // A status that a valid head carries has already arrived, since pseudo-headers
+            // come first. This line has counted toward the field-section size and has passed
+            // the field-content checks, so only the length itself drops here.
+            if self.connect
+                && self
+                    .status
+                    .is_some_and(|status| (200..300).contains(&status))
+            {
+                return true;
+            }
             let Some(length) = parse_content_length(value) else {
                 return false;
             };
@@ -1336,11 +1368,15 @@ impl ResponseBuilder {
         let status = [hundreds, tens, ones]
             .iter()
             .fold(0, |status, &digit| status * 10 + u16::from(digit - b'0'));
-        status != 101 && self.message.set_status_code(status).is_ok()
+        if status == 101 || self.message.set_status_code(status).is_err() {
+            return false;
+        }
+        self.status = Some(status);
+        true
     }
 
     fn finish(mut self, encoded_len: usize) -> Result<Box<HttpMessage>, FieldError> {
-        if self.malformed || !self.status {
+        if self.malformed || self.status.is_none() {
             return Err(FieldError::Malformed);
         }
         self.message.set_http_version(1, 1);

@@ -14,20 +14,73 @@
 //! handle and its requests are owner-local, and every call queues work for the session and wakes
 //! it, without entering the driver.
 //!
-//! Once the handshake completes, the session checks that it negotiated ALPN `h3` and opens its
-//! control stream with SETTINGS. It does not advertise a QPACK dynamic table or blocked streams, so
-//! it does not open either QPACK stream, and it never permits a server push. It honors the peer's
-//! limit on field sections. Each request is a bidirectional stream that carries its head, with the
-//! `https` scheme, then its body and trailers as the stream's credit allows. The session returns a
-//! response's stream credit only as its reader consumes the body. The session does not write before
-//! the handshake completes, so it does not send early data. A connect timeout in the settings bounds
-//! the handshake.
+//! Once the handshake completes, the session checks that it negotiated ALPN `h3` and opens
+//! its control stream with SETTINGS. It does not advertise a QPACK dynamic table or blocked
+//! streams, so it does not open either QPACK stream, and it never permits a server push. It
+//! honors the peer's limit on field sections. Each request is a bidirectional stream. A
+//! request that is not a CONNECT carries its head, with the `https` scheme, then its body
+//! and trailers as the stream's credit allows; the paragraphs below describe CONNECT. The
+//! session returns a response's stream credit only as its reader consumes the body. The
+//! session does not write before the handshake completes, so it does not send early data. A
+//! connect timeout in the settings bounds the handshake.
 //!
-//! A peer GOAWAY closes admission: the requests on the streams it excludes fail unprocessed, and
-//! the connection closes once the others end. An error that a wire or connection event caused
-//! carries an [`H3Failure`] with the raw error code, and its own code stays the Roxygen code that
-//! the raw code maps to. When the endpoint's worker quiesces, a connection closes as soon as every
-//! request has ended.
+//! A CONNECT request with an upgrade protocol, which `HttpMessage::set_upgrade_protocol`
+//! sets, is Extended CONNECT (RFC 9220) when the protocol is one token, the target is
+//! origin-form or empty and the `host` header names an authority that has a host and no
+//! userinfo. An empty target goes out as `/`. That authority does not need a port, unlike
+//! the authority of a plain CONNECT. The `:scheme` follows the message, with `https` when
+//! `HttpMessage::is_secure` holds and `http` otherwise. A fresh `HttpMessage` is http, so a
+//! caller whose target is https, CONNECT-UDP included, calls `set_secure(true)` or
+//! `set_masque()` itself. A masque message goes out as `https`, since Extended CONNECT
+//! carries http or https. The session does not send
+//! `:protocol` before the peer's SETTINGS offer Extended CONNECT, so it holds
+//! such a request where it stands in the commit queue until those SETTINGS arrive. Requests
+//! keep their submission order, which means a request submitted after a held tunnel waits
+//! too, for as long as the peer takes to send its SETTINGS. The connect timeout bounds only
+//! the handshake, so a caller with a deadline for the tunnel cancels the request. The session
+//! then moves to what follows it, as stream credit allows. When the SETTINGS have arrived
+//! without the offer, the session refuses a well-formed tunnel at the front of the queue
+//! unprocessed, with `REFUSED_STREAM`, whether or not stream credit is available. What
+//! follows it keeps its place in order, and the session moves to it as stream credit allows.
+//! The client does not advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL`, since it does
+//! not accept requests. Peer SETTINGS with that setting or `SETTINGS_H3_DATAGRAM` above 1
+//! close the connection with `H3_SETTINGS_ERROR`, whether or not the connection uses either.
+//!
+//! A 2xx response to CONNECT, plain or extended, makes the stream a tunnel. The
+//! session ignores and drops a content-length in that head, valid or not, so the delivered
+//! head does not carry one and the length does not bound the DATA that follows. A 204 carries
+//! DATA too, and a HEADERS frame after the final head closes the connection with
+//! `H3_FRAME_UNEXPECTED`, because a tunnel carries only DATA. A non-2xx answer is an
+//! ordinary response instead, with its content-length and its trailers. The request stream
+//! carries only DATA after its head whenever the response comes, so the session drops the
+//! trailers of a CONNECT upload and sends only the FIN that ends it. The session sends a
+//! CONNECT head's content-length as given and does not check the upload against it. A peer
+//! may bound the upload by that length, so an open-ended tunnel should not carry one,
+//! although a matching finite upload may declare its length. The halves of a tunnel end on
+//! their own: the upload goes on after the peer's FIN, and the response goes on after the
+//! upload's FIN. To keep a tunnel open, the head must not end the request and its body
+//! source must not end, and the caller must keep the response source and read what arrives.
+//! Dropping or stopping that source before the response ends resets the stream. Unread
+//! tunnel bytes, capsules included, fill the response window, and the session does not parse
+//! the rest of that stream until the reader consumes them, so unread bytes can delay its
+//! view of the peer's FIN.
+//!
+//! A peer GOAWAY closes admission and fails the requests that are still queued. It fails a
+//! request on a stream that it excludes while that request's response is still open, and it
+//! marks such a request unprocessed only when a head had not arrived, interim heads
+//! included. A caller decides whether a retry is safe from `request_unprocessed()`, not
+//! from the failure kind. An excluded stream whose response has already ended is not reset,
+//! so a running tunnel upload goes on while the connection drains. The GOAWAY keeps a tunnel
+//! on a stream it includes, exactly as it keeps a live exchange, so bytes go both ways on
+//! the draining connection. That connection does not close under either tunnel: it stays
+//! open for the tunnel until the tunnel has ended and the peer has acknowledged its upload,
+//! which a cancellation of the request also brings about, while cancelling the connection
+//! closes it at once. An error that a wire or connection event caused generally carries an
+//! [`H3Failure`], with the raw error code when the event had one. Where there is a raw code,
+//! the error's own code stays the Roxygen code that the raw code maps to. The failure of a
+//! GOAWAY does not have a raw code, and neither does the refusal of a tunnel that the peer
+//! did not offer, whose kind is [`H3FailureKind::ExtendedConnectNotOffered`]. When the
+//! endpoint's worker quiesces, a connection closes as soon as every request has ended.
 //!
 //! Each connection opens its own UDP socket, so the endpoint's sockets keep small buffers. A
 //! connection's local address is unspecified: its socket binds the unspecified address.

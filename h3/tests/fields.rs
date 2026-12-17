@@ -1785,7 +1785,7 @@ fn every_reference_to_a_dynamic_entry_decodes_as_on_a_fresh_decoder() {
             )
         }
         Kind::Response => {
-            let result = decode_response(decoder, 0, block, u64::MAX, start);
+            let result = decode_response(decoder, 0, block, u64::MAX, start, false);
             (result.is_ok(), format!("{result:?}"))
         }
         Kind::Trailers => {
@@ -1919,7 +1919,7 @@ fn a_dynamic_response_entry_is_checked_on_its_first_reference_only() {
     });
     let checks = [(); 2].map(|()| {
         VALUE_CHECKS.set(0);
-        let head = decode_response(&mut decoder, 0, &block.0, u64::MAX, Instant::now());
+        let head = decode_response(&mut decoder, 0, &block.0, u64::MAX, Instant::now(), false);
         (head.is_ok(), VALUE_CHECKS.get())
     });
     assert_eq!(
@@ -1978,7 +1978,7 @@ fn a_checked_dynamic_entry_still_counts_toward_the_size_limit() {
     );
     assert_eq!(
         under_limits(response_size, &|decoder, max_size| {
-            decode_response(decoder, 0, &response.0, max_size, Instant::now()).err()
+            decode_response(decoder, 0, &response.0, max_size, Instant::now(), false).err()
         }),
         expected,
         "a response head"
@@ -2046,7 +2046,7 @@ fn a_dynamic_entry_past_the_size_limit_is_checked_on_its_next_reference() {
     );
     assert_eq!(
         past_then_within(response_size, &|decoder, max_size| {
-            decode_response(decoder, 0, &response.0, max_size, Instant::now()).err()
+            decode_response(decoder, 0, &response.0, max_size, Instant::now(), false).err()
         }),
         expected,
         "a response head"
@@ -2655,7 +2655,7 @@ fn a_request_head_carries_te_only_as_trailers() {
 }
 
 #[test]
-fn a_request_head_is_sent_with_https_whatever_the_message_scheme() {
+fn an_ordinary_request_head_is_sent_with_https_whatever_the_message_scheme() {
     let mut message = request("GET", "/", &[("host", "example.com")]);
     message.set_secure(false);
     let lines = encoded_request(&message).unwrap();
@@ -2684,6 +2684,132 @@ fn a_connect_head_carries_only_method_and_authority() {
             line(":authority", "example.com:443", StaticRef::Name(0)),
         ])
     );
+}
+
+/// Builds an Extended CONNECT request head for `protocol` on `target`.
+fn extended_request(target: &str, host: &str, protocol: &[u8]) -> HttpMessage {
+    let mut message = request("CONNECT", target, &[("host", host)]);
+    message.set_upgrade_protocol(protocol);
+    message
+}
+
+#[test]
+fn an_extended_connect_head_names_a_protocol_and_a_target_uri() {
+    // The authority does not carry a port, and the regular fields follow the pseudo-header
+    // fields as they do on any other request.
+    let mut message = extended_request(
+        "/.well-known/masque/udp/192.0.2.6/443/",
+        "example.com",
+        b"connect-udp",
+    );
+    message.headers_mut().add("capsule-protocol", "?1");
+    message.set_secure(true);
+    assert_eq!(
+        encoded_request(&message),
+        Some(vec![
+            line(":method", "CONNECT", StaticRef::Entry(15)),
+            line(":protocol", "connect-udp", StaticRef::Unresolved),
+            line(":scheme", "https", StaticRef::Entry(23)),
+            line(":authority", "example.com", StaticRef::Name(0)),
+            line(
+                ":path",
+                "/.well-known/masque/udp/192.0.2.6/443/",
+                StaticRef::Name(1)
+            ),
+            line("capsule-protocol", "?1", StaticRef::Unresolved),
+        ])
+    );
+
+    // A port and a query stay, and an empty target is the root path, as on any other request
+    // that names a target URI.
+    let mut websocket = extended_request("/chat?room=1", "example.com:8443", b"websocket");
+    websocket.set_secure(true);
+    let lines = encoded_request(&websocket).unwrap();
+    assert_eq!(
+        lines[1],
+        line(":protocol", "websocket", StaticRef::Unresolved)
+    );
+    assert_eq!(lines[2], line(":scheme", "https", StaticRef::Entry(23)));
+    assert_eq!(
+        lines[3],
+        line(":authority", "example.com:8443", StaticRef::Name(0))
+    );
+    assert_eq!(lines[4], line(":path", "/chat?room=1", StaticRef::Name(1)));
+    let mut empty = HttpMessage::new();
+    empty.set_method(HttpMethod::Connect).unwrap();
+    empty.set_upgrade_protocol(b"websocket");
+    empty.set_secure(true);
+    empty.headers_mut().add(HttpHeaderCode::Host, "example.com");
+    assert_eq!(
+        encoded_request(&empty).unwrap()[4],
+        line(":path", "/", StaticRef::Entry(1))
+    );
+
+    // The scheme of Extended CONNECT follows the message. A fresh message is http, and a
+    // masque message goes out as https.
+    let http = extended_request("/chat", "example.com:8080", b"websocket");
+    assert_eq!(
+        encoded_request(&http).unwrap()[2],
+        line(":scheme", "http", StaticRef::Entry(22))
+    );
+    let mut masque = extended_request(
+        "/.well-known/masque/udp/192.0.2.6/443/",
+        "example.com",
+        b"connect-udp",
+    );
+    masque.set_masque();
+    assert_eq!(
+        encoded_request(&masque).unwrap()[2],
+        line(":scheme", "https", StaticRef::Entry(23))
+    );
+}
+
+#[test]
+fn an_extended_connect_head_that_http3_cannot_carry_is_refused() {
+    let mut get = request("GET", "/chat", &[("host", "example.com")]);
+    get.set_upgrade_protocol(b"websocket");
+    let refused = [
+        ("a protocol on a GET", get),
+        (
+            "an empty protocol",
+            extended_request("/chat", "example.com", b""),
+        ),
+        (
+            "a protocol with a space",
+            extended_request("/chat", "example.com", b"web socket"),
+        ),
+        (
+            "a protocol with a colon",
+            extended_request("/chat", "example.com", b"web:socket"),
+        ),
+        (
+            "an authority-form target",
+            extended_request("example.com:443", "example.com:443", b"websocket"),
+        ),
+        (
+            "an absolute-form target",
+            extended_request("https://example.com/chat", "example.com", b"websocket"),
+        ),
+        (
+            "an asterisk target",
+            extended_request("*", "example.com", b"websocket"),
+        ),
+        (
+            "a target with a fragment",
+            extended_request("/chat#top", "example.com", b"websocket"),
+        ),
+        (
+            "an authority with userinfo",
+            extended_request("/chat", "user@example.com", b"websocket"),
+        ),
+        (
+            "an empty authority",
+            extended_request("/chat", "", b"websocket"),
+        ),
+    ];
+    for (what, message) in refused {
+        assert_eq!(encoded_request(&message), None, "{what}");
+    }
 }
 
 #[test]
@@ -2732,44 +2858,99 @@ fn a_request_head_that_http3_cannot_carry_is_refused() {
     let mut response = HttpMessage::new();
     response.set_status_code(200).unwrap();
     assert_eq!(encoded_request(&response), None, "a response");
-    let mut upgrade = request("CONNECT", "example.com:443", &[("host", "example.com:443")]);
-    upgrade.set_upgrade_protocol(b"websocket");
-    assert_eq!(encoded_request(&upgrade), None, "an extended CONNECT");
 }
 
 #[test]
 fn the_server_decodes_each_request_head_the_client_encodes() {
-    let heads = [
-        request(
-            "GET",
-            "/a/b?c=d&e",
-            &[
-                ("Host", "example.com:8443"),
-                ("Accept", "*/*"),
-                ("X-Upper", "V"),
-            ],
+    let mut connect_udp = extended_request(
+        "/.well-known/masque/udp/192.0.2.6/443/",
+        "example.com",
+        b"connect-udp",
+    );
+    connect_udp.headers_mut().add("capsule-protocol", "?1");
+    connect_udp.set_secure(true);
+    let mut websocket = extended_request("/chat?room=1", "example.com:8443", b"websocket");
+    websocket.set_secure(true);
+    let mut masque = extended_request(
+        "/.well-known/masque/udp/198.51.100.7/53/",
+        "example.com",
+        b"connect-udp",
+    );
+    masque.set_masque();
+    // The percent-encoded target and the bracketed authority without a port both carry
+    // colons that a decoder could misread; the table checks each one verbatim below.
+    let mut ipv6 = extended_request(
+        "/.well-known/masque/udp/2001%3Adb8%3A%3A1/443/",
+        "[2001:db8::1]",
+        b"connect-udp",
+    );
+    ipv6.set_secure(true);
+    // Each head carries the scheme that the server should decode, or `None` for a plain
+    // CONNECT, which does not carry one. The WebSocket head on port 8080 is a fresh
+    // message, so it goes out as http; the ordinary heads go out as https either way.
+    let heads: [(HttpMessage, Option<&[u8]>); 11] = [
+        (
+            request(
+                "GET",
+                "/a/b?c=d&e",
+                &[
+                    ("Host", "example.com:8443"),
+                    ("Accept", "*/*"),
+                    ("X-Upper", "V"),
+                ],
+            ),
+            Some(b"https"),
         ),
-        request("HEAD", "/", &[("host", "[2001:db8::1]:443")]),
-        request(
-            "POST",
-            "/upload",
-            &[("host", "example.com"), ("content-length", "5")],
+        (
+            request("HEAD", "/", &[("host", "[2001:db8::1]:443")]),
+            Some(b"https"),
         ),
-        request("OPTIONS", "*", &[("host", "example.com")]),
-        request("CONNECT", "example.com:443", &[("host", "example.com:443")]),
-        request("PURGE", "/cache", &[("host", "example.com")]),
+        (
+            request(
+                "POST",
+                "/upload",
+                &[("host", "example.com"), ("content-length", "5")],
+            ),
+            Some(b"https"),
+        ),
+        (
+            request("OPTIONS", "*", &[("host", "example.com")]),
+            Some(b"https"),
+        ),
+        (
+            request("CONNECT", "example.com:443", &[("host", "example.com:443")]),
+            None,
+        ),
+        (connect_udp, Some(b"https")),
+        (websocket, Some(b"https")),
+        (
+            extended_request("/chat?room=1", "example.com:8080", b"websocket"),
+            Some(b"http"),
+        ),
+        (masque, Some(b"https")),
+        (ipv6, Some(b"https")),
+        (
+            request("PURGE", "/cache", &[("host", "example.com")]),
+            Some(b"https"),
+        ),
     ];
-    for message in heads {
+    for (message, scheme) in heads {
         let mut block = BytesMut::new();
         let size = encode_request(&Encoder::new(), &message, &mut Vec::new(), &mut block)
             .unwrap_or_else(|| panic!("{message:?} encodes"));
+        // Only a server that offered Extended CONNECT takes a head with `:protocol`.
+        let forms = if message.upgrade_protocol().is_some() {
+            EXTENDED
+        } else {
+            ConnectForms::default()
+        };
         let mut head = decode_request(
             &mut Decoder::new(),
             0,
             &block,
             u64::MAX,
             Instant::now(),
-            ConnectForms::default(),
+            forms,
         )
         .unwrap_or_else(|error| panic!("{message:?} decodes: {error:?}"));
         let decoded = &mut head.message;
@@ -2783,8 +2964,17 @@ fn the_server_decodes_each_request_head_the_client_encodes() {
             decoded.headers().get_single_or_empty(host),
             message.headers().get_single_or_empty(host)
         );
-        if message.request_method() != Some("CONNECT") {
-            assert!(decoded.is_secure(), "{message:?}");
+        assert_eq!(head.connect, message.request_method() == Some("CONNECT"));
+        assert_eq!(
+            decoded.upgrade_protocol(),
+            message.upgrade_protocol(),
+            "{message:?}"
+        );
+        // A plain CONNECT names only its authority; every other head keeps its scheme and
+        // its target.
+        if let Some(scheme) = scheme {
+            assert_eq!(decoded.scheme(), scheme, "{message:?}");
+            assert_eq!(decoded.is_secure(), scheme == b"https", "{message:?}");
             assert_eq!(decoded.request_url(), message.request_url(), "{message:?}");
         }
         for (code, name, value) in message.headers().iter() {
@@ -2803,7 +2993,14 @@ fn the_server_decodes_each_request_head_the_client_encodes() {
 
 /// Decodes a response head from `block` with a 16 KiB limit.
 fn response(block: &Block) -> Result<Box<HttpMessage>, FieldError> {
-    decode_response(&mut Decoder::new(), 0, &block.0, 16 << 10, Instant::now())
+    decode_response(
+        &mut Decoder::new(),
+        0,
+        &block.0,
+        16 << 10,
+        Instant::now(),
+        false,
+    )
 }
 
 #[test]
@@ -2932,7 +3129,8 @@ fn a_response_head_over_the_size_limit_is_malformed() {
     block.literal(b"x-pad", &[b'a'; 100]);
     // `:status 200` and `x-pad` count 32 bytes of overhead each.
     let size = (7 + 3 + 32) + (5 + 100 + 32);
-    let decode = |max| decode_response(&mut Decoder::new(), 0, &block.0, max, Instant::now());
+    let decode =
+        |max| decode_response(&mut Decoder::new(), 0, &block.0, max, Instant::now(), false);
     assert!(decode(size).is_ok());
     assert_eq!(decode(size - 1).err(), Some(FieldError::Malformed));
 }
@@ -2941,7 +3139,14 @@ fn a_response_head_over_the_size_limit_is_malformed() {
 fn a_response_section_that_qpack_cannot_decode_is_a_qpack_error() {
     let block = [0, 0, 0xff];
     assert!(matches!(
-        decode_response(&mut Decoder::new(), 0, &block, u64::MAX, Instant::now()),
+        decode_response(
+            &mut Decoder::new(),
+            0,
+            &block,
+            u64::MAX,
+            Instant::now(),
+            false
+        ),
         Err(FieldError::Qpack(_))
     ));
 }
