@@ -21,6 +21,9 @@ Notable changes to Roxygen are recorded here. The format follows
 - `ferroxygen_codec` and `ferroxygen_http2` depend on `ferroxygen_core_types`
   and `ferroxygen_bufqueue` instead of `ferroxygen_core`, so they do not
   depend on tokio or the Roxygen runtime. Their APIs are unchanged.
+- `ferroxygen_h3`, and the `http3` features of `ferroxygen_server` and
+  `ferroxygen_client`, turn on the new `rustls` feature of the mvfstr crates
+  they use, since their HTTP/3 runs its handshakes on rustls.
 
 ## 0.2.0
 

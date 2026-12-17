@@ -1708,6 +1708,7 @@ dependencies = [
  "mvfstr_tls",
  "mvfstr_wire",
  "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -1718,6 +1719,7 @@ dependencies = [
  "mvfstr_crypto",
  "mvfstr_wire",
  "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]

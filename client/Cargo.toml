@@ -54,7 +54,7 @@ tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = fa
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ferroxygen_h3 = { version = "0.2.0", path = "../h3", optional = true, default-features = false }
-mvfstr_proto = { version = "0.1.0", git = "https://github.com/meta/mvfst.git", branch = "main", optional = true, default-features = false }
+mvfstr_proto = { version = "0.1.0", git = "https://github.com/meta/mvfst.git", branch = "main", features = ["rustls"], optional = true, default-features = false }
 rustls = { version = "0.23.48", features = ["std", "tls12"], optional = true, default-features = false }
 
 [features]
