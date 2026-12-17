@@ -10,7 +10,7 @@
 //! connection closes as soon as the response of every exchange has ended and the peer has
 //! acknowledged every request body.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -28,6 +28,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use bytes::BytesMut;
 use mvfstr_driver::Conn;
+use mvfstr_driver::DatagramSink;
 use mvfstr_driver::QuicSession;
 use mvfstr_driver::SendSink;
 use mvfstr_proto::BufQueue;
@@ -37,6 +38,7 @@ use mvfstr_proto::Dir;
 use mvfstr_proto::Initiator;
 use mvfstr_proto::OpenError;
 use mvfstr_proto::SendError;
+use mvfstr_proto::SendOrder;
 use mvfstr_proto::Side;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
@@ -66,7 +68,9 @@ use super::H3ClientSettings;
 use super::H3Failure;
 use super::H3FailureKind;
 use super::H3FailureScope;
+use super::datagrams::RequestDatagrams;
 use super::handle::OwnedH3UpstreamHandle;
+use super::handle::Panic;
 use super::handle::RequestStatus;
 use super::handle::Shared;
 use super::handle::Submission;
@@ -85,7 +89,11 @@ use crate::codec::StreamKind;
 use crate::codec::UniStreamHeader;
 use crate::codec::UniStreamHeaderDecoder;
 use crate::codec::encode_frame_header;
+use crate::codec::varint::decode_varint;
 use crate::credit::CreditCell;
+use crate::datagrams::DatagramQueue;
+use crate::datagrams::ExchangeDatagrams;
+use crate::datagrams::Pass;
 use crate::fields;
 use crate::session::CONTROL_ORDER;
 use crate::session::EVENTS_PER_POLL;
@@ -104,6 +112,7 @@ use crate::session::http_stream_id;
 use crate::session::qpack_code;
 use crate::session::release;
 use crate::session::stage;
+use crate::transport::DatagramPullSink;
 use crate::transport::PullSink;
 use crate::transport::Transport;
 use crate::transport::TransportStream;
@@ -147,6 +156,10 @@ impl OwnedH3UpstreamSession {
                 peer_encoder: false,
                 peer_decoder: false,
                 peer_settings: None,
+                datagrams: settings
+                    .datagrams
+                    .then(|| Arc::new(DatagramQueue::default())),
+                datagram_scratch: Vec::new(),
                 goaway: None,
                 uni: Vec::new(),
                 qpack_decoder: roxygen_qpack::Decoder::new(),
@@ -179,6 +192,10 @@ impl QuicSession for OwnedH3UpstreamSession {
         sink: &mut SendSink<'_>,
     ) -> Poll<()> {
         self.core.poll_send(cx, id, sink)
+    }
+
+    fn poll_datagrams(&mut self, cx: &mut Context<'_>, sink: &mut DatagramSink<'_>) -> Poll<()> {
+        self.core.poll_datagrams(cx, sink)
     }
 
     fn poll_session(&mut self, cx: &mut Context<'_>, conn: &mut Conn<'_>) -> Poll<()> {
@@ -242,6 +259,9 @@ struct State {
     /// The peer's SETTINGS, once they arrive. The control stream carries them once, as its
     /// first frame.
     peer_settings: Option<PeerSettings>,
+    /// The tunnels ready for a datagram poll, when the connection offers datagrams.
+    datagrams: Option<Arc<DatagramQueue>>,
+    datagram_scratch: Vec<StreamId>,
     /// The stream ID of a GOAWAY that the control stream carried and the session has not acted on.
     goaway: Option<u64>,
     /// The peer's unidirectional streams still being read.
@@ -273,6 +293,8 @@ struct PeerSettings {
     max_field_section_size: Option<u64>,
     /// Whether the peer offered Extended CONNECT with SETTINGS_ENABLE_CONNECT_PROTOCOL = 1.
     extended_connect: bool,
+    /// Whether the peer offered HTTP Datagrams with SETTINGS_H3_DATAGRAM = 1.
+    datagrams: bool,
 }
 
 struct UniStream {
@@ -381,6 +403,20 @@ struct Exchange {
     /// Body bytes handed to the source, and those its reader has consumed.
     handed: u64,
     read: u64,
+    /// The datagram state of a tunnel with datagram hooks. Only such a tunnel gets a
+    /// waker and a place in the ready queue.
+    datagrams: Option<Datagrams>,
+}
+
+/// What a committed tunnel keeps for its datagrams.
+struct Datagrams {
+    request: RequestDatagrams,
+    queue: ExchangeDatagrams,
+    /// Whether the whole request head has reached the stream's sink. The tunnel queues for
+    /// its first datagram poll then, and receiving starts at the same boundary. Staging the
+    /// head does not put it on the wire first, since the scheduler can send a datagram that
+    /// ties with the stream's send order ahead of data that it is still holding.
+    head_staged: bool,
 }
 
 impl Exchange {
@@ -410,20 +446,116 @@ impl Exchange {
     }
 
     /// Aborts the response's source with `error` and ends the response as failed, unless it has
-    /// ended.
+    /// ended. A callback that panics unwinds once the receive outcome is recorded.
     fn fail_response(&mut self, error: &HttpError, reason: &[u8]) {
         if self.response.open() {
-            self.producer.abort_with_error(error.clone(), reason);
-            self.settle(Response::Failed);
+            let mut first = None;
+            contain(&mut first, || {
+                self.producer.abort_with_error(error.clone(), reason);
+            });
+            contain(&mut first, || self.settle(Response::Failed));
+            contain(&mut first, || {
+                self.end_datagram_receive(Err(error.clone()));
+            });
+            resume(first);
+        }
+    }
+
+    /// Ends the datagram send side, unless it has ended.
+    fn end_datagram_send(&self, result: Result<(), HttpError>) {
+        if let Some(datagrams) = &self.datagrams {
+            datagrams.request.end_send(result);
+        }
+    }
+
+    /// Ends the datagram receive side, unless it has ended.
+    fn end_datagram_receive(&self, result: Result<(), HttpError>) {
+        if let Some(datagrams) = &self.datagrams {
+            datagrams.request.end_receive(result);
+        }
+    }
+
+    /// Whether the exchange resets in the service pass that follows the current callback:
+    /// its request is cancelled, its upload failed, or its reader dropped or stopped an
+    /// unfinished response. The datagram and stream pulls run outside that pass, so they
+    /// check this and leave the ending to the reset. A reader that went after the response
+    /// ended does not count, so an upload can go on after a whole response.
+    fn doomed(&self) -> bool {
+        self.status.cause_selected()
+            || self.upload_failure.is_some()
+            || (self.response.open() && (!self.producer.is_live() || self.signals.failed()))
+    }
+
+    /// Whether `local_ending` has an ending to take, without taking it.
+    fn has_local_ending(&self) -> bool {
+        self.upload_failure.is_some()
+            || (self.busy() && self.status.cause_selected())
+            || (self.response.open() && (!self.producer.is_live() || self.signals.failed()))
+    }
+
+    /// Takes the local ending that the session already has for the exchange, with the
+    /// code that resets its stream. An upload failure comes first, with the request
+    /// producer's failure in its place where one failed, then a cause that the caller
+    /// selected for a busy exchange, and then a reader that stopped or dropped an open
+    /// response. The reset, the peer-driven paths and teardown all take it from here,
+    /// so a peer event or a close does not replace it. A reader that stopped keeps its own error,
+    /// while `NO_ERROR` and a missing error report `CANCEL`.
+    fn local_ending(&mut self) -> Option<(HttpError, H3ErrorCode)> {
+        if let Some(error) = self.upload_failure.take() {
+            let error = self.producer_failure().unwrap_or(error);
+            // RFC 9114: an error in a tunnel's TCP connection is H3_CONNECT_ERROR.
+            let code = if self.tunnel && error.code() == HttpErrorCode::CONNECT_ERROR {
+                H3ErrorCode::CONNECT_ERROR
+            } else {
+                H3ErrorCode::REQUEST_CANCELLED
+            };
+            return Some((error, code));
+        }
+        if self.busy()
+            && let Some(error) = self.status.selected_error()
+        {
+            return Some((error, H3ErrorCode::REQUEST_CANCELLED));
+        }
+        if self.response.open() && (!self.producer.is_live() || self.signals.failed()) {
+            let error = self
+                .signals
+                .error()
+                .filter(|error| error.code() != HttpErrorCode::NO_ERROR)
+                .unwrap_or_else(|| {
+                    HttpError::with_message(HttpErrorCode::CANCEL, b"the response's reader stopped")
+                });
+            return Some((error, H3ErrorCode::REQUEST_CANCELLED));
+        }
+        None
+    }
+
+    /// Queues the tunnel for its first datagram poll once its whole head is staged. The
+    /// caller runs this after the stage or flush that emptied the pending bytes, so a head
+    /// the sink refused does not count as staged.
+    fn note_head_staged(&mut self) {
+        if self.head.is_some() || !self.pending.is_empty() {
+            return;
+        }
+        if let Some(datagrams) = &mut self.datagrams
+            && !datagrams.head_staged
+        {
+            datagrams.head_staged = true;
+            datagrams.queue.wake();
         }
     }
 
     /// Ends the response, complete or failed, and hands the source to a submitter still waiting
-    /// for it.
+    /// for it. A waiter that panics unwinds once a clean receive end is recorded.
     fn settle(&mut self, response: Response) {
         self.response = response;
         self.retire_cancellation();
-        self.deliver();
+        let mut first = None;
+        contain(&mut first, || self.deliver());
+        if response == Response::Complete {
+            // The response's FIN is the receive side's clean end, whatever its status was.
+            contain(&mut first, || self.end_datagram_receive(Ok(())));
+        }
+        resume(first);
     }
 
     /// Hands the response source to a submitter with response interest.
@@ -434,16 +566,24 @@ impl Exchange {
     }
 
     /// Ends the send half without sending the rest of the request, and stops its body's source
-    /// with `error`.
+    /// with `error`. A waiter or callback that panics unwinds once both steps have run.
     fn abandon_request(&mut self, error: &HttpError) {
         self.head = None;
         drop(self.pending.take());
         self.fin = true;
         self.acknowledged = true;
         self.retire_cancellation();
+        let mut first = None;
+        // Before the upload's callbacks. A FIN staged earlier stays clean.
+        contain(&mut first, || {
+            self.end_datagram_send(Err(error.clone()));
+        });
         if let Some(mut upload) = self.upload.take() {
-            drop(upload.transfer.prepare_stop_and_clear(error.clone()));
+            contain(&mut first, || {
+                drop(upload.transfer.prepare_stop_and_clear(error.clone()));
+            });
         }
+        resume(first);
     }
 
     /// The request producer's failure, which a failed upload reports while the submitter waits
@@ -501,11 +641,29 @@ fn resume_cancelled() -> HttpError {
 }
 
 /// The source's callbacks for one response: consumed bytes return credit through the cell, and
-/// the source's end queues the stream, so that a dropped or stopped source reaches the session.
+/// a reader stop or the source's end queues the stream, so that a dropped or stopped source
+/// reaches the session.
 struct ResponseSignals {
     cell: Arc<CreditCell>,
-    /// Whether the source ended with an error of its own, as when its reader stopped reading.
-    failed: Cell<bool>,
+    /// The first error that the reader stopped with or that the source ended with. A stop
+    /// while a read is pending defers the source's completion until that read retires, so
+    /// `reading_stopped` records it when the stop installs it and a later completion does
+    /// not clear it. The source reports an ingress abort without an error, so an error
+    /// that the session itself aborted the producer with does not come back here.
+    stopped: RefCell<Option<HttpError>>,
+}
+
+impl ResponseSignals {
+    /// Whether the reader stopped or the source ended with an error of its own.
+    fn failed(&self) -> bool {
+        self.stopped.borrow().is_some()
+    }
+
+    /// The error that the reader stopped with. The clone comes out before any reset or
+    /// callback runs, so the borrow does not cross one.
+    fn error(&self) -> Option<HttpError> {
+        self.stopped.borrow().clone()
+    }
 }
 
 impl HttpStreamSourceSharedCallback for ResponseSignals {
@@ -513,8 +671,18 @@ impl HttpStreamSourceSharedCallback for ResponseSignals {
         self.cell.add(amount as u64);
     }
 
+    fn reading_stopped(&self, _id: HttpStreamId, error: &HttpError) {
+        // As the error arrived: `local_ending` maps `NO_ERROR` to `CANCEL`.
+        self.stopped
+            .borrow_mut()
+            .get_or_insert_with(|| error.clone());
+        self.cell.wake_stream();
+    }
+
     fn source_complete(&self, _id: HttpStreamId, error: Option<HttpError>) {
-        self.failed.set(error.is_some());
+        if let Some(error) = error {
+            self.stopped.borrow_mut().get_or_insert(error);
+        }
         self.cell.wake_stream();
     }
 }
@@ -562,6 +730,7 @@ impl Core {
                 self.open_control(t);
             }
             ConnEvent::StreamsAvailable { dir: Dir::Bi } => self.state.bidi_blocked = false,
+            ConnEvent::DatagramsReadable => self.read_datagrams(t),
             ConnEvent::Closed { reason, initiator } => self.connection_closed(t, reason, initiator),
             ConnEvent::Drained => {
                 if let Some(outcome) = self.state.outcome.take() {
@@ -575,7 +744,9 @@ impl Core {
 
     pub(crate) fn on_stream<T: Transport>(&mut self, t: &mut T, id: StreamId, ready: StreamReady) {
         self.start(t);
-        if !self.state.closed {
+        // A cancelled connection does not run one more stream edge. The service pass
+        // below still closes it, and a close event keeps its own rule for a whole response.
+        if !self.state.closed && !self.state.shared.cancelled.get() {
             match (id.initiator(), id.dir()) {
                 (Side::Client, Dir::Bi) => self.request_ready(t, id, ready),
                 (Side::Client, Dir::Uni) => self.own_stream_ready(t, id, ready),
@@ -633,16 +804,23 @@ impl Core {
     }
 
     /// Stages the request of stream `id`: its head, its body and trailers, then its FIN.
+    /// A request that the session is about to reset, or a connection that the caller
+    /// cancelled, does not stage anything further, whether or not the request has hooks.
+    /// Bytes that an earlier pull staged while the request was live stay staged, and a
+    /// FIN among them stays clean.
     pub(crate) fn poll_send<S: PullSink>(
         &mut self,
         cx: &mut Context<'_>,
         id: StreamId,
         sink: &mut S,
     ) -> Poll<()> {
+        if self.state.closed || self.state.shared.cancelled.get() {
+            return Poll::Pending;
+        }
         let Some(exchange) = self.exchanges.get_mut(&id) else {
             return Poll::Pending;
         };
-        if exchange.fin || exchange.upload_failure.is_some() {
+        if exchange.fin || exchange.doomed() {
             return Poll::Pending;
         }
         let mut progress = false;
@@ -664,6 +842,142 @@ impl Core {
         }
     }
 
+    /// Hands each received datagram to the tunnel of its Quarter Stream ID (RFC 9297). The
+    /// session always drains the transport's queue: with datagrams off, on a closed
+    /// connection and after a callback cancelled the connection, it drops what it drains,
+    /// so an exact transport that takes DATAGRAM frames cannot fill its queue unread. A
+    /// datagram is dropped unless its request has datagram hooks, the session has staged
+    /// its whole request head, its response is still open and the request has not been
+    /// cancelled. A Quarter Stream ID that does not decode or exceeds 2^60 - 1 closes the
+    /// connection with H3_DATAGRAM_ERROR.
+    fn read_datagrams<T: Transport>(&mut self, t: &mut T) {
+        while let Some(datagram) = t.read_datagram() {
+            if self.state.closed
+                || self.state.shared.cancelled.get()
+                || self.state.datagrams.is_none()
+            {
+                continue;
+            }
+            let Some((quarter, prefix)) = decode_varint(&datagram) else {
+                return self.connection_error(t, H3ErrorCode::DATAGRAM_ERROR);
+            };
+            let Some(id) = StreamId::new(Side::Client, Dir::Bi, quarter) else {
+                return self.connection_error(t, H3ErrorCode::DATAGRAM_ERROR);
+            };
+            let Some(exchange) = self.exchanges.get_mut(&id) else {
+                continue;
+            };
+            // RFC 9297: a datagram that arrives after the receive side closed is dropped.
+            // A request whose cause is selected or whose upload failed resets in the service
+            // pass that follows this batch, so it does not take more here. Staging puts the
+            // head in front of the transport, so a datagram for a head that is not staged
+            // yet cannot answer that head. The session drops it, and it does not buffer it.
+            if !exchange.response.open() || exchange.doomed() {
+                continue;
+            }
+            if let Some(datagrams) = &mut exchange.datagrams
+                && datagrams.head_staged
+            {
+                datagrams
+                    .request
+                    .hooks
+                    .datagram_received(datagram.slice(prefix..));
+            }
+        }
+    }
+
+    /// Polls the tunnels queued for datagrams, oldest first and each at most once, until a
+    /// push finds the sink full. The queue, fairness and wake rules are shared with the
+    /// server session. The session does not poll a tunnel whose head is not staged yet,
+    /// whose send side has ended, or whose request it is about to reset. The driver
+    /// calls this outside `service`, without a transport to close the connection through, so
+    /// a hook that cancels the connection stops this poll where it stands and the wake the
+    /// cancel queued closes the connection in the next session pass.
+    pub(crate) fn poll_datagrams<S: DatagramPullSink>(
+        &mut self,
+        _cx: &mut Context<'_>,
+        sink: &mut S,
+    ) -> Poll<()> {
+        let state = &mut self.state;
+        let Some(queue) = &state.datagrams else {
+            return Poll::Pending;
+        };
+        // RFC 9297: datagrams go only to a peer that sent SETTINGS_H3_DATAGRAM = 1, and
+        // only as DATAGRAM frames that its transport takes. A tunnel that could not have
+        // them was refused at commit, so this also leaves the queue where it stands while
+        // the sink does not take datagrams.
+        if state.closed
+            || state.shared.cancelled.get()
+            || !state
+                .peer_settings
+                .as_ref()
+                .is_some_and(|settings| settings.datagrams)
+            || sink.max_size() == 0
+        {
+            return Poll::Pending;
+        }
+        let mut ids = mem::take(&mut state.datagram_scratch);
+        queue.take(&mut ids);
+        let mut polled = 0;
+        let mut pass = Pass::default();
+        for &id in &ids {
+            if sink.allowance() == 0 || state.shared.cancelled.get() {
+                break;
+            }
+            polled += 1;
+            let Some(exchange) = self.exchanges.get_mut(&id) else {
+                continue;
+            };
+            // RFC 9297: datagrams go only while the request stream's send side is open.
+            if exchange.fin || exchange.doomed() {
+                continue;
+            }
+            let Some(datagrams) = &mut exchange.datagrams else {
+                continue;
+            };
+            if !datagrams.head_staged {
+                datagrams.queue.deferred();
+                continue;
+            }
+            let Datagrams { request, queue, .. } = datagrams;
+            queue.poll(sink, &mut pass, |context, sink| {
+                request.hooks.poll_datagrams(context, sink)
+            });
+            if pass.full() {
+                break;
+            }
+        }
+        let queued = queue.restore(ids.drain(polled..));
+        ids.clear();
+        state.datagram_scratch = ids;
+        if state.shared.cancelled.get() {
+            Poll::Pending
+        } else if pass.needs_wake() {
+            queue.wake_driver();
+            Poll::Pending
+        } else if queued {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    /// Returns the tunnels queued for a datagram poll.
+    #[cfg(test)]
+    pub(crate) fn datagram_queue_len(&self) -> usize {
+        self.state.datagrams.as_ref().map_or(0, |queue| queue.len())
+    }
+
+    /// Returns the datagram wakers alive: one for each tunnel with datagram hooks,
+    /// until the exchange and every clone of its waker are gone.
+    #[cfg(test)]
+    pub(crate) fn datagram_wakers(&self) -> usize {
+        self.state
+            .datagrams
+            .as_ref()
+            .map_or(0, |queue| Arc::strong_count(queue) - 1)
+    }
+
     /// At the first callback, installs the session handle, turns on coalesced data edges and
     /// starts the handshake's deadline.
     fn start<T: Transport>(&mut self, t: &mut T) {
@@ -677,6 +991,9 @@ impl Core {
             .and_then(|timeout| now.checked_add(timeout));
         self.state.shared.record(|times| times.started = Some(now));
         self.state.shared.work.set_handle(t.session_handle());
+        if let Some(queue) = &self.state.datagrams {
+            queue.set_driver(t.datagram_waker());
+        }
         t.coalesce_data_edges();
     }
 
@@ -687,7 +1004,7 @@ impl Core {
         if self.state.shared.work.take(&mut self.state.work_scratch) {
             let mut queued = mem::take(&mut self.state.work_scratch);
             for id in queued.drain(..) {
-                if self.state.closed {
+                if self.state.closed || self.state.shared.cancelled.get() {
                     break;
                 }
                 self.read_response(t, id);
@@ -701,9 +1018,24 @@ impl Core {
             return self.cancel(t);
         }
         self.state.shared.reject_cancelled();
+        // A refusal runs caller code, and an observer or waker there may have cancelled the
+        // connection. The session reads the flag again at each such boundary, so a queued
+        // request does not commit on a cancelled connection.
+        if self.state.shared.cancelled.get() {
+            return self.cancel(t);
+        }
         if self.state.connected {
             self.commit_queued(t);
+            if self.state.closed {
+                return;
+            }
+            if self.state.shared.cancelled.get() {
+                return self.cancel(t);
+            }
             self.refresh_credit(t);
+            if self.state.shared.cancelled.get() {
+                return self.cancel(t);
+            }
         }
         if self.state.shared.draining.get() && !self.busy() {
             self.close(t, H3ErrorCode::NO_ERROR);
@@ -787,12 +1119,21 @@ impl Core {
         self.fail_connection(t, code, error);
     }
 
+    /// Opens the control stream, unless the connection has closed or the caller
+    /// cancelled it. The guard sits here, so credit for the stream that arrives after a
+    /// cancellation does not open it either.
     fn open_control<T: Transport>(&mut self, t: &mut T) {
+        if self.state.closed || self.state.shared.cancelled.get() {
+            return;
+        }
         match t.open_uni(CONTROL_ORDER) {
             Ok(id) => {
                 self.state.control = Some(id);
                 self.state.control_waiting = false;
-                self.state.control_out = settings(self.state.max_field_section_size);
+                self.state.control_out = settings(
+                    self.state.max_field_section_size,
+                    self.state.datagrams.is_some(),
+                );
                 self.flush_control(t);
             }
             Err(OpenError::StreamLimit) => self.state.control_waiting = true,
@@ -839,6 +1180,11 @@ impl Core {
     /// the session will not open a stream for it.
     fn commit_queued<T: Transport>(&mut self, t: &mut T) {
         loop {
+            // The refusal or commit before this one ran caller code. A callback that
+            // cancelled the connection stops the queue here, and `service` closes it.
+            if self.state.closed || self.state.shared.cancelled.get() {
+                return;
+            }
             let Some(mut submission) = self.state.shared.queued.borrow_mut().pop_front() else {
                 return;
             };
@@ -846,9 +1192,11 @@ impl Core {
                 submission.reject(error);
                 continue;
             }
-            // Without stream credit, the checks below run only for an Extended CONNECT
-            // that is not already waiting for credit. Any other head keeps its place, so
-            // the queue does not reach past it or encode it again.
+            // While credit is recorded as blocked, the checks below run only for an
+            // Extended CONNECT that is not already waiting for credit. Any other head
+            // keeps its place, so the queue does not reach past it or encode it again.
+            // A head checked before a refused open or the probe records the block runs
+            // its checks without credit, as one at the handshake does.
             if self.state.bidi_blocked
                 && (submission.headers.headers().upgrade_protocol().is_none()
                     || submission.waiting_for_stream_credit)
@@ -879,36 +1227,61 @@ impl Core {
             // A head that HTTP/3 cannot carry has already failed above; a tunnel waits here, and
             // the control-stream read that brings the SETTINGS ends in `service`.
             let extended = head.upgrade_protocol().is_some();
+            if submission.datagrams.is_some() && (!extended || state.datagrams.is_none()) {
+                state.out.clear();
+                submission.reject(HttpError::with_message(
+                    HttpErrorCode::INVALID_STATE_TRANSITION,
+                    b"HTTP/3 datagrams need an Extended CONNECT on a connection that enables them",
+                ));
+                continue;
+            }
             if extended {
-                match state
+                let offered = state
                     .peer_settings
                     .as_ref()
-                    .map(|settings| settings.extended_connect)
-                {
-                    None => {
-                        state.out.clear();
-                        submission.held_for_peer_settings = true;
-                        state.shared.queued.borrow_mut().push_front(submission);
-                        return;
-                    }
-                    Some(false) => {
-                        state.out.clear();
-                        submission.refuse(
-                            H3Failure::new(
-                                H3FailureKind::ExtendedConnectNotOffered,
-                                H3FailureScope::Stream,
-                                Initiator::Local,
-                                None,
-                            )
-                            .error(
-                                HttpErrorCode::REFUSED_STREAM,
-                                b"the peer did not offer Extended CONNECT",
-                            ),
-                            state.shared.committed.get(),
-                        );
-                        continue;
-                    }
-                    Some(true) => {}
+                    .map(|settings| (settings.extended_connect, settings.datagrams));
+                let Some((extended_connect, datagrams)) = offered else {
+                    state.out.clear();
+                    submission.held_for_peer_settings = true;
+                    state.shared.queued.borrow_mut().push_front(submission);
+                    return;
+                };
+                if !extended_connect {
+                    state.out.clear();
+                    submission.refuse(
+                        H3Failure::new(
+                            H3FailureKind::ExtendedConnectNotOffered,
+                            H3FailureScope::Stream,
+                            Initiator::Local,
+                            None,
+                        )
+                        .error(
+                            HttpErrorCode::REFUSED_STREAM,
+                            b"the peer did not offer Extended CONNECT",
+                        ),
+                        state.shared.committed.get(),
+                    );
+                    continue;
+                }
+                // RFC 9297 needs the SETTINGS offer and a transport that takes DATAGRAM
+                // frames. A tunnel with datagram hooks cannot carry them when either one
+                // is missing, so the session refuses it unprocessed here.
+                if submission.datagrams.is_some() && (!datagrams || t.max_datagram_size() == 0) {
+                    state.out.clear();
+                    submission.refuse(
+                        H3Failure::new(
+                            H3FailureKind::DatagramsNotOffered,
+                            H3FailureScope::Stream,
+                            Initiator::Local,
+                            None,
+                        )
+                        .error(
+                            HttpErrorCode::REFUSED_STREAM,
+                            b"the peer did not offer HTTP Datagrams",
+                        ),
+                        state.shared.committed.get(),
+                    );
+                    continue;
                 }
             }
             if state
@@ -930,11 +1303,12 @@ impl Core {
                 state.shared.queued.borrow_mut().push_front(submission);
                 return;
             }
-            match t.open_bi(fields::request_order(head)) {
+            let order = fields::request_order(head);
+            match t.open_bi(order) {
                 Ok(id) => {
                     // Before the head's callbacks, so that the credit they read counts this open.
                     self.state.shared.peer_credit.set(Some(t.openable_bi()));
-                    self.commit(t, id, submission, size);
+                    self.commit(t, id, submission, size, order);
                 }
                 Err(OpenError::StreamLimit) => {
                     self.state.out.clear();
@@ -967,6 +1341,7 @@ impl Core {
         id: StreamId,
         mut submission: Submission,
         size: HttpHeaderSize,
+        order: SendOrder,
     ) {
         let headers = &mut submission.headers;
         headers.on_headers_encoded(size);
@@ -1011,7 +1386,7 @@ impl Core {
         let cell = Arc::new(CreditCell::new(id, Arc::clone(&state.shared.work)));
         let signals = Rc::new(ResponseSignals {
             cell: Arc::clone(&cell),
-            failed: Cell::new(false),
+            stopped: RefCell::new(None),
         });
         let response = HttpResponseSource::new_shared(
             http_stream_id(id),
@@ -1035,8 +1410,21 @@ impl Core {
                 .unwrap_or(usize::MAX),
             ..FrameLimits::default()
         };
+        let datagrams = match (submission.datagrams.take(), &state.datagrams) {
+            (Some(request), Some(queue)) => Some(Datagrams {
+                request,
+                queue: ExchangeDatagrams::new(id, order, queue),
+                head_staged: false,
+            }),
+            _ => None,
+        };
         let producer = response.producer();
         let status = Rc::clone(&submission.status);
+        // A head callback may have selected the request's cause before the stream had a
+        // cell to queue through, so the commit queues the stream itself.
+        if status.cause_selected() {
+            cell.wake_stream();
+        }
         status.set_stream(cell);
         let (delivered, undelivered) = if status.interest {
             (None, Some(response))
@@ -1075,6 +1463,7 @@ impl Core {
                 overhead: 0,
                 handed: 0,
                 read: 0,
+                datagrams,
             },
         );
         t.stream_waker(id).wake();
@@ -1101,35 +1490,83 @@ impl Core {
         }
     }
 
-    /// Fails the response of a stream that the peer reset with `code`, with the cause that the
-    /// request's consumer selected, if any, and abandons the request. A staged FIN does not stop
-    /// the reset of the send half: the transport refuses it once the peer has every byte.
+    /// Runs the exchange's recorded local ending as the reset it describes, when it has
+    /// one, and returns whether it did. The caller runs the peer's bookkeeping first,
+    /// since `peer_refused` decides the observer notification and the unprocessed
+    /// marking and returns early once the stream is reset locally. A panic while the
+    /// ending is computed or the reset runs stays in `first`, and a computed ending
+    /// that went missing that way leaves the caller's own error to end the exchange.
+    fn reset_local_ending<T: Transport>(
+        &mut self,
+        t: &mut T,
+        id: StreamId,
+        first: &mut Panic,
+    ) -> bool {
+        let mut ending = None;
+        contain(first, || {
+            ending = self.exchanges.get_mut(&id).and_then(Exchange::local_ending);
+        });
+        let Some((error, code)) = ending else {
+            return false;
+        };
+        contain(first, || self.reset_exchange(t, id, code, &error));
+        true
+    }
+
+    /// Fails the response of a stream that the peer reset with `code` and abandons the
+    /// request. A local ending that the session already has, such as an upload failure
+    /// or a stopped reader, runs as its own reset instead, since the driver delivers
+    /// this edge before the service pass that would have applied it. A staged FIN does
+    /// not stop the reset of the send half: the transport refuses it once the peer has
+    /// every byte.
     fn peer_reset<T: Transport>(&mut self, t: &mut T, id: StreamId, code: u64) {
-        self.peer_refused(id, code);
+        let mut first = None;
+        contain(&mut first, || self.peer_refused(id, code));
+        if self.reset_local_ending(t, id, &mut first) {
+            return resume(first);
+        }
         let Some(exchange) = self.exchanges.get_mut(&id) else {
-            return;
+            return resume(first);
         };
         let error = peer_error(exchange, code, b"peer reset the request stream");
         if let Ok(mut stream) = t.stream(id) {
             let _ = stream.reset(app_code(H3ErrorCode::REQUEST_CANCELLED));
         }
-        exchange.abandon_request(&error);
-        self.fail_response(id, &error);
+        contain(&mut first, || exchange.abandon_request(&error));
+        contain(&mut first, || self.fail_response(id, &error));
+        resume(first);
     }
 
-    /// Stops the upload of a stream whose peer sent STOP_SENDING with `code`; the transport
-    /// resets the send half. The response goes on, unless the peer rejected the request before
-    /// any response head.
+    /// Stops the upload of a stream whose peer sent STOP_SENDING with `code`; the
+    /// transport resets the send half. The response goes on, unless the peer rejected
+    /// the request before any response head. A local ending that the session already
+    /// has runs as its own reset of both halves instead, so the send side does not take
+    /// the peer's code while the service pass that follows gives the response the local
+    /// error. Only a rejection gets the peer's bookkeeping, as an ordinary STOP_SENDING
+    /// did not report a peer reset before either.
     fn peer_stopped<T: Transport>(&mut self, t: &mut T, id: StreamId, code: u64) {
-        let Some(exchange) = self.exchanges.get_mut(&id) else {
+        let Some(exchange) = self.exchanges.get(&id) else {
             return;
         };
-        let error = peer_error(exchange, code, b"peer stopped the request stream");
-        exchange.abandon_request(&error);
-        if code == H3ErrorCode::REQUEST_REJECTED.as_u64() && before_head(exchange) {
-            self.peer_refused(id, code);
-            self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
+        let rejected = code == H3ErrorCode::REQUEST_REJECTED.as_u64() && before_head(exchange);
+        let mut first = None;
+        if rejected {
+            contain(&mut first, || self.peer_refused(id, code));
         }
+        if self.reset_local_ending(t, id, &mut first) {
+            return resume(first);
+        }
+        let Some(exchange) = self.exchanges.get_mut(&id) else {
+            return resume(first);
+        };
+        let error = peer_error(exchange, code, b"peer stopped the request stream");
+        contain(&mut first, || exchange.abandon_request(&error));
+        if rejected {
+            contain(&mut first, || {
+                self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
+            });
+        }
+        resume(first);
     }
 
     /// Reports the peer's first reset or refusal of a stream to the observer, as `code` maps,
@@ -1159,9 +1596,11 @@ impl Core {
 
     /// Acts on the peer's GOAWAY: admission closes, the queued requests fail, and so does a
     /// request on a stream from `last` on whose response is still open, which `peer_refused`
-    /// marks unprocessed only when a head had not arrived, interim heads included. A stream
-    /// whose response has ended is not reset, so its upload can keep the draining connection
-    /// open.
+    /// marks unprocessed only when a head had not arrived, interim heads included. An
+    /// excluded exchange that already has a local ending keeps it, with its wire code,
+    /// while the queued submissions keep their selected causes through the refusal. A
+    /// stream whose response has ended is not reset, so its upload can keep the draining
+    /// connection open.
     fn on_goaway<T: Transport>(&mut self, t: &mut T, last: u64) {
         let failure = H3Failure::new(
             H3FailureKind::Goaway,
@@ -1182,7 +1621,15 @@ impl Core {
             .collect();
         for id in excluded {
             self.peer_refused(id, H3ErrorCode::REQUEST_REJECTED.as_u64());
-            self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
+            // A close can carry this GOAWAY, in which case finishing what is readable
+            // runs it before the reads and teardown that keep a local ending.
+            let mut first = None;
+            if !self.reset_local_ending(t, id, &mut first) {
+                contain(&mut first, || {
+                    self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
+                });
+            }
+            resume(first);
         }
     }
 
@@ -1206,46 +1653,42 @@ impl Core {
         closing: bool,
     ) -> Option<H3ErrorCode> {
         let exchange = self.exchanges.get_mut(&id)?;
-        if let Some(error) = exchange.upload_failure.take() {
-            let error = exchange.producer_failure().unwrap_or(error);
-            // RFC 9114: an error in a tunnel's TCP connection is H3_CONNECT_ERROR.
-            let code = if exchange.tunnel && error.code() == HttpErrorCode::CONNECT_ERROR {
-                H3ErrorCode::CONNECT_ERROR
-            } else {
-                H3ErrorCode::REQUEST_CANCELLED
-            };
+        if let Some((error, code)) = exchange.local_ending() {
             self.reset_exchange(t, id, code, &error);
             return None;
         }
-        if exchange.busy()
-            && let Some(error) = exchange.status.selected_error()
+        if !exchange.response.open() && (!exchange.producer.is_live() || exchange.signals.failed())
         {
-            self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
-            return None;
-        }
-        if exchange.response.open() {
-            if !exchange.producer.is_live() || exchange.signals.failed.get() {
-                let error = HttpError::with_message(
-                    HttpErrorCode::CANCEL,
-                    b"the response's reader stopped",
-                );
-                self.reset_exchange(t, id, H3ErrorCode::REQUEST_CANCELLED, &error);
-                return None;
-            }
-        } else if !exchange.producer.is_live() || exchange.signals.failed.get() {
             exchange.discard = true;
         }
         if exchange.discard {
             release(t, id);
             return None;
         }
-        match read_frames(t, &mut self.state, id, exchange, closing) {
-            Verdict::Continue => None,
-            Verdict::Stream(code) => {
+        let verdict = read_frames(t, &mut self.state, id, exchange, closing);
+        // Parsing runs the reader's wakers, and one of them can cancel the request or
+        // stop the reader while bytes remain. `read_frames` stops at that boundary, and
+        // the local ending wins here over a stream verdict from the same batch. A
+        // connection error keeps its own path, since teardown gives each exchange its
+        // local ending while the connection keeps the connection error.
+        if !matches!(verdict, ReadVerdict::Connection(_))
+            && let Some(exchange) = self.exchanges.get_mut(&id)
+            && let Some((error, code)) = exchange.local_ending()
+        {
+            self.reset_exchange(t, id, code, &error);
+            return None;
+        }
+        match verdict {
+            ReadVerdict::Continue => None,
+            ReadVerdict::Stream(code) => {
                 self.fail_stream(t, id, code);
                 None
             }
-            Verdict::Connection(code) => Some(code),
+            ReadVerdict::LengthMismatch(error) => {
+                self.reset_exchange(t, id, H3ErrorCode::MESSAGE_ERROR, &error);
+                None
+            }
+            ReadVerdict::Connection(code) => Some(code),
         }
     }
 
@@ -1267,12 +1710,14 @@ impl Core {
     ) {
         abort_stream(t, id, code);
         release(t, id);
+        let mut first = None;
         if let Some(exchange) = self.exchanges.get_mut(&id) {
-            exchange.abandon_request(error);
             exchange.discard = true;
             exchange.local_reset = true;
+            contain(&mut first, || exchange.abandon_request(error));
         }
-        self.fail_response(id, error);
+        contain(&mut first, || self.fail_response(id, error));
+        resume(first);
     }
 
     /// Fails the response of stream `id` with `error` unless it has ended.
@@ -1282,24 +1727,35 @@ impl Core {
         }
     }
 
-    /// Removes the exchange of a closed stream, which returns its slot.
+    /// Removes the exchange of a closed stream, which returns its slot. A callback that
+    /// panics unwinds once both outcomes and the slot release have run.
     fn release_exchange(&mut self, id: StreamId) {
         let Some(mut exchange) = self.exchanges.remove(&id) else {
             return;
         };
-        if exchange.response.open() {
-            let error = H3Failure::stream(Initiator::Peer, None).error(
-                HttpErrorCode::STREAM_CLOSED,
-                b"HTTP/3 stream closed before its response ended",
+        let closed = |message: &[u8]| {
+            H3Failure::stream(Initiator::Peer, None).error(HttpErrorCode::STREAM_CLOSED, message)
+        };
+        let mut first = None;
+        contain(&mut first, || {
+            exchange.fail_response(
+                &closed(b"HTTP/3 stream closed before its response ended"),
+                b"HTTP/3 stream closed",
             );
+        });
+        // The stream is gone whatever its upload was doing. A side that ended first, a FIN
+        // included, keeps that ending.
+        contain(&mut first, || {
             exchange
-                .producer
-                .abort_with_error(error, b"HTTP/3 stream closed");
-            exchange.settle(Response::Failed);
-        }
-        self.state
-            .shared
-            .release(http_stream_id(id), &exchange.status);
+                .end_datagram_send(Err(closed(b"HTTP/3 stream closed before its upload ended")));
+        });
+        contain(&mut first, || {
+            self.state
+                .shared
+                .release(http_stream_id(id), &exchange.status);
+        });
+        contain(&mut first, || drop(exchange));
+        resume(first);
     }
 
     /// Closes the connection with `code` and fails every exchange.
@@ -1313,16 +1769,31 @@ impl Core {
     }
 
     /// Closes admission, refuses every queued request, fails every exchange whose response is not
-    /// whole and returns every slot, before the observer's `admission_closed` runs. A step that
+    /// whole and returns every slot, before the observer's `admission_closed` runs. An
+    /// exchange that already has a local ending keeps it, and the rest take `error`, while
+    /// queued submissions and the connection's own outcome keep theirs. A step that
     /// panics unwinds once every other step has run.
     fn fail_all(&mut self, error: &HttpError) {
+        // A closed connection does not send datagrams, and the dropped exchanges find the
+        // queue empty.
+        if let Some(queue) = &self.state.datagrams {
+            queue.stop();
+        }
         let shared = Rc::clone(&self.state.shared);
         let mut first = None;
         let opened = shared.refuse_all(error, &mut first);
         for (id, mut exchange) in mem::take(&mut self.exchanges) {
-            contain(&mut first, || exchange.abandon_request(error));
+            // Inside the containment, so a panic here falls back to the connection's
+            // error for this exchange and leaves its siblings and the slots to finish.
+            let mut ending = error.clone();
             contain(&mut first, || {
-                exchange.fail_response(error, b"HTTP/3 connection closed");
+                if let Some((local, _)) = exchange.local_ending() {
+                    ending = local;
+                }
+            });
+            contain(&mut first, || exchange.abandon_request(&ending));
+            contain(&mut first, || {
+                exchange.fail_response(&ending, b"HTTP/3 connection closed");
             });
             contain(&mut first, || {
                 shared.release(http_stream_id(id), &exchange.status);
@@ -1563,6 +2034,7 @@ fn send_request<S: PullSink>(
             Ok(pushed) => *progress |= pushed,
             Err(_) => return Ok(Stop::SinkLimited),
         }
+        exchange.note_head_staged();
     }
     for _ in 0..EVENTS_PER_POLL {
         if !exchange.pending.is_empty() {
@@ -1573,31 +2045,62 @@ fn send_request<S: PullSink>(
             if !exchange.pending.is_empty() {
                 return Ok(Stop::SinkLimited);
             }
+            exchange.note_head_staged();
         }
-        let Some(upload) = &mut exchange.upload else {
-            if sink.finish().is_err() {
+        // The upload borrow ends with the poll, so the check below can read the rest
+        // of the exchange after caller code ran.
+        let (event, offered) = {
+            let Some(upload) = &mut exchange.upload else {
+                // Dropping the finished upload ran caller code, so a cancellation that
+                // landed there does not get a clean FIN either.
+                if state.shared.cancelled.get() || exchange.doomed() {
+                    if !state.shared.cancelled.get() {
+                        exchange.signals.cell.wake_stream();
+                    }
+                    return Ok(Stop::AppPending);
+                }
+                if sink.finish().is_err() {
+                    return Ok(Stop::SinkLimited);
+                }
+                exchange.fin = true;
+                exchange.retire_cancellation();
+                exchange.end_datagram_send(Ok(()));
+                if !exchange.busy() && state.shared.draining.get() {
+                    state.shared.work.wake();
+                }
+                *progress = true;
+                return Ok(Stop::Done);
+            };
+            let allowance = sink.allowance();
+            if allowance == 0 {
                 return Ok(Stop::SinkLimited);
             }
-            exchange.fin = true;
-            exchange.retire_cancellation();
-            if !exchange.busy() && state.shared.draining.get() {
-                state.shared.work.wake();
-            }
-            *progress = true;
-            return Ok(Stop::Done);
+            let maximum = body_maximum(allowance);
+            upload.offered = upload.offered.max(maximum);
+            let Poll::Ready(event) = upload.poll(cx, maximum as u32) else {
+                return Ok(Stop::AppPending);
+            };
+            // An event within `offered` but over the allowance goes out through the
+            // pending bytes.
+            (event, mem::take(&mut upload.offered))
         };
-        let allowance = sink.allowance();
-        if allowance == 0 {
-            return Ok(Stop::SinkLimited);
-        }
-        let maximum = body_maximum(allowance);
-        upload.offered = upload.offered.max(maximum);
-        let Poll::Ready(event) = upload.poll(cx, maximum as u32) else {
-            return Ok(Stop::AppPending);
-        };
-        // An event within `offered` but over the allowance goes out through the pending bytes.
-        let offered = mem::take(&mut upload.offered);
+        // An error keeps the upload's error path, which the reset puts before a
+        // cancellation that the same poll made.
         let event = event?;
+        // The poll ran caller code, so data or an end of message that arrived with a
+        // cancellation does not go out and the source is not polled again. Queueing the
+        // stream covers a wake that the driver dropped, and `AppPending` keeps the pull
+        // at `Pending` until the pass that resets or closes it.
+        if state.shared.cancelled.get() || exchange.doomed() {
+            if !state.shared.cancelled.get() {
+                exchange.signals.cell.wake_stream();
+            }
+            return Ok(Stop::AppPending);
+        }
+        let upload = exchange
+            .upload
+            .as_mut()
+            .expect("the poll above took the exchange's upload");
         let eom = event.eom();
         let frame = match event.into_kind() {
             HttpBodyEventKind::Body(body) if body.chain_length() > offered => {
@@ -1666,9 +2169,9 @@ fn send_request<S: PullSink>(
 }
 
 /// Returns the control stream's header and SETTINGS frame: a QPACK dynamic table capacity of 0 and
-/// 0 blocked streams, the largest field section accepted, and a reserved setting, which the peer
-/// must ignore (RFC 9114).
-fn settings(max_field_section_size: u64) -> Bytes {
+/// 0 blocked streams, the largest field section accepted, HTTP Datagrams when the connection
+/// offers them, and a reserved setting, which the peer must ignore (RFC 9114).
+fn settings(max_field_section_size: u64, datagrams: bool) -> Bytes {
     let random = RandomState::new().hash_one(0u8);
     let mut settings = Settings::new();
     let entries = [
@@ -1677,7 +2180,8 @@ fn settings(max_field_section_size: u64) -> Bytes {
         (SettingId::MAX_FIELD_SECTION_SIZE, max_field_section_size),
         (SettingId::grease(random % 64), (random >> 32) & 0xff),
     ];
-    for (id, value) in entries {
+    let datagrams = datagrams.then_some((SettingId::H3_DATAGRAM, 1));
+    for (id, value) in entries.into_iter().chain(datagrams) {
         settings
             .set(id, value)
             .expect("the settings are defined and their values fit");
@@ -1782,6 +2286,7 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
                             state.peer_settings = Some(PeerSettings {
                                 max_field_section_size: settings.max_field_section_size(),
                                 extended_connect: settings.enable_connect_protocol(),
+                                datagrams: settings.h3_datagram(),
                             });
                         }
                         Ok(Some(Frame::Goaway(id))) => state.goaway = Some(id),
@@ -1828,6 +2333,33 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
     (verdict, retyped)
 }
 
+/// The outcome of reading a request stream. A content-length mismatch carries its own
+/// error to the reset, since the generic stream error would replace it on the datagram
+/// ends while the response source kept it. Other stream verdicts keep that generic error,
+/// and a client response rule stays in the client.
+enum ReadVerdict {
+    Continue,
+    Stream(H3ErrorCode),
+    Connection(H3ErrorCode),
+    LengthMismatch(HttpError),
+}
+
+impl ReadVerdict {
+    fn is_continue(&self) -> bool {
+        matches!(self, ReadVerdict::Continue)
+    }
+}
+
+impl From<Verdict> for ReadVerdict {
+    fn from(verdict: Verdict) -> Self {
+        match verdict {
+            Verdict::Continue => ReadVerdict::Continue,
+            Verdict::Stream(code) => ReadVerdict::Stream(code),
+            Verdict::Connection(code) => ReadVerdict::Connection(code),
+        }
+    }
+}
+
 /// Parses the request stream's received bytes into the response, within the room its source
 /// has, or all of them when `closing` and the FIN has arrived, applies the credit its reader
 /// returned, and ends the response at the FIN.
@@ -1837,14 +2369,14 @@ fn read_frames<T: Transport>(
     id: StreamId,
     exchange: &mut Exchange,
     closing: bool,
-) -> Verdict {
+) -> ReadVerdict {
     exchange.read = (exchange.read + exchange.signals.cell.take()).min(exchange.handed);
     if !exchange.response.open() {
         settle_credit(t, id, exchange);
-        return Verdict::Continue;
+        return ReadVerdict::Continue;
     }
     let Ok(stream) = t.stream(id) else {
-        return Verdict::Continue;
+        return ReadVerdict::Continue;
     };
     let fin = stream.peer_finished();
     let readable = stream.readable();
@@ -1857,7 +2389,7 @@ fn read_frames<T: Transport>(
         if fin && exchange.parsed == end {
             return end_response(exchange);
         }
-        return Verdict::Continue;
+        return ReadVerdict::Continue;
     }
     let mut skip = (exchange.parsed - exchange.consumed) as usize;
     state.segments.clear();
@@ -1875,7 +2407,7 @@ fn read_frames<T: Transport>(
     let now = t.now();
 
     let mut segments = mem::take(&mut state.segments);
-    let mut verdict = Verdict::Continue;
+    let mut verdict = ReadVerdict::Continue;
     'segments: for segment in &segments {
         let mut position = 0;
         while position < segment.len() {
@@ -1904,17 +2436,27 @@ fn read_frames<T: Transport>(
                 Ok(Some(Frame::Headers(block))) => {
                     exchange.overhead += used as u64;
                     let complete = fin && exchange.parsed == end;
-                    on_headers(state, id, exchange, &block, complete, now)
+                    on_headers(state, id, exchange, &block, complete, now).into()
                 }
                 // The client never sends MAX_PUSH_ID, so every push ID is above its limit.
-                Ok(Some(Frame::PushPromise { .. })) => Verdict::Connection(H3ErrorCode::ID_ERROR),
+                Ok(Some(Frame::PushPromise { .. })) => {
+                    ReadVerdict::Connection(H3ErrorCode::ID_ERROR)
+                }
                 Ok(_) => {
                     exchange.overhead += used as u64;
-                    Verdict::Continue
+                    ReadVerdict::Continue
                 }
-                Err(error) => Verdict::Connection(error.code()),
+                Err(error) => ReadVerdict::Connection(error.code()),
             };
-            if verdict != Verdict::Continue {
+            if !verdict.is_continue()
+                || exchange.has_local_ending()
+                || (!closing && state.shared.cancelled.get())
+            {
+                // The frame's wakers ran caller code. A local ending they recorded
+                // stops the read here, and the caller runs it as the reset. A
+                // connection cancellation stops a live read the same way, so later
+                // frames do not decode and the service pass closes the connection.
+                // A close still finishes a whole response.
                 break 'segments;
             }
         }
@@ -1922,34 +2464,38 @@ fn read_frames<T: Transport>(
     segments.clear();
     state.segments = segments;
     settle_credit(t, id, exchange);
-    if verdict != Verdict::Continue {
+    if !verdict.is_continue() {
         return verdict;
     }
-    if fin && exchange.parsed == end {
+    if fin
+        && exchange.parsed == end
+        && !exchange.has_local_ending()
+        && (closing || !state.shared.cancelled.get())
+    {
         return end_response(exchange);
     }
-    Verdict::Continue
+    ReadVerdict::Continue
 }
 
-fn on_data(exchange: &mut Exchange, data: Bytes) -> Verdict {
+fn on_data(exchange: &mut Exchange, data: Bytes) -> ReadVerdict {
     match exchange.response {
         Response::Body => {}
         // RFC 9114 forbids DATA before the final head or after the trailers.
         Response::Head | Response::Trailers => {
-            return Verdict::Connection(H3ErrorCode::FRAME_UNEXPECTED);
+            return ReadVerdict::Connection(H3ErrorCode::FRAME_UNEXPECTED);
         }
-        Response::Complete | Response::Failed => return Verdict::Continue,
+        Response::Complete | Response::Failed => return ReadVerdict::Continue,
     }
     let len = data.len();
     if len == 0 {
-        return Verdict::Continue;
+        return ReadVerdict::Continue;
     }
     match &mut exchange.content {
         Content::Unbounded => {}
-        Content::Forbidden => return Verdict::Stream(H3ErrorCode::MESSAGE_ERROR),
+        Content::Forbidden => return ReadVerdict::Stream(H3ErrorCode::MESSAGE_ERROR),
         Content::Remaining(remaining) => match remaining.checked_sub(len as u64) {
             Some(left) => *remaining = left,
-            None => return length_mismatch(exchange),
+            None => return length_mismatch(),
         },
     }
     exchange.handed += len as u64;
@@ -1959,7 +2505,7 @@ fn on_data(exchange: &mut Exchange, data: Bytes) -> Verdict {
         // The source does not take the bytes, so they count as read.
         exchange.read += len as u64;
     }
-    Verdict::Continue
+    ReadVerdict::Continue
 }
 
 /// Decodes a HEADERS frame: an interim or final response head, or the trailers. `complete` is
@@ -2016,7 +2562,13 @@ fn on_headers(
             };
             let complete = complete && !matches!(exchange.content, Content::Remaining(1..));
             exchange.producer.headers_boxed(head, complete);
-            if complete {
+            // Publishing a complete head queued its end of message and completed
+            // ingress as Ok before the reader's wakers ran, so the receive side
+            // settles cleanly unless the reader itself stopped or dropped the
+            // source, which installs an error despite that end. A cancellation, an
+            // upload ending or a connection cancellation acts only on what stays
+            // open, through the caller's reset or through teardown.
+            if complete && exchange.producer.is_live() && !exchange.signals.failed() {
                 exchange.settle(Response::Complete);
             } else {
                 exchange.response = Response::Body;
@@ -2043,9 +2595,9 @@ fn on_headers(
 }
 
 /// Ends a response once the peer's FIN arrived and every byte before it was parsed.
-fn end_response(exchange: &mut Exchange) -> Verdict {
+fn end_response(exchange: &mut Exchange) -> ReadVerdict {
     if let Err(error) = exchange.decoder.finish() {
-        return Verdict::Connection(error.code());
+        return ReadVerdict::Connection(error.code());
     }
     match exchange.response {
         Response::Head => {
@@ -2053,17 +2605,15 @@ fn end_response(exchange: &mut Exchange) -> Verdict {
                 HttpErrorCode::PROTOCOL_ERROR,
                 b"HTTP/3 response ended before its final head",
             );
-            exchange
-                .producer
-                .abort_with_error(error, b"HTTP/3 response incomplete");
-            exchange.settle(Response::Failed);
+            exchange.fail_response(&error, b"HTTP/3 response incomplete");
         }
         Response::Body | Response::Trailers => {
             if matches!(exchange.content, Content::Remaining(1..)) {
-                return length_mismatch(exchange);
+                return length_mismatch();
             }
-            exchange.settle(Response::Complete);
-            match exchange.trailers.take() {
+            let mut first = None;
+            contain(&mut first, || exchange.settle(Response::Complete));
+            contain(&mut first, || match exchange.trailers.take() {
                 // The source leaves the body open after trailers; the trailers end the message.
                 Some(trailers) => {
                     if exchange.producer.trailers(trailers) {
@@ -2073,25 +2623,25 @@ fn end_response(exchange: &mut Exchange) -> Verdict {
                 None => {
                     exchange.producer.eom();
                 }
-            }
+            });
+            resume(first);
         }
         Response::Complete | Response::Failed => {}
     }
-    Verdict::Continue
+    ReadVerdict::Continue
 }
 
-/// Fails a response whose content does not match its content-length, which makes it malformed
-/// (RFC 9114).
-fn length_mismatch(exchange: &mut Exchange) -> Verdict {
+/// The ending of a response whose content does not match its content-length, which makes
+/// it malformed (RFC 9114). The reset aborts the source and ends the datagram sides
+/// with this error, under its panic containment, and the wire keeps the message error.
+fn length_mismatch() -> ReadVerdict {
     let code = H3ErrorCode::MESSAGE_ERROR;
-    let error = H3Failure::stream(Initiator::Local, Some(code.as_u64())).error(
-        HttpErrorCode::CONTENT_LENGTH_MISMATCH,
-        b"HTTP/3 response content does not match its content-length",
-    );
-    exchange
-        .producer
-        .abort_with_error(error, b"HTTP/3 content-length mismatch");
-    Verdict::Stream(code)
+    ReadVerdict::LengthMismatch(
+        H3Failure::stream(Initiator::Local, Some(code.as_u64())).error(
+            HttpErrorCode::CONTENT_LENGTH_MISMATCH,
+            b"HTTP/3 response content does not match its content-length",
+        ),
+    )
 }
 
 /// Returns the credit of the bytes parsed that are not body data and of the body bytes the

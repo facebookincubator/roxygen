@@ -44,6 +44,9 @@ use roxygen_session::owned::OwnedUpstreamObserver;
 
 use super::H3Failure;
 use super::H3FailureKind;
+use super::datagrams::OwnedH3DatagramEnds;
+use super::datagrams::OwnedH3DatagramHooks;
+use super::datagrams::RequestDatagrams;
 use crate::credit::CreditCell;
 use crate::credit::WorkQueue;
 use crate::transport::SessionWake;
@@ -208,6 +211,7 @@ impl Shared {
     }
 
     /// Fails every queued submission whose consumer selected a cause, such as a cancellation.
+    /// A submission that panics unwinds once the others have failed.
     pub(super) fn reject_cancelled(&self) {
         let cancelled: VecDeque<Submission> = {
             let mut queued = self.queued.borrow_mut();
@@ -223,12 +227,16 @@ impl Shared {
             *queued = kept;
             cancelled
         };
+        let mut first = None;
         for submission in cancelled {
-            submission.reject(failure(
-                HttpErrorCode::CORO_CANCELLED,
-                b"request submission cancelled",
-            ));
+            contain(&mut first, || {
+                submission.reject(failure(
+                    HttpErrorCode::CORO_CANCELLED,
+                    b"request submission cancelled",
+                ));
+            });
         }
+        resume(first);
     }
 
     /// Turns a submission's reservation into a slot of a committed request.
@@ -314,10 +322,10 @@ impl Outcome {
     }
 }
 
-/// Returns a future that resolves with the outcome `pick` selects.
-fn wait(
-    shared: Rc<Shared>,
-    pick: fn(&Shared) -> &Outcome,
+/// Returns a future that resolves with the outcome `pick` selects from `shared`.
+pub(super) fn wait<T: 'static>(
+    shared: Rc<T>,
+    pick: fn(&T) -> &Outcome,
 ) -> impl Future<Output = Result<(), HttpError>> + 'static {
     let waiter = Rc::new(RefCell::new(None::<Waker>));
     if pick(&shared).get().is_none() {
@@ -504,7 +512,7 @@ impl OwnedH3UpstreamReservation {
         source: impl Into<HttpBodySource>,
         cancellation: CancellationToken,
     ) -> OwnedH3ExclusiveSubmission {
-        self.submit(headers, source.into(), cancellation, false, None)
+        self.submit(headers, source.into(), cancellation, false, None, None)
     }
 
     /// Submits a request as `submit_exclusive` does, but resolves once its first response head
@@ -526,7 +534,51 @@ impl OwnedH3UpstreamReservation {
             cancellation,
             true,
             producer_completion,
+            None,
         )
+    }
+
+    /// Submits an Extended CONNECT as `submit_exclusive` does, with `hooks` carrying its
+    /// HTTP Datagrams (RFC 9297) on the connection's worker. The connection's settings
+    /// must turn datagrams on, and the head must carry an upgrade protocol. A submission
+    /// that does not meet those terms fails when the session reaches it at the front of
+    /// the queue and checks its head. A GET or plain CONNECT at the front stays in place
+    /// while stream credit is recorded as blocked, so its check waits for credit then,
+    /// and it does not wait before a refused open or the credit probe records the block,
+    /// as at the handshake against a peer that does not grant bidirectional streams. An
+    /// Extended CONNECT at the front passes that blocked gate until the session has
+    /// checked it, so its misuse check on a connection with datagrams off and the
+    /// capability refusal below both run without credit. One behind another head waits
+    /// in submission order. The session holds the
+    /// tunnel for the peer's SETTINGS as it holds any Extended CONNECT, and it refuses the tunnel
+    /// unprocessed when those SETTINGS do not offer datagrams or the peer's transport
+    /// does not take DATAGRAM frames. That refusal carries an
+    /// [`H3FailureKind::DatagramsNotOffered`] failure, and a tunnel that does not have
+    /// hooks commits on the same connection.
+    ///
+    /// The returned ends resolve whether or not the tunnel ever had a stream, which is why
+    /// they come back with the submission instead of with its response. The caller keeps
+    /// its own datagram queues in the hooks, reads the response source for the status, and
+    /// decides when the tunnel may carry datagrams. The client does not offer a
+    /// response-interest form of this submission: it resolves at commit, and the head
+    /// arrives on the source.
+    pub fn submit_with_datagrams(
+        self,
+        headers: HttpHeaderEvent,
+        source: impl Into<HttpBodySource>,
+        cancellation: CancellationToken,
+        hooks: impl OwnedH3DatagramHooks,
+    ) -> OwnedH3DatagramSubmission {
+        let (datagrams, ends) = RequestDatagrams::new(hooks);
+        let submission = self.submit(
+            headers,
+            source.into(),
+            cancellation,
+            false,
+            None,
+            Some(datagrams),
+        );
+        OwnedH3DatagramSubmission { submission, ends }
     }
 
     fn submit(
@@ -536,6 +588,7 @@ impl OwnedH3UpstreamReservation {
         cancellation: CancellationToken,
         interest: bool,
         producer: Option<IngressCompletion>,
+        datagrams: Option<RequestDatagrams>,
     ) -> OwnedH3ExclusiveSubmission {
         let shared = Rc::clone(&self.shared);
         let cancellation_wake = cancellation.can_be_cancelled().then(|| {
@@ -557,6 +610,7 @@ impl OwnedH3UpstreamReservation {
             cancellation_wake,
             held_for_peer_settings: false,
             waiting_for_stream_credit: false,
+            datagrams,
         };
         let closed = shared.closed.borrow().clone();
         if let Some(error) = closed {
@@ -637,7 +691,7 @@ impl RequestStatus {
         &self.cancellation
     }
 
-    fn cause_selected(&self) -> bool {
+    pub(super) fn cause_selected(&self) -> bool {
         self.error.borrow().is_some() || self.cancellation.is_cancellation_requested()
     }
 
@@ -754,6 +808,9 @@ pub(super) struct Submission {
     /// and found that it can commit, which it does not encode again while stream credit
     /// is still missing.
     pub(super) waiting_for_stream_credit: bool,
+    /// The datagram hooks and ends of a request with datagram hooks, which the commit
+    /// takes into its exchange.
+    pub(super) datagrams: Option<RequestDatagrams>,
 }
 
 impl Submission {
@@ -776,33 +833,46 @@ impl Submission {
         self.reject_selected(error);
     }
 
-    /// Fails the request before it runs the head's and source's callbacks, which may panic.
+    /// Fails the request and its datagram ends with `error`, then runs the head's and
+    /// source's callbacks. A waiter or callback that panics unwinds once every step has run,
+    /// so a panic does not replace the selected error with the drop fallback.
     fn reject_selected(mut self, error: HttpError) {
-        self.status.fail(error.clone());
-        cancel_byte_events(&mut self.headers, &error);
-        if let Some(source) = &mut self.source {
-            source.clear(Some(error.code()));
+        let mut first = None;
+        contain(&mut first, || self.status.fail(error.clone()));
+        if let Some(datagrams) = &self.datagrams {
+            contain(&mut first, || datagrams.end_both(&error));
         }
+        contain(&mut first, || {
+            cancel_byte_events(&mut self.headers, &error);
+        });
+        if let Some(source) = &mut self.source {
+            contain(&mut first, || source.clear(Some(error.code())));
+        }
+        resume(first);
     }
 }
 
 /// A submission that is dropped before it is refused or committed, as when a callback panics,
-/// fails its request as a lost session, so that its submitter does not wait forever. A waker that
-/// panics while the thread unwinds does not abort the process.
+/// fails its request and its datagram ends with one error, so that its submitter does not wait
+/// forever and the ends do not name a different reason. A cause the caller selected, a cancelled
+/// token included, comes before the lost-session fallback. A waker that panics while the thread
+/// unwinds does not abort the process or keep the ends from resolving.
 impl Drop for Submission {
     fn drop(&mut self) {
         if !self.status.is_pending() || self.status.stream.borrow().is_some() {
             return;
         }
-        let mut first = None;
-        contain(&mut first, || {
-            self.status.fail(
-                H3Failure::connection(H3FailureKind::SessionLost, Initiator::Internal).error(
-                    HttpErrorCode::DROPPED,
-                    b"request submission was dropped before commit",
-                ),
-            );
+        let error = self.status.selected_error().unwrap_or_else(|| {
+            H3Failure::connection(H3FailureKind::SessionLost, Initiator::Internal).error(
+                HttpErrorCode::DROPPED,
+                b"request submission was dropped before commit",
+            )
         });
+        let mut first = None;
+        contain(&mut first, || self.status.fail(error.clone()));
+        if let Some(datagrams) = &self.datagrams {
+            contain(&mut first, || datagrams.end_both(&error));
+        }
         resume(first);
     }
 }
@@ -903,6 +973,14 @@ impl Drop for OwnedH3ExclusiveSubmission {
         });
         resume(first);
     }
+}
+
+/// A submission with datagram hooks: the request itself, and the ends of its two
+/// datagram sides. The ends are the caller's from the submission on, so a refusal before
+/// commit resolves them with the refusal.
+pub struct OwnedH3DatagramSubmission {
+    pub submission: OwnedH3ExclusiveSubmission,
+    pub ends: OwnedH3DatagramEnds,
 }
 
 /// A committed request's unread response source and its request control. `stream` is the Roxygen

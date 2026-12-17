@@ -8,7 +8,11 @@
 //! The owned HTTP/3 client of `roxygen_h3::client` against `HttpServer`'s QUIC listener, over
 //! loopback.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::future::Future;
+use std::future::poll_fn;
+use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::net::SocketAddr;
@@ -20,9 +24,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::task::Context;
+use std::task::Poll;
+use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
 
+use bytes::Bytes;
 use mvfstr_proto::ClientConfig;
 use mvfstr_proto::Initiator;
 use mvfstr_tls::ServerVerification;
@@ -52,8 +60,10 @@ use roxygen_h3::client::H3ClientSettings;
 use roxygen_h3::client::H3Failure;
 use roxygen_h3::client::H3FailureKind;
 use roxygen_h3::client::H3FailureScope;
+use roxygen_h3::client::OwnedH3DatagramHooks;
 use roxygen_h3::client::OwnedH3ExclusiveResponse;
 use roxygen_h3::client::OwnedH3UpstreamHandle;
+use roxygen_h3::client::StatsDelta;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::host::Host;
 use roxygen_runtime::managed::RuntimeConfig;
@@ -62,6 +72,8 @@ use roxygen_runtime::managed::RuntimeOwner;
 use roxygen_runtime::tokio_host::ManagedWorker;
 use roxygen_runtime::worker::WorkerContext;
 use roxygen_runtime::worker::WorkerHandle;
+use roxygen_session::owned::DatagramPushError;
+use roxygen_session::owned::OwnedDatagramSink;
 use roxygen_session::owned::OwnedRequestProgressExt;
 use roxygen_session::owned::OwnedUpstreamObserver;
 use roxygen_transport::tls::builtin_crypto_provider;
@@ -79,8 +91,14 @@ use rustls::pki_types::UnixTime;
 use rustls::time_provider::DefaultTimeProvider;
 use tokio::sync::watch;
 
+use crate::OwnedApplicationFactory;
+use crate::OwnedConnectionFactory;
+use crate::acceptor::AcceptedConnectionObserver;
+use crate::acceptor::ConnectionInfo;
+use crate::acceptor::ServerSessionConfig;
 use crate::h3_client::WAIT;
 use crate::h3_client::localhost_certificate;
+use crate::http3_tests::DatagramEcho;
 use crate::http3_tests::HoldingRelay;
 use crate::http3_tests::echo_handlers;
 use crate::http3_tests::free_udp_address;
@@ -1492,4 +1510,229 @@ fn a_64_kib_response_on_a_warm_connection_arrives_in_one_round_trip() {
         fastest.expect("three responses") < rtt * 19 / 10,
         "warm 64 KiB responses took {warm:?} on a {rtt:?} round trip"
     );
+}
+
+/// The queues a tunnel's hooks and its task share on the worker. The session owns neither,
+/// and each side wakes the other through the waker its last poll left.
+#[derive(Default)]
+struct TunnelQueues {
+    outgoing: VecDeque<Bytes>,
+    received: Vec<Bytes>,
+    datagram_waker: Option<Waker>,
+    task_waker: Option<Waker>,
+    max_size: usize,
+    refused: usize,
+}
+
+struct TunnelHooks(Rc<RefCell<TunnelQueues>>);
+
+impl OwnedH3DatagramHooks for TunnelHooks {
+    fn datagram_received(&mut self, payload: Bytes) {
+        let waker = {
+            let mut queues = self.0.borrow_mut();
+            queues.received.push(payload);
+            queues.task_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn poll_datagrams(
+        &mut self,
+        context: &mut Context<'_>,
+        sink: &mut dyn OwnedDatagramSink,
+    ) -> Poll<()> {
+        let mut queues = self.0.borrow_mut();
+        queues.max_size = sink.max_size();
+        while let Some(payload) = queues.outgoing.front().cloned() {
+            // Context ID 0 rides as a part of its own, so the payload is not copied.
+            match sink.push_parts(&[Bytes::from_static(b"\x00"), payload]) {
+                Ok(()) => {}
+                Err(DatagramPushError::Full) => return Poll::Pending,
+                Err(_) => queues.refused += 1,
+            }
+            queues.outgoing.pop_front();
+        }
+        queues.datagram_waker = Some(context.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// An observer that records the peer address of each accepted connection.
+struct PeerLog(Arc<Mutex<Vec<String>>>);
+
+impl AcceptedConnectionObserver for PeerLog {
+    fn on_accepted(&self, connection: &ConnectionInfo) {
+        self.0
+            .lock()
+            .expect("the log lock is sound")
+            .push(String::from_utf8_lossy(connection.peer_address.host()).into_owned());
+    }
+}
+
+/// The owned client carries a CONNECT-UDP tunnel's datagrams against the server's echo
+/// application over real UDP, from a bound source address. The tunnel goes in before the
+/// handshake, the task holds its datagrams until it has read the 200, and several of them
+/// come back while the tunnel stays open. Cancelling the request ends both datagram sides,
+/// and the endpoint's stats delta covers the connection.
+#[test]
+fn a_bound_client_echoes_datagrams_through_a_tunnel_over_udp() {
+    let addr = free_udp_address();
+    let factory: OwnedApplicationFactory =
+        Arc::new(|_, _| Ok(Rc::new(DatagramEcho) as Rc<dyn OwnedConnectionFactory>));
+    let mut quic = quic_listener(vec![addr]);
+    quic.h3 = H3ApplicationBuilder::new()
+        .enable_extended_connect(true)
+        .enable_datagrams(true);
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let config = ServerConfig {
+        session: ServerSessionConfig {
+            stream_read_timeout: Duration::ZERO,
+            connection_idle_timeout: Duration::ZERO,
+            write_timeout: Duration::ZERO,
+            ..ServerSessionConfig::default()
+        },
+        shutdown_on_signals: Vec::new(),
+        quic: Some(quic),
+        connection_observer: Some(Arc::new(PeerLog(Arc::clone(&peers)))),
+        ..ServerConfig::default()
+    };
+    let server = HttpServer::start_owned(config, factory, None).expect("the server starts");
+    let worker = ManagedWorker::new(64).expect("a client worker");
+    let (status, received, max_size, refused, ends, stats) =
+        run(&worker.handle(), move |context| async move {
+            let settings = H3ClientSettings::builder()
+                .enable_datagrams(true)
+                .build()
+                .map_err(internal)?;
+            let config = client_config();
+            let endpoint = H3ClientEndpoint::spawn(&context, config.tls().secure_random())?;
+            // A source in the wrong family fails at the socket, before any connection.
+            let mismatched = endpoint.connect_from(
+                Some(IpAddr::from(Ipv6Addr::LOCALHOST)),
+                addr,
+                localhost(),
+                Arc::clone(&config),
+                &settings,
+            );
+            assert_eq!(
+                mismatched.map(|_| ()).map_err(|error| error.code()),
+                Err(HttpErrorCode::CONNECT_ERROR)
+            );
+            // 127.0.0.2 is a loopback source the server can tell from its own address.
+            let handle = endpoint.connect_from(
+                Some(IpAddr::from([127, 0, 0, 2])),
+                addr,
+                localhost(),
+                config,
+                &settings,
+            )?;
+            let queues = Rc::new(RefCell::new(TunnelQueues::default()));
+            let mut head = request("CONNECT", "/.well-known/masque/udp/192.0.2.6/443/", false);
+            head.headers_mut().set_upgrade_protocol(b"connect-udp");
+            head.headers_mut().set_secure(true);
+            head.headers_mut()
+                .headers_mut()
+                .add("capsule-protocol", "?1");
+            let (upload, _producer) = upload_with(&mut head, Vec::new(), false)?;
+            let tunnel = handle.reserve_request()?.submit_with_datagrams(
+                head,
+                upload,
+                CancellationToken::never(),
+                TunnelHooks(Rc::clone(&queues)),
+            );
+            let response = tunnel.submission.await?;
+            let control = response.control.clone();
+            let mut source = response.source.into_source_owner().into_source_holder();
+            let mut head = source.read_header_event_unboxed().await?;
+            let status = head.headers_mut().status_code().map_err(internal)?;
+
+            // The tunnel's datagrams wait for the 2xx, then go through the hooks' queue.
+            let payloads = [
+                Bytes::from_static(b"ping"),
+                Bytes::from(vec![7u8; 512]),
+                Bytes::from_static(b"last"),
+            ];
+            let waker = {
+                let mut queues = queues.borrow_mut();
+                queues.outgoing.extend(payloads.iter().cloned());
+                queues.datagram_waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            let wanted = payloads.len();
+            let waiting = Rc::clone(&queues);
+            poll_fn(move |context| {
+                let mut queues = waiting.borrow_mut();
+                if queues.received.len() >= wanted {
+                    Poll::Ready(())
+                } else {
+                    queues.task_waker = Some(context.waker().clone());
+                    Poll::Pending
+                }
+            })
+            .await;
+            let (received, max_size, refused) = {
+                let queues = queues.borrow();
+                (queues.received.clone(), queues.max_size, queues.refused)
+            };
+
+            control.cancel(HttpError::with_message(
+                HttpErrorCode::CANCEL,
+                b"the tunnel is done",
+            ));
+            let ends = (
+                tunnel.ends.send_ended().await.map_err(|e| e.code()),
+                tunnel.ends.receive_ended().await.map_err(|e| e.code()),
+            );
+            handle.close_when_idle()?;
+            handle.closed().await?;
+            let mut delta = StatsDelta::default();
+            endpoint.take_stats(&mut delta);
+            let stats = (
+                delta.counters.connections_opened,
+                delta.counters.packets_sent,
+                delta.counters.datagrams_received,
+                delta.counters.conn.datagram_send_dropped,
+                delta.counters.conn.datagram_recv_dropped,
+                delta.counters.contained_panics,
+            );
+            Ok::<_, HttpError>((status, received, max_size, refused, ends, stats))
+        })
+        .expect("the tunnel finishes");
+    assert_eq!(status, 200);
+    assert_eq!(
+        received,
+        [
+            Bytes::from_static(b"\x00ping"),
+            Bytes::from([&[0u8][..], &vec![7u8; 512]].concat()),
+            Bytes::from_static(b"\x00last"),
+        ],
+        "each datagram came back whole, context first"
+    );
+    assert!(max_size > 512, "the sink offered {max_size} bytes");
+    assert_eq!(refused, 0);
+    assert_eq!(
+        ends,
+        (Err(HttpErrorCode::CANCEL), Err(HttpErrorCode::CANCEL)),
+        "the cancellation ended both sides"
+    );
+    let (opened, sent, datagrams, send_dropped, recv_dropped, panics) = stats;
+    assert_eq!(
+        opened, 1,
+        "the refused source did not leave a connection behind"
+    );
+    assert!(sent > 0 && datagrams > 0, "the delta covers the traffic");
+    assert_eq!((send_dropped, recv_dropped, panics), (0, 0, 0));
+    assert_eq!(
+        *peers.lock().expect("the log lock is sound"),
+        ["127.0.0.2"],
+        "the server saw the bound source"
+    );
+    worker
+        .shutdown()
+        .expect("the client worker shuts down cleanly");
+    server.force_stop().expect("the server stops");
 }

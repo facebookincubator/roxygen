@@ -1134,7 +1134,7 @@ fn an_owned_application_without_attach_http3_refuses_quic_connections() {
 
 /// An owned application whose exchanges answer 200, keep their tunnel open and send back each
 /// datagram they receive.
-struct DatagramEcho;
+pub(crate) struct DatagramEcho;
 
 impl OwnedConnectionFactory for DatagramEcho {
     fn attach(&self, _connection: OwnedConnectionAttach<'_>) -> Result<OwnedAttached, HttpError> {
@@ -1164,7 +1164,7 @@ impl OwnedApplication for DatagramEcho {
     }
 }
 
-struct EchoExchange {
+pub(crate) struct EchoExchange {
     request: Option<HttpStreamSourceOwner>,
     /// Received payloads not yet sent back.
     received: VecDeque<Bytes>,

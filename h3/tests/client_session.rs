@@ -10,6 +10,7 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::future::poll_fn;
 use std::io;
@@ -38,6 +39,7 @@ use mvfstr_proto::AppCode;
 use mvfstr_proto::CloseReason;
 use mvfstr_proto::ConnEvent;
 use mvfstr_proto::ConnectError;
+use mvfstr_proto::DatagramError;
 use mvfstr_proto::Dir;
 use mvfstr_proto::Initiator;
 use mvfstr_proto::Side;
@@ -78,6 +80,8 @@ use roxygen_qpack::FieldLine;
 use roxygen_runtime::cancellation::CancellationSource;
 use roxygen_runtime::cancellation::CancellationToken;
 use roxygen_runtime::host::Host;
+use roxygen_session::owned::DatagramPushError;
+use roxygen_session::owned::OwnedDatagramSink;
 use roxygen_session::owned::OwnedRequestProgressExt;
 use roxygen_session::owned::OwnedSubmissionRetirement;
 use roxygen_session::owned::OwnedUpstreamObserver;
@@ -88,6 +92,9 @@ use crate::client::H3Failure;
 use crate::client::H3FailureKind;
 use crate::client::H3FailureScope;
 use crate::client::H3HandshakeTimes;
+use crate::client::OwnedH3DatagramEnds;
+use crate::client::OwnedH3DatagramHooks;
+use crate::client::OwnedH3DatagramSubmission;
 use crate::client::OwnedH3ExclusiveResponse;
 use crate::client::OwnedH3ExclusiveSubmission;
 use crate::client::OwnedH3UpstreamHandle;
@@ -108,6 +115,7 @@ use crate::codec::UniStreamHeaderDecoder;
 use crate::codec::encode_frame_header;
 use crate::fake::DataEdges;
 use crate::fake::FakeConn;
+use crate::fake::FakeDatagramSink;
 use crate::fake::FakeSink;
 use crate::fields;
 use crate::fields::RequestHead;
@@ -4496,35 +4504,53 @@ fn dropping_an_unresolved_interest_submission_cancels_its_stream() {
     assert_eq!((stream.reset, stream.stop_sending), (cancelled, cancelled));
 }
 
+/// An upload that failed after the request producer failed reports the producer's
+/// error. The reset in a service pass and a dropped session's teardown agree, since
+/// both take the local ending from the same place.
 #[test]
 fn a_failed_upload_takes_the_failure_of_the_request_producer() {
-    let mut h = Harness::connected();
-    let producer =
-        HttpIngressBody::new(HttpStreamId::new(1), NoCallback, 1 << 20, Host::tokio()).unwrap();
-    let completion = producer.ingress_completion();
-    producer
-        .producer()
-        .abort(HttpErrorCode::READ_TIMEOUT, b"the producer stalled");
-    let mut head = HttpHeaderEvent::new(post("/upload"), false).unwrap();
-    let upload =
-        HttpIngressBody::new(HttpStreamId::new(1), NoCallback, 1 << 20, Host::tokio()).unwrap();
-    assert!(upload.initialize_body_only(head.headers_mut(), false));
-    let writer = upload.producer();
-    let mut submission = pin!(
-        h.handle
-            .reserve_request()
-            .unwrap()
-            .submit_with_response_interest(head, upload, CancellationToken::never(), completion)
-    );
-    h.poll_session();
-    writer.abort(HttpErrorCode::INTERNAL_ERROR, b"the upload failed");
-    h.pull(client_bidi(0));
-    h.poll_session();
-    let response = ready(poll(submission.as_mut())).expect("the failed response resolves it");
-    let error = ready(Reader::new(response).head())
-        .err()
-        .expect("the response fails");
-    assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+    for dropped in [false, true] {
+        let mut h = Harness::connected();
+        let producer =
+            HttpIngressBody::new(HttpStreamId::new(1), NoCallback, 1 << 20, Host::tokio()).unwrap();
+        let completion = producer.ingress_completion();
+        producer
+            .producer()
+            .abort(HttpErrorCode::READ_TIMEOUT, b"the producer stalled");
+        let mut head = HttpHeaderEvent::new(post("/upload"), false).unwrap();
+        let upload =
+            HttpIngressBody::new(HttpStreamId::new(1), NoCallback, 1 << 20, Host::tokio()).unwrap();
+        assert!(upload.initialize_body_only(head.headers_mut(), false));
+        let writer = upload.producer();
+        let mut submission = pin!(
+            h.handle
+                .reserve_request()
+                .unwrap()
+                .submit_with_response_interest(
+                    head,
+                    upload,
+                    CancellationToken::never(),
+                    completion
+                )
+        );
+        h.poll_session();
+        writer.abort(HttpErrorCode::INTERNAL_ERROR, b"the upload failed");
+        h.pull(client_bidi(0));
+        if dropped {
+            drop(h.session.take());
+        } else {
+            h.poll_session();
+        }
+        let response = ready(poll(submission.as_mut())).expect("the failed response resolves it");
+        let error = ready(Reader::new(response).head())
+            .err()
+            .expect("the response fails");
+        assert_eq!(
+            error.code(),
+            HttpErrorCode::READ_TIMEOUT,
+            "dropped={dropped}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4744,17 +4770,23 @@ fn a_quiesce_refuses_queued_requests_unprocessed_as_a_lost_worker() {
 // ---------------------------------------------------------------------------------------------
 // Request bodies from any source.
 
-/// The shared state of a [`ScriptedBody`]: the maximum of each read, and the event that the test
-/// hands to the read in progress.
+/// The shared state of a [`ScriptedBody`]: the maximum of each read, the result that the
+/// test hands to the read in progress, and a callback that runs once during a poll of it.
 #[derive(Default)]
 struct Script {
     maxima: RefCell<Vec<u32>>,
-    next: RefCell<Option<HttpBodyEvent>>,
+    next: RefCell<Option<Result<HttpBodyEvent, HttpError>>>,
+    on_poll: RefCell<Option<Rc<dyn Fn()>>>,
+    polls: Cell<usize>,
 }
 
 impl Script {
     fn give(&self, event: HttpBodyEvent) {
-        *self.next.borrow_mut() = Some(event);
+        *self.next.borrow_mut() = Some(Ok(event));
+    }
+
+    fn give_error(&self, error: HttpError) {
+        *self.next.borrow_mut() = Some(Err(error));
     }
 }
 
@@ -4772,9 +4804,16 @@ impl HttpSource for ScriptedBody {
     ) -> LocalSourceFuture<Result<HttpBodyEvent, HttpError>> {
         self.0.maxima.borrow_mut().push(maximum);
         let script = Rc::clone(&self.0);
-        Box::pin(poll_fn(move |_| match script.next.borrow_mut().take() {
-            Some(event) => Poll::Ready(Ok(event)),
-            None => Poll::Pending,
+        Box::pin(poll_fn(move |_| {
+            script.polls.set(script.polls.get() + 1);
+            let callback = script.on_poll.borrow_mut().take();
+            if let Some(callback) = callback {
+                callback();
+            }
+            match script.next.borrow_mut().take() {
+                Some(result) => Poll::Ready(result),
+                None => Poll::Pending,
+            }
         }))
     }
 
@@ -5466,4 +5505,3500 @@ fn an_observer_that_panics_while_the_session_drops_leaves_every_request_settled(
     assert_eq!(h.handle.admitted_streams(), 0);
     let error = ready(poll(pin!(h.handle.closed()))).expect_err("closed fails");
     assert_eq!(failure_of(&error).kind(), H3FailureKind::SessionLost);
+}
+
+// --------------------------------------------------------------------------------------------
+// HTTP Datagrams on the client.
+
+/// What one request's datagram hooks received, what they have to send, and the poll that
+/// waits for more. A callback that a test installs runs once, in the hook that names it,
+/// after the borrow of this state ends.
+#[derive(Default)]
+struct HookState {
+    received: Vec<Bytes>,
+    outgoing: VecDeque<Bytes>,
+    polls: usize,
+    max_sizes: Vec<usize>,
+    errors: Vec<DatagramPushError>,
+    waker: Option<Waker>,
+    burst: Option<usize>,
+    on_received: Option<Rc<dyn Fn()>>,
+    on_poll: Option<Rc<dyn Fn() -> Poll<()>>>,
+}
+
+type Hooks = Rc<RefCell<HookState>>;
+
+fn hooks() -> Hooks {
+    Rc::new(RefCell::new(HookState::default()))
+}
+
+/// Hooks that record what they receive and push what the test queued, in the shape of the
+/// server suite's exchange. A payload that finds the sink full stays for the next poll, and
+/// one that the sink refuses for another reason is dropped.
+struct TestHooks(Hooks);
+
+impl OwnedH3DatagramHooks for TestHooks {
+    fn datagram_received(&mut self, payload: Bytes) {
+        let callback = {
+            let mut state = self.0.borrow_mut();
+            state.received.push(payload);
+            state.on_received.take()
+        };
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
+    fn poll_datagrams(
+        &mut self,
+        context: &mut Context<'_>,
+        sink: &mut dyn OwnedDatagramSink,
+    ) -> Poll<()> {
+        let callback = {
+            let mut state = self.0.borrow_mut();
+            state.polls += 1;
+            state.max_sizes.push(sink.max_size());
+            state.on_poll.take()
+        };
+        if let Some(callback) = callback {
+            return callback();
+        }
+        let mut state = self.0.borrow_mut();
+        let burst = state.burst.unwrap_or(usize::MAX);
+        let mut offered = 0;
+        loop {
+            let Some(payload) = state.outgoing.front().cloned() else {
+                state.waker = Some(context.waker().clone());
+                return Poll::Pending;
+            };
+            if offered == burst {
+                return Poll::Ready(());
+            }
+            match sink.push_parts(std::slice::from_ref(&payload)) {
+                Ok(()) => {}
+                Err(DatagramPushError::Full) => {
+                    state.errors.push(DatagramPushError::Full);
+                    return Poll::Pending;
+                }
+                Err(error) => state.errors.push(error),
+            }
+            offered += 1;
+            state.outgoing.pop_front();
+        }
+    }
+}
+
+/// Gives the hooks `payloads` to send, and wakes their poll if it waits.
+fn queue_datagrams(state: &Hooks, payloads: &[&[u8]]) {
+    let waker = {
+        let mut state = state.borrow_mut();
+        state.outgoing.extend(
+            payloads
+                .iter()
+                .map(|payload| Bytes::copy_from_slice(payload)),
+        );
+        state.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+/// The payloads the hooks received.
+fn received_datagrams(state: &Hooks) -> Vec<Bytes> {
+    state.borrow().received.clone()
+}
+
+/// The result of a datagram end that has resolved.
+fn end(future: impl Future<Output = Result<(), HttpError>>) -> Result<(), HttpError> {
+    ready(poll(pin!(future)))
+}
+
+/// The error of a datagram end that failed.
+fn end_error(future: impl Future<Output = Result<(), HttpError>>) -> HttpError {
+    end(future).expect_err("the side ends with an error")
+}
+
+/// Checks that a datagram side is still open.
+fn assert_open(future: impl Future<Output = Result<(), HttpError>>, what: &str) {
+    assert!(poll(pin!(future)).is_pending(), "{what} is still open");
+}
+
+/// Polls a pending future with a waker that panics when the outcome wakes it.
+fn wait_with_panicking_waker<F: Future>(future: Pin<&mut F>) {
+    let waker = Waker::from(Arc::new(PanicsOnWake));
+    assert!(
+        future.poll(&mut Context::from_waker(&waker)).is_pending(),
+        "the future is pending"
+    );
+}
+
+/// Settings with datagrams on.
+fn datagram_client_settings() -> H3ClientSettings {
+    H3ClientSettings::builder()
+        .enable_datagrams(true)
+        .build()
+        .unwrap()
+}
+
+/// Peer SETTINGS that offer Extended CONNECT and HTTP Datagrams.
+fn datagram_peer_settings() -> Settings {
+    let mut settings = offering_settings();
+    settings.set(SettingId::H3_DATAGRAM, 1).unwrap();
+    settings
+}
+
+impl Harness {
+    /// Builds a harness with datagrams on, whose peer offered Extended CONNECT and
+    /// HTTP Datagrams.
+    fn offering_datagrams() -> Self {
+        let mut harness = Self::with(datagram_client_settings());
+        harness.event(ConnEvent::Connected);
+        harness.receive(
+            server_uni(0),
+            &control_stream(&datagram_peer_settings()),
+            false,
+        );
+        harness
+    }
+
+    /// Delivers received datagrams in one `DatagramsReadable` event.
+    fn datagrams_readable(&mut self, datagrams: &[&[u8]]) {
+        for datagram in datagrams {
+            self.conn
+                .datagrams
+                .push_back(Bytes::copy_from_slice(datagram));
+        }
+        self.event(ConnEvent::DatagramsReadable);
+    }
+
+    fn datagram(&mut self, datagram: &[u8]) {
+        self.datagrams_readable(&[datagram]);
+    }
+
+    /// Calls the session's datagram poll once with `sink`.
+    fn pull_datagrams(&mut self, sink: &mut FakeDatagramSink) -> Poll<()> {
+        self.session()
+            .core
+            .poll_datagrams(&mut Context::from_waker(Waker::noop()), sink)
+    }
+
+    fn datagram_wakes(&self) -> usize {
+        self.conn.datagram_wakes.load(Ordering::SeqCst)
+    }
+
+    /// Calls `poll_send` on `id` once, with a sink that takes at most `allowance` bytes.
+    fn pull_once(&mut self, id: StreamId, allowance: usize) -> Poll<()> {
+        let mut sink = FakeSink::new(allowance);
+        let waker = self.conn.stream_waker_for(id);
+        let poll = self
+            .session()
+            .core
+            .poll_send(&mut Context::from_waker(&waker), id, &mut sink);
+        let stream = self.conn.get(id);
+        stream.sent.extend_from_slice(&sink.pushed);
+        stream.finished |= sink.finished;
+        poll
+    }
+
+    /// Submits `message` with datagram hooks and an upload that the returned producer
+    /// writes. The upload does not end on its own, as a tunnel's does not.
+    fn datagram_submission(
+        &mut self,
+        message: HttpMessage,
+        state: &Hooks,
+    ) -> (OwnedH3DatagramSubmission, HttpStreamSourceProducer) {
+        self.datagram_submission_with(message, state, CancellationToken::never())
+    }
+
+    fn datagram_submission_with(
+        &mut self,
+        message: HttpMessage,
+        state: &Hooks,
+        cancellation: CancellationToken,
+    ) -> (OwnedH3DatagramSubmission, HttpStreamSourceProducer) {
+        let mut head = HttpHeaderEvent::new(message, false).unwrap();
+        let body =
+            HttpIngressBody::new(HttpStreamId::new(1), NoCallback, 1 << 20, Host::tokio()).unwrap();
+        assert!(body.initialize_body_only(head.headers_mut(), false));
+        let producer = body.producer();
+        let submission = self
+            .handle
+            .reserve_request()
+            .expect("the session has capacity")
+            .submit_with_datagrams(head, body, cancellation, TestHooks(Rc::clone(state)));
+        (submission, producer)
+    }
+
+    /// Commits an Extended CONNECT with datagram hooks, and returns its stream, response,
+    /// upload producer and datagram ends.
+    fn commit_datagrams(
+        &mut self,
+        state: &Hooks,
+    ) -> (
+        StreamId,
+        OwnedH3ExclusiveResponse,
+        HttpStreamSourceProducer,
+        OwnedH3DatagramEnds,
+    ) {
+        let (submission, producer) = self.datagram_submission(extended_connect(), state);
+        let OwnedH3DatagramSubmission { submission, ends } = submission;
+        let mut submission = pin!(submission);
+        self.poll_session();
+        let response = ready(poll(submission.as_mut())).expect("the tunnel is committed");
+        let id = client_bidi((response.stream.get() - 1) / 4);
+        (id, response, producer, ends)
+    }
+
+    /// Commits an Extended CONNECT with datagram hooks and a [`ScriptedBody`], whose
+    /// polls a test can script after the commit.
+    fn commit_scripted_datagrams(
+        &mut self,
+        state: &Hooks,
+    ) -> (
+        StreamId,
+        OwnedH3ExclusiveResponse,
+        Rc<Script>,
+        OwnedH3DatagramEnds,
+    ) {
+        let script = Rc::new(Script::default());
+        let head = HttpHeaderEvent::new(extended_connect(), false).unwrap();
+        let body = HttpSourceHolder::new(Box::new(ScriptedBody(Rc::clone(&script))));
+        let tunnel = self
+            .handle
+            .reserve_request()
+            .unwrap()
+            .submit_with_datagrams(
+                head,
+                body,
+                CancellationToken::never(),
+                TestHooks(Rc::clone(state)),
+            );
+        let OwnedH3DatagramSubmission { submission, ends } = tunnel;
+        let mut submission = pin!(submission);
+        self.poll_session();
+        let response = ready(poll(submission.as_mut())).expect("the tunnel is committed");
+        let id = client_bidi((response.stream.get() - 1) / 4);
+        (id, response, script, ends)
+    }
+}
+
+#[test]
+fn h3_datagram_is_advertised_only_with_datagrams_on_the_client() {
+    let sent = |settings: H3ClientSettings| {
+        let mut h = Harness::with(settings);
+        h.event(ConnEvent::Connected);
+        let (_, frames) = h.control();
+        let [Frame::Settings(settings)] = frames.as_slice() else {
+            panic!("the control stream holds SETTINGS: {frames:?}");
+        };
+        settings.clone()
+    };
+    assert_eq!(
+        sent(datagram_client_settings()).get(SettingId::H3_DATAGRAM),
+        Some(1)
+    );
+    assert_eq!(
+        sent(H3ClientSettings::default()).get(SettingId::H3_DATAGRAM),
+        None
+    );
+    let off = H3ClientSettings::builder()
+        .enable_datagrams(true)
+        .enable_datagrams(false)
+        .build()
+        .unwrap();
+    assert_eq!(sent(off).get(SettingId::H3_DATAGRAM), None);
+
+    // The base transport path raises a zero frame size and keeps a nonzero one. The exact
+    // path takes the settings as they are, so a zero there is refused.
+    let frame_size = |settings: H3ClientSettings| {
+        settings
+            .conn_options()
+            .transport
+            .expect("the settings set the transport")
+            .max_datagram_frame_size()
+    };
+    assert_eq!(frame_size(datagram_client_settings()), 65_535);
+    assert_eq!(frame_size(H3ClientSettings::default()), 0);
+    let base = TransportConfig::builder()
+        .max_datagram_frame_size(1234)
+        .build()
+        .unwrap();
+    let settings = H3ClientSettings::builder()
+        .enable_datagrams(true)
+        .transport_base(base)
+        .build()
+        .unwrap();
+    assert_eq!(frame_size(settings), 1234, "a nonzero base is kept");
+    let exact = |frame| {
+        TransportConfig::builder()
+            .max_streams_bidi(0)
+            .max_data(16 << 20)
+            .max_datagram_frame_size(frame)
+            .build()
+            .unwrap()
+    };
+    assert_eq!(
+        H3ClientSettings::builder()
+            .enable_datagrams(true)
+            .transport(exact(0))
+            .build()
+            .err(),
+        Some(crate::H3ConfigError::OutOfRange {
+            field: "transport.max_datagram_frame_size"
+        })
+    );
+    let settings = H3ClientSettings::builder()
+        .enable_datagrams(true)
+        .transport(exact(1234))
+        .build()
+        .unwrap();
+    assert_eq!(frame_size(settings), 1234);
+}
+
+/// A tunnel with datagram hooks waits for the peer's SETTINGS with what follows it,
+/// and its hooks do not carry datagrams in either direction until the session has
+/// staged the whole request head. The staging wakes the driver's datagram poll itself, and a
+/// datagram that arrives then reaches the hooks before the final response head.
+#[test]
+fn a_datagram_tunnel_waits_for_settings_and_for_its_head() {
+    let mut h = Harness::with(datagram_client_settings());
+    let state = hooks();
+    queue_datagrams(&state, &[b"\x00up"]);
+    let (tunnel, _producer) = h.datagram_submission(extended_connect(), &state);
+    let OwnedH3DatagramSubmission { submission, ends } = tunnel;
+    let mut tunnel = pin!(submission);
+    let mut last = pin!(h.submit(get("/b")));
+    h.event(ConnEvent::Connected);
+    assert!(poll(tunnel.as_mut()).is_pending(), "the tunnel waits");
+    assert!(poll(last.as_mut()).is_pending(), "what follows it waits");
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, 0, "the hooks are not polled early");
+
+    h.receive(
+        server_uni(0),
+        &control_stream(&datagram_peer_settings()),
+        false,
+    );
+    let response = ready(poll(tunnel.as_mut())).expect("the tunnel is committed");
+    assert!(
+        ready(poll(last.as_mut())).is_ok(),
+        "the later request follows"
+    );
+    let id = client_bidi(0);
+    assert_eq!((response.stream.get() - 1) / 4, 0);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(
+        state.borrow().polls,
+        0,
+        "a head that is not staged does not reach the datagram poll"
+    );
+    assert!(sink.pushed.is_empty());
+    // The stream is committed, so a peer can name it, but the head is not staged and
+    // the session does not buffer what arrives for it.
+    h.datagram(b"\x00early");
+    assert!(
+        received_datagrams(&state).is_empty(),
+        "a datagram before the head is staged drops"
+    );
+
+    // Part of the head goes out, which is still not the head.
+    let wakes = h.datagram_wakes();
+    let _ = h.pull_once(id, 4);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, 0, "half a head is not a head");
+    assert_eq!(h.datagram_wakes(), wakes);
+    h.datagram(b"\x00half");
+    assert!(
+        received_datagrams(&state).is_empty(),
+        "a datagram for half a head drops too"
+    );
+
+    h.pull(id);
+    assert_eq!(
+        h.datagram_wakes(),
+        wakes + 1,
+        "staging the head wakes the driver's datagram poll"
+    );
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, 1);
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00\x00up")]);
+    assert_eq!(
+        sink.parts,
+        [2],
+        "the Quarter Stream ID is a part of its own"
+    );
+    assert_eq!(Some(sink.orders[0]), h.conn.get(id).order);
+    assert_eq!(state.borrow().max_sizes, [1199]);
+    // A response has not arrived. Datagrams do not wait for the 2xx in the session, since
+    // holding them for it is the caller's choice.
+    h.datagram(b"\x00down");
+    assert_eq!(
+        received_datagrams(&state),
+        [Bytes::from_static(b"down")],
+        "a datagram after the whole head is staged arrives before the final head"
+    );
+    assert_open(ends.send_ended(), "the send side");
+    assert_open(ends.receive_ended(), "the receive side");
+}
+
+/// A header-only tunnel ends its upload with the head, and receiving is then the one
+/// thing it can still do. The staged flag opens receiving, so it stays set even though
+/// the datagram wake it fires turns out to be spurious.
+#[test]
+fn a_header_only_tunnel_keeps_receiving_datagrams() {
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let head = HttpHeaderEvent::new(extended_connect(), true).unwrap();
+    let tunnel = h.handle.reserve_request().unwrap().submit_with_datagrams(
+        head,
+        HttpIngressBody::header_only(),
+        CancellationToken::never(),
+        TestHooks(Rc::clone(&state)),
+    );
+    let OwnedH3DatagramSubmission { submission, ends } = tunnel;
+    let mut submission = pin!(submission);
+    h.poll_session();
+    let _response = ready(poll(submission.as_mut())).expect("the tunnel is committed");
+    let id = client_bidi(0);
+    h.pull(id);
+    assert!(h.conn.get(id).finished, "the head and its FIN are staged");
+    assert!(
+        end(ends.send_ended()).is_ok(),
+        "the FIN is a clean send end"
+    );
+    assert_open(ends.receive_ended(), "the receive side");
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, 0, "the send side has ended");
+    h.datagram(b"\x00down");
+    assert_eq!(
+        received_datagrams(&state),
+        [Bytes::from_static(b"down")],
+        "receiving goes on while the response is open"
+    );
+}
+
+/// SETTINGS that offer Extended CONNECT without datagrams, and a peer transport that
+/// does not take DATAGRAM frames, refuse a tunnel with datagram hooks unprocessed. A tunnel
+/// that did not pass hooks still commits, and the refusal does not wait for stream credit.
+#[test]
+fn datagrams_the_peer_did_not_offer_are_refused_unprocessed() {
+    for (what, settings, transport) in [
+        ("absent", offering_settings(), 1200),
+        (
+            "zero",
+            {
+                let mut settings = offering_settings();
+                settings.set(SettingId::H3_DATAGRAM, 0).unwrap();
+                settings
+            },
+            1200,
+        ),
+        ("no frames", datagram_peer_settings(), 0),
+    ] {
+        let mut h = Harness::with(datagram_client_settings());
+        h.conn.max_datagram_size = transport;
+        let state = hooks();
+        let (tunnel, _producer) = h.datagram_submission(extended_connect(), &state);
+        let OwnedH3DatagramSubmission { submission, ends } = tunnel;
+        let mut tunnel = pin!(submission);
+        let mut last = pin!(h.submit(get("/b")));
+        h.event(ConnEvent::Connected);
+        h.receive(server_uni(0), &control_stream(&settings), false);
+
+        let error = ready(poll(tunnel.as_mut()))
+            .err()
+            .expect("the tunnel is refused");
+        assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM, "{what}");
+        let failure = failure_of(&error);
+        assert_eq!(
+            (
+                failure.kind(),
+                failure.scope(),
+                failure.initiator(),
+                failure.code()
+            ),
+            (
+                H3FailureKind::DatagramsNotOffered,
+                H3FailureScope::Stream,
+                Initiator::Local,
+                None
+            ),
+            "{what}"
+        );
+        assert!(tunnel.request_unprocessed(), "{what}");
+        assert_eq!(tunnel.sequence_number(), Some(0), "{what}");
+        for side in [
+            end_error(ends.send_ended()),
+            end_error(ends.receive_ended()),
+        ] {
+            assert_eq!(
+                failure_of(&side).kind(),
+                H3FailureKind::DatagramsNotOffered,
+                "{what}: both ends carry the refusal"
+            );
+        }
+        let last = ready(poll(last.as_mut())).expect("the later request is committed");
+        assert_eq!(last.control.sequence_number(), Some(0), "{what}");
+        assert_eq!(h.requests_opened(), 1, "{what}");
+        assert_eq!(h.closed(), None, "{what}");
+
+        // The same tunnel without hooks commits on the same connection.
+        if transport > 0 {
+            let mut plain = pin!(h.submit(extended_connect()));
+            h.poll_session();
+            assert!(ready(poll(plain.as_mut())).is_ok(), "{what}");
+        }
+    }
+
+    // Extended CONNECT itself still comes first, since the peer did not offer the tunnel.
+    let mut h = Harness::with(datagram_client_settings());
+    let state = hooks();
+    let (tunnel, _producer) = h.datagram_submission(extended_connect(), &state);
+    let mut tunnel = pin!(tunnel.submission);
+    h.event(ConnEvent::Connected);
+    h.receive(server_uni(0), &control_stream(&Settings::new()), false);
+    let error = ready(poll(tunnel.as_mut())).err().expect("refused");
+    assert_eq!(
+        failure_of(&error).kind(),
+        H3FailureKind::ExtendedConnectNotOffered
+    );
+
+    // Without stream credit, a tunnel at the front of the queue still fails as soon as the
+    // SETTINGS are in.
+    let mut h = Harness::with(datagram_client_settings());
+    h.conn.bi_limit = 0;
+    let state = hooks();
+    let (tunnel, _producer) = h.datagram_submission(extended_connect(), &state);
+    let OwnedH3DatagramSubmission { submission, ends } = tunnel;
+    let mut tunnel = pin!(submission);
+    let mut last = pin!(h.submit(get("/b")));
+    h.event(ConnEvent::Connected);
+    assert!(poll(tunnel.as_mut()).is_pending());
+    h.receive(server_uni(0), &control_stream(&offering_settings()), false);
+    let error = ready(poll(tunnel.as_mut())).err().expect("refused");
+    assert_eq!(
+        failure_of(&error).kind(),
+        H3FailureKind::DatagramsNotOffered
+    );
+    assert!(tunnel.request_unprocessed());
+    assert_eq!(
+        failure_of(&end_error(ends.send_ended())).kind(),
+        H3FailureKind::DatagramsNotOffered
+    );
+    assert!(
+        poll(last.as_mut()).is_pending(),
+        "the GET still waits for credit"
+    );
+    assert_eq!(h.requests_opened(), 0);
+    h.conn.bi_limit = 1;
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Bi });
+    assert!(ready(poll(last.as_mut())).is_ok());
+}
+
+/// Hooks are a per-request choice that the request has to be able to carry. A GET, a plain
+/// CONNECT and a connection with datagrams off fail the submission itself, which does not
+/// mark the request unprocessed and does not hold what follows it.
+#[test]
+fn hooks_a_request_cannot_carry_fail_the_submission() {
+    for (what, message) in [("a GET", get("/a")), ("a plain CONNECT", plain_connect())] {
+        let mut h = Harness::offering_datagrams();
+        let state = hooks();
+        let (submission, _producer) = h.datagram_submission(message, &state);
+        let OwnedH3DatagramSubmission { submission, ends } = submission;
+        let mut submission = pin!(submission);
+        let mut last = pin!(h.submit(get("/b")));
+        h.poll_session();
+        let error = ready(poll(submission.as_mut())).err().expect(what);
+        assert_eq!(
+            error.code(),
+            HttpErrorCode::INVALID_STATE_TRANSITION,
+            "{what}"
+        );
+        assert!(!submission.request_unprocessed(), "{what}");
+        assert_eq!(end_error(ends.send_ended()).code(), error.code(), "{what}");
+        assert_eq!(
+            end_error(ends.receive_ended()).code(),
+            error.code(),
+            "{what}"
+        );
+        assert!(ready(poll(last.as_mut())).is_ok(), "{what}");
+        assert_eq!(h.requests_opened(), 1, "{what}");
+    }
+
+    // The peer offered datagrams, but this connection did not turn them on.
+    let mut h = Harness::new();
+    let state = hooks();
+    let (submission, _producer) = h.datagram_submission(extended_connect(), &state);
+    let OwnedH3DatagramSubmission { submission, ends } = submission;
+    let mut submission = pin!(submission);
+    h.event(ConnEvent::Connected);
+    let error = ready(poll(submission.as_mut()))
+        .err()
+        .expect("the submission fails before the peer's SETTINGS matter");
+    assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
+    assert!(!submission.request_unprocessed());
+    assert!(end(ends.send_ended()).is_err());
+    assert_eq!(h.requests_opened(), 0);
+}
+
+/// Datagrams route by Quarter Stream ID, nonzero ones included, and the session drains a
+/// whole batch into the hooks. They go both ways before the response head too, since the
+/// stream's sides are open and the caller decides when its tunnel may carry them.
+#[test]
+fn client_datagrams_route_to_their_tunnel_and_back() {
+    let mut h = Harness::offering_datagrams();
+    let (_get, _response) = h.commit(get("/a"));
+    let state = hooks();
+    let (id, response, _producer, _ends) = h.commit_datagrams(&state);
+    assert_eq!(id, client_bidi(1), "the tunnel is stream 4");
+    h.pull(id);
+
+    // Quarter Stream ID 1, a context the session does not read, then the payload. Both
+    // datagrams of the batch arrive, and they do not schedule a poll.
+    let wakes = h.datagram_wakes();
+    h.datagrams_readable(&[b"\x01\x00one", b"\x01\x00two"]);
+    assert_eq!(
+        received_datagrams(&state),
+        [
+            Bytes::from_static(b"\x00one"),
+            Bytes::from_static(b"\x00two")
+        ]
+    );
+    assert_eq!(
+        h.datagram_wakes(),
+        wakes,
+        "a received datagram does not wake the driver"
+    );
+    assert!(h.conn.datagrams.is_empty(), "the batch is drained");
+
+    queue_datagrams(&state, &[b"\x00up"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x01\x00up")]);
+    assert_eq!(state.borrow().max_sizes, [1199]);
+
+    // A poll that waits registers its waker, and queueing a datagram fires it.
+    let wakes = h.datagram_wakes();
+    queue_datagrams(&state, &[b"again"]);
+    assert_eq!(h.datagram_wakes(), wakes + 1);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(sink.pushed.len(), 2);
+
+    // The tunnel still carries datagrams once its 2xx has arrived and been read.
+    h.receive(id, &headers_frame(OK), false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    h.datagram(b"\x01down");
+    assert_eq!(received_datagrams(&state).len(), 3);
+}
+
+/// Only a request with datagram hooks gets them. An unknown stream, a GET, a plain
+/// CONNECT, an Extended CONNECT without hooks and a stream that has closed all drop theirs
+/// without a connection error, and they do not get a waker.
+#[test]
+fn client_datagrams_reach_only_requests_with_hooks() {
+    let mut h = Harness::offering_datagrams();
+    let (_get, _r) = h.commit(get("/a"));
+    let (_plain, _r) = h.commit(plain_connect());
+    let (_bare, _r) = h.commit(extended_connect());
+    let state = hooks();
+    let (id, response, producer, _ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    assert_eq!(h.session().core.datagram_wakers(), 1);
+
+    // Streams 0, 4 and 8 do not carry hooks, 12 is the tunnel, and 20 was never opened.
+    h.datagrams_readable(&[
+        b"\x00get",
+        b"\x01connect",
+        b"\x02bare",
+        b"\x05unknown",
+        b"\x03tunnel",
+    ]);
+    assert_eq!(received_datagrams(&state), [Bytes::from_static(b"tunnel")]);
+    assert_eq!(h.closed(), None);
+
+    // The tunnel ends and its stream closes, so its state leaves with the exchange.
+    producer.body(bytes(b""), 0, true);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), true);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    h.ready_edge(id, StreamReady::Closed);
+    assert_eq!(h.session().core.datagram_wakers(), 0);
+    assert_eq!(h.session().core.datagram_queue_len(), 0);
+    h.datagram(b"\x03late");
+    assert_eq!(received_datagrams(&state).len(), 1);
+    assert_eq!(h.closed(), None);
+}
+
+/// A Quarter Stream ID that does not decode, or that runs past the largest stream, closes
+/// the connection. With datagrams off the session drains and drops every datagram instead,
+/// malformed ones included, so an exact transport that takes frames cannot fill its queue.
+#[test]
+fn a_malformed_quarter_stream_id_is_a_datagram_error_on_the_client() {
+    for (datagram, closed) in [
+        (&b"\xcf\xff\xff\xff\xff\xff\xff\xff\x00"[..], None),
+        (
+            &b"\xd0\x00\x00\x00\x00\x00\x00\x00\x00"[..],
+            Some(H3ErrorCode::DATAGRAM_ERROR.as_u64()),
+        ),
+        (&b"\x40"[..], Some(H3ErrorCode::DATAGRAM_ERROR.as_u64())),
+        (&b""[..], Some(H3ErrorCode::DATAGRAM_ERROR.as_u64())),
+    ] {
+        let mut h = Harness::offering_datagrams();
+        h.datagram(datagram);
+        assert_eq!(h.closed(), closed, "{datagram:02x?}");
+    }
+
+    let mut h = Harness::connected();
+    h.datagrams_readable(&[b"\x00up", b"\x40", b""]);
+    assert!(h.conn.datagrams.is_empty(), "the queue is drained");
+    assert_eq!(h.closed(), None);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+}
+
+/// Two tunnels take turns through the shared ready queue, with room for one datagram in
+/// each driver poll. The tunnel a poll did not reach goes first in the next one.
+/// Receiving keeps them apart as well, and a FIN that closes one tunnel's receive side
+/// leaves the other receiving only its own datagrams.
+#[test]
+fn two_client_tunnels_take_turns_with_room_for_one_datagram() {
+    let mut h = Harness::offering_datagrams();
+    let mut tunnels = Vec::new();
+    for payloads in [
+        &[&b"a1"[..], b"a2", b"a3"][..],
+        &[&b"b1"[..], b"b2", b"b3"][..],
+    ] {
+        let state = hooks();
+        state.borrow_mut().burst = Some(1);
+        let (id, response, producer, ends) = h.commit_datagrams(&state);
+        h.pull(id);
+        queue_datagrams(&state, payloads);
+        tunnels.push((id, state, response, producer, ends));
+    }
+    // Each frame is 5 bytes: type, Length, Quarter Stream ID and two bytes.
+    let mut pushed = Vec::new();
+    for _ in 0..6 {
+        let mut sink = FakeDatagramSink::new(1200, 5);
+        let _ = h.pull_datagrams(&mut sink);
+        pushed.extend(sink.pushed);
+    }
+    assert_eq!(
+        pushed,
+        [
+            Bytes::from_static(b"\x00a1"),
+            Bytes::from_static(b"\x01b1"),
+            Bytes::from_static(b"\x00a2"),
+            Bytes::from_static(b"\x01b2"),
+            Bytes::from_static(b"\x00a3"),
+            Bytes::from_static(b"\x01b3"),
+        ]
+    );
+
+    // Interleaved datagrams with distinct payloads reach only their own tunnel.
+    for (id, ..) in &tunnels {
+        let id = *id;
+        h.receive(id, &headers_frame(OK), false);
+    }
+    h.datagrams_readable(&[
+        b"\x00down-a1",
+        b"\x01down-b1",
+        b"\x00down-a2",
+        b"\x01down-b2",
+    ]);
+    assert_eq!(
+        received_datagrams(&tunnels[0].1),
+        [
+            Bytes::from_static(b"down-a1"),
+            Bytes::from_static(b"down-a2")
+        ]
+    );
+    assert_eq!(
+        received_datagrams(&tunnels[1].1),
+        [
+            Bytes::from_static(b"down-b1"),
+            Bytes::from_static(b"down-b2")
+        ]
+    );
+
+    // A FIN closes the first tunnel's receive side. The second keeps receiving, and
+    // it does not take the first tunnel's late datagram.
+    h.receive(tunnels[0].0, &[], true);
+    assert!(
+        end(tunnels[0].4.receive_ended()).is_ok(),
+        "the FIN is the first tunnel's clean receive end"
+    );
+    assert_open(tunnels[1].4.receive_ended(), "the second tunnel");
+    h.datagrams_readable(&[b"\x00late-a", b"\x01down-b3"]);
+    assert_eq!(received_datagrams(&tunnels[0].1).len(), 2);
+    assert_eq!(
+        received_datagrams(&tunnels[1].1),
+        [
+            Bytes::from_static(b"down-b1"),
+            Bytes::from_static(b"down-b2"),
+            Bytes::from_static(b"down-b3")
+        ]
+    );
+    drop(tunnels);
+}
+
+/// The sink an exchange pushes through deducts the Quarter Stream ID, refuses what is too
+/// long without wedging the tunnel, and maps the transport's refusals. A full sink keeps
+/// the exchange queued until it has room.
+#[test]
+fn the_client_sink_bounds_a_datagram_and_keeps_a_full_one_queued() {
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, _response, _producer, _ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    let longest = vec![7u8; 1199];
+    queue_datagrams(&state, &[&vec![7u8; 1200], &longest, b"after"]);
+    let mut sink = FakeDatagramSink::new(1200, 1 << 20);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().errors, [DatagramPushError::TooLarge]);
+    assert_eq!(
+        sink.pushed.len(),
+        2,
+        "an oversized datagram does not wedge the tunnel"
+    );
+    assert_eq!(sink.pushed[0].len(), 1200);
+
+    for (refusal, error) in [
+        (DatagramError::TooLarge, DatagramPushError::TooLarge),
+        (DatagramError::TooManyParts, DatagramPushError::TooLarge),
+        (DatagramError::Unsupported, DatagramPushError::Closed),
+        (DatagramError::Closed, DatagramPushError::Closed),
+    ] {
+        sink.refusal = Some(refusal);
+        queue_datagrams(&state, &[b"x"]);
+        let _ = h.pull_datagrams(&mut sink);
+        assert_eq!(state.borrow().errors.last(), Some(&error), "{refusal:?}");
+    }
+    sink.refusal = None;
+
+    // Room for one small frame: the second push finds the sink full and keeps its datagram.
+    queue_datagrams(&state, &[b"a1", b"a2"]);
+    let mut sink = FakeDatagramSink::new(1200, 5);
+    assert!(h.pull_datagrams(&mut sink).is_ready());
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00a1")]);
+    assert_eq!(state.borrow().errors.last(), Some(&DatagramPushError::Full));
+    assert_eq!(h.session().core.datagram_queue_len(), 1);
+    sink.allowance = 4096;
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(sink.pushed.len(), 2);
+
+    // A sink that does not take datagrams at all leaves the queue where it stands.
+    queue_datagrams(&state, &[b"held"]);
+    let polls = state.borrow().polls;
+    let mut sink = FakeDatagramSink::new(0, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, polls);
+    assert_eq!(h.session().core.datagram_queue_len(), 1);
+}
+
+/// Datagrams follow each side of the stream on its own. An upload FIN ends sending and
+/// leaves receiving open, a response FIN does the reverse, and STOP_SENDING takes the send
+/// side away while the response stays open, which is the case a single closed flag misses.
+#[test]
+fn client_datagrams_follow_the_open_sides_of_the_stream() {
+    // The upload ends first.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    producer.body(bytes(b"up"), 0, true);
+    h.pull(id);
+    assert!(end(ends.send_ended()).is_ok(), "a FIN is a clean send end");
+    assert_open(ends.receive_ended(), "the receive side");
+    let polls = state.borrow().polls;
+    queue_datagrams(&state, &[b"late"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(
+        state.borrow().polls,
+        polls,
+        "the hooks are not polled again"
+    );
+    assert!(sink.pushed.is_empty());
+    h.datagram(b"\x00still down");
+    assert_eq!(received_datagrams(&state).len(), 1, "receiving goes on");
+
+    // The response ends first, with a whole tunnel response.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    let mut wire = headers_frame(OK);
+    wire.extend(data_frame(b"down"));
+    h.receive(id, &wire, true);
+    assert!(
+        end(ends.receive_ended()).is_ok(),
+        "a FIN is a clean receive end"
+    );
+    assert_open(ends.send_ended(), "the send side");
+    h.datagram(b"\x00late");
+    assert!(
+        received_datagrams(&state).is_empty(),
+        "later datagrams drop"
+    );
+    queue_datagrams(&state, &[b"still up"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00still up")]);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    assert_eq!(reader.chunk(100), (b"down".to_vec(), true));
+
+    // STOP_SENDING takes only the send side, and the end carries the peer's raw code.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), false);
+    let code = H3ErrorCode::EXCESSIVE_LOAD;
+    h.conn.get(id).peer_stopped = Some(code.as_u64());
+    h.ready_edge(id, StreamReady::Stopped { code: app(code) });
+    let error = end_error(ends.send_ended());
+    let failure = failure_of(&error);
+    assert_eq!(
+        (
+            failure.kind(),
+            failure.scope(),
+            failure.initiator(),
+            failure.code()
+        ),
+        (
+            H3FailureKind::Stream,
+            H3FailureScope::Stream,
+            Initiator::Peer,
+            Some(code.as_u64())
+        )
+    );
+    assert_open(ends.receive_ended(), "the response");
+    let polls = state.borrow().polls;
+    queue_datagrams(&state, &[b"late"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, polls);
+    h.datagram(b"\x00down");
+    assert_eq!(received_datagrams(&state).len(), 1);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200, "the response stayed open");
+
+    // A FIN before the final head fails only the receive side.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, _response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &[], true);
+    assert_eq!(
+        end_error(ends.receive_ended()).code(),
+        HttpErrorCode::PROTOCOL_ERROR
+    );
+    assert_open(ends.send_ended(), "the send side");
+    queue_datagrams(&state, &[b"up"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(sink.pushed.len(), 1);
+}
+
+/// A non-2xx answer is an ordinary response, and datagrams still follow the stream's sides
+/// rather than the status: one moves in each direction while the 403 is still open, and
+/// only its FIN and the upload's FIN end them. The caller reads the head and decides what
+/// its tunnel may do.
+#[test]
+fn a_non_2xx_answer_ends_datagrams_only_with_its_stream() {
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    let mut wire = headers_frame(&[(":status", "403"), ("content-length", "2")]);
+    wire.extend(data_frame(b"no"));
+    h.receive(id, &wire, false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 403);
+    assert_open(ends.receive_ended(), "the receive side");
+    assert_open(ends.send_ended(), "the send side");
+    h.datagram(b"\x00down");
+    assert_eq!(
+        received_datagrams(&state),
+        [Bytes::from_static(b"down")],
+        "a datagram arrives while the 403 is open"
+    );
+    queue_datagrams(&state, &[b"up"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(
+        sink.pushed,
+        [Bytes::from_static(b"\x00up")],
+        "a datagram goes out while the 403 is open"
+    );
+    h.receive(id, &[], true);
+    assert!(end(ends.receive_ended()).is_ok());
+    assert_open(ends.send_ended(), "the upload");
+    producer.body(bytes(b""), 0, true);
+    h.pull(id);
+    assert!(end(ends.send_ended()).is_ok());
+    assert_eq!(h.closed(), None);
+}
+
+/// Every way a tunnel can end resolves both ends, with the failure the session computed for
+/// the request. A side that ended cleanly first keeps its clean end.
+#[test]
+fn resets_goaway_close_and_session_drop_end_a_datagram_tunnel() {
+    // A peer reset ends both sides with its raw code.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, _response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), false);
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::CONNECT_ERROR),
+            final_size: 0,
+        },
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        let failure = failure_of(&error);
+        assert_eq!(
+            (failure.kind(), failure.initiator(), failure.code()),
+            (
+                H3FailureKind::Stream,
+                Initiator::Peer,
+                Some(H3ErrorCode::CONNECT_ERROR.as_u64())
+            )
+        );
+    }
+    h.datagram(b"\x00late");
+    assert!(received_datagrams(&state).is_empty());
+
+    // A reset after the response FIN leaves the clean receive end alone.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, _response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), true);
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::CONNECT_ERROR),
+            final_size: 0,
+        },
+    );
+    assert!(end(ends.receive_ended()).is_ok());
+    assert!(end(ends.send_ended()).is_err());
+
+    // A GOAWAY keeps an included tunnel carrying datagrams on the draining connection, and
+    // ends an excluded one with the GOAWAY failure.
+    let mut h = Harness::offering_datagrams();
+    let kept = hooks();
+    let (id, _response, _producer, kept_ends) = h.commit_datagrams(&kept);
+    h.pull(id);
+    let excluded = hooks();
+    let (later, _response, _producer, excluded_ends) = h.commit_datagrams(&excluded);
+    h.pull(later);
+    h.receive(server_uni(0), &encoded(Frame::Goaway(4)), false);
+    for error in [
+        end_error(excluded_ends.send_ended()),
+        end_error(excluded_ends.receive_ended()),
+    ] {
+        assert_eq!(failure_of(&error).kind(), H3FailureKind::Goaway);
+    }
+    assert_open(kept_ends.send_ended(), "the included tunnel");
+    queue_datagrams(&kept, &[b"up"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00up")]);
+    h.datagram(b"\x00down");
+    assert_eq!(received_datagrams(&kept).len(), 1);
+    assert_eq!(h.closed(), None, "the tunnel keeps the connection open");
+
+    // A peer close ends a live tunnel and a queued one with the close's failure.
+    let mut h = Harness::offering_datagrams();
+    h.conn.bi_limit = 1;
+    let state = hooks();
+    let (first, _producer) = h.datagram_submission(extended_connect(), &state);
+    let queued_state = hooks();
+    let (queued, _producer) = h.datagram_submission(extended_connect(), &queued_state);
+    let OwnedH3DatagramSubmission { submission, ends } = first;
+    let mut submission = pin!(submission);
+    h.poll_session();
+    let _response = ready(poll(submission.as_mut())).expect("the first tunnel commits");
+    h.pull(client_bidi(0));
+    let queued_ends = queued.ends;
+    let mut queued_submission = pin!(queued.submission);
+    assert!(
+        poll(queued_submission.as_mut()).is_pending(),
+        "the second waits for credit"
+    );
+    h.event(ConnEvent::Closed {
+        reason: CloseReason::Application {
+            code: app(H3ErrorCode::INTERNAL_ERROR),
+            reason: Bytes::new(),
+        },
+        initiator: Initiator::Peer,
+    });
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        let failure = failure_of(&error);
+        assert_eq!(
+            (failure.scope(), failure.initiator(), failure.code()),
+            (
+                H3FailureScope::Connection,
+                Initiator::Peer,
+                Some(H3ErrorCode::INTERNAL_ERROR.as_u64())
+            )
+        );
+    }
+    assert!(end(queued_ends.send_ended()).is_err());
+    assert!(end(queued_ends.receive_ended()).is_err());
+    assert!(ready(poll(queued_submission.as_mut())).is_err());
+    assert!(queued_submission.request_unprocessed());
+
+    // A dropped session resolves a live tunnel and a tunnel still queued behind stream
+    // credit, so a caller does not wait on a pending future.
+    let mut h = Harness::with(datagram_client_settings());
+    h.conn.bi_limit = 1;
+    let state = hooks();
+    let (first, _producer) = h.datagram_submission(extended_connect(), &state);
+    let queued_state = hooks();
+    let (queued, _producer) = h.datagram_submission(extended_connect(), &queued_state);
+    h.event(ConnEvent::Connected);
+    h.receive(
+        server_uni(0),
+        &control_stream(&datagram_peer_settings()),
+        false,
+    );
+    let OwnedH3DatagramSubmission { submission, ends } = first;
+    let mut submission = pin!(submission);
+    let _response = ready(poll(submission.as_mut())).expect("the first tunnel commits");
+    let OwnedH3DatagramSubmission {
+        submission: queued_submission,
+        ends: queued_ends,
+    } = queued;
+    let mut queued_submission = pin!(queued_submission);
+    assert!(poll(queued_submission.as_mut()).is_pending());
+    drop(h.session.take());
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+        end_error(queued_ends.send_ended()),
+        end_error(queued_ends.receive_ended()),
+    ] {
+        assert_eq!(failure_of(&error).kind(), H3FailureKind::SessionLost);
+    }
+    assert!(ready(poll(queued_submission.as_mut())).is_err());
+    assert!(queued_submission.request_unprocessed());
+}
+
+/// Local endings carry the cause the caller selected, and a stream that closes with its
+/// upload still open ends the send side rather than leaving the future pending.
+#[test]
+fn local_cancellation_and_a_closed_stream_end_datagrams() {
+    // Cancelling the request resets the stream and ends both sides with that cause.
+    let mut h = Harness::offering_datagrams();
+    let cancellation = CancellationSource::new();
+    let state = hooks();
+    let (submission, _producer) =
+        h.datagram_submission_with(extended_connect(), &state, cancellation.token());
+    let OwnedH3DatagramSubmission { submission, ends } = submission;
+    let mut submission = pin!(submission);
+    h.poll_session();
+    let _response = ready(poll(submission.as_mut())).expect("committed");
+    h.pull(client_bidi(0));
+    cancellation.request_cancellation();
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(client_bidi(0)).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    assert_eq!(
+        end_error(ends.send_ended()).code(),
+        HttpErrorCode::CORO_CANCELLED
+    );
+    assert_eq!(
+        end_error(ends.receive_ended()).code(),
+        HttpErrorCode::CORO_CANCELLED
+    );
+
+    // Cancelling the connection ends its tunnels with the connection's failure.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, _response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.handle.cancel();
+    h.poll_session();
+    assert_eq!(h.closed(), Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()));
+    assert_eq!(
+        end_error(ends.send_ended()).code(),
+        HttpErrorCode::CORO_CANCELLED
+    );
+    assert_eq!(
+        failure_of(&end_error(ends.receive_ended())).scope(),
+        H3FailureScope::Connection
+    );
+
+    // The response ended cleanly and the stream then closed with the upload open.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, _response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), true);
+    h.ready_edge(id, StreamReady::Closed);
+    assert!(end(ends.receive_ended()).is_ok());
+    let error = end_error(ends.send_ended());
+    assert_eq!(error.code(), HttpErrorCode::STREAM_CLOSED);
+    assert_eq!(failure_of(&error).kind(), H3FailureKind::Stream);
+    assert_eq!(
+        error.message(),
+        b"HTTP/3 stream closed before its upload ended",
+        "the send end describes the upload, not the response that ended cleanly"
+    );
+
+    // A tunnel whose reader stops reading resets, ends and all.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    drop(response);
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    assert!(end(ends.send_ended()).is_err());
+    assert!(end(ends.receive_ended()).is_err());
+}
+
+/// An observer that cancels the connection inside `capacity_available`, which a refusal
+/// runs, stops the commit queue where it stands. What follows the refused tunnel fails
+/// unprocessed with the cancellation, as `cancel` promises, rather than committing on a
+/// connection that is already cancelled.
+#[test]
+fn a_callback_that_cancels_the_connection_stops_the_commit_queue() {
+    // The handle sits in a cell the test clears, since the session's observer holding its
+    // own handle would keep the shared state alive for good.
+    struct Cancels(Rc<RefCell<Option<OwnedH3UpstreamHandle>>>);
+    impl OwnedUpstreamObserver for Cancels {
+        fn capacity_available(&self) {
+            if let Some(handle) = self.0.borrow().as_ref() {
+                handle.cancel();
+            }
+        }
+    }
+
+    let mut h = Harness::with(datagram_client_settings());
+    let state = hooks();
+    let (tunnel, _producer) = h.datagram_submission(extended_connect(), &state);
+    let OwnedH3DatagramSubmission { submission, ends } = tunnel;
+    let mut tunnel = pin!(submission);
+    let mut last = pin!(h.submit(get("/b")));
+    let held = Rc::new(RefCell::new(Some(h.handle.clone())));
+    h.handle
+        .set_observer(Rc::new(Cancels(Rc::clone(&held))))
+        .expect("the observer installs");
+    h.event(ConnEvent::Connected);
+    // The SETTINGS offer the tunnel but not its datagrams, so its refusal runs the observer.
+    h.receive(server_uni(0), &control_stream(&offering_settings()), false);
+    let error = ready(poll(tunnel.as_mut()))
+        .err()
+        .expect("the tunnel is refused");
+    assert_eq!(
+        failure_of(&error).kind(),
+        H3FailureKind::DatagramsNotOffered
+    );
+    assert!(end(ends.send_ended()).is_err());
+    let error = ready(poll(last.as_mut()))
+        .err()
+        .expect("the later request does not commit");
+    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+    assert!(last.request_unprocessed());
+    assert_eq!(
+        h.requests_opened(),
+        0,
+        "a stream did not open after the cancel"
+    );
+    assert!(
+        h.closed().is_some(),
+        "the connection closed in the same pass"
+    );
+    held.borrow_mut().take();
+}
+
+/// The datagram hooks run caller code too, so the session reads cancellation again at their
+/// boundaries: a hook that cancels stops the rest of a received batch and the rest of a
+/// datagram poll, and the session's next pass closes the connection.
+#[test]
+fn a_datagram_hook_that_cancels_stops_the_batch_and_the_poll() {
+    // In a received batch, and the same event's service pass closes the connection.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, _response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    let handle = h.handle.clone();
+    state.borrow_mut().on_received = Some(Rc::new(move || handle.cancel()));
+    h.datagrams_readable(&[b"\x00one", b"\x00two"]);
+    assert_eq!(
+        received_datagrams(&state),
+        [Bytes::from_static(b"one")],
+        "the second datagram is drained, not delivered"
+    );
+    assert!(h.conn.datagrams.is_empty());
+    assert!(h.closed().is_some());
+    assert_eq!(
+        end_error(ends.send_ended()).code(),
+        HttpErrorCode::CORO_CANCELLED
+    );
+
+    // In a poll, which does not have a transport to close the connection with. The poll
+    // stops before the next tunnel and returns Pending, and the wake the cancel queued closes it.
+    let mut h = Harness::offering_datagrams();
+    let first = hooks();
+    let (id, _response, _producer, _ends) = h.commit_datagrams(&first);
+    h.pull(id);
+    let second = hooks();
+    let (later, _response, _producer, later_ends) = h.commit_datagrams(&second);
+    h.pull(later);
+    queue_datagrams(&second, &[b"b1"]);
+    let handle = h.handle.clone();
+    first.borrow_mut().on_poll = Some(Rc::new(move || {
+        handle.cancel();
+        Poll::Pending
+    }));
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(first.borrow().polls, 1);
+    assert_eq!(
+        second.borrow().polls,
+        0,
+        "the poll did not reach a further tunnel"
+    );
+    assert!(sink.pushed.is_empty());
+    h.poll_session();
+    assert!(h.closed().is_some());
+    assert!(end(later_ends.send_ended()).is_err());
+
+    // A hook that cancels its own request loses the rest of the batch, and the session
+    // resets the stream in the same pass.
+    let mut h = Harness::offering_datagrams();
+    let cancellation = CancellationSource::new();
+    let state = hooks();
+    let (submission, _producer) =
+        h.datagram_submission_with(extended_connect(), &state, cancellation.token());
+    let OwnedH3DatagramSubmission { submission, ends } = submission;
+    let mut submission = pin!(submission);
+    h.poll_session();
+    let _response = ready(poll(submission.as_mut())).expect("committed");
+    let id = client_bidi(0);
+    h.pull(id);
+    state.borrow_mut().on_received = Some(Rc::new(move || {
+        cancellation.request_cancellation();
+    }));
+    h.datagrams_readable(&[b"\x00one", b"\x00two"]);
+    assert_eq!(received_datagrams(&state).len(), 1);
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+        "the service pass after the batch resets the request"
+    );
+    assert_eq!(
+        end_error(ends.receive_ended()).code(),
+        HttpErrorCode::CORO_CANCELLED
+    );
+    // A cancelled request is not polled for datagrams either.
+    let polls = state.borrow().polls;
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, polls);
+}
+
+/// Requests without hooks do not allocate datagram state, even when the connection offers
+/// datagrams, and a tunnel that passed hooks gets exactly one waker.
+#[test]
+fn requests_without_hooks_allocate_no_datagram_state() {
+    let mut h = Harness::offering_datagrams();
+    for _ in 0..20 {
+        let (id, _response) = h.commit(get("/a"));
+        h.pull(id);
+        h.receive(id, &headers_frame(OK), true);
+        h.ready_edge(id, StreamReady::Closed);
+        assert_eq!(h.session().core.datagram_wakers(), 0);
+    }
+    let state = hooks();
+    let (id, _response, _producer, _ends) = h.commit_datagrams(&state);
+    assert_eq!(h.session().core.datagram_wakers(), 1);
+    assert_eq!(
+        h.session().core.datagram_queue_len(),
+        0,
+        "the tunnel queues when its head is staged, not when it commits"
+    );
+    h.pull(id);
+    assert_eq!(h.session().core.datagram_queue_len(), 1);
+}
+
+/// A tunnel the session is about to reset does not carry more datagrams, whichever callback comes
+/// first. Dropping the response source queues the stream for the session, but the driver
+/// may poll datagrams before that pass runs.
+#[test]
+fn a_tunnel_whose_reader_stopped_carries_no_more_datagrams() {
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    drop(response);
+    queue_datagrams(&state, &[b"up"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, 0);
+    assert!(sink.pushed.is_empty());
+    h.datagram(b"\x00down");
+    assert!(received_datagrams(&state).is_empty());
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+        "the service pass after the batch resets the tunnel"
+    );
+    assert!(end(ends.send_ended()).is_err());
+}
+
+/// Submissions that never had a stream still resolve both ends: admission was already
+/// closed, the caller dropped the submission, its token fired, or its head was malformed.
+#[test]
+fn a_datagram_submission_without_a_stream_always_ends() {
+    // The reservation predates the drain, so the submission reaches a closed admission.
+    let h = Harness::offering_datagrams();
+    let state = hooks();
+    let reservation = h.handle.reserve_request().unwrap();
+    h.handle.close_when_idle().unwrap();
+    let mut head = HttpHeaderEvent::new(extended_connect(), false).unwrap();
+    let body =
+        HttpIngressBody::new(HttpStreamId::new(1), NoCallback, 1 << 20, Host::tokio()).unwrap();
+    assert!(body.initialize_body_only(head.headers_mut(), false));
+    let submission =
+        reservation.submit_with_datagrams(head, body, CancellationToken::never(), TestHooks(state));
+    assert!(end(submission.ends.send_ended()).is_err());
+    assert!(end(submission.ends.receive_ended()).is_err());
+    let mut submission = pin!(submission.submission);
+    assert!(ready(poll(submission.as_mut())).is_err());
+    assert!(submission.request_unprocessed());
+
+    let mut h = Harness::with(datagram_client_settings());
+    let state = hooks();
+    let (dropped, _producer) = h.datagram_submission(extended_connect(), &state);
+    let ends = dropped.ends.clone();
+    drop(dropped.submission);
+    assert_eq!(
+        end_error(ends.send_ended()).code(),
+        HttpErrorCode::CORO_CANCELLED
+    );
+    assert!(end(ends.receive_ended()).is_err());
+
+    let mut h = Harness::offering_datagrams();
+    let cancellation = CancellationSource::new();
+    let state = hooks();
+    let (submission, _producer) =
+        h.datagram_submission_with(extended_connect(), &state, cancellation.token());
+    cancellation.request_cancellation();
+    h.poll_session();
+    assert_eq!(
+        end_error(submission.ends.send_ended()).code(),
+        HttpErrorCode::CORO_CANCELLED
+    );
+
+    let mut h = Harness::offering_datagrams();
+    let mut malformed = extended_connect();
+    malformed.set_upgrade_protocol(b"web socket");
+    let state = hooks();
+    let (submission, _producer) = h.datagram_submission(malformed, &state);
+    h.poll_session();
+    assert_eq!(
+        end_error(submission.ends.send_ended()).code(),
+        HttpErrorCode::HEADER_PARSE_ERROR
+    );
+    assert_eq!(
+        end_error(submission.ends.receive_ended()).code(),
+        HttpErrorCode::HEADER_PARSE_ERROR
+    );
+}
+
+/// A head callback that cancels its own request runs before the stream has a cell to queue
+/// through. The commit queues the stream itself, so the next session pass resets the tunnel
+/// and ends its datagrams instead of leaving it live until a stream edge. A stream pull in
+/// between does not stage the head or a clean FIN, for a tunnel with an upload and a
+/// header-only one, and the tunnel does not queue for datagrams.
+#[test]
+fn a_head_callback_that_cancels_its_tunnel_still_resets_it() {
+    for header_only in [false, true] {
+        let mut h = Harness::offering_datagrams();
+        let state = hooks();
+        let held: Rc<RefCell<Option<OwnedH3ExclusiveSubmission>>> = Rc::default();
+        let mut head = HttpHeaderEvent::new(extended_connect(), header_only).unwrap();
+        let body = if header_only {
+            HttpIngressBody::header_only()
+        } else {
+            let body =
+                HttpIngressBody::new(HttpStreamId::new(1), NoCallback, 1 << 20, Host::tokio())
+                    .unwrap();
+            assert!(body.initialize_body_only(head.headers_mut(), false));
+            body
+        };
+        let callback_held = Rc::clone(&held);
+        head.set_egress_headers_callback(move |_| {
+            if let Some(submission) = callback_held.borrow().as_ref() {
+                submission.cancel(HttpError::with_message(
+                    HttpErrorCode::CANCEL,
+                    b"the tunnel is not wanted",
+                ));
+            }
+        });
+        let tunnel = h.handle.reserve_request().unwrap().submit_with_datagrams(
+            head,
+            body,
+            CancellationToken::never(),
+            TestHooks(Rc::clone(&state)),
+        );
+        let ends = tunnel.ends.clone();
+        *held.borrow_mut() = Some(tunnel.submission);
+        h.poll_session();
+        // The driver can pull the stream before the pass that resets it.
+        h.pull(client_bidi(0));
+        let stream = h.conn.get(client_bidi(0));
+        assert!(
+            stream.sent.is_empty() && !stream.finished,
+            "a cancelled tunnel does not stage its head or a FIN, header_only={header_only}"
+        );
+        assert_open(ends.send_ended(), "the send side");
+        assert_eq!(
+            h.session().core.datagram_queue_len(),
+            0,
+            "the tunnel does not queue for datagrams, header_only={header_only}"
+        );
+        h.poll_session();
+        assert_eq!(
+            h.conn.get(client_bidi(0)).reset,
+            Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+            "header_only={header_only}"
+        );
+        assert_eq!(
+            end_error(ends.send_ended()).code(),
+            HttpErrorCode::CANCEL,
+            "the cancellation ends the send side, not a clean FIN, header_only={header_only}"
+        );
+        assert_eq!(
+            end_error(ends.receive_ended()).code(),
+            HttpErrorCode::CANCEL,
+            "header_only={header_only}"
+        );
+        held.borrow_mut().take();
+    }
+}
+
+/// A waker that panics does not turn an ending the session already selected into a lost
+/// session. Each terminal transition finishes its outcomes and cleanup first, and the
+/// panic still reaches the caller after that teardown.
+#[test]
+fn a_panicking_waker_does_not_replace_a_selected_datagram_failure() {
+    // The submission's waiter panics during a capability refusal. Both ends still
+    // carry the refusal, and the submission reports it too.
+    let mut h = Harness::with(datagram_client_settings());
+    h.event(ConnEvent::Connected);
+    let state = hooks();
+    let (tunnel, _producer) = h.datagram_submission(extended_connect(), &state);
+    let OwnedH3DatagramSubmission { submission, ends } = tunnel;
+    let mut tunnel = pin!(submission);
+    wait_with_panicking_waker(tunnel.as_mut());
+    assert!(
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            h.receive(server_uni(0), &control_stream(&offering_settings()), false);
+        }))
+        .is_err(),
+        "the waker's panic propagates after the refusal"
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(
+            failure_of(&error).kind(),
+            H3FailureKind::DatagramsNotOffered
+        );
+    }
+    let error = ready(poll(tunnel.as_mut()))
+        .err()
+        .expect("the tunnel is refused");
+    assert_eq!(
+        failure_of(&error).kind(),
+        H3FailureKind::DatagramsNotOffered
+    );
+
+    // The send end's waiter panics during the same refusal, which is the ordering
+    // inside `end_both`. The drop fallback uses that same method, and a normal call
+    // graph does not reach the drop before the session selects an ending.
+    let mut h = Harness::with(datagram_client_settings());
+    h.event(ConnEvent::Connected);
+    let state = hooks();
+    let (tunnel, _producer) = h.datagram_submission(extended_connect(), &state);
+    let OwnedH3DatagramSubmission { submission, ends } = tunnel;
+    let mut tunnel = pin!(submission);
+    let mut send_ended = pin!(ends.send_ended());
+    wait_with_panicking_waker(send_ended.as_mut());
+    assert!(
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            h.receive(server_uni(0), &control_stream(&offering_settings()), false);
+        }))
+        .is_err(),
+        "the waker's panic propagates after the refusal"
+    );
+    assert_eq!(
+        failure_of(&end_error(ends.receive_ended())).kind(),
+        H3FailureKind::DatagramsNotOffered,
+        "the receive end keeps the refusal"
+    );
+    let error = ready(poll(send_ended.as_mut())).expect_err("the send side fails");
+    assert_eq!(
+        failure_of(&error).kind(),
+        H3FailureKind::DatagramsNotOffered
+    );
+    assert!(ready(poll(tunnel.as_mut())).is_err());
+
+    // A panicking waker among queued cancellations does not leave a cancelled sibling
+    // pending, and each tunnel keeps the cause its caller selected.
+    let mut h = Harness::with(datagram_client_settings());
+    let first_state = hooks();
+    let (first, _producer) = h.datagram_submission(extended_connect(), &first_state);
+    let second_state = hooks();
+    let (second, _producer) = h.datagram_submission(extended_connect(), &second_state);
+    first.submission.cancel(HttpError::with_message(
+        HttpErrorCode::CANCEL,
+        b"the first tunnel is not wanted",
+    ));
+    second.submission.cancel(HttpError::with_message(
+        HttpErrorCode::READ_TIMEOUT,
+        b"the second tunnel stalled",
+    ));
+    let OwnedH3DatagramSubmission {
+        submission,
+        ends: first_ends,
+    } = first;
+    let mut first = pin!(submission);
+    wait_with_panicking_waker(first.as_mut());
+    let OwnedH3DatagramSubmission {
+        submission: _second,
+        ends: second_ends,
+    } = second;
+    assert!(
+        panic::catch_unwind(AssertUnwindSafe(|| h.poll_session())).is_err(),
+        "the waker's panic propagates after both cancellations"
+    );
+    assert_eq!(
+        end_error(first_ends.send_ended()).code(),
+        HttpErrorCode::CANCEL
+    );
+    assert_eq!(
+        end_error(first_ends.receive_ended()).code(),
+        HttpErrorCode::CANCEL
+    );
+    assert_eq!(
+        end_error(second_ends.send_ended()).code(),
+        HttpErrorCode::READ_TIMEOUT,
+        "the sibling carries its own cause"
+    );
+    assert_eq!(
+        end_error(second_ends.receive_ended()).code(),
+        HttpErrorCode::READ_TIMEOUT
+    );
+
+    // A committed peer reset records the reset on the receive side even when the
+    // send end's waiter panics first. A response FIN that landed before the reset
+    // keeps its clean end.
+    for clean in [false, true] {
+        let mut h = Harness::offering_datagrams();
+        let state = hooks();
+        let (id, _response, _producer, ends) = h.commit_datagrams(&state);
+        h.pull(id);
+        h.receive(id, &headers_frame(OK), clean);
+        let mut send_ended = pin!(ends.send_ended());
+        wait_with_panicking_waker(send_ended.as_mut());
+        assert!(
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                h.ready_edge(
+                    id,
+                    StreamReady::Reset {
+                        code: app(H3ErrorCode::CONNECT_ERROR),
+                        final_size: 0,
+                    },
+                );
+            }))
+            .is_err(),
+            "the waker's panic propagates after the reset, clean={clean}"
+        );
+        let error = ready(poll(send_ended.as_mut())).expect_err("the send side fails");
+        assert_eq!(
+            (failure_of(&error).kind(), failure_of(&error).code()),
+            (
+                H3FailureKind::Stream,
+                Some(H3ErrorCode::CONNECT_ERROR.as_u64())
+            ),
+            "clean={clean}"
+        );
+        if clean {
+            assert!(
+                end(ends.receive_ended()).is_ok(),
+                "the prior FIN stays clean"
+            );
+        } else {
+            let error = end_error(ends.receive_ended());
+            assert_eq!(
+                (failure_of(&error).kind(), failure_of(&error).code()),
+                (
+                    H3FailureKind::Stream,
+                    Some(H3ErrorCode::CONNECT_ERROR.as_u64())
+                ),
+                "the receive side records the reset"
+            );
+        }
+    }
+}
+
+/// Hooks that return `Ready` without a successful push still get another poll. The
+/// driver polls again at once only after a push, so the session wakes it and returns
+/// `Pending`, unless the hook cancelled the connection.
+#[test]
+fn a_ready_hook_that_did_not_push_wakes_the_driver() {
+    // A burst of zero with a payload queued.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    state.borrow_mut().burst = Some(0);
+    let (id, _response, _producer, _ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    queue_datagrams(&state, &[b"a1"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    let wakes = h.datagram_wakes();
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, 1);
+    assert!(sink.pushed.is_empty());
+    assert_eq!(h.datagram_wakes(), wakes + 1, "the poll wakes the driver");
+    assert_eq!(
+        h.session().core.datagram_queue_len(),
+        1,
+        "the tunnel is queued again"
+    );
+
+    // The next poll does not need unrelated input, and a poll that pushes does not wake.
+    state.borrow_mut().burst = None;
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, 2);
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00a1")]);
+    assert_eq!(h.datagram_wakes(), wakes + 1);
+
+    // An oversized datagram refused before a small one that is still queued is not a
+    // push either, so the same wake carries the small one out.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    state.borrow_mut().burst = Some(1);
+    let (id, _response, _producer, _ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    queue_datagrams(&state, &[&vec![7u8; 1200], b"small"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    let wakes = h.datagram_wakes();
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, 1);
+    assert_eq!(state.borrow().errors, [DatagramPushError::TooLarge]);
+    assert!(sink.pushed.is_empty());
+    assert_eq!(
+        h.datagram_wakes(),
+        wakes + 1,
+        "a refused push still wakes the driver"
+    );
+    assert_eq!(h.session().core.datagram_queue_len(), 1);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00small")]);
+    assert_eq!(h.datagram_wakes(), wakes + 1);
+
+    // A hook that cancels the connection while returning `Ready` without pushing
+    // does not get an extra datagram wake, and the poll does not reach a subsequent tunnel.
+    let mut h = Harness::offering_datagrams();
+    let first = hooks();
+    let (id, _response, _producer, _ends) = h.commit_datagrams(&first);
+    h.pull(id);
+    let second = hooks();
+    let (later, _response, _producer, later_ends) = h.commit_datagrams(&second);
+    h.pull(later);
+    queue_datagrams(&second, &[b"b1"]);
+    let handle = h.handle.clone();
+    first.borrow_mut().on_poll = Some(Rc::new(move || {
+        handle.cancel();
+        Poll::Ready(())
+    }));
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    let wakes = h.datagram_wakes();
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(first.borrow().polls, 1);
+    assert_eq!(second.borrow().polls, 0, "the poll stops subsequent hooks");
+    assert!(sink.pushed.is_empty());
+    assert_eq!(
+        h.datagram_wakes(),
+        wakes,
+        "cancellation suppresses the extra datagram wake"
+    );
+    h.poll_session();
+    assert!(
+        h.closed().is_some(),
+        "the next session pass closes the connection"
+    );
+    assert!(end(later_ends.send_ended()).is_err());
+}
+
+/// An upload failure starts in `poll_send` and finishes in a later service pass, since
+/// a send sink cannot reset the stream. The tunnel does not carry datagrams in either
+/// direction during that interval, and both still-open ends then carry the upload's
+/// error.
+#[test]
+fn a_tunnel_whose_upload_failed_carries_no_more_datagrams() {
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    producer.body(bytes(b"part"), 0, false);
+    h.pull(id);
+    producer.abort(HttpErrorCode::READ_TIMEOUT, b"the upload stalled");
+    // This pull records the failure and queues the stream. A service pass has not run yet.
+    h.pull(id);
+    assert_eq!(h.conn.get(id).reset, None, "the stream has not reset yet");
+    assert_open(ends.send_ended(), "the send side");
+    assert_open(ends.receive_ended(), "the receive side");
+
+    queue_datagrams(&state, &[b"up"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(
+        state.borrow().polls,
+        0,
+        "the poll does not invoke the hooks"
+    );
+    assert!(sink.pushed.is_empty());
+
+    // The received batch runs before the event's service pass, so this datagram lands
+    // in the same interval. The pass that follows it resets the stream.
+    h.datagram(b"\x00down");
+    assert!(
+        received_datagrams(&state).is_empty(),
+        "a received datagram drops during the interval"
+    );
+    let stream = h.conn.get(id);
+    let cancelled = Some(H3ErrorCode::REQUEST_CANCELLED.as_u64());
+    assert_eq!((stream.reset, stream.stop_sending), (cancelled, cancelled));
+    assert_eq!(
+        end_error(ends.send_ended()).code(),
+        HttpErrorCode::READ_TIMEOUT,
+        "the send end carries the upload's error"
+    );
+    assert_eq!(
+        end_error(ends.receive_ended()).code(),
+        HttpErrorCode::READ_TIMEOUT,
+        "the receive end carries it too, not a generic close"
+    );
+    let error = reader.body_failure().expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+}
+
+/// A datagram poll that cancels its own request leaves the stream pull that follows
+/// with a body ready and not to stage it. The reset in the next service pass owns the
+/// ending, so a ready end of message does not turn into a clean FIN.
+#[test]
+fn a_datagram_hook_that_cancels_its_request_stops_the_stream_pull() {
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    let sent = h.conn.get(id).sent.len();
+    assert!(sent > 0, "the head is staged while the tunnel is live");
+    producer.body(bytes(b"up"), 0, true);
+    // The request's own control selects the cause. A cancellation token would turn
+    // the upload's next read into an error inside the transfer, which would hide
+    // whether the session itself stops the pull.
+    let control = response.control.clone();
+    state.borrow_mut().on_poll = Some(Rc::new(move || {
+        control.cancel(HttpError::new(HttpErrorCode::CANCEL));
+        Poll::Pending
+    }));
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, 1);
+
+    h.pull(id);
+    let stream = h.conn.get(id);
+    assert_eq!(
+        (stream.sent.len(), stream.finished),
+        (sent, false),
+        "the pull after the cancellation does not stage the body or a FIN"
+    );
+    assert_open(ends.send_ended(), "the send side");
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    assert_eq!(end_error(ends.send_ended()).code(), HttpErrorCode::CANCEL);
+    assert_eq!(
+        end_error(ends.receive_ended()).code(),
+        HttpErrorCode::CANCEL
+    );
+}
+
+/// A body source that cancels during its own poll does not get what it returned staged,
+/// whether it cancelled the request or the connection and whether the event was data
+/// or the end of the message. The session does not poll the source again and it does
+/// not record a clean send end. An error that the same poll returns keeps the upload's
+/// error path, which the reset puts before the cancellation.
+#[test]
+fn an_upload_that_cancels_during_its_poll_does_not_stage_what_it_returned() {
+    for connection in [false, true] {
+        for eom in [false, true] {
+            let mut h = Harness::offering_datagrams();
+            let state = hooks();
+            let (id, response, script, ends) = h.commit_scripted_datagrams(&state);
+            h.pull(id);
+            let sent = h.conn.get(id).sent.len();
+            let polls = script.polls.get();
+            let control = response.control.clone();
+            let handle = h.handle.clone();
+            *script.on_poll.borrow_mut() = Some(Rc::new(move || {
+                if connection {
+                    handle.cancel();
+                } else {
+                    control.cancel(HttpError::with_message(
+                        HttpErrorCode::CANCEL,
+                        b"the tunnel is not wanted",
+                    ));
+                }
+            }));
+            script.give(HttpBodyEvent::body(bytes(b"up"), eom));
+            h.pull(id);
+            let stream = h.conn.get(id);
+            assert_eq!(
+                (stream.sent.len(), stream.finished),
+                (sent, false),
+                "the returned event is discarded, connection={connection} eom={eom}"
+            );
+            assert_eq!(
+                script.polls.get(),
+                polls + 1,
+                "the source is not polled again, connection={connection} eom={eom}"
+            );
+            assert_open(ends.send_ended(), "the send side");
+            h.poll_session();
+            if connection {
+                assert_eq!(h.closed(), Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()));
+                assert_eq!(
+                    end_error(ends.send_ended()).code(),
+                    HttpErrorCode::CORO_CANCELLED,
+                    "eom={eom}"
+                );
+            } else {
+                assert_eq!(
+                    h.conn.get(id).reset,
+                    Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+                    "eom={eom}"
+                );
+                assert_eq!(
+                    end_error(ends.send_ended()).code(),
+                    HttpErrorCode::CANCEL,
+                    "the cancellation ends the send side, eom={eom}"
+                );
+                assert_eq!(
+                    end_error(ends.receive_ended()).code(),
+                    HttpErrorCode::CANCEL
+                );
+            }
+        }
+    }
+
+    // The poll that cancels the request also fails the upload, and the upload's error
+    // still wins the reset.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, script, ends) = h.commit_scripted_datagrams(&state);
+    h.pull(id);
+    let control = response.control.clone();
+    *script.on_poll.borrow_mut() = Some(Rc::new(move || {
+        control.cancel(HttpError::new(HttpErrorCode::CANCEL));
+    }));
+    script.give_error(HttpError::with_message(
+        HttpErrorCode::READ_TIMEOUT,
+        b"the upload stalled",
+    ));
+    h.pull(id);
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    assert_eq!(
+        end_error(ends.send_ended()).code(),
+        HttpErrorCode::READ_TIMEOUT,
+        "an upload failure keeps its precedence over the cancellation"
+    );
+    assert_eq!(
+        end_error(ends.receive_ended()).code(),
+        HttpErrorCode::READ_TIMEOUT
+    );
+}
+
+/// Cancelling the connection is a boundary for the work that a later callback would
+/// otherwise start: control stream credit that arrives after it does not open the
+/// control stream, and a stream edge does not run before the trailing service pass
+/// closes the connection. A close still finishes a whole response, which is a
+/// different event and keeps its own rule.
+#[test]
+fn a_cancelled_connection_does_not_open_its_control_stream_or_run_a_stream_edge() {
+    // Control stream credit arrives after the cancellation.
+    let mut h = Harness::new();
+    h.conn.uni_limit = 0;
+    h.event(ConnEvent::Connected);
+    assert!(h.conn.streams.is_empty());
+    h.handle.cancel();
+    h.conn.uni_limit = 1;
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Uni });
+    assert!(
+        !h.conn.streams.contains_key(&client_uni(0)),
+        "the control stream does not open on a cancelled connection"
+    );
+    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+
+    // A readable edge does not parse the response that the transport holds.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.conn.receive(id, &headers_frame(OK));
+    h.handle.cancel();
+    h.ready_edge(id, StreamReady::Readable);
+    assert_eq!(
+        h.conn.get(id).consumed,
+        0,
+        "the edge does not read the stream"
+    );
+    assert_eq!(h.closed(), Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()));
+    assert_eq!(
+        end_error(ends.receive_ended()).code(),
+        HttpErrorCode::CORO_CANCELLED
+    );
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+
+    // A reset edge does not replace the cancellation with the peer's code either.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, _response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.handle.cancel();
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::CONNECT_ERROR),
+            final_size: 0,
+        },
+    );
+    assert_eq!(
+        h.conn.get(id).reset,
+        None,
+        "the edge does not reset the stream"
+    );
+    assert_eq!(h.closed(), Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()));
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+        assert_eq!(failure_of(&error).scope(), H3FailureScope::Connection);
+    }
+}
+
+/// A 403 whose body does not match its content-length reports one error, not two:
+/// the response source and both still-open datagram ends carry the same
+/// `CONTENT_LENGTH_MISMATCH`, with the same typed failure, while the wire keeps
+/// H3_MESSAGE_ERROR. An overlong body and a FIN that arrives short agree on that.
+#[test]
+fn a_content_length_mismatch_ends_datagrams_with_the_response_error() {
+    for overlong in [true, false] {
+        let mut h = Harness::offering_datagrams();
+        let state = hooks();
+        let (id, response, _producer, ends) = h.commit_datagrams(&state);
+        h.pull(id);
+        let length = if overlong { "2" } else { "5" };
+        h.receive(
+            id,
+            &headers_frame(&[(":status", "403"), ("content-length", length)]),
+            false,
+        );
+        let mut reader = Reader::new(response);
+        assert_eq!(reader.status(), 403);
+        h.receive(
+            id,
+            &data_frame(if overlong { b"no!" } else { b"no" }),
+            !overlong,
+        );
+
+        let stream = h.conn.get(id);
+        assert_eq!(
+            stream.reset,
+            Some(H3ErrorCode::MESSAGE_ERROR.as_u64()),
+            "the wire code stays the message error, overlong={overlong}"
+        );
+        assert_eq!(
+            stream.stop_sending,
+            overlong.then_some(H3ErrorCode::MESSAGE_ERROR.as_u64()),
+            "overlong={overlong}"
+        );
+        assert_eq!(h.closed(), None, "overlong={overlong}");
+        let source = reader.body_failure().expect("the response fails");
+        let shape = |error: &HttpError| {
+            let failure = failure_of(error);
+            (
+                error.code(),
+                failure.kind(),
+                failure.scope(),
+                failure.initiator(),
+                failure.code(),
+            )
+        };
+        assert_eq!(
+            shape(&source),
+            (
+                HttpErrorCode::CONTENT_LENGTH_MISMATCH,
+                H3FailureKind::Stream,
+                H3FailureScope::Stream,
+                Initiator::Local,
+                Some(H3ErrorCode::MESSAGE_ERROR.as_u64()),
+            ),
+            "overlong={overlong}"
+        );
+        for side in [
+            end_error(ends.send_ended()),
+            end_error(ends.receive_ended()),
+        ] {
+            assert_eq!(
+                shape(&side),
+                shape(&source),
+                "the ends agree with the response source, overlong={overlong}"
+            );
+        }
+    }
+}
+
+/// A reader that stopped with a real code keeps that code on both datagram ends, and
+/// the session does not invent a typed failure for a local ending. Stopping without a
+/// code and dropping the source install `NO_ERROR`, so both keep `CANCEL` instead of
+/// reporting that as an error. A stop while a body read is still pending ends the
+/// tunnel in the same way, since the source reports that stop when it installs it and
+/// defers only its completion.
+#[test]
+fn a_stopped_reader_ends_datagrams_with_its_own_error() {
+    for (action, expected) in [
+        (0, HttpErrorCode::READ_TIMEOUT),
+        (1, HttpErrorCode::CANCEL),
+        (2, HttpErrorCode::CANCEL),
+    ] {
+        let mut h = Harness::offering_datagrams();
+        let state = hooks();
+        let (id, response, _producer, ends) = h.commit_datagrams(&state);
+        h.pull(id);
+        h.receive(id, &headers_frame(OK), false);
+        let mut reader = None;
+        if action == 2 {
+            drop(response);
+        } else {
+            let mut opened = Reader::new(response);
+            assert_eq!(opened.status(), 200);
+            let code = (action == 0).then_some(HttpErrorCode::READ_TIMEOUT);
+            opened
+                .owner
+                .source()
+                .expect("the source is owned")
+                .producer()
+                .stop_reading(code);
+            reader = Some(opened);
+        }
+        h.poll_session();
+        assert_eq!(
+            h.conn.get(id).reset,
+            Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+            "the wire code does not change, action={action}"
+        );
+        for error in [
+            end_error(ends.send_ended()),
+            end_error(ends.receive_ended()),
+        ] {
+            assert_eq!(error.code(), expected, "action={action}");
+            assert!(
+                H3Failure::of(&error).is_none(),
+                "a reader stop is a local ending, action={action}"
+            );
+        }
+        drop(reader);
+    }
+
+    // A pending capsule read is the normal state of a tunnel task. The first empty
+    // read suspends, and the second one waits, so the stop below defers the source's
+    // completion until that read retires. The tunnel still stops carrying datagrams
+    // at once, and the next service pass resets it with the reader's error.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    let event = ready(reader.body(u32::MAX)).unwrap();
+    assert!(matches!(event.kind(), HttpBodyEventKind::Suspend(_)));
+    drop(event);
+    assert!(reader.body(u32::MAX).is_pending(), "the capsule read waits");
+    reader
+        .owner
+        .source()
+        .expect("the source is owned")
+        .producer()
+        .stop_reading(Some(HttpErrorCode::READ_TIMEOUT));
+    assert_eq!(h.conn.get(id).reset, None, "the stream has not reset yet");
+    let sent = h.conn.get(id).sent.len();
+    producer.body(bytes(b"up"), 0, true);
+    h.pull(id);
+    assert_eq!(
+        (h.conn.get(id).sent.len(), h.conn.get(id).finished),
+        (sent, false),
+        "the stream pull stages nothing further"
+    );
+    queue_datagrams(&state, &[b"up"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, 0, "the hooks are not polled");
+    assert!(sink.pushed.is_empty());
+    // The batch runs before the event's service pass, so the datagram drops in the
+    // interval and the pass that follows it resets the stream.
+    h.datagram(b"\x00down");
+    assert!(received_datagrams(&state).is_empty());
+    let stream = h.conn.get(id);
+    let cancelled = Some(H3ErrorCode::REQUEST_CANCELLED.as_u64());
+    assert_eq!((stream.reset, stream.stop_sending), (cancelled, cancelled));
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(
+            error.code(),
+            HttpErrorCode::READ_TIMEOUT,
+            "both ends resolve while the read is still retained"
+        );
+        assert!(H3Failure::of(&error).is_none());
+    }
+    // Only now does the retained read retire, with the same error.
+    let error = ready(reader.body(u32::MAX))
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+
+    // Dropping the source takes the same callback while its read is retained. The
+    // source installs `NO_ERROR` for that drop, and the tunnel keeps `CANCEL`.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    drop(ready(reader.body(u32::MAX)).unwrap());
+    assert!(reader.body(u32::MAX).is_pending());
+    let mut retained = reader.body.take().expect("the read is retained");
+    drop(reader);
+    queue_datagrams(&state, &[b"up"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(state.borrow().polls, 0, "the hooks are not polled");
+    h.datagram(b"\x00down");
+    assert!(received_datagrams(&state).is_empty());
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(
+            error.code(),
+            HttpErrorCode::CANCEL,
+            "a dropped source does not report NO_ERROR as an error"
+        );
+    }
+    let error = ready(poll(Pin::new(&mut retained)))
+        .err()
+        .expect("the retained read fails");
+    assert_eq!(error.code(), HttpErrorCode::NO_ERROR);
+
+    // A drain owner does not install an error when the source drops, so the tunnel goes on
+    // while its read is retained. Stopping that drain installs `NO_ERROR` through the
+    // same deferred callback, and only then does the tunnel reset, with `CANCEL`.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    let drain = reader
+        .owner
+        .source()
+        .expect("the source is owned")
+        .drain_on_drop();
+    drop(ready(reader.body(u32::MAX)).unwrap());
+    assert!(reader.body(u32::MAX).is_pending());
+    let retained = reader.body.take().expect("the read is retained");
+    drop(reader);
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(id).reset,
+        None,
+        "the drain did not stop the tunnel"
+    );
+    h.datagram(b"\x00down");
+    assert_eq!(received_datagrams(&state).len(), 1);
+    assert_open(ends.receive_ended(), "the receive side");
+    assert!(drain.stop_draining());
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(error.code(), HttpErrorCode::CANCEL);
+    }
+    drop(retained);
+    drop(drain);
+}
+
+/// Teardown keeps a local ending that the session already has, under the precedence
+/// the reset applies, instead of replacing it with the connection's error. The
+/// connection's own outcome stays the connection error, a side that ended cleanly
+/// first stays clean, and a reader that stopped after the response ended does not
+/// take the upload with it.
+#[test]
+fn a_close_and_a_dropped_session_keep_the_local_ending() {
+    // The response FIN lands, the caller cancels the request, and the peer's close
+    // arrives before a session pass can reset the stream.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), true);
+    let control = response.control.clone();
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    control.cancel(HttpError::new(HttpErrorCode::READ_TIMEOUT));
+    h.event(ConnEvent::Closed {
+        reason: CloseReason::Application {
+            code: app(H3ErrorCode::INTERNAL_ERROR),
+            reason: Bytes::new(),
+        },
+        initiator: Initiator::Peer,
+    });
+    assert!(end(ends.receive_ended()).is_ok(), "the FIN stays clean");
+    let error = end_error(ends.send_ended());
+    assert_eq!(
+        error.code(),
+        HttpErrorCode::READ_TIMEOUT,
+        "the open side keeps the caller's cause"
+    );
+    assert!(H3Failure::of(&error).is_none());
+    h.event(ConnEvent::Drained);
+    let outcome = ready(poll(pin!(h.handle.closed()))).expect_err("the connection failed");
+    let failure = failure_of(&outcome);
+    assert_eq!(
+        (failure.scope(), failure.initiator(), failure.code()),
+        (
+            H3FailureScope::Connection,
+            Initiator::Peer,
+            Some(H3ErrorCode::INTERNAL_ERROR.as_u64())
+        ),
+        "the connection's outcome stays the close"
+    );
+
+    // The upload fails after the FIN, and the session goes before the pass that would
+    // have reset the stream.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, _response, producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), true);
+    producer.abort(HttpErrorCode::READ_TIMEOUT, b"the upload stalled");
+    h.pull(id);
+    drop(h.session.take());
+    assert!(end(ends.receive_ended()).is_ok(), "the FIN stays clean");
+    assert_eq!(
+        end_error(ends.send_ended()).code(),
+        HttpErrorCode::READ_TIMEOUT,
+        "the upload's error wins over the lost session"
+    );
+    let outcome = ready(poll(pin!(h.handle.closed()))).expect_err("the session is lost");
+    assert_eq!(failure_of(&outcome).kind(), H3FailureKind::SessionLost);
+
+    // An open response whose reader stopped, with the session dropped before a pass.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    reader
+        .owner
+        .source()
+        .expect("the source is owned")
+        .producer()
+        .stop_reading(Some(HttpErrorCode::READ_TIMEOUT));
+    drop(h.session.take());
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+    }
+
+    // A selected cause on an open response, and then the caller cancels the whole
+    // connection before the pass that drains the queued stream.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    response
+        .control
+        .cancel(HttpError::new(HttpErrorCode::READ_TIMEOUT));
+    h.handle.cancel();
+    h.poll_session();
+    assert_eq!(h.closed(), Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()));
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(
+            error.code(),
+            HttpErrorCode::READ_TIMEOUT,
+            "the request's cause wins over the connection's cancellation"
+        );
+    }
+
+    // The reader went after the response ended, so the upload still belongs to the
+    // connection's ending rather than to the reader.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), true);
+    drop(response);
+    let sent = h.conn.get(id).sent.len();
+    producer.body(bytes(b"still up"), 0, false);
+    h.pull(id);
+    assert!(
+        h.conn.get(id).sent.len() > sent,
+        "an upload goes on after a whole response, reader or not"
+    );
+    drop(h.session.take());
+    assert!(end(ends.receive_ended()).is_ok(), "the FIN stays clean");
+    let error = end_error(ends.send_ended());
+    assert_eq!(error.code(), HttpErrorCode::DROPPED);
+    assert_eq!(failure_of(&error).kind(), H3FailureKind::SessionLost);
+}
+
+/// STOP_SENDING with H3_REQUEST_REJECTED before any head rejects the whole tunnel,
+/// not only its send side: both ends carry the peer's raw code, and the request is
+/// unprocessed, so a caller can tell that a retry is safe.
+#[test]
+fn a_rejected_tunnel_before_its_head_ends_both_datagram_sides() {
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    let code = H3ErrorCode::REQUEST_REJECTED;
+    h.conn.get(id).peer_stopped = Some(code.as_u64());
+    h.ready_edge(id, StreamReady::Stopped { code: app(code) });
+    assert!(
+        response.control.request_unprocessed(),
+        "the peer did not process the request"
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(error.code(), HttpErrorCode::REFUSED_STREAM);
+        let failure = failure_of(&error);
+        assert_eq!(
+            (
+                failure.kind(),
+                failure.scope(),
+                failure.initiator(),
+                failure.code()
+            ),
+            (
+                H3FailureKind::Stream,
+                H3FailureScope::Stream,
+                Initiator::Peer,
+                Some(code.as_u64())
+            )
+        );
+    }
+    let stream = h.conn.get(id);
+    let cancelled = Some(H3ErrorCode::REQUEST_CANCELLED.as_u64());
+    assert_eq!((stream.reset, stream.stop_sending), (cancelled, cancelled));
+    assert_eq!(h.closed(), None);
+}
+
+/// A hook that panics unwinds to the driver, which drops the session, and that drop
+/// still resolves both ends. The poll hook panics through the taken ready queue, and
+/// the receive hook panics through the batch that the event would have finished.
+#[test]
+fn a_panicking_datagram_hook_still_ends_the_tunnel_when_the_session_drops() {
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, _response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    queue_datagrams(&state, &[b"up"]);
+    state.borrow_mut().on_poll = Some(Rc::new(|| panic!("the poll hook panics")));
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(
+        panic::catch_unwind(AssertUnwindSafe(|| h.pull_datagrams(&mut sink))).is_err(),
+        "the hook's panic reaches the driver"
+    );
+    assert_eq!(state.borrow().polls, 1);
+    drop(h.session.take());
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(error.code(), HttpErrorCode::DROPPED);
+        assert_eq!(failure_of(&error).kind(), H3FailureKind::SessionLost);
+    }
+
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, _response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    state.borrow_mut().on_received = Some(Rc::new(|| panic!("the receive hook panics")));
+    assert!(
+        panic::catch_unwind(AssertUnwindSafe(
+            || h.datagrams_readable(&[b"\x00one", b"\x00two"])
+        ))
+        .is_err(),
+        "the hook's panic reaches the driver"
+    );
+    assert_eq!(received_datagrams(&state).len(), 1);
+    drop(h.session.take());
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(failure_of(&error).kind(), H3FailureKind::SessionLost);
+    }
+}
+
+/// A stream edge from the peer does not replace a local ending that the session
+/// already has. The driver delivers the edge before the service pass that would have
+/// reset the stream, so the edge itself runs that reset, with its wire code, and one
+/// tunnel reports one cause on its response and on both ends. The peer's bookkeeping
+/// still runs first: a rejection before any head marks the request unprocessed unless
+/// the caller selected a cause, and the observer receives the peer's reset either way.
+#[test]
+fn a_peer_edge_keeps_the_local_ending_it_raced() {
+    for stopped in [true, false] {
+        for upload in [true, false] {
+            let mut h = Harness::offering_datagrams();
+            let state = hooks();
+            let (id, response, producer, ends) = h.commit_datagrams(&state);
+            h.pull(id);
+            h.receive(id, &headers_frame(OK), false);
+            let mut reader = Reader::new(response);
+            assert_eq!(reader.status(), 200);
+            let (expected, wire) = if upload {
+                producer.abort(HttpErrorCode::CONNECT_ERROR, b"the tunnel broke");
+                // This pull records the failure. A service pass has not run yet.
+                h.pull(id);
+                (HttpErrorCode::CONNECT_ERROR, H3ErrorCode::CONNECT_ERROR)
+            } else {
+                reader
+                    .owner
+                    .source()
+                    .expect("the source is owned")
+                    .producer()
+                    .stop_reading(Some(HttpErrorCode::READ_TIMEOUT));
+                (HttpErrorCode::READ_TIMEOUT, H3ErrorCode::REQUEST_CANCELLED)
+            };
+            assert_eq!(
+                h.conn.get(id).reset,
+                None,
+                "stopped={stopped} upload={upload}"
+            );
+            assert_open(ends.send_ended(), "the send side");
+            assert_open(ends.receive_ended(), "the receive side");
+            let code = H3ErrorCode::EXCESSIVE_LOAD;
+            if stopped {
+                h.conn.get(id).peer_stopped = Some(code.as_u64());
+                h.ready_edge(id, StreamReady::Stopped { code: app(code) });
+            } else {
+                h.ready_edge(
+                    id,
+                    StreamReady::Reset {
+                        code: app(code),
+                        final_size: 0,
+                    },
+                );
+            }
+            let stream = h.conn.get(id);
+            assert_eq!(
+                (stream.reset, stream.stop_sending),
+                (Some(wire.as_u64()), Some(wire.as_u64())),
+                "the local reset runs whole, stopped={stopped} upload={upload}"
+            );
+            for error in [
+                end_error(ends.send_ended()),
+                end_error(ends.receive_ended()),
+            ] {
+                assert_eq!(error.code(), expected, "stopped={stopped} upload={upload}");
+                assert!(
+                    H3Failure::of(&error).is_none(),
+                    "the peer's raw code does not appear, stopped={stopped} upload={upload}"
+                );
+            }
+            let error = reader.body_failure().expect("the response fails");
+            assert_eq!(error.code(), expected, "stopped={stopped} upload={upload}");
+            assert_eq!(h.closed(), None);
+        }
+    }
+
+    // A rejection before any head, with an upload failure the session already has.
+    // The peer still did not process the request, so the marking and the observer
+    // keep their rules while the error stays the upload's.
+    let mut h = Harness::offering_datagrams();
+    let observed = observe(&h);
+    let state = hooks();
+    let (id, response, producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    producer.abort(HttpErrorCode::READ_TIMEOUT, b"the upload stalled");
+    h.pull(id);
+    let code = H3ErrorCode::REQUEST_REJECTED;
+    h.conn.get(id).peer_stopped = Some(code.as_u64());
+    h.ready_edge(id, StreamReady::Stopped { code: app(code) });
+    assert!(
+        response.control.request_unprocessed(),
+        "the peer did not process the request"
+    );
+    assert_eq!(
+        observed.take(),
+        [format!(
+            "peer reset 1 {}",
+            HttpErrorCode::REFUSED_STREAM.as_u16()
+        )]
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+    }
+    observed.handle.take();
+
+    // A cause the caller selected keeps the exclusion: that cancellation does not
+    // become a retryable unprocessed request, and the observer still receives the reset.
+    let mut h = Harness::offering_datagrams();
+    let observed = observe(&h);
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    response
+        .control
+        .cancel(HttpError::new(HttpErrorCode::READ_TIMEOUT));
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::REQUEST_REJECTED),
+            final_size: 0,
+        },
+    );
+    assert!(!response.control.request_unprocessed());
+    assert_eq!(
+        observed.take(),
+        [format!(
+            "peer reset 1 {}",
+            HttpErrorCode::REFUSED_STREAM.as_u16()
+        )]
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+    }
+    observed.handle.take();
+
+    // A side that ended cleanly first keeps its clean end, while the open side takes
+    // the local error rather than the peer's.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, _response, producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), true);
+    producer.abort(HttpErrorCode::CONNECT_ERROR, b"the tunnel broke");
+    h.pull(id);
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::EXCESSIVE_LOAD),
+            final_size: 0,
+        },
+    );
+    assert!(end(ends.receive_ended()).is_ok(), "the FIN stays clean");
+    assert_eq!(
+        end_error(ends.send_ended()).code(),
+        HttpErrorCode::CONNECT_ERROR
+    );
+
+    // An ordinary request moves with tunnels, so its response keeps the upload's
+    // error when the peer's reset arrives first.
+    let mut h = Harness::connected();
+    let (id, response, producer) = h.commit_upload(post("/upload"));
+    h.pull(id);
+    producer.abort(HttpErrorCode::READ_TIMEOUT, b"the upload stalled");
+    h.pull(id);
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::EXCESSIVE_LOAD),
+            final_size: 0,
+        },
+    );
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+    assert!(H3Failure::of(&error).is_none());
+}
+
+/// A GOAWAY does not replace a local ending on a stream it excludes, whether the
+/// control stream delivers it on its own or a connection close carries it. Admission,
+/// the unprocessed marking and the connection's own outcome keep their rules.
+#[test]
+fn a_goaway_keeps_the_local_ending_it_raced() {
+    // The caller cancelled before any head, so the request is not unprocessed and it
+    // does not take the GOAWAY's refusal either.
+    let mut h = Harness::offering_datagrams();
+    let observed = observe(&h);
+    let state = hooks();
+    let (id, response, _producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    response
+        .control
+        .cancel(HttpError::new(HttpErrorCode::READ_TIMEOUT));
+    h.receive(server_uni(0), &encoded(Frame::Goaway(0)), false);
+    assert!(!response.control.request_unprocessed());
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+        assert!(H3Failure::of(&error).is_none());
+    }
+    let error = ready(Reader::new(response).head())
+        .err()
+        .expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+    // Admission closed before the exchange ended, and the observer received the reset.
+    assert!(h.handle.reserve_request().is_err());
+    assert_eq!(h.handle.peer_goaway(), Some(HttpErrorCode::NO_ERROR));
+    let log = observed.take();
+    assert!(
+        log.iter()
+            .any(|event| event.starts_with("admission closed")),
+        "{log:?}"
+    );
+    assert!(
+        log.iter().any(|event| event.starts_with("peer reset 1")),
+        "{log:?}"
+    );
+    observed.handle.take();
+
+    // A tunnel whose upload failed keeps its error and its wire code.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    producer.abort(HttpErrorCode::CONNECT_ERROR, b"the tunnel broke");
+    h.pull(id);
+    assert_eq!(h.conn.get(id).reset, None, "the stream has not reset yet");
+    h.receive(server_uni(0), &encoded(Frame::Goaway(0)), false);
+    let stream = h.conn.get(id);
+    let connect = Some(H3ErrorCode::CONNECT_ERROR.as_u64());
+    assert_eq!(
+        (stream.reset, stream.stop_sending),
+        (connect, connect),
+        "the tunnel keeps H3_CONNECT_ERROR on the wire"
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(error.code(), HttpErrorCode::CONNECT_ERROR);
+        assert!(H3Failure::of(&error).is_none());
+    }
+    let error = reader.body_failure().expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::CONNECT_ERROR);
+
+    // A queued submission keeps the cause its caller selected when the GOAWAY closes
+    // admission, while an included tunnel goes on carrying datagrams.
+    let mut h = Harness::offering_datagrams();
+    let kept = hooks();
+    let (id, _response, _producer, kept_ends) = h.commit_datagrams(&kept);
+    h.pull(id);
+    let mut queued = pin!(h.submit(get("/queued")));
+    queued.cancel(HttpError::new(HttpErrorCode::READ_TIMEOUT));
+    h.receive(server_uni(0), &encoded(Frame::Goaway(4)), false);
+    let error = ready(poll(queued.as_mut()))
+        .err()
+        .expect("the queued request fails");
+    assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+    assert!(!queued.request_unprocessed());
+    assert_open(kept_ends.send_ended(), "the included tunnel");
+    queue_datagrams(&kept, &[b"up"]);
+    let mut sink = FakeDatagramSink::new(1200, 4096);
+    assert!(h.pull_datagrams(&mut sink).is_pending());
+    assert_eq!(sink.pushed, [Bytes::from_static(b"\x00up")]);
+
+    // The close carries the GOAWAY: the control stream holds it without an edge, so
+    // finishing what is readable acts on it before the reads and the teardown that
+    // already kept a local ending. The connection's outcome stays the close.
+    let mut h = Harness::offering_datagrams();
+    let state = hooks();
+    let (id, response, producer, ends) = h.commit_datagrams(&state);
+    h.pull(id);
+    h.receive(id, &headers_frame(OK), false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    producer.abort(HttpErrorCode::CONNECT_ERROR, b"the tunnel broke");
+    h.pull(id);
+    h.conn.receive(server_uni(0), &encoded(Frame::Goaway(0)));
+    h.event(ConnEvent::Closed {
+        reason: CloseReason::Application {
+            code: app(H3ErrorCode::INTERNAL_ERROR),
+            reason: Bytes::new(),
+        },
+        initiator: Initiator::Peer,
+    });
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::CONNECT_ERROR.as_u64())
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(error.code(), HttpErrorCode::CONNECT_ERROR);
+        assert!(H3Failure::of(&error).is_none());
+    }
+    let error = reader.body_failure().expect("the response fails");
+    assert_eq!(error.code(), HttpErrorCode::CONNECT_ERROR);
+    h.event(ConnEvent::Drained);
+    let outcome = ready(poll(pin!(h.handle.closed()))).expect_err("the connection failed");
+    let failure = failure_of(&outcome);
+    assert_eq!(
+        (failure.scope(), failure.initiator(), failure.code()),
+        (
+            H3FailureScope::Connection,
+            Initiator::Peer,
+            Some(H3ErrorCode::INTERNAL_ERROR.as_u64())
+        ),
+        "the connection's outcome stays the close"
+    );
+}
+
+/// The misuse check runs when the session reaches a submission at the front of the
+/// queue. An ordinary head stays in place while stream credit is recorded as blocked,
+/// so its check waits then, and it does not wait before a refused open or the credit
+/// probe records that block. A tunnel behind an ordinary head waits in submission
+/// order, whatever the blocked gate would do with it at the front.
+#[test]
+fn the_credit_gate_holds_an_ordinary_head_once_it_is_recorded_blocked() {
+    // Reservations come first, since a peer that does not grant streams does not leave capacity
+    // to reserve against. The handshake's credit probe records the block, and the
+    // GET with hooks that follows it stays pending until credit returns.
+    let mut h = Harness::with(datagram_client_settings());
+    h.conn.bi_limit = 0;
+    let first = h
+        .handle
+        .reserve_request()
+        .expect("capacity before the handshake");
+    let second = h
+        .handle
+        .reserve_request()
+        .expect("capacity before the handshake");
+    h.event(ConnEvent::Connected);
+    assert_eq!(h.conn.open_refusals, 1, "the probe made its refused open");
+    let state = hooks();
+    let mut head = HttpHeaderEvent::new(get("/a"), false).unwrap();
+    let body =
+        HttpIngressBody::new(HttpStreamId::new(1), NoCallback, 1 << 20, Host::tokio()).unwrap();
+    assert!(body.initialize_body_only(head.headers_mut(), false));
+    let tunnel = first.submit_with_datagrams(
+        head,
+        body,
+        CancellationToken::never(),
+        TestHooks(Rc::clone(&state)),
+    );
+    let OwnedH3DatagramSubmission { submission, ends } = tunnel;
+    let mut submission = pin!(submission);
+    let mut last = pin!(second.submit_exclusive(
+        HttpHeaderEvent::new(get("/b"), true).unwrap(),
+        HttpIngressBody::header_only(),
+        CancellationToken::never(),
+    ));
+    h.poll_session();
+    assert!(
+        poll(submission.as_mut()).is_pending(),
+        "the ordinary head stays where it stands"
+    );
+    assert!(poll(last.as_mut()).is_pending());
+    assert_eq!(h.requests_opened(), 0);
+    h.conn.bi_limit = 1;
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Bi });
+    let error = ready(poll(submission.as_mut()))
+        .err()
+        .expect("the check runs once credit returns");
+    assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
+    assert!(!submission.request_unprocessed());
+    assert_eq!(end_error(ends.send_ended()).code(), error.code());
+    assert_eq!(end_error(ends.receive_ended()).code(), error.code());
+    assert!(
+        ready(poll(last.as_mut())).is_ok(),
+        "what follows it is not held"
+    );
+    assert_eq!(h.requests_opened(), 1);
+
+    // The same GET submitted before the handshake fails at the handshake, against a
+    // peer that does not grant bidirectional streams at all. The session has not recorded the
+    // block when the commit queue runs, since the session commits before it refreshes
+    // credit, so the check does not wait for credit that does not exist.
+    let mut h = Harness::with(datagram_client_settings());
+    h.conn.bi_limit = 0;
+    let state = hooks();
+    let (submission, _producer) = h.datagram_submission(get("/a"), &state);
+    let OwnedH3DatagramSubmission { submission, ends } = submission;
+    let mut submission = pin!(submission);
+    h.event(ConnEvent::Connected);
+    let error = ready(poll(submission.as_mut()))
+        .err()
+        .expect("the misuse check runs at the handshake");
+    assert_eq!(error.code(), HttpErrorCode::INVALID_STATE_TRANSITION);
+    assert!(!submission.request_unprocessed());
+    assert_eq!(end_error(ends.send_ended()).code(), error.code());
+    assert_eq!(h.requests_opened(), 0);
+
+    // An Extended CONNECT passes the blocked gate only at the front. Behind an
+    // ordinary head that the block holds, its capability refusal waits in submission
+    // order, and the SETTINGS that would refuse it do not reach past that head.
+    let mut h = Harness::with(datagram_client_settings());
+    h.conn.bi_limit = 0;
+    let ordinary = h.handle.reserve_request().unwrap();
+    let tunnel_slot = h.handle.reserve_request().unwrap();
+    h.event(ConnEvent::Connected);
+    let mut first = pin!(ordinary.submit_exclusive(
+        HttpHeaderEvent::new(get("/a"), true).unwrap(),
+        HttpIngressBody::header_only(),
+        CancellationToken::never(),
+    ));
+    let state = hooks();
+    let mut head = HttpHeaderEvent::new(extended_connect(), false).unwrap();
+    let body =
+        HttpIngressBody::new(HttpStreamId::new(1), NoCallback, 1 << 20, Host::tokio()).unwrap();
+    assert!(body.initialize_body_only(head.headers_mut(), false));
+    let tunnel = tunnel_slot.submit_with_datagrams(
+        head,
+        body,
+        CancellationToken::never(),
+        TestHooks(Rc::clone(&state)),
+    );
+    let mut tunnel = pin!(tunnel.submission);
+    // The peer offers the tunnel but not its datagrams.
+    h.receive(server_uni(0), &control_stream(&offering_settings()), false);
+    assert!(poll(first.as_mut()).is_pending());
+    assert!(
+        poll(tunnel.as_mut()).is_pending(),
+        "the queue does not reach past the ordinary head"
+    );
+    h.conn.bi_limit = 1;
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Bi });
+    assert!(ready(poll(first.as_mut())).is_ok());
+    let error = ready(poll(tunnel.as_mut()))
+        .err()
+        .expect("the tunnel is refused once it reaches the front");
+    assert_eq!(
+        failure_of(&error).kind(),
+        H3FailureKind::DatagramsNotOffered
+    );
+    assert!(tunnel.request_unprocessed());
+}
+
+/// A waker that requests its request's cancellation when the source signals it.
+struct CancelsOnWake(Arc<CancellationSource>);
+
+impl Wake for CancelsOnWake {
+    fn wake(self: Arc<Self>) {
+        self.0.request_cancellation();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.request_cancellation();
+    }
+}
+
+thread_local! {
+    static ON_WAKE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// A waker whose first wake runs the hook in `ON_WAKE`. The hook lives in a thread
+/// local, as the drop hook above does, because a waker must be `Send` while the
+/// connection handle and the response source stay on their owner.
+struct HookOnWake;
+
+impl Wake for HookOnWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let hook = ON_WAKE.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// Returns a waker that runs `hook` the first time the source signals it.
+fn waker_that_runs(hook: impl FnOnce() + 'static) -> Waker {
+    ON_WAKE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    Waker::from(Arc::new(HookOnWake))
+}
+
+/// Commits a tunnel with datagram hooks and an upload that stays open, on
+/// `cancellation`, and stages its head.
+fn open_tunnel(
+    h: &mut Harness,
+    cancellation: CancellationToken,
+) -> (StreamId, OwnedH3ExclusiveResponse, OwnedH3DatagramEnds) {
+    let state = hooks();
+    let (submission, _producer) =
+        h.datagram_submission_with(extended_connect(), &state, cancellation);
+    let OwnedH3DatagramSubmission { submission, ends } = submission;
+    let mut submission = pin!(submission);
+    h.poll_session();
+    let response = ready(poll(submission.as_mut())).expect("committed");
+    let id = client_bidi(0);
+    h.pull(id);
+    (id, response, ends)
+}
+
+/// Leaves a header read pending on `reader`, waiting on `waker`.
+fn pending_head_read(reader: &Reader, waker: &Waker) -> HttpStreamHeaderRead {
+    let source = reader.owner.source().expect("the source is owned");
+    let mut read = source.read_header_event_unboxed(CancellationToken::never());
+    assert!(
+        Pin::new(&mut read)
+            .poll(&mut Context::from_waker(waker))
+            .is_pending()
+    );
+    read
+}
+
+/// Leaves a body read pending on `reader`, whose head the caller has read, waiting
+/// on `waker`. The first empty read suspends, and the second one waits.
+fn pending_body_read(reader: &mut Reader, waker: &Waker) -> HttpStreamBodyRead {
+    drop(ready(reader.body(u32::MAX)).unwrap());
+    let source = reader.owner.source().expect("the source is owned");
+    let mut read = source.read_body_event_unboxed(u32::MAX, CancellationToken::never());
+    assert!(
+        Pin::new(&mut read)
+            .poll(&mut Context::from_waker(waker))
+            .is_pending()
+    );
+    read
+}
+
+/// Reading a response runs the reader's wakers, and one of them can cancel the
+/// request while the session still holds the rest of the stream's bytes. The session
+/// stops at that boundary. A FIN behind data does not give the receive side a clean
+/// end, because the source has not seen an end of message when the waker runs. A
+/// FIN directly behind the final head differs: publishing that head queues its end
+/// of message and completes ingress as `Ok` before any waker can run, so the
+/// session settles the receive side cleanly and the cancellation acts only on what
+/// stays open. A reader that stopped is the exception, since its stop installs an
+/// error on the source despite that end of message.
+#[test]
+fn a_cancellation_from_a_read_waker_stops_at_what_the_source_holds() {
+    // Data wakes the pending capsule read, and the FIN follows it in the same batch.
+    let mut h = Harness::offering_datagrams();
+    let cancellation = Arc::new(CancellationSource::new());
+    let (id, response, ends) = open_tunnel(&mut h, cancellation.token());
+    h.receive(id, &headers_frame(OK), false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    let waker = Waker::from(Arc::new(CancelsOnWake(Arc::clone(&cancellation))));
+    let mut read = pending_body_read(&mut reader, &waker);
+    h.receive(id, &data_frame(b"down"), true);
+    let error = ready(poll(Pin::new(&mut read)))
+        .err()
+        .expect("the FIN behind the data did not end the message cleanly");
+    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(
+            error.code(),
+            HttpErrorCode::CORO_CANCELLED,
+            "the FIN does not clean an ending the waker already cancelled"
+        );
+    }
+
+    // The head wakes the pending header read, and its FIN directly follows the
+    // frame. The upload stays open, so it still resets, while the receive side
+    // keeps the end the source already holds.
+    let mut h = Harness::offering_datagrams();
+    let cancellation = Arc::new(CancellationSource::new());
+    let (id, response, ends) = open_tunnel(&mut h, cancellation.token());
+    let reader = Reader::new(response);
+    let completion = reader
+        .owner
+        .source()
+        .expect("the source is owned")
+        .ingress_completion()
+        .expect("the source reports ingress completion");
+    let waker = Waker::from(Arc::new(CancelsOnWake(Arc::clone(&cancellation))));
+    let mut read = pending_head_read(&reader, &waker);
+    h.receive(id, &headers_frame(OK), true);
+    let mut head = ready(poll(Pin::new(&mut read))).expect("the head reached the source");
+    assert_eq!(head.headers_mut().status_code(), Ok(200));
+    assert!(head.eom(), "the FIN ended the message at the head");
+    assert!(
+        matches!(completion.snapshot(), Some(Ok(_))),
+        "ingress completion agrees with the source"
+    );
+    assert!(
+        end(ends.receive_ended()).is_ok(),
+        "the receive end agrees with the source"
+    );
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+        "the open upload still resets"
+    );
+    assert_eq!(
+        end_error(ends.send_ended()).code(),
+        HttpErrorCode::CORO_CANCELLED
+    );
+    assert_eq!(h.closed(), None);
+
+    // The same head on a header-only tunnel, whose FIN is staged and does not need
+    // an acknowledgment, leaves the exchange with nothing open. A cancellation
+    // then has nothing to reset.
+    let mut h = Harness::offering_datagrams();
+    let cancellation = Arc::new(CancellationSource::new());
+    let state = hooks();
+    let head = HttpHeaderEvent::new(extended_connect(), true).unwrap();
+    let tunnel = h.handle.reserve_request().unwrap().submit_with_datagrams(
+        head,
+        HttpIngressBody::header_only(),
+        cancellation.token(),
+        TestHooks(Rc::clone(&state)),
+    );
+    let OwnedH3DatagramSubmission { submission, ends } = tunnel;
+    let mut submission = pin!(submission);
+    h.poll_session();
+    let response = ready(poll(submission.as_mut())).expect("the tunnel is committed");
+    let id = client_bidi(0);
+    h.pull(id);
+    assert!(h.conn.get(id).finished, "the head and its FIN are staged");
+    let reader = Reader::new(response);
+    let waker = Waker::from(Arc::new(CancelsOnWake(Arc::clone(&cancellation))));
+    let mut read = pending_head_read(&reader, &waker);
+    h.receive(id, &headers_frame(OK), true);
+    let mut head = ready(poll(Pin::new(&mut read))).expect("the head reached the source");
+    assert_eq!(head.headers_mut().status_code(), Ok(200));
+    assert!(head.eom());
+    assert_eq!(
+        h.conn.get(id).reset,
+        None,
+        "both messages ended, so the cancellation does not reset the stream"
+    );
+    assert!(end(ends.send_ended()).is_ok(), "its own FIN ended sending");
+    assert!(end(ends.receive_ended()).is_ok(), "the peer's FIN did too");
+    assert_eq!(h.closed(), None);
+
+    // A waker that stops the reader instead keeps its own error. The stop installs
+    // that error on the source even though the head ended the message, so the
+    // session does not settle a clean end the source does not hold.
+    let mut h = Harness::offering_datagrams();
+    let (id, response, ends) = open_tunnel(&mut h, CancellationToken::never());
+    let reader = Reader::new(response);
+    let producer = reader
+        .owner
+        .source()
+        .expect("the source is owned")
+        .producer();
+    let waker = waker_that_runs(move || {
+        producer.stop_reading(Some(HttpErrorCode::READ_TIMEOUT));
+    });
+    let mut read = pending_head_read(&reader, &waker);
+    h.receive(id, &headers_frame(OK), true);
+    let error = ready(poll(Pin::new(&mut read)))
+        .err()
+        .expect("the stopped source fails its read");
+    assert_eq!(error.code(), HttpErrorCode::READ_TIMEOUT);
+    assert_eq!(
+        h.conn.get(id).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(
+            error.code(),
+            HttpErrorCode::READ_TIMEOUT,
+            "the stop's own error wins on the ends as it does on the source"
+        );
+        assert!(H3Failure::of(&error).is_none());
+    }
+}
+
+/// A read waker that cancels the whole connection stops a live read where it
+/// stands, as a hook or a commit callback that cancels does. Later frames in the
+/// batch do not decode, a FIN behind the data does not clean the receive end, and
+/// the trailing service pass closes the connection with the cancellation's code. A
+/// head whose FIN follows it directly keeps its clean receive end, since the
+/// source held that end before the waker ran, and teardown fails only the send
+/// side that stayed open. A peer's close differs: it still finishes a whole
+/// response, which the close tests cover.
+#[test]
+fn a_connection_cancellation_from_a_read_waker_stops_the_batch() {
+    // The seam between the two rules. The header read cancels the connection, and
+    // the clean end the source already holds survives the stop.
+    let mut h = Harness::offering_datagrams();
+    let (id, response, ends) = open_tunnel(&mut h, CancellationToken::never());
+    let reader = Reader::new(response);
+    let handle = h.handle.clone();
+    let waker = waker_that_runs(move || handle.cancel());
+    let mut read = pending_head_read(&reader, &waker);
+    h.receive(id, &headers_frame(OK), true);
+    let mut head = ready(poll(Pin::new(&mut read))).expect("the head reached the source");
+    assert_eq!(head.headers_mut().status_code(), Ok(200));
+    assert!(head.eom());
+    assert!(
+        end(ends.receive_ended()).is_ok(),
+        "the connection cancellation does not take back a published end"
+    );
+    assert_eq!(
+        end_error(ends.send_ended()).code(),
+        HttpErrorCode::CORO_CANCELLED,
+        "teardown fails the send side that stayed open"
+    );
+    assert_eq!(h.conn.get(id).reset, None, "the connection closed instead");
+    assert_eq!(h.closed(), Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()));
+
+    // Data with its FIN behind it, where the capsule read cancels the connection.
+    let mut h = Harness::offering_datagrams();
+    let (id, response, ends) = open_tunnel(&mut h, CancellationToken::never());
+    h.receive(id, &headers_frame(OK), false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    let handle = h.handle.clone();
+    let waker = waker_that_runs(move || handle.cancel());
+    let mut read = pending_body_read(&mut reader, &waker);
+    h.receive(id, &data_frame(b"down"), true);
+    let error = ready(poll(Pin::new(&mut read)))
+        .err()
+        .expect("the cancellation ends the source, queued data included");
+    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(
+            error.code(),
+            HttpErrorCode::CORO_CANCELLED,
+            "the FIN behind the data does not clean either end"
+        );
+    }
+    assert_eq!(h.closed(), Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()));
+
+    // A HEADERS frame after the data would close a tunnel with
+    // H3_FRAME_UNEXPECTED. The batch stops at the data, so that frame never
+    // decodes and the wire keeps the cancellation's code.
+    let mut h = Harness::offering_datagrams();
+    let (id, response, ends) = open_tunnel(&mut h, CancellationToken::never());
+    h.receive(id, &headers_frame(OK), false);
+    let mut reader = Reader::new(response);
+    assert_eq!(reader.status(), 200);
+    let handle = h.handle.clone();
+    let waker = waker_that_runs(move || handle.cancel());
+    let mut read = pending_body_read(&mut reader, &waker);
+    let mut wire = data_frame(b"down");
+    wire.extend(headers_frame(OK));
+    h.receive(id, &wire, false);
+    let error = ready(poll(Pin::new(&mut read)))
+        .err()
+        .expect("the cancellation ends the source, queued data included");
+    assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+    assert_eq!(
+        h.closed(),
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+        "the invalid frame does not replace the cancellation on the wire"
+    );
+    for error in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(error.code(), HttpErrorCode::CORO_CANCELLED);
+        assert_eq!(
+            failure_of(&error).code(),
+            Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+            "the ends carry the cancellation, not the protocol error"
+        );
+    }
+}
+
+/// A head callback that panics drops its submission before commit, and that drop
+/// gives the submission and both datagram ends one error. A cause the callback
+/// selected first survives with its typed failure, and a token it cancelled counts
+/// too, even though the status slot does not hold that cancellation.
+#[test]
+fn a_panicking_head_callback_keeps_the_selected_cause_on_both_ends() {
+    let shape = |error: &HttpError| {
+        (
+            error.code(),
+            error.message().to_vec(),
+            H3Failure::of(error).cloned(),
+        )
+    };
+    let tunnel = |h: &mut Harness,
+                  head: HttpHeaderEvent,
+                  cancellation: CancellationToken|
+     -> OwnedH3DatagramSubmission {
+        let state = hooks();
+        h.handle.reserve_request().unwrap().submit_with_datagrams(
+            head,
+            HttpIngressBody::header_only(),
+            cancellation,
+            TestHooks(state),
+        )
+    };
+
+    // The callback cancels its own submission with a chosen error, then panics.
+    let mut h = Harness::offering_datagrams();
+    let held: Rc<RefCell<Option<OwnedH3ExclusiveSubmission>>> = Rc::default();
+    let mut head = HttpHeaderEvent::new(extended_connect(), true).unwrap();
+    let callback_held = Rc::clone(&held);
+    head.set_egress_headers_callback(move |_| {
+        if let Some(submission) = callback_held.borrow().as_ref() {
+            submission.cancel(
+                H3Failure::stream(
+                    Initiator::Local,
+                    Some(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+                )
+                .error(HttpErrorCode::CANCEL, b"the tunnel is not wanted"),
+            );
+        }
+        panic!("the head callback panics");
+    });
+    let submitted = tunnel(&mut h, head, CancellationToken::never());
+    let ends = submitted.ends.clone();
+    *held.borrow_mut() = Some(submitted.submission);
+    assert!(panic::catch_unwind(AssertUnwindSafe(|| h.poll_session())).is_err());
+    let mut submission = pin!(held.borrow_mut().take().expect("the submission is held"));
+    let error = ready(poll(submission.as_mut()))
+        .err()
+        .expect("the request fails");
+    assert_eq!(error.code(), HttpErrorCode::CANCEL);
+    assert_eq!(
+        failure_of(&error).code(),
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    for side in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(
+            shape(&side),
+            shape(&error),
+            "a dropped session does not replace the selected cause on the ends"
+        );
+    }
+    assert_eq!(h.handle.admitted_streams(), 0, "the slot is returned");
+
+    // The callback cancels the token instead. The commit queue has already read
+    // that token by then, so the drop is what has to consult it.
+    let mut h = Harness::offering_datagrams();
+    let cancellation = Arc::new(CancellationSource::new());
+    let mut head = HttpHeaderEvent::new(extended_connect(), true).unwrap();
+    let callback_cancellation = Arc::clone(&cancellation);
+    head.set_egress_headers_callback(move |_| {
+        callback_cancellation.request_cancellation();
+        panic!("the head callback panics");
+    });
+    let submitted = tunnel(&mut h, head, cancellation.token());
+    let OwnedH3DatagramSubmission { submission, ends } = submitted;
+    let mut submission = pin!(submission);
+    assert!(panic::catch_unwind(AssertUnwindSafe(|| h.poll_session())).is_err());
+    let error = ready(poll(submission.as_mut()))
+        .err()
+        .expect("the request fails");
+    assert_eq!(
+        error.code(),
+        HttpErrorCode::CORO_CANCELLED,
+        "the token counts even though the status slot does not hold it"
+    );
+    assert!(H3Failure::of(&error).is_none());
+    for side in [
+        end_error(ends.send_ended()),
+        end_error(ends.receive_ended()),
+    ] {
+        assert_eq!(shape(&side), shape(&error));
+    }
+    assert_eq!(h.handle.admitted_streams(), 0, "the slot is returned");
 }

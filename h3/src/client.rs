@@ -60,17 +60,67 @@
 //! their own: the upload goes on after the peer's FIN, and the response goes on after the
 //! upload's FIN. To keep a tunnel open, the head must not end the request and its body
 //! source must not end, and the caller must keep the response source and read what arrives.
-//! Dropping or stopping that source before the response ends resets the stream. Unread
+//! Dropping or stopping that source before the response ends resets the stream,
+//! including while a read is still pending. Unread
 //! tunnel bytes, capsules included, fill the response window, and the session does not parse
 //! the rest of that stream until the reader consumes them, so unread bytes can delay its
 //! view of the peer's FIN.
 //!
+//! [`H3ClientSettingsBuilder::enable_datagrams`] turns HTTP Datagrams on (RFC 9297), and a caller
+//! gives one Extended CONNECT its [`OwnedH3DatagramHooks`] with
+//! [`OwnedH3UpstreamReservation::submit_with_datagrams`]. Hooks are the opt-in: a request without
+//! them does not get a waker or a datagram. The session fails a GET or plain CONNECT
+//! with hooks when it reaches that submission at the front of the queue. Such a head
+//! stays in place while stream credit is recorded as blocked, so the check waits for
+//! credit then. It does not wait before a refused open or the credit probe records
+//! the block, which includes a head checked at the handshake when the peer does not grant
+//! bidirectional streams. An Extended CONNECT at the front passes that blocked gate
+//! until the session has checked it, so its misuse check on a connection with
+//! datagrams off and the capability refusal both run without credit. One behind
+//! another head waits in submission order. The session refuses a
+//! tunnel with hooks unprocessed when the peer's SETTINGS do not offer datagrams or its
+//! transport does not take DATAGRAM frames, while a tunnel without
+//! hooks commits on the same connection. The session does not keep datagram bytes
+//! itself. It drains each batch the transport holds into `datagram_received`, dropping a
+//! datagram for an unknown stream, for a tunnel whose whole head it has not staged yet, or
+//! for a closed receive side, and it polls `poll_datagrams` when the connection can send.
+//! The context carries the exchange's coalescing queue waker, which queues the tunnel and
+//! wakes the driver. A second firing while the tunnel is queued does not queue it again.
+//! The caller's queues, which live in the hooks on the worker, are the only ones in front
+//! of the transport, so only the caller counts what they drop. A Quarter Stream
+//! ID that does not decode closes the connection with `H3_DATAGRAM_ERROR`. With datagrams
+//! off, the session drains and drops every datagram that arrives.
+//!
+//! The session does not pass the response head to the hooks, and datagrams follow the open
+//! sides of the stream once the session has staged the whole request head. It polls a
+//! tunnel first then, and a datagram can arrive before the final head. Staging is not
+//! transmission order, though: a datagram takes the request stream's send order, and the
+//! scheduler can put a datagram that ties with that order on the wire before a staged head
+//! that it is still holding. A caller whose tunnel may carry datagrams only after a 2xx
+//! bounds both directions itself, since the session does not queue either one. Outgoing
+//! datagrams wait in the caller's queue until the task that reads the response source
+//! shares the 2xx and fires the poll's waker. Incoming datagrams that arrive first need a
+//! bound of their own, because the peer controls their rate and retaining a payload keeps
+//! its backing buffer alive. The caller drops them, or keeps them only under a bound it
+//! chooses, and it counts the drops wherever it counts its other drops. An upload FIN ends
+//! sending and leaves receiving open, and a header-only tunnel keeps receiving while its
+//! response is open. A response FIN, whatever its status was, ends receiving and leaves
+//! sending open. [`OwnedH3DatagramEnds`] carries that split to the caller as two futures,
+//! because a tunnel can lose its send side to STOP_SENDING while its response stays open. Each
+//! future resolves exactly once, cleanly for its own side's FIN and otherwise with the error
+//! the request itself reports, with a typed [`H3Failure`] when one is present. A refusal
+//! before commit and a dropped session resolve the futures too. The futures are the terminal
+//! signal, and the session dropping the hooks is not one.
+//!
 //! A peer GOAWAY closes admission and fails the requests that are still queued. It fails a
 //! request on a stream that it excludes while that request's response is still open, and it
 //! marks such a request unprocessed only when a head had not arrived, interim heads
-//! included. A caller decides whether a retry is safe from `request_unprocessed()`, not
-//! from the failure kind. An excluded stream whose response has already ended is not reset,
-//! so a running tunnel upload goes on while the connection drains. The GOAWAY keeps a tunnel
+//! included, and its caller did not select a cause first. A request that already has
+//! a local ending, such as a cancellation, a failed upload or a stopped reader, keeps
+//! that error instead of the GOAWAY's, as it does on a reset or STOP_SENDING. A caller
+//! decides whether a retry is safe from `request_unprocessed()`, not from the failure
+//! kind. An excluded stream whose response has already ended is not reset, so a running
+//! tunnel upload goes on while the connection drains. The GOAWAY keeps a tunnel
 //! on a stream it includes, exactly as it keeps a live exchange, so bytes go both ways on
 //! the draining connection. That connection does not close under either tunnel: it stays
 //! open for the tunnel until the tunnel has ended and the peer has acknowledged its upload,
@@ -78,18 +128,24 @@
 //! closes it at once. An error that a wire or connection event caused generally carries an
 //! [`H3Failure`], with the raw error code when the event had one. Where there is a raw code,
 //! the error's own code stays the Roxygen code that the raw code maps to. The failure of a
-//! GOAWAY does not have a raw code, and neither does the refusal of a tunnel that the peer
-//! did not offer, whose kind is [`H3FailureKind::ExtendedConnectNotOffered`]. When the
+//! GOAWAY does not have a raw code, and neither does a capability refusal the client made
+//! itself, whose kind is [`H3FailureKind::ExtendedConnectNotOffered`] or
+//! [`H3FailureKind::DatagramsNotOffered`]. When the
 //! endpoint's worker quiesces, a connection closes as soon as every request has ended.
 //!
-//! Each connection opens its own UDP socket, so the endpoint's sockets keep small buffers. A
-//! connection's local address is unspecified: its socket binds the unspecified address.
+//! Each connection opens its own UDP socket, so the endpoint's sockets keep small buffers.
+//! [`H3ClientEndpoint::connect`] lets routing pick the source, and
+//! [`H3ClientEndpoint::connect_from`] binds a source address the caller names, on an
+//! ephemeral port. [`H3ClientEndpoint::take_stats`] hands over the QUIC stats the driver
+//! counted since the last take, on the worker that owns the endpoint.
 
+mod datagrams;
 mod failure;
 mod handle;
 mod session;
 
 use std::io;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -101,6 +157,8 @@ use mvfstr_driver::EndpointDriver;
 use mvfstr_driver::EndpointHandle;
 use mvfstr_driver::QuicApplication;
 use mvfstr_driver::Refusal;
+/// The QUIC stats that [`H3ClientEndpoint::take_stats`] hands over.
+pub use mvfstr_driver::StatsDelta;
 use mvfstr_io::MmsgBackend;
 use mvfstr_io::MmsgOptions;
 use mvfstr_io::SocketOptions;
@@ -117,10 +175,13 @@ use roxygen_runtime::worker::WorkerContext;
 use rustls::crypto::SecureRandom;
 use rustls::pki_types::ServerName;
 
+pub use self::datagrams::OwnedH3DatagramEnds;
+pub use self::datagrams::OwnedH3DatagramHooks;
 pub use self::failure::H3Failure;
 pub use self::failure::H3FailureKind;
 pub use self::failure::H3FailureScope;
 pub use self::handle::H3HandshakeTimes;
+pub use self::handle::OwnedH3DatagramSubmission;
 pub use self::handle::OwnedH3ExclusiveResponse;
 pub use self::handle::OwnedH3ExclusiveSubmission;
 pub use self::handle::OwnedH3UpstreamHandle;
@@ -150,6 +211,7 @@ pub struct H3ClientSettings {
     response_window: u32,
     source_window: u32,
     connect_timeout: Option<Duration>,
+    datagrams: bool,
     transport: Arc<TransportConfig>,
 }
 
@@ -181,6 +243,7 @@ pub struct H3ClientSettingsBuilder {
     max_field_section_size: u64,
     max_concurrent_requests: u32,
     connect_timeout: Option<Duration>,
+    datagrams: bool,
     transport: Transport,
 }
 
@@ -199,6 +262,7 @@ impl Default for H3ClientSettingsBuilder {
             max_field_section_size: 64 << 10,
             max_concurrent_requests: 100,
             connect_timeout: None,
+            datagrams: false,
             transport: Transport::Base(Arc::new(TransportConfig::default())),
         }
     }
@@ -229,6 +293,19 @@ impl H3ClientSettingsBuilder {
         self
     }
 
+    /// Offers HTTP Datagrams (RFC 9297): the client advertises SETTINGS_H3_DATAGRAM, and an
+    /// Extended CONNECT with datagram hooks, submitted with
+    /// [`submit_with_datagrams`](OwnedH3UpstreamReservation::submit_with_datagrams), carries
+    /// them through the hooks it gave the session. A request without hooks does not get a
+    /// datagram, and the client does not hold a queue for it. The base transport path raises a zero
+    /// `max_datagram_frame_size` to 65,535 and keeps a nonzero one. An exact transport keeps
+    /// its settings as they are, so `build` refuses a zero there. Off by default, and the
+    /// session then drains and drops any datagram that arrives.
+    pub fn enable_datagrams(mut self, enable: bool) -> Self {
+        self.datagrams = enable;
+        self
+    }
+
     /// Sets the transport settings of the connections. Their initial credit for the streams the
     /// client opens is each response's receive window. They do not permit server-initiated
     /// bidirectional streams, and they permit at least 3 unidirectional streams, for the server's
@@ -252,8 +329,9 @@ impl H3ClientSettingsBuilder {
     /// settings of `base`, such as its initial RTT and idle timeout, except the ones that HTTP/3
     /// needs: they do not permit server-initiated bidirectional streams, they permit 8
     /// unidirectional streams with at least 8 KiB of credit each, each response's window is
-    /// `base`'s `max_stream_data_bidi_local` but at least 64 KiB, and they do not queue
-    /// acknowledgment progress. `build` refuses a `max_stream_data_bidi_local` above `i32::MAX`,
+    /// `base`'s `max_stream_data_bidi_local` but at least 64 KiB, they do not queue
+    /// acknowledgment progress, and a zero `max_datagram_frame_size` rises to 65,535 when
+    /// datagrams are on. `build` refuses a `max_stream_data_bidi_local` above `i32::MAX`,
     /// which a response source cannot hold. The
     /// connection window, `max_data`, holds `max_concurrent_requests` response windows, an
     /// autotuned stream window counting at its ceiling, or is `base`'s `max_data` if that is
@@ -302,10 +380,22 @@ impl H3ClientSettingsBuilder {
                             .map(|ceiling| ceiling.max(max_data)),
                     )
                     .stream_ack_progress(false)
+                    .max_datagram_frame_size(
+                        if self.datagrams && base.max_datagram_frame_size() == 0 {
+                            65_535
+                        } else {
+                            base.max_datagram_frame_size()
+                        },
+                    )
                     .build()
                     .map_err(H3ConfigError::Transport)?
             }
         };
+        // RFC 9297 datagrams need the transport to take DATAGRAM frames.
+        check(
+            !self.datagrams || transport.max_datagram_frame_size() > 0,
+            "transport.max_datagram_frame_size",
+        )?;
         check(
             transport.max_streams_uni() >= 3,
             "transport.max_streams_uni",
@@ -358,6 +448,7 @@ impl H3ClientSettingsBuilder {
             response_window,
             source_window,
             connect_timeout: self.connect_timeout,
+            datagrams: self.datagrams,
             transport,
         })
     }
@@ -429,6 +520,18 @@ impl H3ClientEndpoint {
         })
     }
 
+    /// Opens a connection to `remote`, as [`connect_from`](Self::connect_from) with `None`
+    /// does. The socket binds the unspecified address, so routing picks its source.
+    pub fn connect(
+        &self,
+        remote: SocketAddr,
+        server_name: ServerName<'static>,
+        config: Arc<ClientConfig>,
+        settings: &H3ClientSettings,
+    ) -> Result<OwnedH3UpstreamHandle, HttpError> {
+        self.connect_from(None, remote, server_name, config, settings)
+    }
+
     /// Opens a connection to `remote`, verifying `server_name`, with `config` and `settings`. The
     /// transport settings of `settings` replace those of `config`, whose TLS config and QUIC
     /// versions the connection uses. Await [`OwnedH3UpstreamHandle::connected`] for the
@@ -436,8 +539,19 @@ impl H3ClientEndpoint {
     /// rustls config of `config` enables early data, or if the socket or connection cannot be
     /// created, and with `DROPPED` once the endpoint's driver has stopped or its worker is
     /// draining. Session resumption is the caller's choice, made in the rustls config.
-    pub fn connect(
+    ///
+    /// With `local`, the connection's own UDP socket binds that source address on an ephemeral
+    /// port before it connects, under the transport's source checks: the address must match the
+    /// remote's family after mvfstr canonicalizes both addresses, so an IPv4-mapped IPv6
+    /// source works with an IPv4 remote and the reverse works too, and the source must not be
+    /// unspecified, multicast or broadcast. The kernel ordinarily refuses an address the
+    /// host does not have at the bind, although a namespace can permit nonlocal binds, so
+    /// success does not prove that the host owns the address. The
+    /// socket opens before the driver creates protocol state, so a refused source does not
+    /// leave a connection behind.
+    pub fn connect_from(
         &self,
+        local: Option<IpAddr>,
         remote: SocketAddr,
         server_name: ServerName<'static>,
         config: Arc<ClientConfig>,
@@ -456,7 +570,8 @@ impl H3ClientEndpoint {
         let (session, handle) = OwnedH3UpstreamSession::new(settings, self.host.clone());
         let conn = self
             .driver
-            .connect(
+            .connect_from(
+                local,
                 remote,
                 server_name,
                 config,
@@ -466,6 +581,18 @@ impl H3ClientEndpoint {
             .map_err(connect_error)?;
         handle.set_session_wake(Box::new(conn));
         Ok(handle)
+    }
+
+    /// Moves the QUIC stats that the endpoint's driver counted since the last take into
+    /// `delta`, whose vectors are cleared first and keep their allocations. The counters
+    /// cover every connection the endpoint opened, datagram drops and loss recovery
+    /// included, and the samples are per connection. The endpoint is owner-local, so the
+    /// take runs on its worker. Some counts can appear in a later take, because the idle
+    /// harvest is bounded and a connection lent to its session during a callback waits.
+    /// Once the driver has ended, the first take returns what it counted last and later
+    /// takes return zeroes.
+    pub fn take_stats(&self, delta: &mut StatsDelta) {
+        self.driver.take_stats(delta);
     }
 }
 

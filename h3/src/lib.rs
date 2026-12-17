@@ -28,6 +28,8 @@ pub mod client;
 #[cfg(target_os = "linux")]
 mod credit;
 #[cfg(target_os = "linux")]
+mod datagrams;
+#[cfg(target_os = "linux")]
 mod fields;
 #[cfg(target_os = "linux")]
 mod session;

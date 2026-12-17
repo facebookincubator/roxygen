@@ -49,7 +49,9 @@ pub struct Http3ConnectParams {
     /// The TLS config, QUIC versions and transport settings of the connection.
     pub config: Arc<ClientConfig>,
     /// The HTTP/3 settings of the connection. Their transport base and connect timeout come from
-    /// `config` and `connect_timeout`.
+    /// `config` and `connect_timeout`. This wrapper does not offer a way to submit datagram
+    /// hooks, so [`OwnedClientSession::connect_http3`] turns datagrams off whatever the
+    /// builder set.
     pub settings: H3ClientSettingsBuilder,
     /// The most time that the handshake may take.
     pub connect_timeout: Duration,
@@ -95,6 +97,7 @@ impl OwnedClientSession {
             .settings
             .transport_base(Arc::clone(params.config.transport()))
             .connect_timeout(params.connect_timeout)
+            .enable_datagrams(false)
             .build()
             .map_err(|error| refusal(format!("owned HTTP/3 client settings: {error}")))?;
         let handle = endpoint.connect(remote, params.server_name, params.config, &settings)?;

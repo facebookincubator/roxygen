@@ -47,6 +47,9 @@ pub enum H3FailureKind {
     /// The peer's SETTINGS did not offer Extended CONNECT, so the peer did not process the
     /// request.
     ExtendedConnectNotOffered,
+    /// The peer's SETTINGS did not offer HTTP Datagrams, or its transport does not take
+    /// DATAGRAM frames, so the peer did not process a request with datagram hooks.
+    DatagramsNotOffered,
     /// Either side reset or stopped the request's stream.
     Stream,
     /// The connection closed otherwise.
@@ -66,8 +69,9 @@ pub enum H3FailureScope {
 /// `HttpError` that a wire or connection event caused generally carries one as its typed
 /// cause, which [`H3Failure::of`] returns. Where there is a raw code, the error's own code
 /// stays the Roxygen code that the raw code maps to. The failure of a GOAWAY does not have a
-/// raw code, and neither does the refusal of a tunnel that the peer did not offer, whose
-/// kind is [`H3FailureKind::ExtendedConnectNotOffered`].
+/// raw code, and neither does a capability refusal the client made itself:
+/// [`H3FailureKind::ExtendedConnectNotOffered`] for a tunnel the peer did not offer, and
+/// [`H3FailureKind::DatagramsNotOffered`] for datagrams it did not offer.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error(
     "HTTP/3 {kind:?} failure of the {scope:?} by {initiator:?}{}",

@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::task::Context;
+use std::task::Poll;
 use std::task::Wake;
 use std::task::Waker;
 
@@ -28,7 +29,6 @@ use mvfstr_proto::datagram::MAX_PARTS;
 use roxygen_session::owned::DatagramPushError;
 use roxygen_session::owned::MAX_DATAGRAM_PARTS;
 use roxygen_session::owned::OwnedDatagramSink;
-use roxygen_session::owned::OwnedExchange;
 
 use crate::codec::varint::encode_varint;
 use crate::transport::DatagramPullSink;
@@ -42,7 +42,7 @@ const _: () = assert!(
 /// them from any thread. An exchange is queued at most once and leaves the queue when the session
 /// drops it, so the queue holds at most one entry for each exchange that carries datagrams.
 #[derive(Default)]
-pub(super) struct DatagramQueue {
+pub(crate) struct DatagramQueue {
     ready: Mutex<Ready>,
     /// The connection's datagram waker, which the driver's datagram polls also carry. It is
     /// taken at the session's first callback.
@@ -57,11 +57,11 @@ struct Ready {
 }
 
 impl DatagramQueue {
-    pub(super) fn set_driver(&self, waker: Waker) {
+    pub(crate) fn set_driver(&self, waker: Waker) {
         let _ = self.driver.set(waker);
     }
 
-    pub(super) fn wake_driver(&self) {
+    pub(crate) fn wake_driver(&self) {
         if let Some(waker) = self.driver.get() {
             waker.wake_by_ref();
         }
@@ -69,14 +69,14 @@ impl DatagramQueue {
 
     /// Moves the queued exchanges into `into`, which the caller keeps empty between takes so
     /// that the two vectors trade their allocations.
-    pub(super) fn take(&self, into: &mut Vec<StreamId>) {
+    pub(crate) fn take(&self, into: &mut Vec<StreamId>) {
         debug_assert!(into.is_empty());
         mem::swap(&mut self.lock().ids, into);
     }
 
     /// Puts `rest`, taken exchanges that a poll did not reach, back at the front of the queue.
     /// Returns whether any exchange is queued.
-    pub(super) fn restore(&self, rest: impl Iterator<Item = StreamId>) -> bool {
+    pub(crate) fn restore(&self, rest: impl Iterator<Item = StreamId>) -> bool {
         let mut ready = self.lock();
         if !ready.stopped {
             drop(ready.ids.splice(0..0, rest));
@@ -85,14 +85,14 @@ impl DatagramQueue {
     }
 
     /// Empties the queue and stops it taking exchanges, for the connection's life.
-    pub(super) fn stop(&self) {
+    pub(crate) fn stop(&self) {
         let mut ready = self.lock();
         ready.stopped = true;
         ready.ids = Vec::new();
     }
 
     #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.lock().ids.len()
     }
 
@@ -159,7 +159,7 @@ impl Wake for DatagramWake {
 }
 
 /// What an exchange that can carry datagrams keeps for them.
-pub(super) struct ExchangeDatagrams {
+pub(crate) struct ExchangeDatagrams {
     wake: Arc<DatagramWake>,
     waker: Waker,
     /// The exchange's Quarter Stream ID, encoded once for all its datagrams.
@@ -169,9 +169,9 @@ pub(super) struct ExchangeDatagrams {
 }
 
 impl ExchangeDatagrams {
-    /// Creates the datagram state of request stream `id` and queues the exchange for its first
-    /// poll.
-    pub(super) fn new(id: StreamId, order: SendOrder, queue: &Arc<DatagramQueue>) -> Self {
+    /// Creates the datagram state of request stream `id`. The session queues the exchange for
+    /// its first poll with [`wake`](Self::wake), at the point where its datagrams may go out.
+    pub(crate) fn new(id: StreamId, order: SendOrder, queue: &Arc<DatagramQueue>) -> Self {
         let wake = Arc::new(DatagramWake {
             id,
             queued: AtomicBool::new(false),
@@ -181,25 +181,35 @@ impl ExchangeDatagrams {
         let mut qsid = BytesMut::new();
         encode_varint(&mut qsid, id.index())
             .expect("a quarter stream ID fits a variable-length integer");
-        let datagrams = Self {
+        Self {
             waker: Waker::from(Arc::clone(&wake)),
             wake,
             qsid: qsid.freeze(),
             order,
-        };
-        datagrams.waker.wake_by_ref();
-        datagrams
+        }
     }
 
-    /// Polls `application` once for datagrams to push into `sink`, and records in `pass` what
-    /// the poll did. An exchange that returns `Ready`, or whose push found the sink full, is
-    /// queued again at the back without waking the driver, which the session wakes when
-    /// [`Pass::needs_wake`] holds.
-    pub(super) fn poll<E: OwnedExchange, S: DatagramPullSink>(
+    /// Queues the exchange for a datagram poll and wakes the driver, unless the exchange is
+    /// queued already or gone, or the queue stopped.
+    pub(crate) fn wake(&self) {
+        self.waker.wake_by_ref();
+    }
+
+    /// Clears the queued flag of an exchange that a poll took from the queue and did not poll,
+    /// so that a later [`wake`](Self::wake) queues it again.
+    pub(crate) fn deferred(&self) {
+        self.wake.queued.store(false, Ordering::SeqCst);
+    }
+
+    /// Polls the exchange once for datagrams to push into `sink`, through `poll`, and records
+    /// in `pass` what the poll did. An exchange that returns `Ready`, or whose push found the
+    /// sink full, is queued again at the back without waking the driver, which the session
+    /// wakes when [`Pass::needs_wake`] holds.
+    pub(crate) fn poll<S: DatagramPullSink>(
         &self,
-        application: &mut E,
         sink: &mut S,
         pass: &mut Pass,
+        poll: impl FnOnce(&mut Context<'_>, &mut dyn OwnedDatagramSink) -> Poll<()>,
     ) {
         debug_assert!(!pass.full, "a pass ends at the first full push");
         self.wake.queued.store(false, Ordering::SeqCst);
@@ -209,8 +219,7 @@ impl ExchangeDatagrams {
             order: self.order,
             pass,
         };
-        let poll =
-            application.poll_datagrams(&mut Context::from_waker(&self.waker), &mut exchange_sink);
+        let poll = poll(&mut Context::from_waker(&self.waker), &mut exchange_sink);
         let pass = exchange_sink.pass;
         pass.ready |= poll.is_ready();
         if poll.is_ready() || pass.full {
@@ -222,7 +231,7 @@ impl ExchangeDatagrams {
 /// What the exchange polls in one session datagram poll did. The session poll ends at the first
 /// push that finds the sink full.
 #[derive(Default)]
-pub(super) struct Pass {
+pub(crate) struct Pass {
     pushed: bool,
     ready: bool,
     full: bool,
@@ -230,13 +239,13 @@ pub(super) struct Pass {
 
 impl Pass {
     /// Whether a push found the sink full.
-    pub(super) fn full(&self) -> bool {
+    pub(crate) fn full(&self) -> bool {
         self.full
     }
 
     /// Whether an exchange returned `Ready` in a pass that did not push a datagram or find the
     /// sink full.
-    pub(super) fn needs_wake(&self) -> bool {
+    pub(crate) fn needs_wake(&self) -> bool {
         self.ready && !self.pushed && !self.full
     }
 }

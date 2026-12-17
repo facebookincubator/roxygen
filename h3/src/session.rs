@@ -103,6 +103,9 @@ use crate::codec::varint::decode_varint;
 use crate::credit::CreditCell;
 use crate::credit::IngressSignals;
 use crate::credit::WorkQueue;
+use crate::datagrams::DatagramQueue;
+use crate::datagrams::ExchangeDatagrams;
+use crate::datagrams::Pass;
 use crate::fields;
 use crate::fields::ConnectForms;
 use crate::fields::FieldError;
@@ -112,12 +115,7 @@ use crate::transport::StreamSink;
 use crate::transport::Transport;
 use crate::transport::TransportStream;
 
-mod datagrams;
 mod exchanges;
-
-use datagrams::DatagramQueue;
-use datagrams::ExchangeDatagrams;
-use datagrams::Pass;
 #[cfg(test)]
 pub(crate) use exchanges::Census;
 use exchanges::ExchangeTable;
@@ -997,7 +995,9 @@ impl<A: OwnedApplication> Core<A> {
             else {
                 continue;
             };
-            datagrams.poll(application, sink, &mut pass);
+            datagrams.poll(sink, &mut pass, |context, sink| {
+                application.poll_datagrams(context, sink)
+            });
             if pass.full() {
                 break;
             }
@@ -2208,7 +2208,9 @@ fn deliver<T: Transport, E: OwnedExchange>(
     exchange.delivered = true;
     application.request_body(head, body, eom);
     if carries_datagrams && let Some(queue) = &state.datagrams {
-        exchange.datagrams = Some(ExchangeDatagrams::new(id, order, queue));
+        let datagrams = ExchangeDatagrams::new(id, order, queue);
+        datagrams.wake();
+        exchange.datagrams = Some(datagrams);
     }
     if let Some(waker) = exchange.waker.take() {
         waker.wake();
