@@ -220,6 +220,18 @@ impl H3ClientSettings {
         H3ClientSettingsBuilder::default()
     }
 
+    /// Returns the most requests that a connection admits at once.
+    pub fn max_concurrent_requests(&self) -> u32 {
+        self.max_concurrent_requests
+    }
+
+    /// Returns the transport settings that connections opened with these settings run with. A base
+    /// comes back with the settings that HTTP/3 needs applied to it, and an exact transport comes
+    /// back as the caller set it.
+    pub fn transport(&self) -> &Arc<TransportConfig> {
+        &self.transport
+    }
+
     /// Returns the connection options that carry the transport settings.
     pub(crate) fn conn_options(&self) -> ConnOptions {
         ConnOptions {

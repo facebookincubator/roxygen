@@ -694,6 +694,34 @@ fn the_transport_settings_refuse_server_streams_and_carry_the_response_window() 
     assert_eq!(transport.max_stream_data_bidi_local(), 65 << 10);
 }
 
+/// The settings report what a connection runs with: the request count the caller set, and the
+/// same transport settings that the connection options carry, after the builder has derived the
+/// ones HTTP/3 needs.
+#[test]
+fn built_settings_carry_the_request_count_and_derived_transport() {
+    let settings = H3ClientSettings::builder()
+        .max_concurrent_requests(4)
+        .transport_base(
+            TransportConfig::builder()
+                .initial_rtt(Duration::from_millis(50))
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .unwrap();
+    assert_eq!(settings.max_concurrent_requests(), 4);
+    let carried = settings
+        .conn_options()
+        .transport
+        .expect("the settings set the transport");
+    assert!(Arc::ptr_eq(settings.transport(), &carried));
+    assert_eq!(settings.transport().max_streams_bidi(), 0);
+    assert_eq!(
+        settings.transport().initial_rtt(),
+        Duration::from_millis(50)
+    );
+}
+
 #[test]
 fn settings_that_http3_cannot_use_are_refused() {
     let refused = [
