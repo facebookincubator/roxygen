@@ -26,7 +26,7 @@ name = "roxygen_curl"
 [dependencies]
 addr = "0.15.6"
 base64 = { version = "0.23.1", features = ["alloc"] }
-brotli = "9.1.1"
+brotli = "9.1.6"
 bytes = "1.12.2"
 cookie = { version = "0.18.3", features = ["percent-encode"] }
 ferroxygen_client = { version = "0.2.0", path = "../client", default-features = false }
