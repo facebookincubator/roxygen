@@ -34,7 +34,7 @@ ferroxygen_session = { version = "0.2.0", path = "../session", default-features 
 ferroxygen_transport = { version = "0.2.0", path = "../transport", default-features = false }
 libc = "0.2.191"
 slab = "0.4.12"
-socket2 = "0.6.5"
+socket2 = "0.6.7"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 
