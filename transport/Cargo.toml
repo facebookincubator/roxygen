@@ -32,13 +32,13 @@ rustls = { version = "0.23.48", features = ["std", "tls12"], default-features = 
 rustls-native-certs = "0.8.3"
 rustls-pemfile = "2.2.0"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["fs", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["fs", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = false }
 
 [dev-dependencies]
 futures = "0.3.34"
 rcgen = "0.14.12"
-tokio = { version = "1.54.1", features = ["full", "test-util"] }
+tokio = { version = "1.54.2", features = ["full", "test-util"] }
 
 [features]
 aws-lc-rs = ["rustls/aws-lc-rs", "rustls/prefer-post-quantum"]

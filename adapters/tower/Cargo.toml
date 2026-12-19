@@ -38,7 +38,7 @@ http-body = "1.1.0"
 hyper = "1"
 hyper-util = { version = "0.1.22", features = ["client-legacy", "tokio"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["macros", "rt", "sync"] }
+tokio = { version = "1.54.2", features = ["macros", "rt", "sync"] }
 tower-service = "0.3.3"
 
 [dev-dependencies]
@@ -50,7 +50,7 @@ hyper-timeout = "0.5.2"
 hyperlocal = { version = "0.9", features = ["client"] }
 rcgen = "0.14.12"
 rustls = { version = "0.23.48", features = ["std", "tls12"], default-features = false }
-tokio = { version = "1.54.1", features = ["full", "test-util"] }
+tokio = { version = "1.54.2", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = false }
 tower = { version = "0.5.3", features = ["util"] }
 
