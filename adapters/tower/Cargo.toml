@@ -45,7 +45,7 @@ tower-service = "0.3.3"
 axum = "0.8.9"
 http-body-util = "0.1.5"
 hyper-http-proxy = "1.2.0"
-hyper-rustls = { version = "0.27.10", features = ["http1", "http2", "tls12"], default-features = false }
+hyper-rustls = { version = "0.27.11", features = ["http1", "http2", "tls12"], default-features = false }
 hyper-timeout = "0.5.2"
 hyperlocal = { version = "0.9", features = ["client"] }
 rcgen = "0.14.12"
