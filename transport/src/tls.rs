@@ -3561,6 +3561,7 @@ const KX_GROUP_NAMES: &[(NamedGroup, &str)] = &[
     (NamedGroup::secp256r1, "secp256r1"),
     (NamedGroup::secp384r1, "secp384r1"),
     (NamedGroup::secp256r1MLKEM768, "secp256r1MLKEM768"),
+    (NamedGroup::secp384r1MLKEM1024, "secp384r1MLKEM1024"),
     (NamedGroup::MLKEM768, "MLKEM768"),
     (NamedGroup::MLKEM1024, "MLKEM1024"),
 ];

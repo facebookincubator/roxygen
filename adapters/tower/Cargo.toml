@@ -49,7 +49,7 @@ hyper-rustls = { version = "0.27.11", features = ["http1", "http2", "tls12"], de
 hyper-timeout = "0.5.2"
 hyperlocal = { version = "0.9", features = ["client"] }
 rcgen = "0.14.12"
-rustls = { version = "0.23.48", features = ["std", "tls12"], default-features = false }
+rustls = { version = "0.23.49", features = ["std", "tls12"], default-features = false }
 tokio = { version = "1.54.2", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = false }
 tower = { version = "0.5.3", features = ["util"] }
