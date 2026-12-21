@@ -36,7 +36,7 @@ libc = "0.2.192"
 slab = "0.4.12"
 socket2 = "0.6.7"
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 
 [dev-dependencies]
 ferroxygen_client = { path = "../client", default-features = false }
@@ -48,7 +48,7 @@ hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "http2", "server-auto", "service", "tokio"] }
 rcgen = "0.14.12"
 rustls = { version = "0.23.49", features = ["std", "tls12"], default-features = false }
-tokio = { version = "1.54.2", features = ["full", "test-util"] }
+tokio = { version = "1.55.0", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]

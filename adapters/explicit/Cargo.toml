@@ -34,12 +34,12 @@ futures = "0.3.34"
 http = "1.6.0"
 rustls = { version = "0.23.49", features = ["std", "tls12"], default-features = false }
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = false }
 
 [dev-dependencies]
 rcgen = "0.14.12"
-tokio = { version = "1.54.2", features = ["full", "test-util"] }
+tokio = { version = "1.55.0", features = ["full", "test-util"] }
 
 [features]
 aws-lc-rs = ["ferroxygen_client/aws-lc-rs", "ferroxygen_connect/aws-lc-rs", "ferroxygen_transport/aws-lc-rs"]

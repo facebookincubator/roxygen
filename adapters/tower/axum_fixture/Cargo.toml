@@ -45,7 +45,7 @@ ferroxygen_transport = { version = "0.2.0", path = "../../../transport", default
 http = "1.6.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
-tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
 
 [features]

@@ -34,7 +34,7 @@ ferroxygen_runtime = { version = "0.2.0", path = "../runtime" }
 ferroxygen_session = { version = "0.2.0", path = "../session", default-features = false }
 ferroxygen_transport = { version = "0.2.0", path = "../transport", default-features = false }
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
 ferroxygen_server = { path = "../server", default-features = false }
@@ -49,7 +49,7 @@ hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "http2"
 libc = "0.2.192"
 rcgen = "0.14.12"
 rustls = { version = "0.23.49", features = ["std", "tls12"], default-features = false }
-tokio = { version = "1.54.2", features = ["full", "test-util"] }
+tokio = { version = "1.55.0", features = ["full", "test-util"] }
 tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]

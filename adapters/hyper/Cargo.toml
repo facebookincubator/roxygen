@@ -30,12 +30,12 @@ ferroxygen_runtime = { version = "0.2.0", path = "../../runtime" }
 http = "1.6.0"
 http-body = "1.1.0"
 thiserror = "2.0.21"
-tokio = { version = "1.54.2", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 futures = "0.3.34"
 http-body-util = "0.1.5"
-tokio = { version = "1.54.2", features = ["full", "test-util"] }
+tokio = { version = "1.55.0", features = ["full", "test-util"] }
 
 [lints]
 workspace = true
