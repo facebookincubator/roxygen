@@ -37,7 +37,7 @@ parking_lot = "0.13.0"
 thiserror = "2.0.21"
 
 [dev-dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 tokio = { version = "1.54.2", features = ["full", "test-util"] }
 
 [features]
