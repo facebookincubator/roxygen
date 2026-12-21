@@ -1920,9 +1920,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.248"
+version = "2.1.282"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db58c388e851a5e62d8b5373b0f41135edac0bd43009832ba362691089d7367c"
+checksum = "0bf7811e8f288c4e51712d00e1955e7eae0088155411f0c546bef88d11d00485"
 dependencies = [
  "psl-types",
 ]
