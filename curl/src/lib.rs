@@ -8,6 +8,7 @@
 //! A curl-compatible command-line client backed by Roxygen.
 
 mod args;
+mod body_store;
 mod transfer;
 
 use std::ffi::OsString;
@@ -72,6 +73,7 @@ Roxygen curl supports:
       --proxy-user <user:pass>    Proxy Basic credentials
       --noproxy <hosts>           Bypass proxy for matching hosts
       --compressed                Request and decode compressed data
+      --max-response-storage <bytes> Limit retained response payloads (K/M/G suffixes)
       --no-keepalive              Disable TCP keepalive
       --resolve <host:port:addr>  Override name resolution
       --dns-servers <addresses>   Use specified DNS servers
@@ -92,6 +94,13 @@ Roxygen curl supports:
 
 Boolean long options accept a --no- counterpart. HTTP/3 and HTTPS proxy
 tunnels are outside Roxygen's current HTTP/1.1 and HTTP/2 scope.
+Transfers require writable temporary storage, even for empty responses.
+Response payloads are spooled until ordered output. The shared quota defaults
+to 4294967295 bytes and counts encoded, decoded, and trace backing together.
+--max-response-storage changes this quota; each wire response body is capped
+at 4294967295 bytes. Quota errors can precede redirect, retry, or --fail handling.
+File metadata and cache are excluded. Private temporary files may remain after
+an abrupt process exit. Brotli decoding supports standard windows up to 24 bits.
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -114,6 +123,8 @@ pub enum CliError {
         #[source]
         source: io::Error,
     },
+    #[error("response storage failed: {0}")]
+    ResponseStorage(#[source] io::Error),
     #[error("failed to initialize the async runtime: {0}")]
     Runtime(#[source] io::Error),
     #[error(transparent)]
@@ -149,7 +160,8 @@ pub fn run_with_io(
                 CliError::Usage(_) | CliError::Unsupported(_) => 2,
                 CliError::Input { .. } | CliError::Stdin(_) => 26,
                 CliError::Output { .. } => 23,
-                CliError::Runtime(_)
+                CliError::ResponseStorage(_)
+                | CliError::Runtime(_)
                 | CliError::Worker(_)
                 | CliError::Submit(_)
                 | CliError::WorkerCall(_) => 1,
@@ -177,10 +189,13 @@ fn try_run(
     }
 
     let environment = transfer::prepare_environment(&options)?;
+    let storage = body_store::StorageOwner::create(options.max_response_storage)
+        .map_err(CliError::ResponseStorage)?;
+    let budget = storage.budget();
     let worker = ManagedWorker::new(options.transfers.len().max(8))?;
     let call = worker.handle().call_local({
         let options = options.clone();
-        move |context| transfer::execute(context, options, environment)
+        move |context| transfer::execute(context, options, environment, budget)
     })?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -232,6 +247,7 @@ fn try_run(
     if let Some(path) = &options.cookie_jar {
         write_cookie_jar(path, &network.cookies.to_netscape(), stdout)?;
     }
+    storage.finish().map_err(CliError::ResponseStorage)?;
     Ok(exit_code)
 }
 
@@ -280,9 +296,9 @@ fn emit_result(
             .map_err(|source| output_error(output.path(), source))?;
     }
     if !options.head && !failed {
-        output
-            .writer()
-            .write_all(&result.body)
+        result
+            .body
+            .copy_to(output.writer())
             .map_err(|source| output_error(output.path(), source))?;
     }
     output
@@ -463,8 +479,13 @@ fn emit_trace(
         &exchange.response_headers,
         ascii_only,
     )?;
-    if !exchange.response_body.is_empty() {
-        trace_block(output, b"<= Recv data", &exchange.response_body, ascii_only)?;
+    if let Some(body) = &exchange.response_body
+        && !body.is_empty()
+    {
+        let length = body.len();
+        body.with_reader(|reader| {
+            trace_reader(output, b"<= Recv data", reader, length, ascii_only)
+        })?;
     }
     Ok(())
 }
@@ -475,10 +496,31 @@ fn trace_block(
     bytes: &[u8],
     ascii_only: bool,
 ) -> io::Result<()> {
+    trace_reader(
+        output,
+        label,
+        &mut io::Cursor::new(bytes),
+        bytes.len() as u64,
+        ascii_only,
+    )
+}
+
+fn trace_reader(
+    output: &mut dyn Write,
+    label: &[u8],
+    reader: &mut dyn Read,
+    length: u64,
+    ascii_only: bool,
+) -> io::Result<()> {
     output.write_all(label)?;
-    writeln!(output, ", {} bytes", bytes.len())?;
-    for (offset, chunk) in bytes.chunks(16).enumerate() {
-        write!(output, "{:04x}: ", offset * 16)?;
+    writeln!(output, ", {length} bytes")?;
+    let mut offset = 0;
+    let mut buffer = [0; 16];
+    while offset < length {
+        let size = (length - offset).min(buffer.len() as u64) as usize;
+        reader.read_exact(&mut buffer[..size])?;
+        let chunk = &buffer[..size];
+        write!(output, "{offset:04x}: ")?;
         if !ascii_only {
             for byte in chunk {
                 write!(output, "{byte:02x} ")?;
@@ -495,6 +537,7 @@ fn trace_block(
             }])?;
         }
         output.write_all(b"\n")?;
+        offset += size as u64;
     }
     Ok(())
 }
@@ -575,7 +618,7 @@ fn format_write_out(format: &str, result: &TransferResult) -> String {
 fn transfer_speed(result: &TransferResult) -> u64 {
     let seconds = result.time_total.as_secs_f64();
     if seconds == 0.0 {
-        return result.downloaded as u64;
+        return result.downloaded;
     }
     (result.downloaded as f64 / seconds) as u64
 }
@@ -877,12 +920,13 @@ mod tests {
 
     #[test]
     fn formats_required_write_out_variables() {
+        let storage = body_store::StorageOwner::create(4).unwrap();
         let result = TransferResult {
             index: 0,
             original_url: "http://example.test/".to_owned(),
             effective_url: "http://example.test/final".to_owned(),
             response_headers: Vec::new(),
-            body: b"body".to_vec(),
+            body: body_store::BodyStore::from_bytes(b"body", &storage.budget()),
             status: 201,
             redirect_url: String::new(),
             time_total: Duration::from_secs(2),
@@ -1070,6 +1114,251 @@ mod tests {
         );
         assert_eq!(stdout, b"onetwo");
         assert_eq!(server.finish().len(), 2);
+    }
+
+    #[test]
+    fn bounded_response_storage_preserves_order_and_retries() {
+        for first_status in ["302 Found\r\nLocation: /final", "503 Service Unavailable"] {
+            let first =
+                format!("HTTP/1.1 {first_status}\r\nContent-Length: 5\r\n\r\nretry").into_bytes();
+            let server = LocalServer::start(vec![
+                first,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal".to_vec(),
+            ]);
+            let (code, stdout, stderr) = run(&[
+                "-q".to_owned(),
+                "-sSvL".to_owned(),
+                "--max-response-storage".to_owned(),
+                "5".to_owned(),
+                "--retry".to_owned(),
+                "1".to_owned(),
+                "--retry-delay".to_owned(),
+                "0.001".to_owned(),
+                server.url.clone(),
+            ]);
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+            assert_eq!(stdout, b"final");
+            assert_eq!(server.finish().len(), 2);
+        }
+
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_url = format!("http://{}/", first.local_addr().unwrap());
+        let second_url = format!("http://{}/", second.local_addr().unwrap());
+        let (sent, received) = mpsc::channel();
+        let first_server = thread::spawn(move || {
+            let (mut socket, _) = first.accept().unwrap();
+            read_request(&mut socket).unwrap();
+            received.recv().unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\none")
+                .unwrap();
+        });
+        let second_server = thread::spawn(move || {
+            let (mut socket, _) = second.accept().unwrap();
+            read_request(&mut socket).unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\ntwo")
+                .unwrap();
+            sent.send(()).unwrap();
+        });
+        let (code, stdout, stderr) = run(&[
+            "-q".to_owned(),
+            "-sSZ".to_owned(),
+            "--max-response-storage".to_owned(),
+            "6".to_owned(),
+            first_url,
+            second_url,
+        ]);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(stdout, b"onetwo");
+        first_server.join().unwrap();
+        second_server.join().unwrap();
+
+        let server = LocalServer::start(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo".to_vec(),
+        ]);
+        let (code, stdout, stderr) = run(&[
+            "-q".to_owned(),
+            "-sS".to_owned(),
+            "--max-response-storage".to_owned(),
+            "5".to_owned(),
+            server.url.clone(),
+            server.url.clone(),
+        ]);
+        assert_eq!(code, 1);
+        assert_eq!(stdout, b"one");
+        assert!(String::from_utf8_lossy(&stderr).contains("--max-response-storage"));
+        server.finish();
+    }
+
+    #[test]
+    fn response_trace_replay_shares_quota_and_failure_emits_no_body() {
+        let plaintext = b"0123456789abcdefghijklmnopqrstuvwx";
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(plaintext).unwrap();
+        let encoded = encoder.finish().unwrap();
+        let response = || {
+            let mut bytes = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                encoded.len()
+            )
+            .into_bytes();
+            bytes.extend_from_slice(&encoded);
+            bytes
+        };
+        let directory = test_directory("spool-traces");
+        fs::create_dir(&directory).unwrap();
+        let hex = directory.join("hex");
+        let ascii = directory.join("ascii");
+        let server = LocalServer::start(vec![response()]);
+        let (code, stdout, stderr) = run(&[
+            "-q".to_owned(),
+            "-sS".to_owned(),
+            "--compressed".to_owned(),
+            "--max-response-storage".to_owned(),
+            (encoded.len() + plaintext.len()).to_string(),
+            "--trace".to_owned(),
+            hex.to_string_lossy().into_owned(),
+            "--trace-ascii".to_owned(),
+            ascii.to_string_lossy().into_owned(),
+            server.url.clone(),
+        ]);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+        assert_eq!(stdout, plaintext);
+        server.finish();
+        for (path, ascii_only) in [(hex, false), (ascii, true)] {
+            let mut expected = Vec::new();
+            trace_block(&mut expected, b"<= Recv data", &encoded, ascii_only).unwrap();
+            assert!(fs::read(path).unwrap().ends_with(&expected));
+        }
+        fs::remove_dir_all(directory).unwrap();
+        let server = LocalServer::start(vec![response()]);
+        let (code, stdout, stderr) = run(&[
+            "-q".to_owned(),
+            "-sS".to_owned(),
+            "--compressed".to_owned(),
+            "--max-response-storage".to_owned(),
+            (encoded.len() + plaintext.len() - 1).to_string(),
+            server.url.clone(),
+        ]);
+        assert_eq!(code, 1);
+        assert!(stdout.is_empty());
+        assert!(String::from_utf8_lossy(&stderr).contains("--max-response-storage"));
+        server.finish();
+    }
+
+    #[test]
+    fn parallel_compressed_responses_share_exact_storage_budget() {
+        let plaintext = [vec![b'a'; 70_001], vec![b'b'; 70_003]];
+        let encoded: Vec<_> = plaintext
+            .iter()
+            .map(|body| {
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+                encoder.write_all(body).unwrap();
+                encoder.finish().unwrap()
+            })
+            .collect();
+        let total: usize = plaintext.iter().chain(&encoded).map(Vec::len).sum();
+        let directory = test_directory("parallel-compressed-storage");
+        fs::create_dir(&directory).unwrap();
+        for limit in [total, total - 1] {
+            let first = TcpListener::bind("127.0.0.1:0").unwrap();
+            let second = TcpListener::bind("127.0.0.1:0").unwrap();
+            let urls = [
+                format!("http://{}/", first.local_addr().unwrap()),
+                format!("http://{}/", second.local_addr().unwrap()),
+            ];
+            let (sent, received) = mpsc::channel();
+            let responses: Vec<_> = encoded.iter().map(|body| {
+                let mut response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                ).into_bytes();
+                response.extend_from_slice(body);
+                response
+            }).collect();
+            let first_response = responses[0].clone();
+            let first_server = thread::spawn(move || {
+                let (mut socket, _) = first.accept().unwrap();
+                read_request(&mut socket).unwrap();
+                received.recv_timeout(Duration::from_secs(5)).unwrap();
+                socket.write_all(&first_response).unwrap();
+            });
+            let second_response = responses[1].clone();
+            let second_server = thread::spawn(move || {
+                let (mut socket, _) = second.accept().unwrap();
+                read_request(&mut socket).unwrap();
+                socket.write_all(&second_response).unwrap();
+                sent.send(()).unwrap();
+            });
+            let (code, stdout, stderr) = run(&[
+                "-q".to_owned(),
+                "-sSZ".to_owned(),
+                "--compressed".to_owned(),
+                "--max-response-storage".to_owned(),
+                limit.to_string(),
+                "--trace".to_owned(),
+                directory.join("trace").to_string_lossy().into_owned(),
+                urls[0].clone(),
+                urls[1].clone(),
+            ]);
+            first_server.join().unwrap();
+            second_server.join().unwrap();
+            if limit == total {
+                assert_eq!(code, 0, "{}", String::from_utf8_lossy(&stderr));
+                assert_eq!(stdout, plaintext.concat());
+            } else {
+                assert_eq!(code, 1);
+                assert!(stdout == plaintext[0] || stdout == plaintext[1]);
+                assert!(String::from_utf8_lossy(&stderr).contains("--max-response-storage"));
+            }
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn compressed_response_max_time_discards_incomplete_spool() {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(b"never emit a partial compressed response")
+            .unwrap();
+        let encoded = encoder.finish().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            read_request(&mut socket).unwrap();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                encoded.len()
+            );
+            socket.write_all(header.as_bytes()).unwrap();
+            socket.write_all(&encoded[..encoded.len() - 1]).unwrap();
+            // The peer stays open until the transfer deadline closes the connection.
+            let mut byte = [0];
+            match socket.read(&mut byte) {
+                Ok(0) => {}
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                result => panic!("client must close the incomplete response: {result:?}"),
+            }
+        });
+        let (code, stdout, stderr) = run(&[
+            "-q".to_owned(),
+            "-sS".to_owned(),
+            "--compressed".to_owned(),
+            "--max-time".to_owned(),
+            "1".to_owned(),
+            format!("http://{address}/"),
+        ]);
+        server.join().unwrap();
+        assert_eq!(code, 28, "{}", String::from_utf8_lossy(&stderr));
+        assert!(stdout.is_empty());
+        assert!(String::from_utf8_lossy(&stderr).contains("(28)"));
     }
 
     #[test]

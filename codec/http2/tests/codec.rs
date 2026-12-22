@@ -1144,6 +1144,88 @@ fn concurrent_streams() {
 }
 
 #[test]
+fn trailers_at_stream_limit_remain_deliverable() {
+    struct Limited {
+        capture: MessageCapture,
+        incoming: u32,
+    }
+
+    impl HttpCodecCallback for Limited {
+        fn on_event(&mut self, event: CodecEvent<'_>) {
+            if matches!(event, CodecEvent::MessageBegin { .. }) {
+                self.incoming += 1;
+            }
+            self.capture.on_event(event);
+        }
+
+        fn num_incoming_streams(&self) -> u32 {
+            self.incoming
+        }
+
+        fn ingress_stream_state(&self, _stream: StreamId) -> IngressStreamState {
+            IngressStreamState::Open
+        }
+    }
+
+    for split in [false, true] {
+        let mut codec = Http2Codec::new(TransportDirection::Downstream);
+        codec
+            .egress_settings_mut()
+            .set(SettingsId::MaxConcurrentStreams, 1);
+        open(&mut codec, &mut Trace::default());
+        let mut callback = Limited {
+            capture: MessageCapture::default(),
+            incoming: 0,
+        };
+        let mut encoder = HpackCodec::new();
+        let mut wire = BufQueue::new(1024);
+        frame::write_headers(
+            &mut wire,
+            queue(&encoder.encode(&request_fields(b"/"))),
+            1,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            codec
+                .on_ingress(&wire, &mut callback, &mut BufQueue::new(1024))
+                .consumed,
+            wire.chain_length(),
+        );
+        assert_eq!(callback.incoming, 1);
+        callback.capture.events.clear();
+
+        let encoded = encoder.encode(&[HpackHeader::new(b"x-tail", b"done")]);
+        let first = if split { 1 } else { encoded.len() };
+        let mut wire = BufQueue::new(1024);
+        frame::write_headers(&mut wire, queue(&encoded[..first]), 1, None, true, !split).unwrap();
+        if split {
+            frame::write_continuation(&mut wire, 1, true, queue(&encoded[first..])).unwrap();
+        }
+        assert_eq!(
+            codec
+                .on_ingress(&wire, &mut callback, &mut BufQueue::new(1024))
+                .consumed,
+            wire.chain_length(),
+        );
+        assert_eq!(callback.capture.events, ["trailers", "complete"]);
+        assert!(callback.capture.error.is_none());
+        assert_eq!(
+            callback
+                .capture
+                .messages
+                .last()
+                .unwrap()
+                .headers()
+                .get_single_or_empty("x-tail"),
+            b"done",
+        );
+    }
+}
+
+#[test]
 fn refused_header_block_preserves_later_dynamic_reference() {
     struct AtCapacity(MessageCapture);
 

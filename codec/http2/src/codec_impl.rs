@@ -1298,7 +1298,8 @@ impl Http2Codec {
             trailers,
             end_stream: header.flags & Flags::END_STREAM != 0,
         };
-        let rejected = !self.parallel.is_initiated_stream(header.stream)
+        let rejected = !trailers
+            && !self.parallel.is_initiated_stream(header.stream)
             && u64::from(callback.num_incoming_streams())
                 >= self
                     .egress_settings

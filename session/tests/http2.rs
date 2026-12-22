@@ -18722,6 +18722,423 @@ pub mod h2 {
         assert_eq!(scheduler.allocated_urgency_levels_for_test(), 2);
     }
 
+    fn security_frame(peer: &mut Http2Codec, frame: EgressFrame<'_>) -> Vec<u8> {
+        let mut output = BufQueue::new(1 << 20);
+        peer.generate(&mut output, frame, &mut IgnoreCodecEvents)
+            .unwrap();
+        output.coalesce(output.chain_length()).unwrap().to_vec()
+    }
+
+    fn security_request(peer: &mut Http2Codec) -> Vec<u8> {
+        let stream = peer.create_stream();
+        let mut message = HttpMessage::new();
+        message.set_method(HttpMethod::Get).unwrap();
+        message.set_url(b"/", false).unwrap();
+        message.set_http_version(1, 1);
+        message
+            .headers_mut()
+            .set(HttpHeaderCode::Host, b"example.com");
+        security_frame(
+            peer,
+            EgressFrame::Headers {
+                stream,
+                message: &message,
+                end_stream: true,
+                extra_headers: None,
+            },
+        )
+    }
+
+    async fn security_wait(mut ready: impl FnMut() -> bool) {
+        while !ready() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    struct SecurityAdmissionWire {
+        initial: Vec<u8>,
+        refusal: Vec<u8>,
+        trailers: Vec<u8>,
+        later: Vec<u8>,
+    }
+
+    fn security_admission_wire(fragmented: bool) -> SecurityAdmissionWire {
+        use roxygen_http2::frame;
+        use roxygen_http2::hpack::HpackCodec;
+        use roxygen_http2::hpack::HpackHeader;
+
+        let mut peer = Http2Codec::new(TransportDirection::Upstream);
+        let mut initial = security_frame(&mut peer, EgressFrame::ConnectionPreface);
+        initial.extend(security_frame(
+            &mut peer,
+            EgressFrame::Settings { settings: &[] },
+        ));
+        let fields = [
+            HpackHeader::new(b":method", b"POST"),
+            HpackHeader::new(b":scheme", b"https"),
+            HpackHeader::new(b":authority", b"example.com"),
+            HpackHeader::new(b":path", b"/"),
+        ];
+        let mut encoder = HpackCodec::new();
+        let mut wire = BufQueue::new(4096);
+        frame::write_headers(
+            &mut wire,
+            queue(&encoder.encode(&fields)),
+            1,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        initial.extend(wire.coalesce(wire.chain_length()).unwrap().as_ref());
+
+        let inserted = HpackHeader::new(b"x-refused", b"preserved");
+        let mut refused_fields = fields.to_vec();
+        refused_fields.push(inserted.clone());
+        let encoded = encoder.encode(&refused_fields);
+        let first = if fragmented { 1 } else { encoded.len() };
+        let mut wire = BufQueue::new(4096);
+        frame::write_headers(
+            &mut wire,
+            queue(&encoded[..first]),
+            3,
+            None,
+            false,
+            !fragmented,
+        )
+        .unwrap();
+        if fragmented {
+            frame::write_continuation(&mut wire, 3, true, queue(&encoded[first..])).unwrap();
+        }
+        let refusal = wire.coalesce(wire.chain_length()).unwrap().to_vec();
+
+        // A literal without indexing leaves the refused block's newest entry at index 62.
+        let mut wire = BufQueue::new(4096);
+        frame::write_headers(
+            &mut wire,
+            queue(b"\x00\x06x-tail\x04done"),
+            1,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        let trailers = wire.coalesce(wire.chain_length()).unwrap().to_vec();
+        let mut encoded = encoder.encode(&fields);
+        let indexed = encoder.encode(&[inserted]);
+        assert_eq!(indexed, [0xbe]);
+        encoded.extend(indexed);
+        let mut wire = BufQueue::new(4096);
+        frame::write_headers(&mut wire, queue(&encoded), 5, None, true, true).unwrap();
+        SecurityAdmissionWire {
+            initial,
+            refusal,
+            trailers,
+            later: wire.coalesce(wire.chain_length()).unwrap().to_vec(),
+        }
+    }
+
+    async fn security_consume_trailers(mut source: HttpSourceHolder) {
+        let mut trailer_seen = false;
+        loop {
+            let event = source.read_body_event(u32::MAX).await.unwrap();
+            let eom = event.eom();
+            match event.into_kind() {
+                HttpBodyEventKind::Trailers(trailers) => {
+                    assert_eq!(trailers.get_single_or_empty("x-tail"), b"done");
+                    trailer_seen = true;
+                }
+                HttpBodyEventKind::Suspend(resume) => {
+                    let _ = resume.await;
+                }
+                _ => {}
+            }
+            if eom {
+                break;
+            }
+        }
+        assert!(trailer_seen);
+    }
+
+    async fn uniplex_security_admission(context: WorkerContext, fragmented: bool) {
+        let mut wire = security_admission_wire(fragmented);
+        let refuse = Arc::new(tokio::sync::Notify::new());
+        let trailers = Arc::new(tokio::sync::Notify::new());
+        let later = Arc::new(tokio::sync::Notify::new());
+        let eof = Arc::new(tokio::sync::Notify::new());
+        if fragmented {
+            wire.initial.extend_from_slice(&wire.refusal);
+        }
+        let mut reads = vec![FixtureRead::Data(wire.initial)];
+        if !fragmented {
+            reads.push(FixtureRead::WaitData(Arc::clone(&refuse), wire.refusal));
+        }
+        reads.extend([
+            FixtureRead::WaitData(Arc::clone(&trailers), wire.trailers),
+            FixtureRead::WaitData(Arc::clone(&later), wire.later),
+            FixtureRead::WaitDataEof(Arc::clone(&eof), Vec::new()),
+        ]);
+        let (transport, state) = FixtureTransport::new(reads);
+        let invocations = Rc::new(Cell::new(0));
+        let held = Rc::new(RefCell::new(None));
+        let handler = Rc::new(HoldFirstRequestHandler {
+            invocations: Rc::clone(&invocations),
+            held: Rc::clone(&held),
+        });
+        let (session, handle) = UniplexSession::new_http2(
+            context,
+            TransportDirection::Downstream,
+            transport,
+            Some(handler),
+            UniplexConfig::default(),
+            Http2SessionConfig {
+                settings: vec![roxygen_codec::CodecSetting {
+                    identifier: SettingsId::MaxConcurrentStreams.as_u16(),
+                    value: 1,
+                }],
+                goaway_timeout: Duration::ZERO,
+                ..Http2SessionConfig::default()
+            },
+        )
+        .unwrap();
+        let written = || decode_server_frames_with_requests(&state.borrow().writes.concat(), 3);
+        let script = async {
+            security_wait(|| written().header_statuses == [(StreamId::new(1), 200)]).await;
+            refuse.notify_one();
+            security_wait(|| !written().resets.is_empty()).await;
+            assert_eq!(
+                written().resets,
+                [(StreamId::new(3), H2ErrorCode::REFUSED_STREAM)]
+            );
+            assert_eq!(invocations.get(), 1);
+            assert_eq!(
+                handle
+                    .h2_egress_owners_for_test(StreamId::new(1))
+                    .unwrap()
+                    .egress_complete,
+                Some(true)
+            );
+            let request = held.borrow_mut().take().unwrap();
+            trailers.notify_one();
+            security_consume_trailers(request).await;
+            security_wait(|| {
+                handle
+                    .h2_egress_owners_for_test(StreamId::new(1))
+                    .unwrap()
+                    .egress_complete
+                    .is_none()
+            })
+            .await;
+            later.notify_one();
+            security_wait(|| written().header_statuses.len() == 2).await;
+            assert_eq!(invocations.get(), 2);
+            eof.notify_one();
+        };
+        let (run, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(session.run(), script)
+        })
+        .await
+        .expect("admission and terminal trailers complete");
+        run.unwrap();
+        let written = written();
+        assert_eq!(
+            written.header_statuses,
+            [(StreamId::new(1), 200), (StreamId::new(5), 200)]
+        );
+        assert_eq!(
+            written.resets,
+            [(StreamId::new(3), H2ErrorCode::REFUSED_STREAM)]
+        );
+        assert!(written.errors.is_empty());
+    }
+
+    #[test]
+    fn uniplex_early_response_holds_admission_through_trailers() {
+        run_on_worker(|context| Box::pin(uniplex_security_admission(context, false)));
+    }
+
+    #[test]
+    fn uniplex_fragmented_refusal_preserves_hpack_at_occupied_cap() {
+        run_on_worker(|context| Box::pin(uniplex_security_admission(context, true)));
+    }
+
+    async fn uniplex_security_windows(
+        context: WorkerContext,
+        values: Vec<u64>,
+        overflow: bool,
+        interleaved: bool,
+    ) {
+        use roxygen_codec::CodecSetting;
+
+        use crate::http2::initial_window_visits;
+
+        const STREAMS: usize = 4;
+        const BODY: usize = 64;
+        let initial = |value| CodecSetting {
+            identifier: SettingsId::InitialWindowSize.as_u16(),
+            value,
+        };
+        let mut peer = Http2Codec::new(TransportDirection::Upstream);
+        let mut first = security_frame(&mut peer, EgressFrame::ConnectionPreface);
+        first.extend(security_frame(
+            &mut peer,
+            EgressFrame::Settings {
+                settings: &[initial(0)],
+            },
+        ));
+        for _ in 0..STREAMS {
+            first.extend(security_request(&mut peer));
+        }
+        let mut settings = Vec::new();
+        for (index, value) in values.iter().copied().enumerate() {
+            settings.push(initial(value));
+            if interleaved && index < 2 {
+                settings.push(CodecSetting {
+                    identifier: SettingsId::MaxConcurrentStreams.as_u16(),
+                    value: if index == 0 { 0 } else { 2 },
+                });
+            }
+        }
+        let mut update = Vec::new();
+        if overflow {
+            update.extend(security_frame(
+                &mut peer,
+                EgressFrame::WindowUpdate {
+                    stream: StreamId::new(1),
+                    amount: i32::MAX as u32,
+                },
+            ));
+        }
+        update.extend(security_frame(
+            &mut peer,
+            EgressFrame::Settings {
+                settings: &settings,
+            },
+        ));
+        if !overflow {
+            update.extend(security_request(&mut peer));
+        }
+        let finish = security_frame(
+            &mut peer,
+            EgressFrame::Settings {
+                settings: &[initial(BODY as u64)],
+            },
+        );
+        let send_update = Arc::new(tokio::sync::Notify::new());
+        let send_finish = Arc::new(tokio::sync::Notify::new());
+        let mut reads = vec![
+            FixtureRead::Data(first),
+            FixtureRead::WaitData(Arc::clone(&send_update), update),
+        ];
+        if !overflow {
+            reads.push(FixtureRead::WaitDataEof(Arc::clone(&send_finish), finish));
+        }
+        let (transport, state) = FixtureTransport::new(reads);
+        let invocations = Rc::new(Cell::new(0));
+        let handler = Rc::new(FixtureHandler {
+            status: 200,
+            response_body: BODY,
+            response_error: None,
+            invocations: Rc::clone(&invocations),
+            request_body: Rc::new(Cell::new(0)),
+        });
+        let (session, _handle) = UniplexSession::new_http2(
+            context,
+            TransportDirection::Downstream,
+            transport,
+            Some(handler),
+            UniplexConfig::default(),
+            Http2SessionConfig {
+                goaway_timeout: Duration::ZERO,
+                ..Http2SessionConfig::default()
+            },
+        )
+        .unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        session
+            .add_lifecycle_observer(Rc::new(LifecycleProbe {
+                events: Rc::clone(&events),
+            }))
+            .unwrap();
+        let written =
+            || decode_server_frames_with_requests(&state.borrow().writes.concat(), STREAMS + 1);
+        let before = Cell::new(0);
+        let setting_events = || {
+            events
+                .borrow()
+                .iter()
+                .filter_map(|event| match event {
+                    LifecycleEvent::Http2Settings { count } => Some((0, *count as u64)),
+                    LifecycleEvent::Http2Setting { setting } => {
+                        Some((setting.identifier, setting.value))
+                    }
+                    LifecycleEvent::Http2StreamsFull => Some((u16::MAX, 0)),
+                    LifecycleEvent::Http2StreamsNotFull => Some((u16::MAX, 1)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut expected = vec![(0, settings.len() as u64)];
+        for setting in &settings {
+            expected.push((setting.identifier, setting.value));
+            if setting.identifier == SettingsId::MaxConcurrentStreams.as_u16() {
+                expected.push((u16::MAX, u64::from(setting.value != 0)));
+            }
+        }
+        let script = async {
+            security_wait(|| written().header_statuses.len() == STREAMS).await;
+            assert_eq!(written().body_bytes, 0);
+            assert_eq!(invocations.get(), STREAMS);
+            events.borrow_mut().clear();
+            before.set(initial_window_visits());
+            send_update.notify_one();
+            if !overflow {
+                security_wait(|| written().body_bytes == (STREAMS + 1) * 16).await;
+                assert_eq!(initial_window_visits() - before.get(), STREAMS);
+                assert_eq!(invocations.get(), STREAMS + 1);
+                assert_eq!(setting_events(), expected);
+                send_finish.notify_one();
+            }
+        };
+        let (run, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(session.run(), script)
+        })
+        .await
+        .expect("the SETTINGS frame completes without repeated stream walks");
+        if overflow {
+            assert_eq!(run.unwrap_err().code(), HttpErrorCode::FLOW_CONTROL_ERROR);
+            assert_eq!(initial_window_visits() - before.get(), 1);
+            assert_eq!(setting_events(), expected);
+            assert_eq!(written().body_bytes, 0);
+        } else {
+            run.unwrap();
+            assert_eq!(written().body_bytes, (STREAMS + 1) * BODY);
+            assert!(written().errors.is_empty());
+        }
+    }
+
+    #[test]
+    fn uniplex_repeated_initial_windows_take_one_stream_pass() {
+        run_on_worker(|context| {
+            Box::pin(async move {
+                let mut values = vec![16; 2_730];
+                values[0] = 4096;
+                values[1_000] = 0;
+                uniplex_security_windows(context, values, false, false).await;
+            })
+        });
+    }
+
+    #[test]
+    fn uniplex_initial_windows_preserve_overflow_and_setting_order() {
+        run_on_worker(|context| {
+            Box::pin(async move {
+                uniplex_security_windows(context.clone(), vec![0, 1, 0], true, false).await;
+                uniplex_security_windows(context, vec![0, 32, 16], false, true).await;
+            })
+        });
+    }
+
     #[test]
     fn stream_window_updates_preserve_signed_accounting() {
         let stream = StreamId::new(1);

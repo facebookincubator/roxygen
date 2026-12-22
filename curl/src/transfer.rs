@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::fs;
+use std::io;
 use std::io::Read;
 use std::net::IpAddr;
 use std::net::SocketAddr;
@@ -39,7 +40,6 @@ use hickory_resolver::config::NameServerConfig;
 use hickory_resolver::config::ResolverConfig;
 use hickory_resolver::config::ResolverOpts;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use roxygen_client::Response;
 use roxygen_client::connector::ClientTransportOptions;
 use roxygen_client::connector::ConnectionParams;
 use roxygen_client::connector::DnsResolver;
@@ -80,6 +80,10 @@ use crate::args::MinimumTlsVersion;
 use crate::args::Options;
 use crate::args::RequestBody;
 use crate::args::TransferSpec;
+use crate::body_store::BodyStore;
+use crate::body_store::BodyWriter;
+use crate::body_store::IO_CHUNK;
+use crate::body_store::StorageBudget;
 
 const MAX_REDIRECTS: usize = 50;
 const UNBOUNDED_IO_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -152,7 +156,7 @@ pub(crate) struct ExchangeTrace {
     pub request_headers: Vec<u8>,
     pub request_body: Vec<u8>,
     pub response_headers: Vec<u8>,
-    pub response_body: Vec<u8>,
+    pub response_body: Option<BodyStore>,
 }
 
 #[derive(Clone, Debug)]
@@ -161,12 +165,12 @@ pub(crate) struct TransferResult {
     pub original_url: String,
     pub effective_url: String,
     pub response_headers: Vec<Vec<u8>>,
-    pub body: Vec<u8>,
+    pub body: BodyStore,
     pub status: u16,
     pub redirect_url: String,
     pub time_total: Duration,
     pub time_connect: Duration,
-    pub downloaded: usize,
+    pub downloaded: u64,
     pub traces: Vec<ExchangeTrace>,
     pub cookies: CookieStore,
 }
@@ -490,20 +494,38 @@ pub(crate) fn prepare_environment(options: &Options) -> Result<PreparedEnvironme
     })
 }
 
+struct ResponseStorage {
+    context: WorkerContext,
+    budget: StorageBudget,
+    decoder: futures::lock::Mutex<()>,
+}
+
+impl ResponseStorage {
+    fn new(context: WorkerContext, budget: StorageBudget) -> Self {
+        Self {
+            context,
+            budget,
+            decoder: futures::lock::Mutex::new(()),
+        }
+    }
+}
+
 pub(crate) async fn execute(
     context: WorkerContext,
     options: Options,
     environment: PreparedEnvironment,
+    budget: StorageBudget,
 ) -> NetworkRun {
     let connections = Rc::new(ConnectionManager::new(
         context.clone(),
         &options,
         &environment,
     ));
+    let storage = Rc::new(ResponseStorage::new(context, budget));
     if options.parallel {
-        execute_parallel(options, environment, connections).await
+        execute_parallel(options, environment, connections, storage).await
     } else {
-        execute_sequential(&options, environment, &connections).await
+        execute_sequential(&options, environment, &connections, &storage).await
     }
 }
 
@@ -511,11 +533,19 @@ async fn execute_sequential(
     options: &Options,
     mut environment: PreparedEnvironment,
     connections: &ConnectionManager,
+    storage: &ResponseStorage,
 ) -> NetworkRun {
     let mut results = Vec::with_capacity(options.transfers.len());
     for (index, transfer) in options.transfers.iter().enumerate() {
-        let result =
-            execute_with_retries(options, &environment, connections, index, transfer.clone()).await;
+        let result = execute_with_retries(
+            options,
+            &environment,
+            connections,
+            storage,
+            index,
+            transfer.clone(),
+        )
+        .await;
         if let Ok(result) = &result {
             environment.cookies.merge(&result.cookies);
         }
@@ -531,6 +561,7 @@ async fn execute_parallel(
     options: Options,
     environment: PreparedEnvironment,
     connections: Rc<ConnectionManager>,
+    storage: Rc<ResponseStorage>,
 ) -> NetworkRun {
     connections.prepare_parallel(&options).await;
     let options = Rc::new(options);
@@ -541,11 +572,19 @@ async fn execute_parallel(
             let options = Rc::clone(&options);
             let environment = Rc::clone(&environment);
             let connections = Rc::clone(&connections);
+            let storage = Rc::clone(&storage);
             async move {
                 (
                     index,
-                    execute_with_retries(&options, &environment, &connections, index, transfer)
-                        .await,
+                    execute_with_retries(
+                        &options,
+                        &environment,
+                        &connections,
+                        &storage,
+                        index,
+                        transfer,
+                    )
+                    .await,
                 )
             }
         })
@@ -570,13 +609,21 @@ async fn execute_with_retries(
     options: &Options,
     environment: &PreparedEnvironment,
     connections: &ConnectionManager,
+    storage: &ResponseStorage,
     index: usize,
     transfer: TransferSpec,
 ) -> Result<TransferResult, TransferFailure> {
     let retry_started = Instant::now();
     let mut attempt = 0_u32;
     loop {
-        let future = execute_transfer(options, environment, connections, index, transfer.clone());
+        let future = execute_transfer(
+            options,
+            environment,
+            connections,
+            storage,
+            index,
+            transfer.clone(),
+        );
         let result = match options
             .max_time
             .map(|maximum| (maximum, maximum.saturating_sub(retry_started.elapsed())))
@@ -630,6 +677,7 @@ async fn execute_with_retries(
         {
             return result;
         }
+        drop(result);
         tokio::time::sleep(delay).await;
     }
 }
@@ -638,6 +686,7 @@ async fn execute_transfer(
     options: &Options,
     environment: &PreparedEnvironment,
     connections: &ConnectionManager,
+    storage: &ResponseStorage,
     index: usize,
     transfer: TransferSpec,
 ) -> Result<TransferResult, TransferFailure> {
@@ -689,8 +738,7 @@ async fn execute_transfer(
             .await?;
         total_connect = total_connect.saturating_add(connect_started.elapsed());
         let protocol = acquired.session.protocol();
-        let trace_body =
-            options.verbose || options.trace.is_some() || options.trace_ascii.is_some();
+        let trace_body = options.trace.is_some() || options.trace_ascii.is_some();
         let (source, request_headers, request_body) = request_source(
             options,
             environment,
@@ -711,6 +759,7 @@ async fn execute_transfer(
             source,
             options.max_time.unwrap_or(UNBOUNDED_IO_TIMEOUT),
             options.limit_rate,
+            storage,
         )
         .await
         .map_err(|error| http_failure(error, false))?;
@@ -725,12 +774,8 @@ async fn execute_transfer(
             });
         }
         let header_bytes = serialize_response_headers(&mut headers, protocol)?;
-        let mut response_body = flatten_body(response.body);
-        let wire_body = if trace_body {
-            response_body.clone()
-        } else {
-            Vec::new()
-        };
+        let mut response_body = response.body;
+        let wire_body = trace_body.then(|| response_body.clone());
         cookies.add_response_headers(headers.headers(), &request_url);
         response_headers.push(header_bytes.clone());
         traces.push(ExchangeTrace {
@@ -766,7 +811,7 @@ async fn execute_transfer(
             continue;
         }
         if options.compressed && !(options.fail && status >= 400) {
-            response_body = decompress(headers.headers(), response_body)?;
+            response_body = decompress(headers.headers(), response_body, storage).await?;
         }
         let downloaded = response_body.len();
         return Ok(TransferResult {
@@ -787,12 +832,32 @@ async fn execute_transfer(
     unreachable!("the redirect loop returns at or before its inclusive bound")
 }
 
+struct StoredResponse {
+    headers: HttpMessage,
+    body: BodyStore,
+}
+
+fn response_body_chunks(mut body: BufQueue) -> impl Iterator<Item = Vec<u8>> {
+    std::iter::from_fn(move || {
+        if body.is_empty() {
+            return None;
+        }
+        let chunk = body.split_at_most(IO_CHUNK);
+        let mut bytes = Vec::with_capacity(chunk.chain_length());
+        for segment in chunk.into_segment_iter() {
+            bytes.extend_from_slice(&segment);
+        }
+        Some(bytes)
+    })
+}
+
 async fn send_request(
     acquired: GetSessionResult,
     source: HttpSourceHolder,
     timeout: Duration,
     limit_rate: Option<u64>,
-) -> Result<Response, HttpError> {
+    storage: &ResponseStorage,
+) -> Result<StoredResponse, HttpError> {
     let response = acquired
         .session
         .send_reserved_request(source, acquired.reservation, CancellationToken::never())
@@ -810,29 +875,42 @@ async fn send_request(
             break (headers, eom);
         }
     };
-    let mut response = Response {
-        headers,
-        body: BufQueue::new(u32::MAX as usize),
-        trailers: None,
-    };
+    let mut body_store = BodyWriter::new(&storage.budget);
     if header_eom {
-        return Ok(response);
+        return Ok(StoredResponse {
+            headers,
+            body: body_store.finish(),
+        });
     }
 
     let started = Instant::now();
-    let mut received = 0_usize;
+    let mut received = 0_u64;
     loop {
-        let maximum = limit_rate.map_or(u32::MAX, |rate| {
+        let maximum = limit_rate.map_or(IO_CHUNK as u32, |rate| {
             u32::try_from(rate.clamp(1, 64 * 1024)).unwrap_or(64 * 1024)
         });
         let event = source.read_body_event(maximum).await?;
         let eom = event.eom();
         match event.into_kind() {
-            HttpBodyEventKind::Body(mut body) => {
-                received += body.chain_length();
-                response.body.append(&mut body).map_err(|error| {
-                    HttpError::with_message(HttpErrorCode::ENHANCE_YOUR_CALM, error.to_string())
-                })?;
+            HttpBodyEventKind::Body(body) => {
+                received += body.chain_length() as u64;
+                if received > u64::from(u32::MAX) {
+                    return Err(HttpError::with_message(
+                        HttpErrorCode::ENHANCE_YOUR_CALM,
+                        b"wire response exceeds 4294967295 bytes",
+                    ));
+                }
+                for chunk in response_body_chunks(body) {
+                    body_store
+                        .append(&storage.context, chunk)
+                        .await
+                        .map_err(|error| {
+                            HttpError::with_message(
+                                HttpErrorCode::ENHANCE_YOUR_CALM,
+                                error.to_string(),
+                            )
+                        })?;
+                }
                 if let Some(rate) = limit_rate {
                     let target = Duration::from_secs_f64(received as f64 / rate as f64);
                     if let Some(delay) = target.checked_sub(started.elapsed()) {
@@ -840,7 +918,7 @@ async fn send_request(
                     }
                 }
             }
-            HttpBodyEventKind::Trailers(trailers) => response.trailers = Some(trailers),
+            HttpBodyEventKind::Trailers(_) => {}
             HttpBodyEventKind::Suspend(resume) => match resume.await {
                 ResumeStatus::Signalled => continue,
                 ResumeStatus::TimedOut => {
@@ -861,7 +939,10 @@ async fn send_request(
             | HttpBodyEventKind::Padding(_) => {}
         }
         if eom {
-            return Ok(response);
+            return Ok(StoredResponse {
+                headers,
+                body: body_store.finish(),
+            });
         }
     }
 }
@@ -1404,44 +1485,189 @@ fn append_headers(
     });
 }
 
-fn flatten_body(body: BufQueue) -> Vec<u8> {
-    let mut flattened = Vec::with_capacity(body.chain_length());
-    body.into_bytes_segments()
-        .iter()
-        .for_each(|segment| flattened.extend_from_slice(segment));
-    flattened
+#[derive(Debug, thiserror::Error)]
+enum DecodeError {
+    #[error("failed to decompress response: {0}")]
+    Format(#[source] io::Error),
+    #[error("response storage: {0}")]
+    Storage(#[source] io::Error),
+    #[error("response decoding cancelled")]
+    Cancelled,
 }
 
-fn decompress(
+#[derive(Clone, Default)]
+struct DecoderInput(Rc<RefCell<DecoderInputState>>);
+
+#[derive(Default)]
+struct DecoderInputState {
+    bytes: Vec<u8>,
+    position: usize,
+    eof: bool,
+}
+
+impl Read for DecoderInput {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let mut input = self.0.borrow_mut();
+        let remaining = &input.bytes[input.position..];
+        let size = remaining.len().min(output.len());
+        if size == 0 && !input.eof && !output.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        output[..size].copy_from_slice(&remaining[..size]);
+        input.position += size;
+        Ok(size)
+    }
+}
+
+async fn decode_checkpoint(storage: &ResponseStorage) -> Result<(), DecodeError> {
+    tokio::task::yield_now().await;
+    if storage.context.is_cancelled() {
+        Err(DecodeError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+async fn decompress(
     headers: &roxygen_core::headers::HttpHeaders,
-    body: Vec<u8>,
-) -> Result<Vec<u8>, TransferFailure> {
+    body: BodyStore,
+    storage: &ResponseStorage,
+) -> Result<BodyStore, TransferFailure> {
     let Some(encoding) = header_value(headers, b"Content-Encoding") else {
         return Ok(body);
     };
     let encoding = String::from_utf8_lossy(&encoding).to_ascii_lowercase();
-    match encoding.trim() {
-        "gzip" | "x-gzip" => read_decoder(GzDecoder::new(body.as_slice())),
-        "deflate" => read_decoder(ZlibDecoder::new(body.as_slice()))
-            .or_else(|_| read_decoder(DeflateDecoder::new(body.as_slice()))),
-        "br" => read_decoder(brotli::Decompressor::new(body.as_slice(), 4096)),
-        "identity" | "" => Ok(body),
-        other => Err(TransferFailure {
+    let encoding = encoding.trim();
+    if matches!(encoding, "identity" | "") {
+        return Ok(body);
+    }
+    if !matches!(encoding, "gzip" | "x-gzip" | "deflate" | "br") {
+        return Err(TransferFailure {
             kind: FailureKind::Unsupported,
-            message: format!("unsupported content encoding: {other}"),
-        }),
+            message: format!("unsupported content encoding: {encoding}"),
+        });
+    }
+    let _permit = storage.decoder.lock().await;
+    decode_checkpoint(storage).await.map_err(message_error)?;
+    let input = DecoderInput::default();
+    let result = match encoding {
+        "gzip" | "x-gzip" => {
+            read_decoder(GzDecoder::new(input.clone()), input, &body, storage).await
+        }
+        "deflate" => {
+            match read_decoder(ZlibDecoder::new(input.clone()), input, &body, storage).await {
+                Err(DecodeError::Format(_)) => {
+                    let input = DecoderInput::default();
+                    read_decoder(DeflateDecoder::new(input.clone()), input, &body, storage).await
+                }
+                result => result,
+            }
+        }
+        "br" => read_brotli(&body, storage).await,
+        _ => unreachable!("content encoding was checked"),
+    };
+    result.map_err(message_error)
+}
+
+async fn read_decoder(
+    mut decoder: impl Read,
+    input: DecoderInput,
+    encoded: &BodyStore,
+    storage: &ResponseStorage,
+) -> Result<BodyStore, DecodeError> {
+    let mut decoded = BodyWriter::new(&storage.budget);
+    let mut output = vec![0; IO_CHUNK];
+    let mut offset = 0;
+    loop {
+        decode_checkpoint(storage).await?;
+        match decoder.read(&mut output) {
+            Ok(0) => return Ok(decoded.finish()),
+            Ok(size) => decoded
+                .append(&storage.context, output[..size].to_vec())
+                .await
+                .map_err(DecodeError::Storage)?,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let bytes = encoded
+                    .read_chunk(&storage.context, offset)
+                    .await
+                    .map_err(DecodeError::Storage)?;
+                offset += bytes.len() as u64;
+                let eof = bytes.is_empty();
+                *input.0.borrow_mut() = DecoderInputState {
+                    bytes,
+                    position: 0,
+                    eof,
+                };
+            }
+            Err(error) => return Err(DecodeError::Format(error)),
+        }
     }
 }
 
-fn read_decoder(mut decoder: impl Read) -> Result<Vec<u8>, TransferFailure> {
-    let mut decoded = Vec::new();
-    decoder
-        .read_to_end(&mut decoded)
-        .map_err(|error| TransferFailure {
-            kind: FailureKind::Other,
-            message: format!("failed to decompress response: {error}"),
-        })?;
-    Ok(decoded)
+async fn read_brotli(
+    encoded: &BodyStore,
+    storage: &ResponseStorage,
+) -> Result<BodyStore, DecodeError> {
+    use brotli::reader::StandardAlloc;
+
+    let mut state = brotli::BrotliState::new_strict(
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+        StandardAlloc::default(),
+    );
+    let mut decoded = BodyWriter::new(&storage.budget);
+    let mut input = Vec::new();
+    let mut input_offset = 0;
+    let mut offset = 0;
+    let mut output = vec![0; IO_CHUNK];
+    let mut total_out = 0;
+    loop {
+        decode_checkpoint(storage).await?;
+        if input_offset == input.len() {
+            input = encoded
+                .read_chunk(&storage.context, offset)
+                .await
+                .map_err(DecodeError::Storage)?;
+            offset += input.len() as u64;
+            input_offset = 0;
+        }
+        let mut available_in = input.len() - input_offset;
+        let mut available_out = output.len();
+        let mut output_offset = 0;
+        let result = brotli::BrotliDecompressStream(
+            &mut available_in,
+            &mut input_offset,
+            &input,
+            &mut available_out,
+            &mut output_offset,
+            &mut output,
+            &mut total_out,
+            &mut state,
+        );
+        if matches!(result, brotli::BrotliResult::ResultFailure) {
+            return Err(DecodeError::Format(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Brotli stream or nonstandard large window",
+            )));
+        }
+        if output_offset != 0 {
+            decoded
+                .append(&storage.context, output[..output_offset].to_vec())
+                .await
+                .map_err(DecodeError::Storage)?;
+        }
+        match result {
+            brotli::BrotliResult::ResultSuccess => return Ok(decoded.finish()),
+            brotli::BrotliResult::NeedsMoreInput if input.is_empty() => {
+                return Err(DecodeError::Format(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated Brotli stream",
+                )));
+            }
+            brotli::BrotliResult::NeedsMoreInput | brotli::BrotliResult::NeedsMoreOutput => {}
+            brotli::BrotliResult::ResultFailure => unreachable!("decode failure was checked"),
+        }
+    }
 }
 
 fn header_value(headers: &roxygen_core::headers::HttpHeaders, name: &[u8]) -> Option<Vec<u8>> {
@@ -1728,6 +1954,305 @@ impl OptionsExt for Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segmented_body_events_use_bounded_storage_writes() {
+        for length in [0, 31, IO_CHUNK, IO_CHUNK + 17] {
+            let expected: Vec<_> = (0..length).map(|i| (i % 251) as u8).collect();
+            let mut body = BufQueue::new(length);
+            for byte in &expected {
+                body.push_bytes(Bytes::copy_from_slice(&[*byte])).unwrap();
+            }
+            let chunks: Vec<_> = response_body_chunks(body).collect();
+            assert_eq!(chunks.len(), length.div_ceil(IO_CHUNK));
+            assert!(chunks.iter().all(|chunk| chunk.len() <= IO_CHUNK));
+            assert_eq!(chunks.concat(), expected);
+        }
+    }
+
+    fn compressed_fixture(encoding: &str, plaintext: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+
+        use flate2::Compression;
+        match encoding {
+            "gzip" => {
+                let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Compression::default());
+                encoder.write_all(plaintext).unwrap();
+                encoder.finish().unwrap()
+            }
+            "deflate" => {
+                let mut encoder =
+                    flate2::write::ZlibEncoder::new(Vec::new(), Compression::default());
+                encoder.write_all(plaintext).unwrap();
+                encoder.finish().unwrap()
+            }
+            "raw-deflate" => {
+                let mut encoder =
+                    flate2::write::DeflateEncoder::new(Vec::new(), Compression::default());
+                encoder.write_all(plaintext).unwrap();
+                encoder.finish().unwrap()
+            }
+            "br" => {
+                let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 4, 22);
+                encoder.write_all(plaintext).unwrap();
+                encoder.into_inner()
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn encoding_headers(encoding: &str) -> roxygen_core::headers::HttpHeaders {
+        let mut headers = roxygen_core::headers::HttpHeaders::new();
+        headers.add(
+            HttpHeaderCode::ContentEncoding,
+            if encoding == "raw-deflate" {
+                "deflate"
+            } else {
+                encoding
+            },
+        );
+        headers
+    }
+
+    #[test]
+    fn compressed_responses_respect_storage_budget() {
+        let plaintext = vec![b'x'; IO_CHUNK * 3 + 7];
+        for encoding in ["gzip", "deflate", "raw-deflate", "br"] {
+            let encoded = compressed_fixture(encoding, &plaintext);
+            let encoded_len = encoded.len() as u64;
+            let total = encoded_len + plaintext.len() as u64;
+            for limit in [total, total - 1] {
+                let encoded = encoded.clone();
+                let expected = plaintext.clone();
+                crate::body_store::on_test_worker(limit, move |context, budget| async move {
+                    let storage = ResponseStorage::new(context, budget);
+                    let headers = encoding_headers(encoding);
+                    let mut writer = BodyWriter::new(&storage.budget);
+                    writer.append(&storage.context, encoded).await.unwrap();
+                    let body = writer.finish();
+                    let trace = body.clone();
+                    let result = decompress(&headers, body, &storage).await;
+                    if limit < total {
+                        let failure = result.unwrap_err();
+                        assert!(
+                            failure.message.contains("--max-response-storage"),
+                            "{encoding}: {failure}"
+                        );
+                    } else {
+                        let decoded = result.unwrap();
+                        assert_eq!(storage.budget.used(), total);
+                        let mut received = Vec::new();
+                        let mut offset = 0;
+                        loop {
+                            let chunk = decoded.read_chunk(&storage.context, offset).await.unwrap();
+                            if chunk.is_empty() {
+                                break;
+                            }
+                            offset += chunk.len() as u64;
+                            received.extend_from_slice(&chunk);
+                        }
+                        assert_eq!(received, expected);
+                        drop(decoded);
+                    }
+                    storage.budget.drain(&storage.context).await.unwrap();
+                    assert_eq!(storage.budget.used(), encoded_len);
+                    drop(trace);
+                    storage.budget.drain(&storage.context).await.unwrap();
+                    assert_eq!(storage.budget.used(), 0);
+                });
+            }
+        }
+        crate::body_store::on_test_worker(4096, |context, budget| async move {
+            let storage = ResponseStorage::new(context, budget);
+            for (encoding, bytes) in [
+                ("gzip", vec![0x1f, 0x8b, 8]),
+                ("deflate", vec![0xff]),
+                ("br", vec![0x11, 0x18]),
+            ] {
+                let mut writer = BodyWriter::new(&storage.budget);
+                writer.append(&storage.context, bytes).await.unwrap();
+                let error = decompress(&encoding_headers(encoding), writer.finish(), &storage)
+                    .await
+                    .unwrap_err();
+                assert!(error.message.contains("failed to decompress"), "{error}");
+                storage.budget.drain(&storage.context).await.unwrap();
+                assert_eq!(storage.budget.used(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn compressed_stream_errors_release_output_and_brotli_windows_are_standard() {
+        use std::io::Write;
+        let plaintext = vec![b'a'; IO_CHUNK + 1];
+        let mut corrupt_gzip = compressed_fixture("gzip", &plaintext);
+        let trailer = corrupt_gzip.len() - 8;
+        corrupt_gzip[trailer] ^= 1;
+        let mut members = compressed_fixture("gzip", b"first");
+        members.extend(compressed_fixture("gzip", b"second"));
+        let params = brotli::enc::BrotliEncoderParams {
+            large_window: true,
+            lgwin: 25,
+            quality: 1,
+            ..Default::default()
+        };
+        let mut extended = brotli::CompressorWriter::with_params(Vec::new(), 4096, &params);
+        extended.write_all(b"nonstandard window").unwrap();
+        let extended = extended.into_inner();
+        let mut permissive = Vec::new();
+        brotli::Decompressor::new(extended.as_slice(), 4096)
+            .read_to_end(&mut permissive)
+            .unwrap();
+        assert_eq!(permissive, b"nonstandard window");
+        let mut standard = brotli::CompressorWriter::new(Vec::new(), 4096, 1, 24);
+        standard.write_all(b"standard window").unwrap();
+        let standard = standard.into_inner();
+        crate::body_store::on_test_worker(
+            (IO_CHUNK * 3) as u64,
+            move |context, budget| async move {
+                let storage = ResponseStorage::new(context, budget);
+                for (encoding, bytes) in [("gzip", corrupt_gzip), ("br", extended)] {
+                    let mut writer = BodyWriter::new(&storage.budget);
+                    writer.append(&storage.context, bytes).await.unwrap();
+                    assert!(
+                        decompress(&encoding_headers(encoding), writer.finish(), &storage)
+                            .await
+                            .is_err()
+                    );
+                    storage.budget.drain(&storage.context).await.unwrap();
+                    assert_eq!(storage.budget.used(), 0);
+                }
+                for (encoding, bytes, expected) in [
+                    ("gzip", members, b"first".as_slice()),
+                    ("br", standard, b"standard window".as_slice()),
+                ] {
+                    let mut writer = BodyWriter::new(&storage.budget);
+                    writer.append(&storage.context, bytes).await.unwrap();
+                    let decoded =
+                        decompress(&encoding_headers(encoding), writer.finish(), &storage)
+                            .await
+                            .unwrap();
+                    assert_eq!(
+                        decoded.read_chunk(&storage.context, 0).await.unwrap(),
+                        expected
+                    );
+                    drop(decoded);
+                    storage.budget.drain(&storage.context).await.unwrap();
+                    assert_eq!(storage.budget.used(), 0);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn decoder_input_resumes_at_every_byte() {
+        let plaintext = b"tiny reads must preserve gzip header, trailer, and deflate state";
+        for encoding in ["gzip", "deflate", "raw-deflate"] {
+            let encoded = if encoding == "gzip" {
+                use std::io::Write;
+                let mut encoder = flate2::GzBuilder::new()
+                    .filename("name")
+                    .comment("comment")
+                    .extra(vec![1, 2, 3])
+                    .write(Vec::new(), flate2::Compression::default());
+                encoder.write_all(plaintext).unwrap();
+                encoder.finish().unwrap()
+            } else {
+                compressed_fixture(encoding, plaintext)
+            };
+            let input = DecoderInput::default();
+            let mut decoder: Box<dyn Read> = match encoding {
+                "gzip" => Box::new(GzDecoder::new(input.clone())),
+                "deflate" => Box::new(ZlibDecoder::new(input.clone())),
+                _ => Box::new(DeflateDecoder::new(input.clone())),
+            };
+            let mut remaining = encoded.iter();
+            let mut decoded = Vec::new();
+            let mut output = [0; 7];
+            loop {
+                match decoder.read(&mut output) {
+                    Ok(0) => break,
+                    Ok(length) => decoded.extend_from_slice(&output[..length]),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        let bytes: Vec<u8> = remaining.next().copied().into_iter().collect();
+                        let eof = bytes.is_empty();
+                        *input.0.borrow_mut() = DecoderInputState {
+                            bytes,
+                            position: 0,
+                            eof,
+                        };
+                    }
+                    Err(error) => panic!("{encoding}: {error}"),
+                }
+            }
+            assert_eq!(decoded, plaintext, "{encoding}");
+        }
+    }
+
+    #[test]
+    fn compressed_decode_yields_to_deadlines() {
+        // Nonfinal empty stored DEFLATE blocks consume input without producing output.
+        let mut encoded = [0, 0, 0, 255, 255].repeat(IO_CHUNK);
+        encoded.extend_from_slice(&[1, 0, 0, 255, 255]);
+        crate::body_store::on_test_worker(
+            encoded.len() as u64 + 1,
+            move |context, budget| async move {
+                let storage = ResponseStorage::new(context, budget);
+                let mut writer = BodyWriter::new(&storage.budget);
+                for chunk in encoded.chunks(IO_CHUNK) {
+                    writer
+                        .append(&storage.context, chunk.to_vec())
+                        .await
+                        .unwrap();
+                }
+                let body = writer.finish();
+                let input = DecoderInput::default();
+                let observe = input.clone();
+                let decoding =
+                    read_decoder(DeflateDecoder::new(input.clone()), input, &body, &storage);
+                let progress = async move {
+                    loop {
+                        if observe.0.borrow().position == IO_CHUNK {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                };
+                let decoding = match futures::future::select(Box::pin(decoding), Box::pin(progress))
+                    .await
+                {
+                    futures::future::Either::Right(((), decoding)) => decoding,
+                    futures::future::Either::Left(_) => panic!("input-only decoding did not yield"),
+                };
+                assert!(
+                    tokio::time::timeout(Duration::ZERO, decoding)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(storage.budget.used(), encoded.len() as u64);
+                drop(body);
+            },
+        );
+        crate::body_store::on_test_worker(1024, |context, budget| async move {
+            let waiting = ResponseStorage::new(context, budget);
+            let guard = waiting.decoder.lock().await;
+            let mut writer = BodyWriter::new(&waiting.budget);
+            writer
+                .append(&waiting.context, compressed_fixture("gzip", b"x"))
+                .await
+                .unwrap();
+            let headers = encoding_headers("gzip");
+            assert!(
+                tokio::time::timeout(
+                    Duration::ZERO,
+                    decompress(&headers, writer.finish(), &waiting)
+                )
+                .await
+                .is_err()
+            );
+            drop(guard);
+        });
+    }
 
     #[test]
     fn no_proxy_matches_exact_and_domain_suffixes() {

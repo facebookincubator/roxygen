@@ -45,6 +45,16 @@ use crate::uniplex::QueuedEgressTransfer;
 pub const DEFAULT_STREAM_WINDOW: u32 = 65_535;
 pub const DEFAULT_MAX_CONCURRENT_STREAMS: u32 = 100;
 
+#[cfg(test)]
+thread_local! {
+    static INITIAL_WINDOW_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn initial_window_visits() -> usize {
+    INITIAL_WINDOW_VISITS.get()
+}
+
 /// Selects how the session derives its inbound per-stream flow-control window.
 ///
 /// `UniplexSession` and `OwnedH2Session` both support either mode, and both advertise a
@@ -333,10 +343,30 @@ impl Http2DriverState {
         protocol::update_initial_send_window(
             &mut self.peer_initial_window,
             capacity,
-            self.streams
-                .values_mut()
-                .map(|state| &mut state.send_window),
+            self.streams.values_mut().map(|state| {
+                #[cfg(test)]
+                INITIAL_WINDOW_VISITS.set(INITIAL_WINDOW_VISITS.get() + 1);
+                &mut state.send_window
+            }),
         )
+    }
+
+    pub fn update_initial_send_window_bounds(&mut self, largest: u32, last: u32) -> bool {
+        if largest > i32::MAX as u32 || last > largest {
+            return false;
+        }
+        for state in self.streams.values_mut() {
+            #[cfg(test)]
+            INITIAL_WINDOW_VISITS.set(INITIAL_WINDOW_VISITS.get() + 1);
+            // Outstanding bytes are fixed within a SETTINGS callback, so the largest
+            // capacity detects any intermediate overflow.
+            let mut window = state.send_window;
+            if !window.set_capacity(largest) || !state.send_window.set_capacity(last) {
+                return false;
+            }
+        }
+        self.peer_initial_window = last;
+        true
     }
 
     pub fn stream_send_credit(&self, stream: StreamId) -> u32 {

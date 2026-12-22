@@ -6844,6 +6844,18 @@ impl HttpCodecCallback for SessionCodecCallback<'_> {
                 self.core.observe_lifecycle(LifecycleEvent::Http2Settings {
                     count: settings.len(),
                 });
+                let (windows, largest, last) =
+                    settings
+                        .iter()
+                        .fold(
+                            (0, 0, 0),
+                            |(count, largest, last), setting| match PeerSetting::from(*setting) {
+                                PeerSetting::InitialWindowSize(capacity) => {
+                                    (count + 1, largest.max(capacity), capacity)
+                                }
+                                _ => (count, largest, last),
+                            },
+                        );
                 for setting in settings.iter() {
                     self.core
                         .observe_lifecycle(LifecycleEvent::Http2Setting { setting: *setting });
@@ -6871,7 +6883,7 @@ impl HttpCodecCallback for SessionCodecCallback<'_> {
                                 http2.peer_push_enabled = enabled;
                             }
                         }
-                        PeerSetting::InitialWindowSize(capacity) => {
+                        PeerSetting::InitialWindowSize(capacity) if windows == 1 => {
                             if !self
                                 .http2
                                 .as_mut()
@@ -6886,8 +6898,22 @@ impl HttpCodecCallback for SessionCodecCallback<'_> {
                                 );
                             }
                         }
-                        PeerSetting::Other => {}
+                        PeerSetting::InitialWindowSize(_) | PeerSetting::Other => {}
                     }
+                }
+                if windows > 1
+                    && !self
+                        .http2
+                        .as_mut()
+                        .is_some_and(|http2| http2.update_initial_send_window_bounds(largest, last))
+                {
+                    self.fail(
+                        StreamId::UNSPECIFIED,
+                        HttpError::with_message(
+                            HttpErrorCode::FLOW_CONTROL_ERROR,
+                            b"peer initial stream window is not representable",
+                        ),
+                    );
                 }
                 actions.push(CodecCallbackAction::Generate(OwnedEgressFrame::SettingsAck));
             }

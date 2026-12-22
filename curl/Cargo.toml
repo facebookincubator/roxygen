@@ -36,6 +36,7 @@ ferroxygen_transport = { version = "0.1.0", path = "../transport", default-featu
 flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
 futures = "0.3.34"
 hickory-resolver = { version = "0.26.3", features = ["system-config", "tokio"] }
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "time"] }
 url = "2.5.8"

@@ -143,6 +143,7 @@ pub(crate) struct Options {
     pub proxy_user: Option<String>,
     pub no_proxy: Option<String>,
     pub compressed: bool,
+    pub max_response_storage: u64,
     pub resolve: Vec<ResolveEntry>,
     pub dns_servers: Vec<SocketAddr>,
     pub ip_version: IpVersion,
@@ -199,6 +200,7 @@ struct RawOptions {
     proxy_user: Option<String>,
     no_proxy: Option<String>,
     compressed: bool,
+    max_response_storage: Option<u64>,
     resolve: Vec<ResolveEntry>,
     dns_servers: Vec<SocketAddr>,
     ip_version: IpVersion,
@@ -355,6 +357,9 @@ impl RawOptions {
             "--proxy" => self.proxy = Some(value()?),
             "--proxy-user" => self.proxy_user = Some(value()?),
             "--noproxy" => self.no_proxy = Some(value()?),
+            "--max-response-storage" => {
+                self.max_response_storage = Some(parse_storage_size(&value()?)?);
+            }
             "--compressed" => self.compressed = true,
             "--no-compressed" => self.compressed = false,
             "--resolve" => self.resolve.push(parse_resolve(&value()?)?),
@@ -655,6 +660,9 @@ impl RawOptions {
             proxy_user: self.proxy_user,
             no_proxy: self.no_proxy,
             compressed: self.compressed,
+            max_response_storage: self
+                .max_response_storage
+                .unwrap_or(crate::body_store::DEFAULT_STORAGE_LIMIT),
             resolve: self.resolve,
             dns_servers: self.dns_servers,
             ip_version: self.ip_version,
@@ -717,6 +725,24 @@ fn parse_rate(value: &str) -> Result<u64, CliError> {
         ));
     }
     Ok(rate)
+}
+
+fn parse_storage_size(value: &str) -> Result<u64, CliError> {
+    let (number, multiplier) = match value.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&value[..value.len() - 1], 1024_u64),
+        Some(b'm' | b'M') => (&value[..value.len() - 1], 1024_u64.pow(2)),
+        Some(b'g' | b'G') => (&value[..value.len() - 1], 1024_u64.pow(3)),
+        _ => (value, 1),
+    };
+    let bytes = parse_number::<u64>("--max-response-storage", number)?
+        .checked_mul(multiplier)
+        .filter(|bytes| *bytes != 0)
+        .ok_or_else(|| {
+            CliError::Usage(format!(
+                "--max-response-storage requires a positive byte count within u64: {value}"
+            ))
+        })?;
+    Ok(bytes)
 }
 
 fn parse_header(value: &str) -> Result<HeaderArgument, CliError> {
@@ -1154,6 +1180,49 @@ mod tests {
         let arguments =
             std::iter::once(OsString::from("-q")).chain(arguments.iter().map(OsString::from));
         parse(arguments, &mut Cursor::new(Vec::new())).expect("arguments should parse")
+    }
+
+    #[test]
+    fn max_response_storage_is_positive_and_bounded() {
+        assert_eq!(
+            options(&["http://example.test/"]).max_response_storage,
+            4_294_967_295
+        );
+        for (value, expected) in [
+            ("1", 1),
+            ("2K", 2048),
+            ("3m", 3 * 1024 * 1024),
+            ("4G", 4 * 1024_u64.pow(3)),
+            ("18446744073709551615", u64::MAX),
+        ] {
+            assert_eq!(
+                options(&["--max-response-storage", value, "http://example.test/"])
+                    .max_response_storage,
+                expected
+            );
+        }
+        for value in [
+            "0",
+            "0K",
+            "-1",
+            "1/s",
+            "1T",
+            "18446744073709551616",
+            "18446744073709551615G",
+        ] {
+            let arguments = [
+                "-q",
+                "--max-response-storage",
+                value,
+                "http://example.test/",
+            ]
+            .into_iter()
+            .map(OsString::from);
+            assert!(
+                parse(arguments, &mut Cursor::new(Vec::new())).is_err(),
+                "{value}"
+            );
+        }
     }
 
     #[test]
