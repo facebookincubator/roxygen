@@ -1245,7 +1245,7 @@ where
 
 impl OwnedCiphertextStream<AcceptedTcpStream> {
     /// Starts the ciphertext writer, as a TLS connect or accept does.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn start_background_for_test(
         &mut self,
         context: &WorkerContext,
@@ -3967,6 +3967,7 @@ mod tests {
                 CryptoProvider::get_default().is_none(),
                 "a fresh test process starts without a process-default provider",
             );
+            #[expect(deprecated, reason = "compare against ring's own default provider")]
             let expected = provider_algorithms(&rustls::crypto::ring::default_provider());
             assert_eq!(
                 provider_algorithms(&builtin_crypto_provider()),

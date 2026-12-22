@@ -9,7 +9,7 @@ mod tcp_tls {
     use std::cell::Cell;
     use std::cell::RefCell;
     use std::collections::VecDeque;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     use std::error::Error;
     use std::future::Future;
     use std::future::poll_fn;
@@ -20,7 +20,7 @@ mod tcp_tls {
     use std::net::SocketAddr;
     #[cfg(unix)]
     use std::panic::AssertUnwindSafe;
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     use std::panic::catch_unwind;
     #[cfg(unix)]
     use std::panic::panic_any;

@@ -12,10 +12,21 @@
 #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
 compile_error!("roxygen_transport needs the `aws-lc-rs` or `ring` feature");
 
+use rustls::crypto::CryptoProvider;
 #[cfg(feature = "aws-lc-rs")]
 use rustls::crypto::aws_lc_rs as selected;
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use rustls::crypto::ring as selected;
 pub(crate) use selected::Ticketer;
 pub(crate) use selected::cipher_suite;
-pub(crate) use selected::default_provider;
+
+#[cfg_attr(
+    not(feature = "aws-lc-rs"),
+    expect(
+        deprecated,
+        reason = "ring-only builds opt out of post-quantum key exchange"
+    )
+)]
+pub(crate) fn default_provider() -> CryptoProvider {
+    selected::default_provider()
+}
