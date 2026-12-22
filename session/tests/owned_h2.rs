@@ -1484,6 +1484,83 @@ fn zero_connection_credit_preserves_ping_reset_and_sibling_progress() {
 }
 
 #[test]
+fn early_response_holds_admission_through_trailers() {
+    run_on_worker(|context| Box::pin(owned_security_admission(context, false)));
+}
+
+#[test]
+fn fragmented_refusal_preserves_hpack_at_occupied_cap() {
+    run_on_worker(|context| Box::pin(owned_security_admission(context, true)));
+}
+
+async fn owned_security_admission(context: WorkerContext, fragmented: bool) {
+    let mut wire = security_admission_wire(fragmented);
+    let refuse = Arc::new(tokio::sync::Notify::new());
+    let trailers = Arc::new(tokio::sync::Notify::new());
+    let later = Arc::new(tokio::sync::Notify::new());
+    let eof = Arc::new(tokio::sync::Notify::new());
+    if fragmented {
+        wire.initial.extend_from_slice(&wire.refusal);
+    }
+    let mut reads = vec![FixtureRead::Data(wire.initial)];
+    if !fragmented {
+        reads.push(FixtureRead::WaitData(Arc::clone(&refuse), wire.refusal));
+    }
+    reads.extend([
+        FixtureRead::WaitData(Arc::clone(&trailers), wire.trailers),
+        FixtureRead::WaitData(Arc::clone(&later), wire.later),
+        FixtureRead::WaitDataEof(Arc::clone(&eof), Vec::new()),
+    ]);
+    let (transport, state) = FixtureTransport::new(reads);
+    let (mut application, probes) = Application::new(vec![Reply::Body(0); 2]);
+    application.retain_request = true;
+    let mut config = options(context, transport);
+    config.http2.settings.push(CodecSetting {
+        identifier: SettingsId::MaxConcurrentStreams.as_u16(),
+        value: 1,
+    });
+    let (session, _handle) = OwnedH2Session::new(application, config).unwrap();
+    let written = || decode_server_frames_with_requests(&state.borrow().writes.concat(), 3);
+    let script = async {
+        security_wait(|| written().header_statuses == [(StreamId::new(1), 200)]).await;
+        refuse.notify_one();
+        security_wait(|| !written().resets.is_empty()).await;
+        assert_eq!(
+            written().resets,
+            [(StreamId::new(3), H2ErrorCode::REFUSED_STREAM)]
+        );
+        assert_eq!(probes.borrow().len(), 1);
+        let first = Rc::clone(&probes.borrow()[0]);
+        assert_eq!(first.response_complete.get(), 1);
+        assert_eq!(first.completed.get(), 0);
+        let request = first.held_body.borrow_mut().take().unwrap();
+        trailers.notify_one();
+        security_consume_trailers(request).await;
+        security_wait(|| first.completed.get() == 1).await;
+        later.notify_one();
+        security_wait(|| probes.borrow().len() == 2 && probes.borrow()[1].completed.get() == 1)
+            .await;
+        eof.notify_one();
+    };
+    let (run, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(session.run(), script)
+    })
+    .await
+    .expect("owned admission and terminal trailers complete");
+    run.unwrap();
+    let written = written();
+    assert_eq!(
+        written.header_statuses,
+        [(StreamId::new(1), 200), (StreamId::new(5), 200)]
+    );
+    assert_eq!(
+        written.resets,
+        [(StreamId::new(3), H2ErrorCode::REFUSED_STREAM)]
+    );
+    assert!(written.errors.is_empty());
+}
+
+#[test]
 fn early_response_and_producer_eom_do_not_retire_an_unconsumed_raw_read() {
     for (incomplete, late_stop) in [(false, false), (true, false), (true, true)] {
         run_on_worker(move |context| {
