@@ -361,6 +361,13 @@ impl TlsClientOptions {
         self.config = Rc::new(RefCell::new(None));
     }
 
+    /// Whether the client offers `protocol` by ALPN.
+    pub fn offers_alpn(&self, protocol: &[u8]) -> bool {
+        self.alpn_protocols
+            .iter()
+            .any(|offered| offered.as_ref() == protocol)
+    }
+
     pub fn set_identity_verifier<V>(&mut self, verifier: Rc<V>)
     where
         V: TlsPeerIdentityVerifier + 'static,

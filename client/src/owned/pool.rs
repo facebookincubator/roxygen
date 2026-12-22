@@ -178,13 +178,13 @@ impl OwnedGetSessionResult {
 /// session is reserved for it while the worker accepts reservations, so that a peer close
 /// read before the acquisition runs fails its request unprocessed instead of causing
 /// another dial. [`OwnedClientReservation::dialed_for_acquisition`] reports such a
-/// reservation. In a plaintext HTTP/1.1 pool a failed dial fails it with
-/// [`PoolError::ConnectFailed`], whatever other sessions or dials the pool has, as
-/// hyper-util fails a request whose connect fails. In the other dialing pools a failed
-/// dial fails waiters only when it was the last pending dial of a pool without sessions,
-/// and then it fails all of them. An attached pool does not hand a reservation over: a
-/// factory's session wakes the waiters it can serve and the waiters its connect credited,
-/// and a failure fails waiters as in those dialing pools.
+/// reservation. In a pool that dials only HTTP/1.1 (plaintext, or TLS without ALPN `h2`)
+/// a failed dial fails it with [`PoolError::ConnectFailed`], whatever other sessions or
+/// dials the pool has, as hyper-util fails a request whose connect fails. In the other
+/// dialing pools a failed dial fails waiters only when it was the last pending dial of a
+/// pool without sessions, and then it fails all of them. An attached pool does not hand a
+/// reservation over: a factory's session wakes the waiters it can serve and the waiters
+/// its connect credited, and a failure fails waiters as in those dialing pools.
 ///
 /// Dropping it before it resolves abandons the acquisition and leaves a returning session
 /// it waited for to the next acquisition.

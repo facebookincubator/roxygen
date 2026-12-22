@@ -83,9 +83,11 @@ use roxygen_session::http2::rate_limit::Http2RateLimitConfig;
 use roxygen_session::http2::rate_limit::RateLimitConfig;
 use roxygen_session::owned::OwnedRequestProgressExt;
 use roxygen_transport::byte_stream::ByteStreamLimits;
+use roxygen_transport::byte_stream::PeerIdentity;
 use roxygen_transport::established::EstablishedIo;
 use roxygen_transport::established::adopt_local;
 use roxygen_transport::tls::TlsClientOptions;
+use roxygen_transport::tls::TlsPeerIdentityVerifier;
 use tokio::sync::Notify;
 
 use crate::connector::ClientAttachOptions;
@@ -6082,6 +6084,79 @@ fn a_tls_pool_dials_the_protocol_alpn_selects_and_reuses_it() {
             observed,
             (expected, true, true, (0, 0), (1, 1, 0), true),
             "{expected:?}"
+        );
+    }
+}
+
+/// Accepts the first server certificate it is shown and refuses every later one.
+struct FirstIdentityOnly(Cell<bool>);
+
+impl TlsPeerIdentityVerifier for FirstIdentityOnly {
+    fn verify(&self, _certificate_der: &[u8]) -> Result<PeerIdentity, HttpError> {
+        if self.0.replace(true) {
+            return Err(HttpError::with_message(
+                HttpErrorCode::CONNECT_ERROR,
+                b"identity refused",
+            ));
+        }
+        Ok(PeerIdentity::new(b"first"))
+    }
+}
+
+/// A TLS pool that does not offer ALPN `h2` dials only HTTP/1.1 sessions, so a dial
+/// refused while the pool's other session is busy fails the acquisition that started it at
+/// once, as in a plaintext HTTP/1.1 pool. Offering `h2`, the pool may hold HTTP/2 sessions,
+/// and the acquisition waits for one until its bound.
+#[test]
+fn a_tls_pool_without_h2_fails_the_acquisition_of_a_refused_dial_at_once() {
+    let (server, certificate) = start_tls_server(&[b"http/1.1"]);
+    let address = server.address().expect("server address");
+    const HTTP1: &[&[u8]] = &[b"http/1.1"];
+    const H2_AND_HTTP1: &[&[u8]] = &[b"h2", b"http/1.1"];
+    for (offered, expected) in [(HTTP1, "connect failed"), (H2_AND_HTTP1, "timed out")] {
+        let certificate = certificate.clone();
+        let observed = run_on_worker(move |context| async move {
+            let mut connection = tls_connection(certificate);
+            let ClientTransportOptions::Tls(tls) = &mut connection.transport else {
+                unreachable!("tls_connection dials TLS");
+            };
+            tls.set_alpn_protocols(offered);
+            tls.set_identity_verifier(Rc::new(FirstIdentityOnly(Cell::new(false))));
+            let pool = OwnedHttpSessionPool::new(
+                context.clone(),
+                socket_address(address),
+                PoolParams {
+                    // Each dial handshakes in full, so the verifier sees each certificate.
+                    enable_tls_session_caching: false,
+                    acquisition_timeout: Some(Duration::from_millis(500)),
+                    ..params(4)
+                },
+                connection,
+                SessionParams::default(),
+            )
+            .expect("the pool accepts TLS");
+            let busy = acquire(&pool).await;
+            let outcome = match pool
+                .get_session_with_reservation(CancellationToken::never())
+                .await
+            {
+                Err(PoolError::ConnectFailed { .. }) => "connect failed".to_owned(),
+                Err(PoolError::Timeout) => "timed out".to_owned(),
+                Err(error) => format!("{error:?}"),
+                Ok(_) => "served".to_owned(),
+            };
+            let stats = pool.stats();
+            drop(busy);
+            (
+                outcome,
+                (stats.connect_attempts, stats.connect_failures),
+                pool.drain_and_join().await.is_ok(),
+            )
+        });
+        assert_eq!(
+            observed,
+            (expected.to_owned(), (4, 3), true),
+            "{expected}: (the acquisition's outcome, (dials, failed dials), drained)"
         );
     }
 }

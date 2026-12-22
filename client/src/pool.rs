@@ -387,9 +387,9 @@ impl PoolBackend {
         matches!(self, Self::Attached { .. })
     }
 
-    /// Only a plaintext HTTP/1.1 pool indexes its sessions and fails the acquisition
-    /// that started a failed dial. A TLS dial lands on the protocol ALPN selects and
-    /// an attached session has its own protocol, so those pools can hold both.
+    /// Only a plaintext HTTP/1.1 pool indexes its sessions. A TLS dial lands on the
+    /// protocol ALPN selects and an attached session has its own protocol, so those
+    /// pools can hold both.
     fn is_http1(&self) -> bool {
         matches!(
             self,
@@ -397,6 +397,25 @@ impl PoolBackend {
                 if matches!(connection.transport, crate::connector::ClientTransportOptions::Plaintext)
                     && connection.plaintext_protocol == CodecProtocol::Http11
         )
+    }
+
+    /// Whether every session the pool dials is HTTP/1.1: plaintext HTTP/1.1, or TLS
+    /// that does not offer ALPN `h2`, since a TLS dial lands on HTTP/1.1 unless ALPN
+    /// selects `h2`. Such a pool fails the acquisition that started a failed dial, as
+    /// hyper-util fails a request whose connect fails; one that may hold HTTP/2
+    /// sessions leaves it waiting for a session that can take another exchange.
+    fn dials_http1_only(&self) -> bool {
+        match self {
+            Self::Dialed { connection, .. } => match &connection.transport {
+                crate::connector::ClientTransportOptions::Plaintext => {
+                    connection.plaintext_protocol == CodecProtocol::Http11
+                }
+                crate::connector::ClientTransportOptions::Tls(options) => {
+                    !options.offers_alpn(b"h2")
+                }
+            },
+            Self::Attached { .. } => false,
+        }
     }
 }
 
@@ -3274,7 +3293,7 @@ async fn run_connection_attempt(
         let mut state = pool.borrow_mut();
         if state.sessions.is_empty() && state.connects_in_progress == 1 {
             state.take_all_waiters()
-        } else if state.backend.is_http1() {
+        } else if state.backend.dials_http1_only() {
             dialer
                 .take()
                 .and_then(|dialer| state.take_waiter(&dialer))
