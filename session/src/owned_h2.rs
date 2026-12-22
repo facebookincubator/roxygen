@@ -1369,25 +1369,40 @@ struct SerializationBudget {
     credit: u32,
 }
 
+// A body read can queue both a connection and a stream WINDOW_UPDATE before the next
+// write. Keep room for both while ingress is open or receive credit is outstanding.
+fn serialization_limit(connection: &OwnedConnection) -> usize {
+    use roxygen_http2::constants::FRAME_HEADER_SIZE;
+    use roxygen_http2::constants::FRAME_WINDOW_UPDATE_SIZE;
+
+    let state = &connection.state;
+    let config = &state.config;
+    let reserve = 2 * (FRAME_HEADER_SIZE + FRAME_WINDOW_UPDATE_SIZE);
+    let limit = config.buffer_limit.saturating_sub(reserve);
+    if config.maximum_write_size <= limit
+        || (state.awaiting_ingress == 0 && connection.codec.receive_window().outstanding() == 0)
+    {
+        return config.maximum_write_size;
+    }
+    limit.max(FRAME_HEADER_SIZE + 1)
+}
+
 fn serialization_budget(
-    config: &SessionConfig,
+    connection: &OwnedConnection,
     egress: &BufQueue,
-    codec: &FlowControlledCodec,
 ) -> Option<SerializationBudget> {
-    if egress.chain_length() >= config.maximum_write_size {
+    let limit = serialization_limit(connection);
+    if egress.chain_length() >= limit {
         return None;
     }
-    let wire = config
-        .maximum_write_size
-        .saturating_sub(egress.chain_length())
-        .min(egress.remaining_capacity());
+    let wire = limit - egress.chain_length();
     let frame = roxygen_http2::constants::MAX_FRAME_PAYLOAD_LENGTH_MIN as usize;
     let overhead = roxygen_http2::constants::FRAME_HEADER_SIZE;
     let payload =
         (wire / (frame + overhead)) * frame + (wire % (frame + overhead)).saturating_sub(overhead);
     Some(SerializationBudget {
         wire,
-        credit: codec.available_send().min(payload as u32),
+        credit: connection.codec.available_send().min(payload as u32),
     })
 }
 
@@ -3127,7 +3142,7 @@ where
             }
             progress |= polled != 0;
             // Events are queued outside this loop, and each `Ok(true)` takes one or writes part of
-            // one until egress reaches `maximum_write_size`, so the loop ends. On `Ok(false)` the
+            // one until egress reaches its serialization limit, so the loop ends. On `Ok(false)` the
             // selection was empty and did not run application code.
             while self.failure.fatal.is_none() {
                 match self.serialize_next() {
@@ -3164,8 +3179,7 @@ where
                 && (!self.egress.is_empty() || self.connection.state.zero_write_pending)
                 && self.can_start_write()
                 && (!progress
-                    || self.egress.chain_length()
-                        >= self.connection.state.config.maximum_write_size
+                    || self.egress.chain_length() >= serialization_limit(&self.connection)
                     || turn + 1 == TURN_BUDGET
                     || self.failure.fatal.is_some()
                     || self.connection.state.zero_write_pending)
@@ -6757,11 +6771,7 @@ where
         if self.connection.state.scheduler.is_empty() {
             return Ok(false);
         }
-        let Some(budget) = serialization_budget(
-            &self.connection.state.config,
-            &self.egress,
-            &self.connection.codec,
-        ) else {
+        let Some(budget) = serialization_budget(&self.connection, &self.egress) else {
             return Ok(false);
         };
         let (streams, mut connection) = self.stream_connection();
@@ -6800,11 +6810,7 @@ impl<const UPSTREAM: bool> StreamConnection<'_, UPSTREAM> {
         {
             return None;
         }
-        let budget = serialization_budget(
-            &self.connection.state.config,
-            self.egress,
-            &self.connection.codec,
-        )?;
+        let budget = serialization_budget(self.connection, self.egress)?;
         if !stream.can_serialize(budget) {
             self.take_blocked_head(id, stream);
             return None;

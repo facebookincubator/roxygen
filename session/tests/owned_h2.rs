@@ -17345,6 +17345,55 @@ fn read_buffered_chunk(body: &mut HttpSourceHolder, maximum: u32) -> usize {
         .map_or(0, BufQueue::chain_length)
 }
 
+/// The first write holds the server's SETTINGS while a response fills egress. Reading over half
+/// the still-open request window must return both kinds of credit before that write completes.
+#[test]
+fn a_full_response_batch_leaves_room_for_both_window_updates() {
+    run_on_worker(|context| {
+        Box::pin(async move {
+            let mut peer = Http2Codec::new(TransportDirection::Upstream);
+            let mut input = order_requests(&mut peer, &[], 1, false);
+            input.extend(three_data_frames(1).concat());
+            let send = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (transport, state) =
+                FixtureTransport::new([FixtureRead::WaitData(Arc::clone(&send), input)]);
+            state.borrow_mut().write_gate = Some(Arc::clone(&release));
+            let (mut application, probes) = Application::new(vec![Reply::Body(65_535)]);
+            application.retain_request = true;
+            application.body_chunk = 65_535;
+            let mut config = options(context, transport);
+            config.io.buffer_limit = 65_535;
+            config.io.ingress_buffer_limit = 65_535;
+            config.io.maximum_write_size = 65_535;
+            config.io.maximum_read_size = 65_535;
+            let (session, handle) = OwnedH2Session::new(application, config).unwrap();
+            let mut run = Box::pin(session.run());
+            owner_polls_of_one_poll(run.as_mut());
+            assert!(state.borrow().write_gate_pending.is_some());
+            send.notify_one();
+            owner_polls_of_one_poll(run.as_mut());
+            let probe = Rc::clone(&probes.borrow()[0]);
+            assert_eq!(probe.produced_bytes.get(), 65_535);
+            let mut body = probe.held_body.borrow_mut().take().unwrap();
+            assert_eq!(read_buffered_chunk(&mut body, 33_000), 33_000);
+            owner_polls_of_one_poll(run.as_mut());
+            assert!(state.borrow().writes.is_empty());
+            release.notify_one();
+            owner_polls_of_one_poll(run.as_mut());
+            let decoded = decode_server_frames(&state.borrow().writes.concat());
+            assert_eq!(
+                decoded.window_updates,
+                [connection_update(33_000), (StreamId::new(1), 33_000)]
+            );
+            assert_eq!(decoded.body_bytes, 65_535);
+            assert!(decoded.goaways.is_empty());
+            handle.cancel();
+            assert_eq!(run.await.unwrap_err().code(), HttpErrorCode::CORO_CANCELLED);
+        })
+    });
+}
+
 /// A request body whose END_STREAM is buffered needs no stream WINDOW_UPDATE, so reading it in
 /// 4,000 B chunks outside the session's poll polls no owner. On a host without the fold hook
 /// each read wakes the session, which returns the credit itself. The connection update goes out
