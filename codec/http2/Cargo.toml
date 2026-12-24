@@ -30,7 +30,7 @@ ferroxygen_codec = { version = "0.2.0", path = ".." }
 ferroxygen_core_types = { version = "0.2.0", path = "../../core/types" }
 ferroxygen_huffman = { version = "0.2.0", path = "../huffman" }
 foldhash = "0.2.0"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 
 [lints]
 workspace = true

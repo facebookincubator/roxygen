@@ -24,7 +24,7 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 name = "roxygen_runtime"
 
 [dependencies]
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["macros", "rt", "sync", "time"] }
 tracing = { version = "0.1.45", features = ["std"], optional = true, default-features = false }
 

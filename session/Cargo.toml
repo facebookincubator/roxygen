@@ -34,7 +34,7 @@ ferroxygen_transport = { version = "0.2.0", path = "../transport", default-featu
 foldhash = "0.2.0"
 futures = "0.3.34"
 parking_lot = "0.13.0"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 
 [dev-dependencies]
 libc = "0.2.192"

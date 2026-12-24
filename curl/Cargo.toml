@@ -37,7 +37,7 @@ flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = f
 futures = "0.3.34"
 hickory-resolver = { version = "0.26.4", features = ["system-config", "tokio"] }
 tempfile = "3.27.0"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["rt", "time"] }
 url = "2.5.8"
 

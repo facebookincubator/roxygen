@@ -26,7 +26,7 @@ name = "roxygen_http_adapter"
 [dependencies]
 ferroxygen_core = { version = "0.2.0", path = "../../core" }
 http = "1.6.0"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 
 [dev-dependencies]
 bytes = "1.12.2"

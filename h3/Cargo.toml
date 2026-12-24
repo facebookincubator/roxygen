@@ -30,7 +30,7 @@ ferroxygen_h3_codec = { version = "0.2.0", path = "../codec/h3" }
 ferroxygen_qpack = { version = "0.2.0", path = "../qpack" }
 ferroxygen_runtime = { version = "0.2.0", path = "../runtime" }
 ferroxygen_session = { version = "0.2.0", path = "../session", default-features = false }
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mvfstr_driver = { version = "0.1.0", git = "https://github.com/meta/mvfst.git", branch = "main", default-features = false }

@@ -33,7 +33,7 @@ ferroxygen_transport = { version = "0.2.0", path = "../../transport", default-fe
 futures = "0.3.34"
 http = "1.6.0"
 rustls = { version = "0.23.49", features = ["std", "tls12"], default-features = false }
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", features = ["tls12"], default-features = false }
 

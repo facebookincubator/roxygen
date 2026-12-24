@@ -35,7 +35,7 @@ ferroxygen_transport = { version = "0.2.0", path = "../transport", default-featu
 libc = "0.2.192"
 slab = "0.4.12"
 socket2 = "0.6.7"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 
 [dev-dependencies]

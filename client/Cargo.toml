@@ -33,7 +33,7 @@ ferroxygen_http2 = { version = "0.2.0", path = "../codec/http2" }
 ferroxygen_runtime = { version = "0.2.0", path = "../runtime" }
 ferroxygen_session = { version = "0.2.0", path = "../session", default-features = false }
 ferroxygen_transport = { version = "0.2.0", path = "../transport", default-features = false }
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
