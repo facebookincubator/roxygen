@@ -1049,11 +1049,11 @@ fn a_reservation_reports_whether_its_connection_was_dialed_for_its_acquisition()
                 "the pending dial holds the pool's one connection"
             );
             drop(dropped);
-            let other = waiting
+            let waiter = waiting
                 .await
-                .expect("the waiter takes the dropped acquisition's session")
-                .reservation
-                .dialed_for_acquisition();
+                .expect("the waiter takes the dropped acquisition's session");
+            let other = waiter.reservation.dialed_for_acquisition();
+            assert_eq!(exchange(waiter.reservation, "/").await, b"ok");
             (dialed, taken_idle, direct, other)
         });
         assert_eq!(
