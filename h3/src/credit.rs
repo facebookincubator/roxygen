@@ -177,6 +177,18 @@ impl WorkQueue {
     }
 }
 
+// The trait is named by its path, not imported, so that `wake()` on an `Arc<WorkQueue>` keeps
+// meaning the inherent method.
+impl std::task::Wake for WorkQueue {
+    fn wake(self: Arc<Self>) {
+        WorkQueue::wake(&self);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        WorkQueue::wake(self);
+    }
+}
+
 /// The request-body bytes the application consumed and the session has not yet returned as
 /// stream credit. It is `Send` and `Sync`, so a consumer on any thread can add to it.
 #[derive(Debug)]

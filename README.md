@@ -263,10 +263,9 @@ Current limits of HTTP/3:
   request API do not dial HTTP/3; only `OwnedClientSession::connect_http3`
   does.
 - QPACK does not use a dynamic table in either direction.
-- The server does not push, and it does not support WebTransport. Extended
-  CONNECT (RFC 9220) and HTTP datagrams are off unless
-  `H3ApplicationBuilder::enable_extended_connect`, `enable_datagrams` or
-  `webtransport` turns them on.
+- The server does not push. Extended CONNECT (RFC 9220), HTTP datagrams and
+  WebTransport are off unless `H3ApplicationBuilder::enable_extended_connect`,
+  `enable_datagrams` or `webtransport` turns them on.
 - Some server features apply to TCP connections only, such as `AcceptStats`,
   TLS credential reloads and the session timeouts. The documentation of the
   server's `quic` module lists them.

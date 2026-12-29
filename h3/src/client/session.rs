@@ -91,6 +91,7 @@ use crate::codec::UniStreamHeaderDecoder;
 use crate::codec::encode_frame_header;
 use crate::codec::varint::decode_varint;
 use crate::credit::CreditCell;
+use crate::credit::WorkQueue;
 use crate::datagrams::DatagramQueue;
 use crate::datagrams::ExchangeDatagrams;
 use crate::datagrams::Pass;
@@ -2066,7 +2067,7 @@ fn send_request<S: PullSink>(
                 exchange.retire_cancellation();
                 exchange.end_datagram_send(Ok(()));
                 if !exchange.busy() && state.shared.draining.get() {
-                    state.shared.work.wake();
+                    WorkQueue::wake(&state.shared.work);
                 }
                 *progress = true;
                 return Ok(Stop::Done);
@@ -2247,7 +2248,11 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
                                 verdict = Verdict::Connection(H3ErrorCode::ID_ERROR);
                                 break;
                             }
-                            UniStreamHeader::Unknown(_) => UniKind::Discard,
+                            // The client does not offer WebTransport, so a WebTransport stream is
+                            // one of an unknown type to it.
+                            UniStreamHeader::WebTransport { .. } | UniStreamHeader::Unknown(_) => {
+                                UniKind::Discard
+                            }
                         };
                         state.uni[index].kind = kind;
                         retyped = true;

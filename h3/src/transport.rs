@@ -65,6 +65,14 @@ pub(crate) trait Transport {
     /// Gives mutable access to an open stream.
     fn stream(&mut self, id: StreamId) -> Result<Self::Stream<'_>, StreamError>;
 
+    /// Returns the in-order received bytes of stream `id` not yet consumed, none for a stream
+    /// without a receive half here.
+    fn readable(&self, id: StreamId) -> &BufQueue;
+
+    /// Returns the final size of stream `id`'s receive half once the stream's `Closed` edge has
+    /// reaped it, while the transport keeps it.
+    fn reaped_final_size(&self, id: StreamId) -> Option<u64>;
+
     /// Returns a waker that puts stream `id` back on the pull-ready list.
     fn stream_waker(&self, id: StreamId) -> Waker;
 
@@ -135,9 +143,18 @@ pub(crate) trait TransportStream {
     /// Abandons the send half with RESET_STREAM.
     fn reset(&mut self, code: AppCode) -> Result<(), SendError>;
 
+    /// Returns the offset below which the peer has acknowledged every byte.
+    fn acked_end(&self) -> u64;
+
+    /// Returns the offset after the highest byte sent.
+    fn sent_end(&self) -> u64;
+
     /// Tracks `offset`, for a `Progress` edge once the peer has acknowledged every byte below it.
     /// The FIN counts as the byte at the final size.
     fn track(&mut self, offset: u64) -> Result<(), SendError>;
+
+    /// Puts the stream on the pull-ready list, as firing its waker does.
+    fn wake_producer(&mut self);
 
     /// Sends STOP_SENDING to the peer and drops further ingress.
     fn stop_sending(&mut self, code: AppCode) -> Result<(), StreamError>;
@@ -274,6 +291,14 @@ impl Transport for Conn<'_> {
         Connection::stream(self, id)
     }
 
+    fn readable(&self, id: StreamId) -> &BufQueue {
+        Connection::readable(self, id)
+    }
+
+    fn reaped_final_size(&self, id: StreamId) -> Option<u64> {
+        Connection::reaped_final_size(self, id)
+    }
+
     fn stream_waker(&self, id: StreamId) -> Waker {
         Conn::stream_waker(self, id)
     }
@@ -353,8 +378,20 @@ impl TransportStream for StreamMut<'_> {
         StreamMut::reset(self, code)
     }
 
+    fn acked_end(&self) -> u64 {
+        StreamMut::acked_end(self)
+    }
+
+    fn sent_end(&self) -> u64 {
+        StreamMut::sent_end(self)
+    }
+
     fn track(&mut self, offset: u64) -> Result<(), SendError> {
         StreamMut::track(self, offset)
+    }
+
+    fn wake_producer(&mut self) {
+        StreamMut::wake_producer(self);
     }
 
     fn stop_sending(&mut self, code: AppCode) -> Result<(), StreamError> {
@@ -400,5 +437,91 @@ impl PullSink for SendSink<'_> {
 
     fn finish(&mut self) -> Result<(), SinkError> {
         SendSink::finish(self)
+    }
+}
+
+/// The connection as a WebTransport handler reaches it: the operations of [`Transport`] and
+/// [`TransportStream`] by stream ID, in a form that can be a trait object, so that the public
+/// session and stream views are not generic over the transport.
+pub(crate) trait WtConn {
+    fn now(&self) -> Instant;
+    fn open(&mut self, dir: Dir, order: SendOrder) -> Result<StreamId, OpenError>;
+    fn readable(&self, id: StreamId) -> &BufQueue;
+    fn peer_finished(&mut self, id: StreamId) -> bool;
+    fn consume(&mut self, id: StreamId, n: usize) -> Result<(), StreamError>;
+    fn stop_sending(&mut self, id: StreamId, code: AppCode) -> Result<(), StreamError>;
+    fn reset(&mut self, id: StreamId, code: AppCode) -> Result<(), SendError>;
+    fn set_order(&mut self, id: StreamId, order: SendOrder);
+    fn acked_end(&mut self, id: StreamId) -> u64;
+    fn sent_end(&mut self, id: StreamId) -> u64;
+    fn track(&mut self, id: StreamId, offset: u64) -> Result<(), SendError>;
+    fn wake_producer(&mut self, id: StreamId);
+    fn stream_waker(&self, id: StreamId) -> Waker;
+}
+
+impl<T: Transport> WtConn for T {
+    fn now(&self) -> Instant {
+        Transport::now(self)
+    }
+
+    fn open(&mut self, dir: Dir, order: SendOrder) -> Result<StreamId, OpenError> {
+        match dir {
+            Dir::Uni => Transport::open_uni(self, order),
+            Dir::Bi => Transport::open_bi(self, order),
+        }
+    }
+
+    fn readable(&self, id: StreamId) -> &BufQueue {
+        Transport::readable(self, id)
+    }
+
+    fn peer_finished(&mut self, id: StreamId) -> bool {
+        self.stream(id).is_ok_and(|stream| stream.peer_finished())
+    }
+
+    fn consume(&mut self, id: StreamId, n: usize) -> Result<(), StreamError> {
+        self.stream(id)?.consume(n).map(drop)
+    }
+
+    fn stop_sending(&mut self, id: StreamId, code: AppCode) -> Result<(), StreamError> {
+        self.stream(id)?.stop_sending(code)
+    }
+
+    fn reset(&mut self, id: StreamId, code: AppCode) -> Result<(), SendError> {
+        match self.stream(id) {
+            Ok(mut stream) => stream.reset(code),
+            Err(_) => Err(SendError::Ended),
+        }
+    }
+
+    fn set_order(&mut self, id: StreamId, order: SendOrder) {
+        if let Ok(mut stream) = self.stream(id) {
+            stream.set_order(order);
+        }
+    }
+
+    fn acked_end(&mut self, id: StreamId) -> u64 {
+        self.stream(id).map_or(0, |stream| stream.acked_end())
+    }
+
+    fn sent_end(&mut self, id: StreamId) -> u64 {
+        self.stream(id).map_or(0, |stream| stream.sent_end())
+    }
+
+    fn track(&mut self, id: StreamId, offset: u64) -> Result<(), SendError> {
+        match self.stream(id) {
+            Ok(mut stream) => stream.track(offset),
+            Err(_) => Err(SendError::Ended),
+        }
+    }
+
+    fn wake_producer(&mut self, id: StreamId) {
+        if let Ok(mut stream) = self.stream(id) {
+            stream.wake_producer();
+        }
+    }
+
+    fn stream_waker(&self, id: StreamId) -> Waker {
+        Transport::stream_waker(self, id)
     }
 }

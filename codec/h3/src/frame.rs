@@ -28,6 +28,9 @@ impl FrameType {
     pub const PUSH_PROMISE: Self = Self(0x05);
     pub const GOAWAY: Self = Self(0x07);
     pub const MAX_PUSH_ID: Self = Self(0x0d);
+    /// WebTransport's WT_STREAM signal. On a connection that negotiated WebTransport it may only
+    /// be the first bytes of a bidirectional stream, and it is no frame anywhere else.
+    pub const WT_STREAM: Self = Self(0x41);
 
     /// HTTP/2's PRIORITY, PING, WINDOW_UPDATE and CONTINUATION, reserved and never sent.
     const HTTP2_RESERVED: [Self; 4] = [Self(0x02), Self(0x06), Self(0x08), Self(0x09)];

@@ -41,6 +41,8 @@ use mvfstr_proto::ConnEvent;
 use mvfstr_proto::ConnOptions;
 use mvfstr_proto::DatagramError;
 use mvfstr_proto::Dir;
+use mvfstr_proto::OpenError;
+use mvfstr_proto::SendOrder;
 use mvfstr_proto::Side;
 use mvfstr_proto::StreamId;
 use mvfstr_proto::StreamReady;
@@ -94,6 +96,7 @@ use crate::codec::StreamType;
 use crate::codec::UniStreamHeader;
 use crate::codec::UniStreamHeaderDecoder;
 use crate::codec::VARINT_MAX;
+use crate::codec::WtBidiHeader;
 use crate::codec::encode_frame_header;
 use crate::fake::DataEdges;
 use crate::fake::FakeConn;
@@ -103,6 +106,18 @@ use crate::session::Census;
 use crate::session::read_slices;
 use crate::transport::PullSink;
 use crate::transport::StreamSink;
+use crate::webtransport::MAX_BUFFERED_STREAMS;
+use crate::webtransport::NoWebTransport;
+use crate::webtransport::WtApplication;
+use crate::webtransport::WtConnectRequest;
+use crate::webtransport::WtDraft;
+use crate::webtransport::WtHandler;
+use crate::webtransport::WtRefusal;
+use crate::webtransport::WtRefusalReason;
+use crate::webtransport::WtSessionRef;
+use crate::webtransport::WtSink;
+use crate::webtransport::WtStreamId;
+use crate::webtransport::WtStreamReady;
 
 // ---------------------------------------------------------------------------------------------
 // The scripted application.
@@ -534,6 +549,276 @@ impl OwnedExchange for TestExchange {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The scripted WebTransport application.
+
+/// A session request as the WebTransport application saw it.
+#[derive(Clone, Debug, PartialEq)]
+struct WtRequest {
+    session: u64,
+    draft: WtDraft,
+    path: Vec<u8>,
+    offered: Vec<String>,
+    protocol: Option<String>,
+}
+
+/// What the session handlers saw, in order.
+#[derive(Clone, Debug, PartialEq)]
+enum WtEv {
+    Stream {
+        session: u64,
+        id: StreamId,
+        ready: WtStreamReady,
+    },
+    Close {
+        session: u64,
+        code: u32,
+        reason: Bytes,
+    },
+    Drain {
+        session: u64,
+    },
+}
+
+#[derive(Default)]
+struct WtState {
+    requests: Vec<WtRequest>,
+    /// The refusal `accept` answers with, if any.
+    refusal: Option<WtRefusal>,
+    /// Whether `accept` refuses a request without a negotiated protocol, with 400.
+    require_protocol: bool,
+    /// The session requests Roxygen refused itself, and why.
+    refused: Vec<(u64, WtRefusalReason)>,
+    events: Vec<WtEv>,
+    /// Whether handlers leave the bytes of their streams unread.
+    unread: bool,
+    /// Whether handlers also read a stream's bytes at its `Opened` edge.
+    eager: bool,
+    /// The bytes handlers read from each stream.
+    received: HashMap<StreamId, Vec<u8>>,
+    /// What `peer_finished` said at each stream's `Finished` edge.
+    peer_finished: HashMap<StreamId, bool>,
+    /// What handlers send on each stream: bytes, and whether the FIN follows them.
+    outgoing: HashMap<StreamId, (Bytes, bool)>,
+    /// How handlers push those bytes.
+    push: WtPush,
+    /// The allowance of each `poll_send`.
+    allowances: Vec<(StreamId, usize)>,
+    /// What handlers run at their next `poll_session`.
+    actions: VecDeque<WtAction>,
+    /// The `poll_session` calls of each session's handler.
+    polls: HashMap<u64, usize>,
+    /// The deadline every handler returns.
+    deadline: Option<Instant>,
+}
+
+type WtAction = Box<dyn FnOnce(&mut WtSessionRef<'_>)>;
+
+/// How the test handlers push a stream's bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum WtPush {
+    /// As much as the allowance takes.
+    #[default]
+    Split,
+    /// Whole, as an object header and a shared payload, once the allowance takes them all.
+    Fitting,
+    /// Whole, as an object header and a shared payload, whatever the allowance says.
+    Eager,
+}
+
+#[derive(Clone, Default)]
+struct TestWt(Rc<RefCell<WtState>>);
+
+impl TestWt {
+    fn requests(&self) -> Vec<WtRequest> {
+        self.0.borrow().requests.clone()
+    }
+
+    fn events(&self) -> Vec<WtEv> {
+        self.0.borrow().events.clone()
+    }
+
+    /// Returns the readiness edges the handlers saw on stream `id`.
+    fn edges(&self, id: StreamId) -> Vec<WtStreamReady> {
+        self.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                WtEv::Stream {
+                    id: seen, ready, ..
+                } if seen == id => Some(ready),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Makes the handler of stream `id` send `data`, then the FIN if `fin`.
+    fn send(&self, id: StreamId, data: &'static [u8], fin: bool) {
+        self.0
+            .borrow_mut()
+            .outgoing
+            .insert(id, (Bytes::from_static(data), fin));
+    }
+
+    fn allowances(&self) -> Vec<(StreamId, usize)> {
+        self.0.borrow().allowances.clone()
+    }
+
+    fn received(&self, id: StreamId) -> Vec<u8> {
+        self.0
+            .borrow()
+            .received
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl WtApplication for TestWt {
+    type Handler = TestHandler;
+
+    fn accept(&mut self, request: &WtConnectRequest) -> Result<TestHandler, WtRefusal> {
+        let mut state = self.0.borrow_mut();
+        state.requests.push(WtRequest {
+            session: request.session_id(),
+            draft: request.draft(),
+            path: request.head().request_url().unwrap().to_vec(),
+            offered: request.offered_protocols().to_vec(),
+            protocol: request.protocol().map(str::to_owned),
+        });
+        if let Some(refusal) = state.refusal {
+            return Err(refusal);
+        }
+        if state.require_protocol && request.protocol().is_none() {
+            return Err(WtRefusal::BAD_REQUEST);
+        }
+        Ok(TestHandler {
+            session: request.session_id(),
+            state: Rc::clone(&self.0),
+        })
+    }
+
+    fn refused(&mut self, request: &WtConnectRequest, reason: WtRefusalReason) {
+        self.0
+            .borrow_mut()
+            .refused
+            .push((request.session_id(), reason));
+    }
+}
+
+/// The handler of one session, which records what it saw.
+struct TestHandler {
+    session: u64,
+    state: Rc<RefCell<WtState>>,
+}
+
+impl WtHandler for TestHandler {
+    fn on_stream(&mut self, session: &mut WtSessionRef<'_>, id: WtStreamId, ready: WtStreamReady) {
+        let mut state = self.state.borrow_mut();
+        state.events.push(WtEv::Stream {
+            session: self.session,
+            id: id.stream(),
+            ready,
+        });
+        let reads = matches!(ready, WtStreamReady::Readable | WtStreamReady::Finished)
+            || (state.eager && ready == WtStreamReady::Opened);
+        if state.unread || !reads {
+            return;
+        }
+        if let Some(mut stream) = session.stream(id) {
+            if ready == WtStreamReady::Finished {
+                state
+                    .peer_finished
+                    .insert(id.stream(), stream.peer_finished());
+            }
+            let bytes: Vec<u8> = stream
+                .readable()
+                .segments()
+                .flat_map(|segment| segment.to_vec())
+                .collect();
+            stream.consume(bytes.len()).unwrap();
+            state.received.entry(id.stream()).or_default().extend(bytes);
+        }
+    }
+
+    fn poll_send(
+        &mut self,
+        _cx: &mut Context<'_>,
+        id: WtStreamId,
+        sink: &mut WtSink<'_>,
+    ) -> Poll<()> {
+        let mut state = self.state.borrow_mut();
+        let allowance = sink.allowance();
+        state.allowances.push((id.stream(), allowance));
+        let push = state.push;
+        let Some((data, fin)) = state.outgoing.get_mut(&id.stream()) else {
+            return Poll::Pending;
+        };
+        let mut progress = false;
+        match push {
+            WtPush::Split => {
+                let take = data.len().min(allowance);
+                if take > 0 {
+                    sink.push(data.split_to(take)).unwrap();
+                    progress = true;
+                }
+            }
+            WtPush::Fitting | WtPush::Eager => {
+                let tries = !data.is_empty() && (push == WtPush::Eager || data.len() <= allowance);
+                if tries && sink.push_parts(data.slice(..1), data.slice(1..)).is_ok() {
+                    *data = Bytes::new();
+                    progress = true;
+                }
+            }
+        }
+        if data.is_empty() && *fin {
+            sink.finish().unwrap();
+            state.outgoing.remove(&id.stream());
+            progress = true;
+        }
+        if progress {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn poll_session(&mut self, _cx: &mut Context<'_>, session: &mut WtSessionRef<'_>) -> Poll<()> {
+        *self
+            .state
+            .borrow_mut()
+            .polls
+            .entry(self.session)
+            .or_default() += 1;
+        loop {
+            let Some(action) = self.state.borrow_mut().actions.pop_front() else {
+                break;
+            };
+            action(session);
+        }
+        Poll::Pending
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.state.borrow().deadline
+    }
+
+    fn on_datagram(&mut self, _payload: Bytes) {}
+
+    fn on_drain(&mut self, _session: &mut WtSessionRef<'_>) {
+        self.state.borrow_mut().events.push(WtEv::Drain {
+            session: self.session,
+        });
+    }
+
+    fn on_close(&mut self, code: u32, reason: Bytes) {
+        self.state.borrow_mut().events.push(WtEv::Close {
+            session: self.session,
+            code,
+            reason,
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The test client.
 
 fn client_bidi(index: u64) -> StreamId {
@@ -546,6 +831,10 @@ fn client_uni(index: u64) -> StreamId {
 
 fn server_uni(index: u64) -> StreamId {
     StreamId::new(Side::Server, Dir::Uni, index).unwrap()
+}
+
+fn server_bidi(index: u64) -> StreamId {
+    StreamId::new(Side::Server, Dir::Bi, index).unwrap()
 }
 
 /// Returns the Roxygen stream ID of a request stream.
@@ -657,9 +946,10 @@ fn field<'a>(fields: &'a [(String, String)], name: &str) -> Option<&'a str> {
 
 struct Harness<A: OwnedApplication = TestApp> {
     conn: FakeConn,
-    session: H3Session<A>,
+    session: H3Session<A, TestWt>,
     /// The state of the scripted application, which `session` hosts directly or wrapped.
     app: TestApp,
+    wt: TestWt,
     options: ConnOptions,
     /// Wakes of the waker `poll_session` is given.
     session_waker: Arc<CountWake>,
@@ -720,9 +1010,10 @@ impl<A: OwnedApplication> Harness<A> {
     {
         let app = TestApp::default();
         app.0.borrow_mut().plan = plan;
-        let made = wrap(app.clone());
+        let wt = TestWt::default();
+        let (made, made_wt) = (wrap(app.clone()), wt.clone());
         let mut application = builder
-            .build(Host::tokio(), move |_| Ok(made.clone()))
+            .build_webtransport(Host::tokio(), move |_| Ok((made.clone(), made_wt.clone())))
             .unwrap();
         let info = ConnInfo {
             remote: "[::1]:4433".parse().unwrap(),
@@ -737,6 +1028,7 @@ impl<A: OwnedApplication> Harness<A> {
             conn: FakeConn::new(),
             session,
             app,
+            wt,
             options,
             session_waker: Arc::default(),
         }
@@ -849,6 +1141,25 @@ impl<A: OwnedApplication> Harness<A> {
         let mut cx = Context::from_waker(&waker);
         let _ = self.session.core.poll_session(&mut cx, &mut self.conn);
         self.session.core.check_exchanges();
+    }
+
+    /// Runs `f` with a session's view at the handler's next `poll_session`, which this calls,
+    /// and returns what it returned.
+    fn wt_run<R: 'static>(&mut self, f: impl FnOnce(&mut WtSessionRef<'_>) -> R + 'static) -> R {
+        let result = Rc::new(RefCell::new(None));
+        let slot = Rc::clone(&result);
+        self.wt
+            .0
+            .borrow_mut()
+            .actions
+            .push_back(Box::new(move |session| {
+                *slot.borrow_mut() = Some(f(session));
+            }));
+        self.poll_session();
+        result
+            .borrow_mut()
+            .take()
+            .expect("a handler ran the action")
     }
 
     /// Counts the wakes of the waker `poll_session` was given.
@@ -1497,7 +1808,7 @@ fn an_unknown_stream_with_its_fin_is_drained_and_forgotten_at_one_edge() {
 
         let id = client_uni(1);
         let mut bytes = BytesMut::new();
-        UniStreamHeader::Unknown(StreamType::new(0x54).unwrap())
+        UniStreamHeader::Unknown(StreamType::new(0x55).unwrap())
             .encode(&mut bytes)
             .unwrap();
         bytes.extend_from_slice(b"ignored");
@@ -4117,13 +4428,15 @@ fn unknown_frames_and_stream_types_are_ignored() {
         &frame(FrameType::new(0xf0700).unwrap(), b"\x00u=1"),
         false,
     );
-    // A reserved and an unknown stream type are stopped and drained.
-    for (index, stream_type) in [(1, StreamType::grease(3).as_u64()), (2, 0x54)] {
+    // A reserved stream type, and a WebTransport stream on a server that does not serve
+    // WebTransport, are stopped and drained.
+    for (index, header) in [
+        (1, UniStreamHeader::Unknown(StreamType::grease(3))),
+        (2, UniStreamHeader::WebTransport { session_id: 0 }),
+    ] {
         let id = client_uni(index);
         let mut bytes = BytesMut::new();
-        UniStreamHeader::Unknown(StreamType::new(stream_type).unwrap())
-            .encode(&mut bytes)
-            .unwrap();
+        header.encode(&mut bytes).unwrap();
         bytes.extend_from_slice(b"ignored");
         h.receive(id, &bytes, false);
         assert_eq!(
@@ -6081,7 +6394,7 @@ fn sent_headers_frame(sent: &[u8]) -> Vec<u8> {
 }
 
 /// Returns the fields of the HEADERS frame that starts a response stream.
-fn response_head(h: &mut Harness, id: StreamId) -> Vec<(String, String)> {
+fn first_response_head(h: &mut Harness, id: StreamId) -> Vec<(String, String)> {
     match h.response(id).first() {
         Some(Part::Headers(fields)) => fields.clone(),
         other => panic!("expected HEADERS first: {other:?}"),
@@ -6182,12 +6495,12 @@ fn a_changed_clone_is_encoded_and_does_not_replace_the_cache() {
     let mut with_change = SHARED_FIELDS.to_vec();
     with_change.push(("x-changed", "1"));
     assert_eq!(
-        response_head(&mut h, client_bidi(1)),
+        first_response_head(&mut h, client_bidi(1)),
         decoded_head(200, &with_change)
     );
     for index in [0, 2] {
         assert_eq!(
-            response_head(&mut h, client_bidi(index)),
+            first_response_head(&mut h, client_bidi(index)),
             decoded_head(200, SHARED_FIELDS),
             "stream {index}"
         );
@@ -6270,7 +6583,7 @@ fn a_new_status_or_new_entries_replace_the_cached_head() {
     );
     for (index, status) in [(0, 200), (1, 404), (2, 200)] {
         assert_eq!(
-            response_head(&mut h, client_bidi(index)),
+            first_response_head(&mut h, client_bidi(index)),
             decoded_head(status, SHARED_FIELDS),
             "stream {index}"
         );
@@ -6287,7 +6600,7 @@ fn a_new_status_or_new_entries_replace_the_cached_head() {
     );
     for (index, fields) in (0..).zip([SHARED_FIELDS, b_fields, SHARED_FIELDS, b_fields]) {
         assert_eq!(
-            response_head(&mut h, client_bidi(index)),
+            first_response_head(&mut h, client_bidi(index)),
             decoded_head(200, fields),
             "stream {index}"
         );
@@ -6327,7 +6640,10 @@ fn a_head_http3_cannot_carry_fails_although_its_entries_are_cached() {
     let id = client_bidi(2);
     open_with_fin(&mut h, id, &headers_frame(GET));
     assert!(h.conn.get(id).finished);
-    assert_eq!(response_head(&mut h, id), decoded_head(200, SHARED_FIELDS));
+    assert_eq!(
+        first_response_head(&mut h, id),
+        decoded_head(200, SHARED_FIELDS)
+    );
     assert_eq!(
         h.session.core.head_encodes(),
         2,
@@ -6348,7 +6664,7 @@ fn a_head_with_owned_entries_is_encoded_every_time() {
             open_with_fin(&mut h, id, &headers_frame(GET));
             assert!(h.conn.get(id).finished, "stream {index} is staged");
             assert_eq!(
-                response_head(&mut h, id),
+                first_response_head(&mut h, id),
                 decoded_head(200, SHARED_FIELDS),
                 "stream {index}"
             );
@@ -7196,7 +7512,7 @@ fn a_quarter_stream_id_that_is_cut_short_or_out_of_range_is_a_datagram_error() {
 // Extended CONNECT and WebTransport.
 
 #[test]
-fn webtransport_settings_carry_the_draft17_and_draft02_codepoints() {
+fn webtransport_settings_carry_the_draft02_codepoint_alone() {
     let limits = WtLimits {
         max_data: 1 << 20,
         max_streams_bidi: 0,
@@ -7204,7 +7520,8 @@ fn webtransport_settings_carry_the_draft17_and_draft02_codepoints() {
     };
     let (_, settings) = sent_settings(H3ApplicationBuilder::new().webtransport(limits));
     assert_eq!(settings.get(SettingId::ENABLE_CONNECT_PROTOCOL), Some(1));
-    assert_eq!(settings.get(SettingId::WT_ENABLED), Some(1));
+    // Draft-17 sessions are not served, so its codepoint is not sent.
+    assert_eq!(settings.get(SettingId::WT_ENABLED), None);
     assert_eq!(settings.get(SettingId::ENABLE_WEBTRANSPORT), Some(1));
     assert_eq!(settings.get(SettingId::WT_INITIAL_MAX_DATA), Some(1 << 20));
     assert_eq!(
@@ -7265,21 +7582,19 @@ fn webtransport_limits_must_fit_their_capsules() {
     assert_eq!(build(largest), None);
 }
 
-/// The response plan of a WebTransport session: a 200 head, then a body that never comes, so that
-/// the response stays open.
-fn wt_plan() -> Plan {
-    Plan {
-        headers: Vec::new(),
-        suspend: Some(Gate::default()),
-        ..Plan::default()
-    }
-}
-
 /// Builds a harness that serves WebTransport with `limits`, whose peer has not sent SETTINGS.
 fn wt_harness(limits: WtLimits) -> Harness {
-    let mut h = Harness::with_plan(H3ApplicationBuilder::new().webtransport(limits), wt_plan());
+    let mut h = Harness::with(H3ApplicationBuilder::new().webtransport(limits));
     h.event(ConnEvent::Connected);
     h
+}
+
+/// The peer SETTINGS that choose draft-02.
+const DRAFT02: &[(SettingId, u64)] = &[(SettingId::ENABLE_WEBTRANSPORT, 1)];
+
+/// Returns DRAFT02 with the peer's flow-control limits `limits`.
+fn draft02_with(limits: &[(SettingId, u64)]) -> Vec<(SettingId, u64)> {
+    [DRAFT02, limits].concat()
 }
 
 /// Opens the peer's control stream with SETTINGS holding `entries`.
@@ -7293,13 +7608,21 @@ fn peer_settings(h: &mut Harness, entries: &[(SettingId, u64)]) {
 
 /// Returns the HEADERS frame of an extended CONNECT with `:protocol` `protocol`.
 fn wt_connect(protocol: &str) -> Vec<u8> {
-    headers_frame(&[
+    wt_connect_with(protocol, &[])
+}
+
+/// Returns the HEADERS frame of an extended CONNECT with `:protocol` `protocol` and the fields
+/// `extra`.
+fn wt_connect_with(protocol: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+    let mut fields = vec![
         (":method", "CONNECT"),
         (":protocol", protocol),
         (":scheme", "https"),
         (":authority", "example.com"),
         (":path", "/moq"),
-    ])
+    ];
+    fields.extend_from_slice(extra);
+    headers_frame(&fields)
 }
 
 /// Returns whether the application received the request on stream `id`.
@@ -7309,53 +7632,198 @@ fn delivered(h: &Harness, id: StreamId) -> bool {
     )
 }
 
+/// Returns whether the WebTransport application was asked to accept the session on `id`.
+fn asked(h: &Harness, id: StreamId) -> bool {
+    h.wt.requests()
+        .iter()
+        .any(|request| request.session == id.into_inner())
+}
+
+/// Returns the fields of the response head sent on `id`, which must be the only part sent.
+fn response_head(h: &mut Harness, id: StreamId) -> Vec<(String, String)> {
+    match &h.response(id)[..] {
+        [Part::Headers(fields)] => fields.clone(),
+        other => panic!("one response head: {other:?}"),
+    }
+}
+
+/// The response head Roxygen answers a draft-02 session with.
+fn draft02_accepted() -> Vec<(String, String)> {
+    vec![
+        (":status".to_owned(), "200".to_owned()),
+        (
+            "sec-webtransport-http3-draft".to_owned(),
+            "draft02".to_owned(),
+        ),
+    ]
+}
+
+#[test]
+fn a_session_request_reaches_the_webtransport_application_and_roxygen_answers_it() {
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    let id = client_bidi(0);
+    h.receive(id, &wt_connect("webtransport"), false);
+    assert_eq!(
+        h.wt.requests(),
+        [WtRequest {
+            session: 0,
+            draft: WtDraft::Draft02,
+            path: b"/moq".to_vec(),
+            offered: Vec::new(),
+            protocol: None,
+        }]
+    );
+    // The 200 response goes out at once, without a pull, and the stream stays open.
+    assert_eq!(response_head(&mut h, id), draft02_accepted());
+    assert!(!h.conn.get(id).finished);
+    assert_eq!(h.conn.get(id).reset, None);
+    assert_eq!(h.session.core.webtransport(id), Some(None));
+    // The owned application's exchange for the stream is cancelled, never given the request.
+    assert_eq!(
+        h.log(),
+        [
+            Ev::New(http_id(id)),
+            Ev::Cancel {
+                id: http_id(id),
+                code: HttpErrorCode::CANCEL,
+                peer: false
+            }
+        ]
+    );
+}
+
+#[test]
+fn a_session_response_the_stream_does_not_take_at_once_goes_out_as_it_takes_more() {
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    let id = client_bidi(0);
+    h.receive(id, &[], false);
+    h.conn.get(id).send_window = 4;
+    h.receive(id, &wt_connect("webtransport"), false);
+    assert_eq!(h.conn.get(id).sent.len(), 4);
+    for _ in 0..100 {
+        h.ready_edge(id, StreamReady::Writable);
+    }
+    assert_eq!(response_head(&mut h, id), draft02_accepted());
+}
+
 #[test]
 fn webtransport_requests_wait_for_the_peer_settings() {
     let mut h = wt_harness(WtLimits::default());
     let (session, websocket) = (client_bidi(0), client_bidi(1));
-    h.receive(session, &wt_connect("webtransport-h3"), false);
+    h.receive(session, &wt_connect("webtransport"), false);
     // Another extended CONNECT does not wait.
     h.receive(websocket, &wt_connect("websocket"), false);
-    assert!(!delivered(&h, session));
+    assert!(!asked(&h, session));
     assert!(delivered(&h, websocket));
     assert_eq!(h.session.core.webtransport(session), None);
 
-    peer_settings(&mut h, &[]);
-    assert!(delivered(&h, session));
+    peer_settings(&mut h, DRAFT02);
+    assert!(asked(&h, session));
+    assert_eq!(response_head(&mut h, session), draft02_accepted());
     assert_eq!(h.conn.get(session).reset, None);
 }
 
 #[test]
-fn the_peer_settings_choose_the_webtransport_draft() {
-    // Each draft's upgrade token opens a session when the peer's SETTINGS choose that draft: the
-    // draft-17 codepoint chooses draft-17, the draft-02 codepoint alone chooses draft-02, and
-    // neither chooses draft-17. The other token is a plain extended CONNECT.
-    let draft02 = &[(SettingId::ENABLE_WEBTRANSPORT, 1)][..];
+fn the_peer_settings_choose_draft02_which_is_the_draft_served() {
+    // The draft-02 codepoint chooses draft-02, also beside the draft-17 one, whose sessions are
+    // not served. Without it the draft-02 token is a plain extended CONNECT.
     let both = &[
         (SettingId::ENABLE_WEBTRANSPORT, 1),
         (SettingId::WT_ENABLED, 1),
     ][..];
-    for (settings, token, other) in [
-        (draft02, "webtransport", "webtransport-h3"),
-        (both, "webtransport-h3", "webtransport"),
-        (&[][..], "webtransport-h3", "webtransport"),
-    ] {
+    for settings in [DRAFT02, both] {
         let mut h = wt_harness(WtLimits::default());
         peer_settings(&mut h, settings);
-        let (plain, session) = (client_bidi(0), client_bidi(1));
-        h.receive(plain, &wt_connect(other), false);
-        h.receive(session, &wt_connect(token), false);
+        let session = client_bidi(0);
+        h.receive(session, &wt_connect("webtransport"), false);
         assert!(
-            delivered(&h, plain) && delivered(&h, session),
+            asked(&h, session) && !delivered(&h, session),
             "{settings:?}"
         );
-        assert_eq!(h.session.core.webtransport(plain), None, "{settings:?}");
         assert_eq!(
             h.session.core.webtransport(session),
             Some(None),
             "{settings:?}"
         );
     }
+    for settings in [&[(SettingId::WT_ENABLED, 1)][..], &[]] {
+        let mut h = wt_harness(WtLimits::default());
+        peer_settings(&mut h, settings);
+        let plain = client_bidi(0);
+        h.receive(plain, &wt_connect("webtransport"), false);
+        assert!(delivered(&h, plain) && !asked(&h, plain), "{settings:?}");
+        assert_eq!(h.session.core.webtransport(plain), None, "{settings:?}");
+    }
+}
+
+#[test]
+fn draft17_session_requests_are_refused_with_a_reason() {
+    for settings in [DRAFT02, &[(SettingId::WT_ENABLED, 1)][..], &[]] {
+        let mut h = wt_harness(WtLimits::default());
+        peer_settings(&mut h, settings);
+        let id = client_bidi(0);
+        h.receive(id, &wt_connect("webtransport-h3"), false);
+        // Roxygen answers 501 itself and tells the application why; it asks it nothing.
+        assert_eq!(
+            response_head(&mut h, id),
+            [(":status".to_owned(), "501".to_owned())],
+            "{settings:?}"
+        );
+        assert!(h.conn.get(id).finished, "{settings:?}");
+        assert_eq!(
+            h.conn.get(id).stop_sending,
+            Some(H3ErrorCode::NO_ERROR.as_u64())
+        );
+        assert_eq!(
+            h.wt.0.borrow().refused,
+            [(0, WtRefusalReason::DraftNotServed)],
+            "{settings:?}"
+        );
+        assert!(!asked(&h, id) && !delivered(&h, id), "{settings:?}");
+        assert_eq!(h.session.core.webtransport(id), None);
+    }
+}
+
+#[test]
+fn a_server_without_a_webtransport_application_refuses_sessions() {
+    let mut application = H3ApplicationBuilder::new()
+        .webtransport(WtLimits::default())
+        .build(Host::tokio(), |_| Ok(TestApp::default()))
+        .unwrap();
+    let info = ConnInfo {
+        remote: "[::1]:4433".parse().unwrap(),
+        local_ip: None,
+        version: Version::V1,
+        initial_ttl: None,
+        tls_id: TlsConnId(0),
+    };
+    let mut session: H3Session<TestApp, NoWebTransport> = application
+        .accept(&info, &mut ConnOptions::default())
+        .unwrap();
+    let mut conn = FakeConn::new();
+    let mut receive = |conn: &mut FakeConn, id: StreamId, bytes: &[u8]| {
+        conn.receive(id, bytes);
+        session.core.on_stream(conn, id, StreamReady::Opened);
+        session.core.on_stream(conn, id, StreamReady::Readable);
+    };
+    let control = control_stream(&{
+        let mut settings = Settings::new();
+        settings.set(SettingId::ENABLE_WEBTRANSPORT, 1).unwrap();
+        settings
+    });
+    receive(&mut conn, client_uni(0), &control);
+    let id = client_bidi(0);
+    receive(&mut conn, id, &wt_connect("webtransport"));
+    assert_eq!(
+        parse_request_stream(&conn.get(id).sent),
+        [Part::Headers(vec![(
+            ":status".to_owned(),
+            "501".to_owned()
+        )])]
+    );
+    assert!(conn.get(id).finished);
 }
 
 /// Checks that the WebTransport request on `id` was reset with H3_REQUEST_REJECTED, as a request
@@ -7364,7 +7832,7 @@ fn assert_rejected(h: &mut Harness, id: StreamId) {
     let rejected = Some(H3ErrorCode::REQUEST_REJECTED.as_u64());
     assert_eq!(h.conn.get(id).reset, rejected);
     assert_eq!(h.conn.get(id).stop_sending, rejected);
-    assert!(!delivered(h, id));
+    assert!(!delivered(h, id) && !asked(h, id));
     assert!(h.log().contains(&Ev::Cancel {
         id: http_id(id),
         code: HttpErrorCode::REFUSED_STREAM,
@@ -7381,18 +7849,18 @@ fn omitted_webtransport_settings_leave_one_session_per_connection() {
         max_streams_uni: 4,
     };
     let mut h = wt_harness(limits);
-    peer_settings(&mut h, &[(SettingId::WT_ENABLED, 1)]);
+    peer_settings(&mut h, DRAFT02);
     let (first, second, third) = (client_bidi(0), client_bidi(1), client_bidi(2));
-    h.receive(first, &wt_connect("webtransport-h3"), false);
+    h.receive(first, &wt_connect("webtransport"), false);
     assert_eq!(h.session.core.webtransport(first), Some(None));
-    assert!(h.pull(first, 1 << 16).0.is_pending());
-    assert!(matches!(&h.response(first)[..], [Part::Headers(_)]));
+    assert_eq!(response_head(&mut h, first), draft02_accepted());
 
-    h.receive(second, &wt_connect("webtransport-h3"), false);
+    h.receive(second, &wt_connect("webtransport"), false);
     assert_rejected(&mut h, second);
     assert_eq!(h.session.core.webtransport(second), None);
 
-    // Once the first session ends, the connection takes another.
+    // Once the first session ends, by the peer's reset of its stream, the connection takes
+    // another. The handler hears of the end.
     h.ready_edge(
         first,
         StreamReady::Reset {
@@ -7400,7 +7868,20 @@ fn omitted_webtransport_settings_leave_one_session_per_connection() {
             final_size: 0,
         },
     );
-    h.receive(third, &wt_connect("webtransport-h3"), false);
+    assert_eq!(h.session.core.webtransport(first), None);
+    assert_eq!(
+        h.wt.events(),
+        [WtEv::Close {
+            session: first.into_inner(),
+            code: 0,
+            reason: Bytes::new()
+        }]
+    );
+    assert_eq!(
+        h.conn.get(first).reset,
+        Some(H3ErrorCode::REQUEST_CANCELLED.as_u64())
+    );
+    h.receive(third, &wt_connect("webtransport"), false);
     assert_eq!(h.conn.get(third).reset, None);
     assert_eq!(h.session.core.webtransport(third), Some(None));
 }
@@ -7411,21 +7892,17 @@ fn only_one_side_opting_in_leaves_webtransport_flow_control_off() {
         max_data: 1 << 16,
         ..WtLimits::default()
     };
-    let peer_offer = [
-        (SettingId::WT_ENABLED, 1),
+    let peer_offer = draft02_with(&[
         (SettingId::WT_INITIAL_MAX_DATA, 5000),
         (SettingId::WT_INITIAL_MAX_STREAMS_BIDI, 3),
-    ];
+    ]);
     // The server alone opts in, then the peer alone.
-    for (local, peer) in [
-        (offer, &[(SettingId::WT_ENABLED, 1)][..]),
-        (WtLimits::default(), &peer_offer[..]),
-    ] {
+    for (local, peer) in [(offer, DRAFT02), (WtLimits::default(), &peer_offer[..])] {
         let mut h = wt_harness(local);
         peer_settings(&mut h, peer);
-        h.receive(client_bidi(0), &wt_connect("webtransport-h3"), false);
+        h.receive(client_bidi(0), &wt_connect("webtransport"), false);
         assert_eq!(h.session.core.webtransport(client_bidi(0)), Some(None));
-        h.receive(client_bidi(1), &wt_connect("webtransport-h3"), false);
+        h.receive(client_bidi(1), &wt_connect("webtransport"), false);
         assert_rejected(&mut h, client_bidi(1));
     }
 
@@ -7439,50 +7916,42 @@ fn only_one_side_opting_in_leaves_webtransport_flow_control_off() {
         max_streams_uni: 0,
     };
     for id in [client_bidi(0), client_bidi(1)] {
-        h.receive(id, &wt_connect("webtransport-h3"), false);
+        h.receive(id, &wt_connect("webtransport"), false);
         assert_eq!(h.conn.get(id).reset, None);
         assert_eq!(h.session.core.webtransport(id), Some(Some(credit)));
     }
 }
 
 #[test]
-fn without_flow_control_capsules_are_ignored_and_kept_from_the_body() {
+fn without_flow_control_capsules_are_ignored() {
     let mut h = wt_harness(WtLimits {
         max_data: 1 << 16,
         ..WtLimits::default()
     });
-    peer_settings(&mut h, &[(SettingId::WT_ENABLED, 1)]);
+    peer_settings(&mut h, DRAFT02);
     let id = client_bidi(0);
-    let head = wt_connect("webtransport-h3");
+    let head = wt_connect("webtransport");
     h.receive(id, &head, false);
-    assert!(h.pull(id, 1 << 16).0.is_pending());
-    assert!(matches!(&h.response(id)[..], [Part::Headers(_)]));
+    assert_eq!(response_head(&mut h, id), draft02_accepted());
 
     // Credit capsules that lower a limit would be errors under flow control.
     let capsules = [
         capsule(0x190b_4d3d, &varint(0)),
         capsule(0x190b_4d3f, &varint(0)),
         capsule(0x190b_4d41, &varint(9)),
-        capsule(0x2843, &[0, 0, 0, 0]),
     ]
     .concat();
     let data = data_frame(&capsules);
     h.receive(id, &data, false);
     assert_eq!(h.conn.get(id).reset, None);
     assert_eq!(h.session.core.webtransport(id), Some(None));
-    // The session consumed the capsules, and the request body has nothing to read.
     assert_eq!(h.conn.get(id).consumed, (head.len() + data.len()) as u64);
-    let Poll::Ready(Ok(event)) = h.read_body(id, 1 << 20) else {
-        panic!("the body read answers at once");
-    };
-    assert!(matches!(event.into_kind(), HttpBodyEventKind::Suspend(_)));
 }
 
 /// Opens a WebTransport session on `id` whose 200 response has gone out.
 fn accepted_session(h: &mut Harness, id: StreamId) {
-    h.receive(id, &wt_connect("webtransport-h3"), false);
-    assert!(h.pull(id, 1 << 16).0.is_pending());
-    assert!(matches!(&h.response(id)[..], [Part::Headers(_)]));
+    h.receive(id, &wt_connect("webtransport"), false);
+    assert_eq!(response_head(h, id), draft02_accepted());
 }
 
 #[test]
@@ -7493,10 +7962,7 @@ fn a_limit_the_peer_omitted_is_0_until_a_capsule_raises_it() {
     });
     peer_settings(
         &mut h,
-        &[
-            (SettingId::WT_ENABLED, 1),
-            (SettingId::WT_INITIAL_MAX_DATA, 5000),
-        ],
+        &draft02_with(&[(SettingId::WT_INITIAL_MAX_DATA, 5000)]),
     );
     let id = client_bidi(0);
     accepted_session(&mut h, id);
@@ -7537,70 +8003,48 @@ fn a_limit_the_peer_omitted_is_0_until_a_capsule_raises_it() {
 }
 
 #[test]
-fn capsules_that_arrive_before_the_2xx_response_apply_only_after_it() {
-    let gate = Gate::default();
-    let plan = Plan {
-        head_gate: Some(gate.clone()),
-        ..wt_plan()
-    };
+fn capsules_that_arrive_before_the_session_is_accepted_apply_once_it_is() {
     let limits = WtLimits {
         max_data: 1 << 16,
         ..WtLimits::default()
     };
-    let mut h = Harness::with_plan(H3ApplicationBuilder::new().webtransport(limits), plan);
-    h.event(ConnEvent::Connected);
+    let mut h = wt_harness(limits);
     // The capsule comes with the request, ahead of the peer's SETTINGS.
     let id = client_bidi(0);
-    let head = wt_connect("webtransport-h3");
+    let head = wt_connect("webtransport");
     let data = data_frame(&capsule(0x190b_4d3d, &varint(9000)));
     h.receive(id, &[head.clone(), data.clone()].concat(), false);
+    assert_eq!(h.session.core.webtransport(id), None);
+    assert_eq!(h.conn.get(id).consumed, head.len() as u64);
     peer_settings(
         &mut h,
-        &[
-            (SettingId::WT_ENABLED, 1),
-            (SettingId::WT_INITIAL_MAX_DATA, 5000),
-        ],
+        &draft02_with(&[(SettingId::WT_INITIAL_MAX_DATA, 5000)]),
     );
-    let initial = WtLimits {
-        max_data: 5000,
-        ..WtLimits::default()
-    };
-    assert_eq!(h.session.core.webtransport(id), Some(Some(initial)));
-    assert_eq!(h.conn.get(id).consumed, head.len() as u64);
-    let Poll::Ready(Ok(event)) = h.read_body(id, 1 << 20) else {
-        panic!("the body read answers at once");
-    };
-    assert!(matches!(event.into_kind(), HttpBodyEventKind::Suspend(_)));
-
-    gate.open();
-    assert!(h.pull(id, 1 << 16).0.is_pending());
-    assert!(matches!(&h.response(id)[..], [Part::Headers(_)]));
-    h.poll_session();
     let raised = WtLimits {
         max_data: 9000,
-        ..initial
+        ..WtLimits::default()
     };
     assert_eq!(h.session.core.webtransport(id), Some(Some(raised)));
     assert_eq!(h.conn.get(id).consumed, (head.len() + data.len()) as u64);
 
-    // A session the application rejects is no session, and its capsules are not processed.
-    h.app.0.borrow_mut().plan = Plan {
-        status: 404,
-        headers: Vec::new(),
-        body: Bytes::new(),
-        ..Plan::default()
-    };
-    let rejected = client_bidi(1);
-    h.receive(rejected, &[head, data].concat(), false);
-    assert_eq!(h.session.core.webtransport(rejected), Some(Some(initial)));
-    h.pull_all(rejected, 1 << 16);
-    assert_eq!(h.session.core.webtransport(rejected), None);
-    h.poll_session();
+    // A session the application refuses is no session: its response is the refusal, with the
+    // FIN, the rest of its stream is stopped, and its capsules are not processed.
+    h.wt.0.borrow_mut().refusal = Some(WtRefusal::NOT_FOUND);
+    let refused = client_bidi(1);
+    h.receive(refused, &[head, data].concat(), false);
+    assert!(asked(&h, refused));
+    assert_eq!(h.session.core.webtransport(refused), None);
     assert_eq!(
-        h.conn.get(rejected).stop_sending,
+        response_head(&mut h, refused),
+        [(":status".to_owned(), "404".to_owned())]
+    );
+    assert!(h.conn.get(refused).finished);
+    assert_eq!(
+        h.conn.get(refused).stop_sending,
         Some(H3ErrorCode::NO_ERROR.as_u64())
     );
     assert_eq!(h.session.core.webtransport(id), Some(Some(raised)));
+    assert!(h.wt.events().is_empty());
 }
 
 #[test]
@@ -7612,12 +8056,11 @@ fn zero_limits_followed_by_credit_capsules() {
     // The peer opts in with one stream and sends its other limits as 0.
     peer_settings(
         &mut h,
-        &[
-            (SettingId::WT_ENABLED, 1),
+        &draft02_with(&[
             (SettingId::WT_INITIAL_MAX_DATA, 0),
             (SettingId::WT_INITIAL_MAX_STREAMS_BIDI, 1),
             (SettingId::WT_INITIAL_MAX_STREAMS_UNI, 0),
-        ],
+        ]),
     );
     let id = client_bidi(0);
     accepted_session(&mut h, id);
@@ -7675,10 +8118,7 @@ fn malformed_and_truncated_capsules_are_malformed_messages() {
     });
     peer_settings(
         &mut h,
-        &[
-            (SettingId::WT_ENABLED, 1),
-            (SettingId::WT_INITIAL_MAX_DATA, 5000),
-        ],
+        &draft02_with(&[(SettingId::WT_INITIAL_MAX_DATA, 5000)]),
     );
     let (first, second, third) = (client_bidi(0), client_bidi(1), client_bidi(2));
     accepted_session(&mut h, first);
@@ -7687,20 +8127,22 @@ fn malformed_and_truncated_capsules_are_malformed_messages() {
     accepted_session(&mut h, second);
     h.receive(second, &truncated, true);
     assert_eq!(h.conn.get(second).reset, message_error);
-    // A data stream may end between capsules.
+    // A data stream may end between capsules, which ends the session cleanly.
     accepted_session(&mut h, third);
-    h.receive(third, &data_frame(&whole), true);
-    assert_eq!(h.conn.get(third).reset, None);
+    h.receive(third, &data_frame(&whole), false);
     let credit = WtLimits {
         max_data: 6000,
         ..WtLimits::default()
     };
     assert_eq!(h.session.core.webtransport(third), Some(Some(credit)));
+    h.receive(third, &[], true);
+    assert_eq!(h.conn.get(third).reset, None);
+    assert!(h.conn.get(third).finished);
 
     // Without flow control its capsules are ignored even when malformed, but a data stream that
     // ends inside a capsule is still a malformed message.
     let mut h = wt_harness(WtLimits::default());
-    peer_settings(&mut h, &[(SettingId::WT_ENABLED, 1)]);
+    peer_settings(&mut h, DRAFT02);
     let id = client_bidi(0);
     accepted_session(&mut h, id);
     h.receive(id, &malformed, false);
@@ -7710,33 +8152,30 @@ fn malformed_and_truncated_capsules_are_malformed_messages() {
 }
 
 #[test]
-fn a_session_closed_on_either_side_frees_the_connection_for_another() {
-    // A session ends when its CONNECT stream closes on either side, so without flow control the
-    // connection then takes the next one.
+fn a_session_the_peer_ends_frees_the_connection_for_another() {
+    // A session ends when its CONNECT stream ends, and a FIN ends it as a close with code 0
+    // would. Without flow control the connection then takes the next one.
     let mut h = wt_harness(WtLimits::default());
-    peer_settings(&mut h, &[(SettingId::WT_ENABLED, 1)]);
-    let (first, second, third) = (client_bidi(0), client_bidi(1), client_bidi(2));
-    // The client closes the first session with its FIN, and the server's side stays open.
+    peer_settings(&mut h, DRAFT02);
+    let (first, second) = (client_bidi(0), client_bidi(1));
     accepted_session(&mut h, first);
     h.receive(first, &[], true);
-    assert!(!h.conn.get(first).finished);
+    assert_eq!(h.session.core.webtransport(first), None);
+    assert_eq!(
+        h.wt.events(),
+        [WtEv::Close {
+            session: 0,
+            code: 0,
+            reason: Bytes::new()
+        }]
+    );
+    // The server ends its side of the stream too.
+    assert!(h.conn.get(first).finished);
+    assert_eq!(h.conn.get(first).reset, None);
 
-    // The second session's response ends at once: the server closes it with its FIN, and the
-    // client's side stays open.
-    h.app.0.borrow_mut().plan = Plan {
-        headers: Vec::new(),
-        body: Bytes::new(),
-        ..Plan::default()
-    };
-    h.receive(second, &wt_connect("webtransport-h3"), false);
+    accepted_session(&mut h, second);
     assert_eq!(h.conn.get(second).reset, None);
     assert_eq!(h.session.core.webtransport(second), Some(None));
-    h.pull_all(second, 1 << 16);
-    assert!(h.conn.get(second).finished);
-
-    h.receive(third, &wt_connect("webtransport-h3"), false);
-    assert_eq!(h.conn.get(third).reset, None);
-    assert_eq!(h.session.core.webtransport(third), Some(None));
 }
 
 #[test]
@@ -7753,45 +8192,6 @@ fn a_held_request_that_opens_no_session_gets_the_bytes_behind_its_head() {
     assert!(delivered(&h, id));
     assert_eq!(h.session.core.webtransport(id), None);
     assert_eq!(read_all(&mut h, id), (b"early".to_vec(), None));
-}
-
-#[test]
-fn capsules_wait_until_the_whole_2xx_head_has_gone_out() {
-    let mut h = wt_harness(WtLimits {
-        max_data: 1 << 16,
-        ..WtLimits::default()
-    });
-    peer_settings(
-        &mut h,
-        &[
-            (SettingId::WT_ENABLED, 1),
-            (SettingId::WT_INITIAL_MAX_DATA, 5000),
-        ],
-    );
-    let id = client_bidi(0);
-    let head = wt_connect("webtransport-h3");
-    let data = data_frame(&capsule(0x190b_4d3d, &varint(9000)));
-    h.receive(id, &[head.clone(), data.clone()].concat(), false);
-    let initial = WtLimits {
-        max_data: 5000,
-        ..WtLimits::default()
-    };
-    // A one-byte allowance takes only the first byte of the 200 response's HEADERS frame.
-    assert!(h.pull(id, 1).0.is_ready());
-    assert_eq!(h.conn.get(id).sent.len(), 1);
-    h.poll_session();
-    assert_eq!(h.session.core.webtransport(id), Some(Some(initial)));
-    assert_eq!(h.conn.get(id).consumed, head.len() as u64);
-
-    h.pull_all(id, 1 << 16);
-    assert!(matches!(&h.response(id)[..], [Part::Headers(_)]));
-    h.poll_session();
-    let raised = WtLimits {
-        max_data: 9000,
-        ..initial
-    };
-    assert_eq!(h.session.core.webtransport(id), Some(Some(raised)));
-    assert_eq!(h.conn.get(id).consumed, (head.len() + data.len()) as u64);
 }
 
 #[test]
@@ -7817,11 +8217,12 @@ fn a_session_request_names_an_https_resource_with_an_authority() {
         ])
     };
     let message_error = Some(H3ErrorCode::MESSAGE_ERROR.as_u64());
-    let draft02 = &[(SettingId::ENABLE_WEBTRANSPORT, 1)][..];
     let draft17 = &[(SettingId::WT_ENABLED, 1)][..];
-    for (settings, token, other) in [
-        (draft17, "webtransport-h3", "webtransport"),
-        (draft02, "webtransport", "webtransport-h3"),
+    // The rule holds also for the draft-17 sessions this server refuses.
+    for (settings, token) in [
+        (draft17, "webtransport-h3"),
+        (DRAFT02, "webtransport"),
+        (DRAFT02, "webtransport-h3"),
     ] {
         let mut h = wt_harness(WtLimits::default());
         // One request arrives before the peer's SETTINGS, and waits for them.
@@ -7837,13 +8238,1969 @@ fn a_session_request_names_an_https_resource_with_an_authority() {
         for id in [held, client_bidi(1), client_bidi(2)] {
             assert!(!delivered(&h, id), "{token}");
         }
-        // The other draft's token is a plain extended CONNECT, which the rule does not cover.
-        let plain = client_bidi(3);
-        h.receive(plain, &http(other), false);
-        assert!(delivered(&h, plain), "{token}");
-        assert_eq!(h.session.core.webtransport(plain), None, "{token}");
-        let session = client_bidi(4);
+        assert!(h.wt.requests().is_empty(), "{token}");
+        assert!(h.wt.0.borrow().refused.is_empty(), "{token}");
+        let session = client_bidi(3);
         h.receive(session, &wt_connect(token), false);
-        assert_eq!(h.session.core.webtransport(session), Some(None), "{token}");
+        if token == "webtransport" {
+            assert_eq!(h.session.core.webtransport(session), Some(None), "{token}");
+        } else {
+            assert_eq!(h.wt.0.borrow().refused.len(), 1, "{token}");
+        }
     }
+    // The draft-02 token where the peer did not choose draft-02 is a plain extended CONNECT,
+    // which the rule does not cover.
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, draft17);
+    let plain = client_bidi(0);
+    h.receive(plain, &http("webtransport"), false);
+    assert!(delivered(&h, plain));
+    assert_eq!(h.session.core.webtransport(plain), None);
+}
+
+/// Builds a harness that serves WebTransport with the protocols `protocols`, whose peer chose
+/// draft-02.
+fn wt_protocols_harness(protocols: &[&str]) -> Harness {
+    let builder = H3ApplicationBuilder::new()
+        .webtransport(WtLimits::default())
+        .webtransport_protocols(protocols.iter().copied());
+    let mut h = Harness::with(builder);
+    h.event(ConnEvent::Connected);
+    peer_settings(&mut h, DRAFT02);
+    h
+}
+
+#[test]
+fn the_webtransport_protocol_is_chosen_from_the_clients_offer() {
+    let mut h = wt_protocols_harness(&["moqt-17", "moqt-16"]);
+    let id = client_bidi(0);
+    // The client prefers moqt-16; the server's order chooses among the protocols both speak.
+    // Parameters are ignored, and the field may span lines.
+    let offer = [
+        ("wt-available-protocols", r#""moqt-16", "moqt-17";q=1"#),
+        ("wt-available-protocols", r#""other\"one""#),
+    ];
+    h.receive(id, &wt_connect_with("webtransport", &offer), false);
+    let request = &h.wt.requests()[0];
+    assert_eq!(request.offered, ["moqt-16", "moqt-17", r#"other"one"#]);
+    assert_eq!(request.protocol.as_deref(), Some("moqt-17"));
+    let mut expected = draft02_accepted();
+    expected.push(("wt-protocol".to_owned(), r#""moqt-17""#.to_owned()));
+    assert_eq!(response_head(&mut h, id), expected);
+}
+
+#[test]
+fn a_request_that_offers_no_suitable_protocol_gets_no_protocol_and_may_be_refused() {
+    // A server that serves no protocol chooses none; nor does one whose protocols the client
+    // does not offer, or whose offer is ignored as malformed: any member that is not a String
+    // makes the whole field ignored.
+    let cases: [(&[&str], &[(&str, &str)], &[&str]); 4] = [
+        (
+            &[],
+            &[("wt-available-protocols", r#""moqt-16""#)],
+            &["moqt-16"],
+        ),
+        (
+            &["moqt-17"],
+            &[("wt-available-protocols", r#""moqt-16""#)],
+            &["moqt-16"],
+        ),
+        (
+            &["moqt-16"],
+            &[("wt-available-protocols", r#""moqt-16", moqt-17"#)],
+            &[],
+        ),
+        (&["moqt-16"], &[], &[]),
+    ];
+    for (served, offer, offered) in cases {
+        let mut h = wt_protocols_harness(served);
+        let id = client_bidi(0);
+        h.receive(id, &wt_connect_with("webtransport", offer), false);
+        let request = &h.wt.requests()[0];
+        assert_eq!(request.offered, offered, "{served:?} {offer:?}");
+        assert_eq!(request.protocol, None, "{served:?} {offer:?}");
+        // Accepted, the session's response carries no WT-Protocol.
+        assert_eq!(response_head(&mut h, id), draft02_accepted());
+
+        // An application that requires a protocol refuses the session, as the draft lets a
+        // server do; the refusal carries no WT-Protocol and opens no session.
+        let mut h = wt_protocols_harness(served);
+        h.wt.0.borrow_mut().require_protocol = true;
+        h.receive(id, &wt_connect_with("webtransport", offer), false);
+        assert_eq!(
+            response_head(&mut h, id),
+            [(":status".to_owned(), "400".to_owned())]
+        );
+        assert!(h.conn.get(id).finished);
+        assert_eq!(h.session.core.webtransport(id), None);
+    }
+}
+
+#[test]
+fn webtransport_protocols_must_be_strings_a_field_can_carry() {
+    let build = |protocols: &[&str]| {
+        H3ApplicationBuilder::new()
+            .webtransport(WtLimits::default())
+            .webtransport_protocols(protocols.iter().copied())
+            .build(Host::tokio(), |_| Ok(TestApp::default()))
+            .err()
+    };
+    let out_of_range = Some(H3ConfigError::OutOfRange {
+        field: "webtransport_protocols",
+    });
+    assert_eq!(build(&["moqt-16", r#"with "quotes" \ and spaces"#]), None);
+    for bad in ["", "caf\u{e9}", "tab\t", "line\n"] {
+        assert_eq!(build(&["moqt-16", bad]), out_of_range, "{bad:?}");
+    }
+}
+
+/// Builds a harness serving WebTransport whose peer chose draft-02 with the flow-control limits
+/// `limits`, with an accepted session on the first request stream.
+fn wt_session(local: WtLimits, limits: &[(SettingId, u64)]) -> Harness {
+    let mut h = wt_harness(local);
+    peer_settings(&mut h, &draft02_with(limits));
+    accepted_session(&mut h, client_bidi(0));
+    h
+}
+
+/// Returns the header of a WebTransport unidirectional stream of session `session`, then
+/// `data`.
+fn wt_uni(session: u64, data: &[u8]) -> Vec<u8> {
+    let mut bytes = BytesMut::new();
+    UniStreamHeader::WebTransport {
+        session_id: session,
+    }
+    .encode(&mut bytes)
+    .unwrap();
+    bytes.extend_from_slice(data);
+    bytes.to_vec()
+}
+
+#[test]
+fn a_peer_unidirectional_stream_reaches_the_handler_after_its_header() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let id = client_uni(4);
+    let bytes = wt_uni(0, b"hello");
+    h.receive(id, &bytes, false);
+    assert_eq!(
+        h.wt.edges(id),
+        [WtStreamReady::Opened, WtStreamReady::Readable]
+    );
+    assert_eq!(h.wt.received(id), b"hello");
+    assert_eq!(h.conn.get(id).consumed, bytes.len() as u64);
+    h.receive(id, b" world", true);
+    assert_eq!(h.wt.received(id), b"hello world");
+    assert_eq!(
+        h.wt.edges(id),
+        [
+            WtStreamReady::Opened,
+            WtStreamReady::Readable,
+            WtStreamReady::Readable,
+            WtStreamReady::Finished
+        ]
+    );
+    assert_eq!(h.closed(), None);
+
+    // A header split across arrivals, and a stream whose header, bytes and FIN come at once.
+    let split = client_uni(5);
+    h.receive(split, &bytes[..1], false);
+    assert!(h.wt.edges(split).is_empty());
+    h.receive(split, &bytes[1..], false);
+    assert_eq!(
+        h.wt.edges(split),
+        [WtStreamReady::Opened, WtStreamReady::Readable]
+    );
+    assert_eq!(h.wt.received(split), b"hello");
+    let whole = client_uni(6);
+    h.receive(whole, &bytes, true);
+    assert_eq!(
+        h.wt.edges(whole),
+        [
+            WtStreamReady::Opened,
+            WtStreamReady::Readable,
+            WtStreamReady::Finished
+        ]
+    );
+}
+
+/// Returns the header of a WebTransport bidirectional stream of session `session`, then `data`.
+fn wt_bidi(session: u64, data: &[u8]) -> Vec<u8> {
+    let mut bytes = BytesMut::new();
+    WtBidiHeader {
+        session_id: session,
+    }
+    .encode(&mut bytes)
+    .unwrap();
+    bytes.extend_from_slice(data);
+    bytes.to_vec()
+}
+
+/// Returns whether stream `id` became an exchange of the owned application.
+fn exchange_made(h: &Harness, id: StreamId) -> bool {
+    h.log().contains(&Ev::New(http_id(id)))
+}
+
+#[test]
+fn a_peer_bidirectional_stream_reaches_the_handler_which_answers_through_the_pull_path() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let id = client_bidi(1);
+    let bytes = wt_bidi(0, b"ping");
+    h.receive(id, &bytes, false);
+    assert_eq!(
+        h.wt.edges(id),
+        [WtStreamReady::Opened, WtStreamReady::Readable]
+    );
+    assert_eq!(h.wt.received(id), b"ping");
+    assert_eq!(h.conn.get(id).consumed, bytes.len() as u64);
+    assert!(!exchange_made(&h, id));
+
+    // The handler's bytes go out as it pushes them, with no header on a stream the peer opened.
+    h.wt.send(id, b"pong", true);
+    let (poll, sink) = h.pull(id, 1 << 16);
+    assert!(poll.is_ready());
+    assert_eq!(sink.pushed, b"pong");
+    assert!(sink.finished);
+    assert_eq!(h.wt.allowances(), [(id, 1 << 16)]);
+
+    // A request stream on the same connection is still an exchange.
+    let request = client_bidi(2);
+    h.receive(request, &headers_frame(GET), true);
+    assert!(delivered(&h, request));
+    // A stream whose first bytes come apart waits for them before it is either.
+    let split = client_bidi(3);
+    h.receive(split, &bytes[..1], false);
+    assert!(h.wt.edges(split).is_empty() && !exchange_made(&h, split));
+    h.receive(split, &bytes[1..], false);
+    assert_eq!(
+        h.wt.edges(split),
+        [WtStreamReady::Opened, WtStreamReady::Readable]
+    );
+    // A request whose first frame type takes two bytes, as a reserved type may.
+    let early = client_bidi(4);
+    let get = [frame(FrameType::grease(2), b""), headers_frame(GET)].concat();
+    h.receive(early, &get[..1], false);
+    assert!(!exchange_made(&h, early));
+    h.receive(early, &get[1..], true);
+    assert!(delivered(&h, early));
+}
+
+#[test]
+fn handlers_run_at_each_session_poll_and_their_deadlines_count() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let id = h.wt_run(|session| (session.session_id(), session.protocol().map(str::to_owned)));
+    assert_eq!(id, (0, None));
+    h.poll_session();
+    assert_eq!(h.wt.0.borrow().polls.get(&0), Some(&2));
+
+    assert_eq!(h.session.core.deadline(), None);
+    let at = h.conn.now + Duration::from_secs(5);
+    h.wt.0.borrow_mut().deadline = Some(at);
+    assert_eq!(h.session.core.deadline(), Some(at));
+    // A handler's deadline counts until its session ends.
+    h.receive(client_bidi(0), &[], true);
+    assert_eq!(h.session.core.deadline(), None);
+    h.poll_session();
+    assert_eq!(h.wt.0.borrow().polls.get(&0), Some(&2));
+}
+
+/// The wire order of the streams handlers open in the tests.
+const WT_ORDER: SendOrder = SendOrder {
+    class: 1,
+    urgency: 3,
+    incremental: false,
+    order: 0,
+};
+
+#[test]
+fn streams_the_handler_opens_carry_their_header_ahead_of_the_handlers_bytes() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let (uni, bidi) = h.wt_run(|session| {
+        (
+            session.open_uni(WT_ORDER).unwrap().stream(),
+            session.open_bidi(WT_ORDER).unwrap().stream(),
+        )
+    });
+    assert_eq!((uni, bidi), (server_uni(1), server_bidi(0)));
+    // Each is put on the pull-ready list for its first pull.
+    assert_eq!(h.conn.get(uni).producer_wakes, 1);
+    assert_eq!(h.conn.get(bidi).producer_wakes, 1);
+    assert_eq!(h.conn.get(uni).order, Some(WT_ORDER));
+
+    h.wt.send(uni, b"data", true);
+    let (poll, sink) = h.pull(uni, 1 << 16);
+    assert!(poll.is_ready());
+    assert_eq!(sink.pushed, wt_uni(0, b"data"));
+    // The header is the part ahead of the handler's bytes, which are the shared payload.
+    assert_eq!(sink.parts, [4]);
+    assert!(sink.finished);
+    // The handler's allowance leaves room for the header.
+    let header = wt_uni(0, b"").len();
+    assert_eq!(h.wt.allowances(), [(uni, (1 << 16) - header)]);
+
+    // A FIN alone carries the header too.
+    h.wt.send(bidi, b"", true);
+    let (_, sink) = h.pull(bidi, 1 << 16);
+    assert_eq!(sink.pushed, wt_bidi(0, b""));
+    assert!(sink.finished);
+
+    // The handler opens streams within the transport's limits.
+    h.conn.uni_limit = h.conn.next_uni;
+    let refused = h.wt_run(|session| session.open_uni(WT_ORDER).err());
+    assert_eq!(refused, Some(OpenError::StreamLimit));
+}
+
+#[test]
+fn a_pull_whose_allowance_the_stream_header_fills_stages_the_header_and_stays_ready() {
+    // Flow control is off, as it is for Chrome.
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let header = wt_uni(0, b"");
+    let id = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+    // The handler's last bytes and its FIN are queued, so it has no reason to wake the stream
+    // itself.
+    h.wt.send(id, b"last", true);
+    // mvfstr polls a stream at whatever allowance the streams ahead of it leave, here less than
+    // the header. Roxygen stages what fits of the header without asking the handler, and the
+    // poll is Ready, so the stream stays on the pull-ready list.
+    let (poll, sink) = h.pull(id, header.len() - 1);
+    assert!(poll.is_ready());
+    assert_eq!(sink.pushed, header[..header.len() - 1]);
+    assert_eq!(h.wt.allowances(), []);
+    // Until the whole header is staged, the handler has sent nothing.
+    assert_eq!(handler_offsets(&mut h, id), (0, 0));
+    // The rest of the header goes ahead of the handler's bytes at the next pull.
+    let (poll, sink) = h.pull(id, 1 << 16);
+    assert!(poll.is_ready());
+    assert_eq!(sink.pushed, [&header[header.len() - 1..], b"last"].concat());
+    assert!(sink.finished);
+    assert_eq!(h.wt.allowances(), [(id, (1 << 16) - 1)]);
+    assert_eq!(h.conn.get(id).sent, wt_uni(0, b"last"));
+    assert_eq!(handler_offsets(&mut h, id), (0, 4));
+
+    // An allowance that the header fills exactly takes the header alone.
+    let other = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+    h.wt.send(other, b"x", true);
+    let (poll, sink) = h.pull(other, header.len());
+    assert!(poll.is_ready());
+    assert_eq!(sink.pushed, header);
+    assert!(h.wt.allowances().iter().all(|&(seen, _)| seen != other));
+    let (poll, sink) = h.pull(other, 1 << 16);
+    assert!(poll.is_ready());
+    assert_eq!(sink.pushed, b"x");
+    assert!(sink.finished);
+}
+
+/// Returns the acknowledged and sent ends of stream `id` as its handler sees them.
+fn handler_offsets(h: &mut Harness, id: StreamId) -> (u64, u64) {
+    h.wt_run(move |session| {
+        let mut stream = session.stream(WtStreamId(id)).unwrap();
+        (stream.acked_end(), stream.sent_end())
+    })
+}
+
+#[test]
+fn progress_offsets_the_handler_sees_do_not_count_the_stream_header() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let id = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+    h.wt.send(id, b"data", false);
+    assert!(h.pull(id, 1 << 16).0.is_ready());
+    let header = wt_uni(0, b"").len() as u64;
+    assert_eq!(h.conn.get(id).sent.len() as u64, header + 4);
+    // None of the handler's bytes are acknowledged until the whole header is.
+    h.conn.get(id).acked = header - 1;
+    assert_eq!(handler_offsets(&mut h, id), (0, 4));
+    h.conn.get(id).acked = header + 2;
+    assert_eq!(handler_offsets(&mut h, id), (2, 4));
+    // A tracked offset counts from the handler's first byte.
+    h.wt_run(move |session| session.stream(WtStreamId(id)).unwrap().track(3).unwrap());
+    assert_eq!(h.conn.get(id).tracked, Some(header + 3));
+    // Before the header is staged, the handler has sent nothing.
+    let fresh = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+    assert_eq!(handler_offsets(&mut h, fresh), (0, 0));
+
+    // On a stream the peer opened, the send half carries no header.
+    let bidi = client_bidi(1);
+    h.receive(bidi, &wt_bidi(0, b"ping"), false);
+    h.wt.send(bidi, b"pong", false);
+    assert!(h.pull(bidi, 1 << 16).0.is_ready());
+    h.conn.get(bidi).acked = 1;
+    assert_eq!(handler_offsets(&mut h, bidi), (1, 4));
+}
+
+#[test]
+fn stream_resets_and_stops_reach_the_handler_in_its_own_terms() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let id = client_bidi(1);
+    let bytes = wt_bidi(0, b"ping");
+    h.receive(id, &bytes, false);
+    // The final size does not count the header, and a WebTransport code is the application's.
+    h.ready_edge(
+        id,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::webtransport(7).as_u64()),
+            final_size: bytes.len() as u64,
+        },
+    );
+    h.ready_edge(
+        id,
+        StreamReady::Stopped {
+            code: app(H3ErrorCode::webtransport(u32::MAX).as_u64()),
+        },
+    );
+    // A code outside the WebTransport range is none of the application's.
+    let other = client_uni(4);
+    h.receive(other, &wt_uni(0, b""), false);
+    h.ready_edge(
+        other,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+            final_size: 3,
+        },
+    );
+    assert_eq!(
+        h.wt.edges(id)[2..],
+        [
+            WtStreamReady::Reset {
+                code: Some(7),
+                final_size: 4
+            },
+            WtStreamReady::Stopped {
+                code: Some(u32::MAX)
+            },
+        ]
+    );
+    assert_eq!(
+        h.wt.edges(other)[1..],
+        [WtStreamReady::Reset {
+            code: None,
+            final_size: 0
+        }]
+    );
+}
+
+/// The local limits of a server that opts in to session flow control.
+const LOCAL_CREDIT: WtLimits = WtLimits {
+    max_data: 1 << 16,
+    max_streams_bidi: 0,
+    max_streams_uni: 0,
+};
+
+/// The peer's limits in the session-credit tests: 10 bytes and one unidirectional stream.
+const PEER_CREDIT: &[(SettingId, u64)] = &[
+    (SettingId::WT_INITIAL_MAX_DATA, 10),
+    (SettingId::WT_INITIAL_MAX_STREAMS_UNI, 1),
+];
+
+#[test]
+fn session_credit_limits_the_handlers_allowance_when_flow_control_is_on() {
+    let mut h = wt_session(LOCAL_CREDIT, PEER_CREDIT);
+    let session = client_bidi(0);
+    let id = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+    // The session's stream limit applies on top of the connection's.
+    let refused = h.wt_run(|session| session.open_uni(WT_ORDER).err());
+    assert_eq!(refused, Some(OpenError::StreamLimit));
+    let bidi = h.wt_run(|session| session.open_bidi(WT_ORDER).err());
+    assert_eq!(bidi, Some(OpenError::StreamLimit));
+
+    // The header does not count against the session's data limit.
+    h.wt.send(id, b"0123456789abcdef", false);
+    let (poll, sink) = h.pull(id, 1 << 16);
+    assert!(poll.is_ready());
+    assert_eq!(sink.pushed, wt_uni(0, b"0123456789"));
+    assert_eq!(h.wt.allowances(), [(id, 10)]);
+    let (poll, sink) = h.pull(id, 1 << 16);
+    assert!(poll.is_pending());
+    assert!(sink.pushed.is_empty());
+    assert_eq!(h.wt.allowances()[1], (id, 0));
+
+    // A WT_MAX_DATA raise puts the blocked stream back on the pull-ready list.
+    let wakes = h.conn.get(id).producer_wakes;
+    h.receive(
+        session,
+        &data_frame(&capsule(0x190b_4d3d, &varint(14))),
+        false,
+    );
+    assert_eq!(h.conn.get(id).producer_wakes, wakes + 1);
+    let (_, sink) = h.pull(id, 1 << 16);
+    assert_eq!(sink.pushed, b"abcd");
+    assert_eq!(h.wt.allowances()[2], (id, 4));
+
+    // A WT_MAX_STREAMS raise wakes the session, whose handler may open another stream.
+    let wakes = h.wakes();
+    h.receive(
+        session,
+        &data_frame(&capsule(0x190b_4d40, &varint(2))),
+        false,
+    );
+    assert_eq!(h.wakes(), wakes + 1);
+    let opened = h.wt_run(|session| session.open_uni(WT_ORDER).is_ok());
+    assert!(opened);
+}
+
+#[test]
+fn a_stream_held_back_by_session_credit_short_of_its_next_push_is_woken_when_the_credit_rises() {
+    // Handlers that push each object whole, either once their allowance takes it or whatever
+    // their allowance says.
+    for push in [WtPush::Fitting, WtPush::Eager] {
+        let mut h = wt_session(LOCAL_CREDIT, PEER_CREDIT);
+        h.wt.0.borrow_mut().push = push;
+        let session = client_bidi(0);
+        let id = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+        h.wt.send(id, b"0123456", false);
+        let (poll, sink) = h.pull(id, 1 << 16);
+        assert!(poll.is_ready(), "{push:?}");
+        assert_eq!(sink.pushed, wt_uni(0, b"0123456"), "{push:?}");
+        // Three bytes of the session's ten are left, short of the next object.
+        h.wt.send(id, b"abcdefgh", false);
+        for _ in 0..2 {
+            let (poll, sink) = h.pull(id, 1 << 16);
+            assert!(poll.is_pending(), "{push:?}");
+            assert!(sink.pushed.is_empty(), "{push:?}");
+        }
+        assert_eq!(h.wt.allowances().last(), Some(&(id, 3)), "{push:?}");
+
+        // A WT_MAX_DATA raise puts the stream back on the pull-ready list, once.
+        let wakes = h.conn.get(id).producer_wakes;
+        h.receive(
+            session,
+            &data_frame(&capsule(0x190b_4d3d, &varint(20))),
+            false,
+        );
+        assert_eq!(h.conn.get(id).producer_wakes, wakes + 1, "{push:?}");
+        let (poll, sink) = h.pull(id, 1 << 16);
+        assert!(poll.is_ready(), "{push:?}");
+        assert_eq!(sink.pushed, b"abcdefgh", "{push:?}");
+    }
+}
+
+#[test]
+fn a_push_the_session_credit_refuses_below_the_streams_allowance_is_woken_when_the_credit_rises() {
+    let mut h = wt_session(LOCAL_CREDIT, PEER_CREDIT);
+    h.wt.0.borrow_mut().push = WtPush::Eager;
+    let session = client_bidi(0);
+    let id = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+    // Twelve bytes against the session's ten: the session's credit refuses them, while the
+    // stream's own allowance, five after the header, binds tighter and the transport never sees
+    // the push.
+    h.wt.send(id, b"0123456789ab", false);
+    let header = wt_uni(0, b"").len();
+    let (poll, sink) = h.pull(id, header + 5);
+    assert!(poll.is_pending());
+    assert!(sink.pushed.is_empty());
+    assert_eq!(h.wt.allowances(), [(id, 5)]);
+
+    let wakes = h.conn.get(id).producer_wakes;
+    h.receive(
+        session,
+        &data_frame(&capsule(0x190b_4d3d, &varint(20))),
+        false,
+    );
+    assert_eq!(h.conn.get(id).producer_wakes, wakes + 1);
+    let (poll, sink) = h.pull(id, 1 << 16);
+    assert!(poll.is_ready());
+    assert_eq!(sink.pushed, wt_uni(0, b"0123456789ab"));
+}
+
+#[test]
+fn session_credit_does_not_limit_the_allowance_when_flow_control_is_off() {
+    // Without local limits, the server does not opt in, and the peer's limits do not apply.
+    let mut h = wt_session(WtLimits::default(), PEER_CREDIT);
+    let (first, second) = h.wt_run(|session| {
+        (
+            session.open_uni(WT_ORDER).unwrap().stream(),
+            session.open_uni(WT_ORDER).unwrap().stream(),
+        )
+    });
+    h.wt.send(first, b"0123456789abcdef", true);
+    let (_, sink) = h.pull(first, 1 << 16);
+    assert_eq!(sink.pushed, wt_uni(0, b"0123456789abcdef"));
+    let header = wt_uni(0, b"").len();
+    assert_eq!(h.wt.allowances(), [(first, (1 << 16) - header)]);
+    h.wt.send(second, b"x", true);
+    let (_, sink) = h.pull(second, 1 << 16);
+    assert_eq!(sink.pushed, wt_uni(0, b"x"));
+}
+
+/// Returns the value of a WT_CLOSE_SESSION capsule with `code` and `reason`.
+fn close_value(code: u32, reason: &[u8]) -> Vec<u8> {
+    [&code.to_be_bytes()[..], reason].concat()
+}
+
+/// Returns a session's handler, a stream of each kind the peer opened for it and a stream the
+/// handler opened.
+fn session_with_streams() -> (Harness, StreamId, StreamId, StreamId) {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let uni = client_uni(4);
+    h.receive(uni, &wt_uni(0, b""), false);
+    let bidi = client_bidi(1);
+    h.receive(bidi, &wt_bidi(0, b""), false);
+    let ours = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+    (h, uni, bidi, ours)
+}
+
+fn closes(h: &Harness) -> Vec<(u32, Bytes)> {
+    h.wt.events()
+        .into_iter()
+        .filter_map(|event| match event {
+            WtEv::Close { code, reason, .. } => Some((code, reason)),
+            WtEv::Stream { .. } | WtEv::Drain { .. } => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_handler_closes_its_session_with_a_close_capsule_and_its_streams_go() {
+    let (mut h, uni, bidi, ours) = session_with_streams();
+    let session = client_bidi(0);
+    let head = h.conn.get(session).sent.len();
+    h.wt_run(|session| session.close(7, "done"));
+    assert_eq!(
+        h.conn.get(session).sent[head..],
+        data_frame(&capsule(0x2843, &close_value(7, b"done")))
+    );
+    assert!(h.conn.get(session).finished);
+    // The handler that closed hears of no close.
+    assert_eq!(closes(&h), []);
+    // The session's streams are reset and stopped with WT_SESSION_GONE.
+    let gone = H3ErrorCode::WT_SESSION_GONE.as_u64();
+    assert_eq!(h.conn.get(uni).stop_sending, Some(gone));
+    assert_eq!(h.conn.get(bidi).stop_sending, Some(gone));
+    assert_eq!(h.conn.get(bidi).reset, Some(gone));
+    assert_eq!(h.conn.get(ours).reset, Some(gone));
+    // Nothing more reaches the handler, nor does it send.
+    let seen = h.wt.events().len();
+    h.receive(bidi, b"late", false);
+    h.wt.send(ours, b"late", true);
+    let (poll, sink) = h.pull(ours, 1 << 16);
+    assert!(poll.is_pending() && sink.pushed.is_empty());
+    assert_eq!(h.wt.events().len(), seen);
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
+fn a_close_reason_is_cut_to_1024_bytes_at_a_character_boundary() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let session = client_bidi(0);
+    let head = h.conn.get(session).sent.len();
+    let reason = format!("a{}", "\u{e9}".repeat(600));
+    h.wt_run(move |session| session.close(1, &reason));
+    let cut = format!("a{}", "\u{e9}".repeat(511));
+    assert_eq!(cut.len(), 1023);
+    assert_eq!(
+        h.conn.get(session).sent[head..],
+        data_frame(&capsule(0x2843, &close_value(1, cut.as_bytes())))
+    );
+}
+
+#[test]
+fn a_peer_close_capsule_ends_the_session_with_its_code_and_reason() {
+    let (mut h, uni, bidi, ours) = session_with_streams();
+    let session = client_bidi(0);
+    h.receive(
+        session,
+        &data_frame(&capsule(0x2843, &close_value(9, b"bye"))),
+        false,
+    );
+    assert_eq!(closes(&h), [(9, Bytes::from_static(b"bye"))]);
+    // The server ends its side of the stream, and the session's streams go.
+    assert!(h.conn.get(session).finished);
+    let gone = H3ErrorCode::WT_SESSION_GONE.as_u64();
+    assert_eq!(h.conn.get(uni).stop_sending, Some(gone));
+    assert_eq!(h.conn.get(bidi).reset, Some(gone));
+    assert_eq!(h.conn.get(ours).reset, Some(gone));
+    // The FIN that follows ends nothing more.
+    h.receive(session, b"", true);
+    assert_eq!(closes(&h).len(), 1);
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
+fn bytes_after_a_peer_close_capsule_reset_the_session_stream() {
+    let close = capsule(0x2843, &close_value(9, b""));
+    // In the DATA frame of the capsule, in a later DATA frame, or in a frame of another type.
+    let cases = [
+        data_frame(&[close.clone(), capsule(0x190b_4d41, &varint(0))].concat()),
+        [data_frame(&close), data_frame(b"x")].concat(),
+        [data_frame(&close), frame(FrameType::grease(0), b"")].concat(),
+    ];
+    for (case, bytes) in cases.iter().enumerate() {
+        let mut h = wt_session(WtLimits::default(), &[]);
+        let session = client_bidi(0);
+        h.receive(session, bytes, false);
+        assert_eq!(
+            h.conn.get(session).stop_sending,
+            Some(H3ErrorCode::MESSAGE_ERROR.as_u64()),
+            "case {case}"
+        );
+        assert_eq!(closes(&h).len(), 1, "case {case}");
+        assert_eq!(h.closed(), None, "case {case}");
+    }
+}
+
+fn drains(h: &Harness) -> usize {
+    h.wt.events()
+        .iter()
+        .filter(|event| matches!(event, WtEv::Drain { .. }))
+        .count()
+}
+
+#[test]
+fn a_peer_drain_capsule_reaches_the_handler_and_the_session_stays_open() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let session = client_bidi(0);
+    h.receive(session, &data_frame(&capsule(0x78ae, b"")), false);
+    assert_eq!(drains(&h), 1);
+    assert_eq!(closes(&h), []);
+    let opened = h.wt_run(|session| session.open_uni(WT_ORDER).is_ok());
+    assert!(opened);
+    assert!(!h.conn.get(session).finished);
+}
+
+#[test]
+fn a_client_goaway_drains_every_session_and_the_sessions_stay_open() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let session = client_bidi(0);
+    let sent = h.conn.get(session).sent.len();
+    let mut goaway = BytesMut::new();
+    Frame::Goaway(0).encode(&mut goaway).unwrap();
+    // Draft-17 section 4.7: a GOAWAY asks the applications to end every session. The handler
+    // hears of it, and the session stays open and may still open streams.
+    h.receive(client_uni(0), &goaway, false);
+    assert_eq!(drains(&h), 1);
+    assert_eq!(closes(&h), []);
+    assert_eq!(h.closed(), None);
+    // The client asked, so no WT_DRAIN_SESSION goes back.
+    assert_eq!(h.conn.get(session).sent.len(), sent);
+    let opened = h.wt_run(|session| session.open_uni(WT_ORDER).is_ok());
+    assert!(opened);
+    assert!(!h.conn.get(session).finished);
+    // A second GOAWAY tells the handler nothing new.
+    h.receive(client_uni(0), &goaway, false);
+    assert_eq!(drains(&h), 1);
+
+    // A session that opens after the GOAWAY hears of it at once.
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    h.receive(client_uni(0), &goaway, false);
+    assert_eq!(drains(&h), 0);
+    accepted_session(&mut h, client_bidi(0));
+    assert_eq!(drains(&h), 1);
+    assert_eq!(closes(&h), []);
+}
+
+#[test]
+fn quiescing_drains_each_session() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let session = client_bidi(0);
+    let head = h.conn.get(session).sent.len();
+    h.session.core.on_quiesce(&mut h.conn);
+    assert_eq!(
+        h.conn.get(session).sent[head..],
+        data_frame(&capsule(0x78ae, b""))
+    );
+    assert_eq!(drains(&h), 1);
+    assert!(!h.conn.get(session).finished);
+    // The connection stays until the session ends.
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
+fn a_connection_error_found_as_quiescing_stages_a_session_head_ends_the_connection() {
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    let id = client_bidi(0);
+    h.receive(id, &[], false);
+    h.conn.get(id).send_window = 1;
+    // A HEADERS frame after the session's head, which a CONNECT stream may not carry, waits
+    // until the server's 2xx head is staged.
+    h.receive(
+        id,
+        &[wt_connect("webtransport"), headers_frame(GET)].concat(),
+        false,
+    );
+    assert_eq!(h.conn.get(id).sent.len(), 1);
+    assert_eq!(h.closed(), None);
+    // The stream takes the rest of the head as quiescing drains the session, before any
+    // Writable edge.
+    h.conn.get(id).send_window = usize::MAX;
+    h.session.core.on_quiesce(&mut h.conn);
+    assert_eq!(h.closed(), Some(H3ErrorCode::FRAME_UNEXPECTED.as_u64()));
+    assert_eq!(closes(&h), [(0, Bytes::new())]);
+    assert_eq!(drains(&h), 0);
+}
+
+#[test]
+fn streams_that_arrive_before_their_session_wait_for_it() {
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    let session = client_bidi(0);
+    // The session's stream has arrived, without its request head.
+    h.receive(session, b"", false);
+    let uni = client_uni(4);
+    h.receive(uni, &wt_uni(0, b"early"), false);
+    let bidi = client_bidi(1);
+    h.receive(bidi, &wt_bidi(0, b"early"), true);
+    assert!(h.wt.events().is_empty());
+    assert_eq!(h.conn.get(uni).stop_sending, None);
+
+    accepted_session(&mut h, session);
+    assert_eq!(
+        h.wt.edges(uni),
+        [WtStreamReady::Opened, WtStreamReady::Readable]
+    );
+    assert_eq!(h.wt.received(uni), b"early");
+    assert_eq!(
+        h.wt.edges(bidi),
+        [
+            WtStreamReady::Opened,
+            WtStreamReady::Readable,
+            WtStreamReady::Finished
+        ]
+    );
+}
+
+#[test]
+fn streams_of_a_refused_or_ended_session_are_turned_away() {
+    let gone = H3ErrorCode::WT_SESSION_GONE.as_u64();
+    let mut h = wt_harness(WtLimits::default());
+    h.wt.0.borrow_mut().refusal = Some(WtRefusal::NOT_FOUND);
+    peer_settings(&mut h, DRAFT02);
+    let session = client_bidi(0);
+    h.receive(session, b"", false);
+    let early = client_uni(4);
+    h.receive(early, &wt_uni(0, b"x"), false);
+    h.receive(session, &wt_connect("webtransport"), false);
+    assert_eq!(h.conn.get(early).stop_sending, Some(gone));
+    let late = client_bidi(1);
+    h.receive(late, &wt_bidi(0, b"x"), false);
+    assert_eq!(h.conn.get(late).stop_sending, Some(gone));
+    assert_eq!(h.conn.get(late).reset, Some(gone));
+    assert!(h.wt.events().is_empty());
+
+    // A session that ended, before and after its stream is gone.
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let session = client_bidi(0);
+    h.receive(session, b"", true);
+    let ended = client_uni(4);
+    h.receive(ended, &wt_uni(0, b""), false);
+    assert_eq!(h.conn.get(ended).stop_sending, Some(gone));
+    h.ready_edge(session, StreamReady::Closed);
+    let closed = client_uni(5);
+    h.receive(closed, &wt_uni(0, b""), false);
+    assert_eq!(h.conn.get(closed).stop_sending, Some(gone));
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
+fn streams_beyond_the_buffer_limit_are_rejected() {
+    let rejected = H3ErrorCode::WT_BUFFERED_STREAM_REJECTED.as_u64();
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    // Session 4 has not arrived; its stream's Opened edge has.
+    h.receive(client_bidi(1), b"", false);
+    let buffered: Vec<StreamId> = (0..MAX_BUFFERED_STREAMS as u64)
+        .map(|index| client_uni(4 + index))
+        .collect();
+    for &id in &buffered {
+        h.receive(id, &wt_uni(4, b""), false);
+    }
+    let over = client_uni(4 + MAX_BUFFERED_STREAMS as u64);
+    h.receive(over, &wt_uni(4, b""), false);
+    assert_eq!(h.conn.get(over).stop_sending, Some(rejected));
+    let bidi = client_bidi(2);
+    h.receive(bidi, &wt_bidi(4, b""), false);
+    assert_eq!(h.conn.get(bidi).stop_sending, Some(rejected));
+    assert_eq!(h.conn.get(bidi).reset, Some(rejected));
+    assert!(
+        buffered
+            .iter()
+            .all(|&id| h.conn.get(id).stop_sending.is_none())
+    );
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
+fn a_stream_naming_a_session_no_client_could_open_closes_the_connection() {
+    for session in [1, 2, 3] {
+        let mut h = wt_session(WtLimits::default(), &[]);
+        h.receive(client_uni(4), &wt_uni(session, b""), false);
+        assert_eq!(
+            h.closed(),
+            Some(H3ErrorCode::ID_ERROR.as_u64()),
+            "uni {session}"
+        );
+        let mut h = wt_session(WtLimits::default(), &[]);
+        h.receive(client_bidi(1), &wt_bidi(session, b""), false);
+        assert_eq!(
+            h.closed(),
+            Some(H3ErrorCode::ID_ERROR.as_u64()),
+            "bidi {session}"
+        );
+    }
+}
+
+#[test]
+fn a_buffered_stream_whose_session_was_a_plain_request_is_turned_away_once_it_ends() {
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    let request = client_bidi(0);
+    h.receive(request, b"", false);
+    let early = client_uni(4);
+    h.receive(early, &wt_uni(0, b""), false);
+    h.receive(request, &headers_frame(GET), false);
+    assert!(delivered(&h, request));
+    assert_eq!(h.conn.get(early).stop_sending, None);
+    h.ready_edge(
+        request,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+            final_size: 0,
+        },
+    );
+    h.ready_edge(request, StreamReady::Closed);
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(early).stop_sending,
+        Some(H3ErrorCode::WT_SESSION_GONE.as_u64())
+    );
+}
+
+/// The limits the server grants in the receive-side credit tests: 8 bytes and two
+/// unidirectional streams.
+const GRANTED: WtLimits = WtLimits {
+    max_data: 8,
+    max_streams_bidi: 0,
+    max_streams_uni: 2,
+};
+
+/// Returns what the server sent on the session's stream after its first `from` bytes.
+fn session_sent(h: &mut Harness, from: usize) -> Vec<u8> {
+    h.conn.get(client_bidi(0)).sent[from..].to_vec()
+}
+
+#[test]
+fn data_the_handler_reads_is_granted_again() {
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    let head = h.conn.get(client_bidi(0)).sent.len();
+    h.receive(client_uni(4), &wt_uni(0, b"0123"), false);
+    // Half the window is still open: no capsule yet.
+    assert_eq!(session_sent(&mut h, head), b"");
+    h.receive(client_uni(4), b"45", false);
+    // The header does not count; the handler read 6 of 8 bytes, so the limit moves to 6 + 8.
+    assert_eq!(
+        session_sent(&mut h, head),
+        data_frame(&capsule(0x190b_4d3d, &varint(14)))
+    );
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
+fn streams_that_close_are_granted_again() {
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    let head = h.conn.get(client_bidi(0)).sent.len();
+    let (first, second) = (client_uni(4), client_uni(5));
+    h.receive(first, &wt_uni(0, b""), true);
+    h.receive(second, &wt_uni(0, b""), true);
+    h.ready_edge(first, StreamReady::Closed);
+    assert_eq!(session_sent(&mut h, head), b"");
+    h.ready_edge(second, StreamReady::Closed);
+    assert_eq!(
+        session_sent(&mut h, head),
+        data_frame(&capsule(0x190b_4d40, &varint(4)))
+    );
+    // Two more streams fit the raised limit.
+    for index in [6, 7] {
+        h.receive(client_uni(index), &wt_uni(0, b""), false);
+        assert_eq!(h.wt.edges(client_uni(index))[0], WtStreamReady::Opened);
+    }
+    assert_eq!(h.conn.get(client_bidi(0)).reset, None);
+}
+
+#[test]
+fn a_peer_over_the_granted_limits_has_its_session_reset() {
+    let flow_control_error = H3ErrorCode::WT_FLOW_CONTROL_ERROR.as_u64();
+    // More data than granted, which the handler has not read.
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    h.wt.0.borrow_mut().unread = true;
+    h.receive(client_uni(4), &wt_uni(0, b"012345678"), false);
+    assert_eq!(h.conn.get(client_bidi(0)).reset, Some(flow_control_error));
+    assert_eq!(closes(&h), [(0, Bytes::new())]);
+    assert_eq!(h.closed(), None);
+
+    // More streams than granted, of either kind.
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    h.receive(client_uni(4), &wt_uni(0, b""), false);
+    h.receive(client_uni(5), &wt_uni(0, b""), false);
+    assert_eq!(h.conn.get(client_bidi(0)).reset, None);
+    h.receive(client_uni(6), &wt_uni(0, b""), false);
+    assert_eq!(h.conn.get(client_bidi(0)).reset, Some(flow_control_error));
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    h.receive(client_bidi(1), &wt_bidi(0, b""), false);
+    assert_eq!(h.conn.get(client_bidi(0)).reset, Some(flow_control_error));
+}
+
+#[test]
+fn edges_of_the_streams_a_handler_opens_reach_it_until_the_stream_closes() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let (uni, bidi) = h.wt_run(|session| {
+        (
+            session.open_uni(WT_ORDER).unwrap().stream(),
+            session.open_bidi(WT_ORDER).unwrap().stream(),
+        )
+    });
+    h.wt.send(uni, b"data", false);
+    assert!(h.pull(uni, 1 << 16).0.is_ready());
+    h.ready_edge(uni, StreamReady::Progress);
+    h.ready_edge(uni, StreamReady::Writable);
+    h.ready_edge(
+        uni,
+        StreamReady::Stopped {
+            code: app(H3ErrorCode::webtransport(5).as_u64()),
+        },
+    );
+    assert_eq!(
+        h.wt.edges(uni),
+        [
+            WtStreamReady::Progress,
+            WtStreamReady::Writable,
+            WtStreamReady::Stopped { code: Some(5) }
+        ]
+    );
+    // The peer's half of a bidirectional stream the handler opened carries no header.
+    h.receive(bidi, b"reply", true);
+    assert_eq!(
+        h.wt.edges(bidi),
+        [WtStreamReady::Readable, WtStreamReady::Finished]
+    );
+    assert_eq!(h.wt.received(bidi), b"reply");
+
+    // A stream's Closed edge is its last: the session no longer has the stream.
+    h.ready_edge(uni, StreamReady::Closed);
+    assert_eq!(h.wt.edges(uni).last(), Some(&WtStreamReady::Closed));
+    let gone = h.wt_run(move |session| session.stream(WtStreamId(uni)).is_none());
+    assert!(gone);
+    h.ready_edge(uni, StreamReady::Progress);
+    assert_eq!(h.wt.edges(uni).len(), 4);
+}
+
+#[test]
+fn a_fin_reaches_the_handler_of_a_live_stream_in_each_edge_mode() {
+    in_each_edge_mode(|edges| {
+        let mut h = wt_session(WtLimits::default(), &[]);
+        h.conn.data_edges = edges;
+        // A peer stream's last bytes and FIN come together, and so does the peer's half of a
+        // stream the handler opened.
+        let uni = client_uni(4);
+        h.receive(uni, &wt_uni(0, b"hello"), false);
+        h.receive(uni, b" world", true);
+        assert_eq!(
+            h.wt.edges(uni),
+            [
+                WtStreamReady::Opened,
+                WtStreamReady::Readable,
+                WtStreamReady::Readable,
+                WtStreamReady::Finished
+            ]
+        );
+        let bidi = h.wt_run(|session| session.open_bidi(WT_ORDER).unwrap().stream());
+        h.receive(bidi, b"reply", true);
+        assert_eq!(
+            h.wt.edges(bidi),
+            [WtStreamReady::Readable, WtStreamReady::Finished]
+        );
+        // A FIN can ride a Readable edge whose bytes the handler already read.
+        let read = client_uni(5);
+        h.receive(read, &wt_uni(0, b"x"), false);
+        h.conn.get(read).peer_finished = true;
+        h.ready_edge(read, StreamReady::Readable);
+        assert_eq!(
+            h.wt.edges(read),
+            [
+                WtStreamReady::Opened,
+                WtStreamReady::Readable,
+                WtStreamReady::Finished
+            ]
+        );
+    });
+}
+
+#[test]
+fn streams_of_a_session_whose_request_is_overtaken_wait_for_it() {
+    // A client's streams arrive in any order: the transport reports a peer stream when a frame
+    // first names it, not when a higher stream opens it implicitly.
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    let session = client_bidi(0);
+    let bidi = client_bidi(2);
+    h.receive(bidi, &wt_bidi(0, b"early"), false);
+    let uni = client_uni(4);
+    h.receive(uni, &wt_uni(0, b"early"), false);
+    // A request on a stream between them comes first too.
+    let request = client_bidi(1);
+    h.receive(request, &headers_frame(GET), true);
+    assert!(delivered(&h, request));
+    assert_eq!(h.conn.get(bidi).stop_sending, None);
+    assert_eq!(h.conn.get(uni).stop_sending, None);
+    assert!(h.wt.events().is_empty());
+
+    accepted_session(&mut h, session);
+    assert_eq!(
+        h.wt.edges(bidi),
+        [WtStreamReady::Opened, WtStreamReady::Readable]
+    );
+    assert_eq!(
+        h.wt.edges(uni),
+        [WtStreamReady::Opened, WtStreamReady::Readable]
+    );
+    // A WebTransport stream that arrives after a higher one is still a WebTransport stream.
+    let (higher, lower) = (client_bidi(4), client_bidi(3));
+    h.receive(higher, &wt_bidi(0, b"x"), false);
+    h.receive(lower, &wt_bidi(0, b"y"), false);
+    assert_eq!(
+        h.wt.edges(lower),
+        [WtStreamReady::Opened, WtStreamReady::Readable]
+    );
+    assert_eq!(h.wt.received(lower), b"y");
+    assert!(!exchange_made(&h, lower));
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
+fn a_stream_that_ends_before_its_first_bytes_tell_what_it_is_is_let_go() {
+    let gone = H3ErrorCode::WT_SESSION_GONE.as_u64();
+    let cancelled = H3ErrorCode::REQUEST_CANCELLED.as_u64();
+    let edges = [
+        StreamReady::Reset {
+            code: app(cancelled),
+            final_size: 1,
+        },
+        StreamReady::Stopped {
+            code: app(cancelled),
+        },
+        StreamReady::Closed,
+    ];
+    for (case, edge) in edges.into_iter().enumerate() {
+        let mut h = wt_harness(WtLimits::default());
+        peer_settings(&mut h, DRAFT02);
+        let id = client_bidi(0);
+        // The first byte of a two-byte frame type or signal.
+        h.receive(id, &[0x40], false);
+        h.ready_edge(id, edge);
+        // The server ends its side of a stream the peer reset or stopped.
+        let reset = (edge != StreamReady::Closed).then_some(cancelled);
+        assert_eq!(h.conn.get(id).reset, reset, "case {case}");
+        // The stream is no session that may still open: a stream naming it is turned away.
+        let uni = client_uni(4);
+        h.receive(uni, &wt_uni(0, b""), false);
+        assert_eq!(h.conn.get(uni).stop_sending, Some(gone), "case {case}");
+        assert!(!exchange_made(&h, id), "case {case}");
+    }
+}
+
+/// The peer's limits when the handler opens a bidirectional stream: 10 bytes and one
+/// bidirectional stream.
+const PEER_BIDI_CREDIT: &[(SettingId, u64)] = &[
+    (SettingId::WT_INITIAL_MAX_DATA, 10),
+    (SettingId::WT_INITIAL_MAX_STREAMS_BIDI, 1),
+];
+
+#[test]
+fn data_the_peer_sends_on_a_stream_the_handler_opened_counts_against_the_grant() {
+    let flow_control_error = Some(H3ErrorCode::WT_FLOW_CONTROL_ERROR.as_u64());
+    // The handler reads 6 of the 8 bytes granted, so the limit moves to 6 + 8.
+    let mut h = wt_session(GRANTED, PEER_BIDI_CREDIT);
+    let head = h.conn.get(client_bidi(0)).sent.len();
+    let bidi = h.wt_run(|session| session.open_bidi(WT_ORDER).unwrap().stream());
+    h.receive(bidi, b"012345", false);
+    assert_eq!(
+        session_sent(&mut h, head),
+        data_frame(&capsule(0x190b_4d3d, &varint(14)))
+    );
+    assert_eq!(h.conn.get(client_bidi(0)).reset, None);
+
+    // More than granted, unread, resets the session.
+    let mut h = wt_session(GRANTED, PEER_BIDI_CREDIT);
+    h.wt.0.borrow_mut().unread = true;
+    let bidi = h.wt_run(|session| session.open_bidi(WT_ORDER).unwrap().stream());
+    h.receive(bidi, b"012345678", false);
+    assert_eq!(h.conn.get(client_bidi(0)).reset, flow_control_error);
+}
+
+#[test]
+fn a_reset_counts_its_final_size_against_the_grant_before_it_releases_it() {
+    let flow_control_error = Some(H3ErrorCode::WT_FLOW_CONTROL_ERROR.as_u64());
+    let header = wt_uni(0, b"");
+    let reset = |size: u64| StreamReady::Reset {
+        code: app(H3ErrorCode::webtransport(0).as_u64()),
+        final_size: header.len() as u64 + size,
+    };
+    // Within the grant, the reset stream's data is released, which raises the limit to 6 + 8.
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    let head = h.conn.get(client_bidi(0)).sent.len();
+    h.receive(client_uni(4), &header, false);
+    h.ready_edge(client_uni(4), reset(6));
+    assert_eq!(
+        session_sent(&mut h, head),
+        data_frame(&capsule(0x190b_4d3d, &varint(14)))
+    );
+    assert_eq!(h.conn.get(client_bidi(0)).reset, None);
+
+    // Over the grant, the session is reset, and no limit is raised for it.
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    let head = h.conn.get(client_bidi(0)).sent.len();
+    h.receive(client_uni(4), &header, false);
+    h.ready_edge(client_uni(4), reset(9));
+    assert_eq!(h.conn.get(client_bidi(0)).reset, flow_control_error);
+    assert_eq!(session_sent(&mut h, head), b"");
+}
+
+#[test]
+fn data_counts_against_the_grant_before_a_handler_can_consume_it() {
+    let flow_control_error = Some(H3ErrorCode::WT_FLOW_CONTROL_ERROR.as_u64());
+    // A handler that reads a new stream at its Opened edge.
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    h.wt.0.borrow_mut().eager = true;
+    h.receive(client_uni(4), &wt_uni(0, b"012345678"), false);
+    assert_eq!(h.conn.get(client_bidi(0)).reset, flow_control_error);
+
+    // A handler that reads a stream in another callback, before the stream's Readable edge.
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    let uni = client_uni(4);
+    h.receive(uni, &wt_uni(0, b""), false);
+    h.conn.receive(uni, b"012345678");
+    let read = h.wt_run(move |session| {
+        let mut stream = session.stream(WtStreamId(uni)).unwrap();
+        let n = stream.readable().chain_length();
+        stream.consume(n).unwrap();
+        n
+    });
+    assert_eq!(read, 9);
+    assert_eq!(h.conn.get(client_bidi(0)).reset, flow_control_error);
+}
+
+#[test]
+fn a_reset_or_stop_that_comes_while_a_stream_waits_for_its_session_reaches_the_handler() {
+    let code = app(H3ErrorCode::webtransport(3).as_u64());
+    let header = wt_bidi(0, b"");
+    let wait = |h: &mut Harness, size: u64| {
+        let session = client_bidi(0);
+        h.receive(session, b"", false);
+        let bidi = client_bidi(1);
+        h.receive(bidi, &header, false);
+        h.ready_edge(
+            bidi,
+            StreamReady::Reset {
+                code,
+                final_size: header.len() as u64 + size,
+            },
+        );
+        h.ready_edge(bidi, StreamReady::Stopped { code });
+        h.receive(session, &wt_connect("webtransport"), false);
+        bidi
+    };
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    let bidi = wait(&mut h, 5);
+    assert_eq!(
+        h.wt.edges(bidi),
+        [
+            WtStreamReady::Opened,
+            WtStreamReady::Reset {
+                code: Some(3),
+                final_size: 5
+            },
+            WtStreamReady::Stopped { code: Some(3) }
+        ]
+    );
+
+    // The reset's final size counts against the grant once the session opens.
+    let granted = WtLimits {
+        max_streams_bidi: 1,
+        ..GRANTED
+    };
+    let mut h = wt_harness(granted);
+    peer_settings(&mut h, &draft02_with(PEER_CREDIT));
+    wait(&mut h, 9);
+    assert_eq!(
+        h.conn.get(client_bidi(0)).reset,
+        Some(H3ErrorCode::WT_FLOW_CONTROL_ERROR.as_u64())
+    );
+}
+
+#[test]
+fn a_handler_at_the_connections_stream_limit_is_woken_when_the_limit_rises() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    h.conn.uni_limit = h.conn.next_uni;
+    let refused = h.wt_run(|session| session.open_uni(WT_ORDER).err());
+    assert_eq!(refused, Some(OpenError::StreamLimit));
+    let wakes = h.wakes();
+    h.conn.uni_limit += 1;
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Uni });
+    assert_eq!(h.wakes(), wakes + 1);
+    let opened = h.wt_run(|session| session.open_uni(WT_ORDER).is_ok());
+    assert!(opened);
+}
+
+#[test]
+fn capsules_wait_until_the_whole_2xx_head_is_staged() {
+    let mut h = wt_harness(WtLimits {
+        max_data: 1 << 16,
+        ..WtLimits::default()
+    });
+    peer_settings(
+        &mut h,
+        &draft02_with(&[(SettingId::WT_INITIAL_MAX_DATA, 5000)]),
+    );
+    let id = client_bidi(0);
+    h.receive(id, &[], false);
+    h.conn.get(id).send_window = 1;
+    let head = wt_connect("webtransport");
+    let data = data_frame(&capsule(0x190b_4d3d, &varint(9000)));
+    h.receive(id, &[head.clone(), data.clone()].concat(), false);
+    let initial = WtLimits {
+        max_data: 5000,
+        ..WtLimits::default()
+    };
+    // The stream took one byte of the 200 response's HEADERS frame, and the capsule waits.
+    assert_eq!(h.conn.get(id).sent.len(), 1);
+    assert_eq!(h.session.core.webtransport(id), Some(Some(initial)));
+    assert_eq!(h.conn.get(id).consumed, head.len() as u64);
+
+    h.conn.get(id).send_window = usize::MAX;
+    h.ready_edge(id, StreamReady::Writable);
+    assert_eq!(response_head(&mut h, id), draft02_accepted());
+    let raised = WtLimits {
+        max_data: 9000,
+        ..initial
+    };
+    assert_eq!(h.session.core.webtransport(id), Some(Some(raised)));
+    assert_eq!(h.conn.get(id).consumed, (head.len() + data.len()) as u64);
+}
+
+#[test]
+fn a_stream_reset_and_closed_while_it_waits_for_its_session_reaches_the_handler_whole() {
+    // A unidirectional stream's Closed edge follows its reset, while it still waits.
+    let mut h = wt_harness(GRANTED);
+    peer_settings(&mut h, &draft02_with(PEER_CREDIT));
+    let session = client_bidi(0);
+    h.receive(session, b"", false);
+    let uni = client_uni(4);
+    let header = wt_uni(0, b"");
+    h.receive(uni, &header, false);
+    h.ready_edge(
+        uni,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::webtransport(3).as_u64()),
+            final_size: header.len() as u64 + 6,
+        },
+    );
+    h.ready_edge(uni, StreamReady::Closed);
+    h.receive(session, &wt_connect("webtransport"), false);
+    assert_eq!(
+        h.wt.edges(uni),
+        [
+            WtStreamReady::Opened,
+            WtStreamReady::Reset {
+                code: Some(3),
+                final_size: 6
+            },
+            WtStreamReady::Closed
+        ]
+    );
+    // Its 6 bytes are released, which raises the data limit to 6 + 8.
+    assert_eq!(
+        h.response(session),
+        [
+            Part::Headers(draft02_accepted()),
+            Part::Data(capsule(0x190b_4d3d, &varint(14)))
+        ]
+    );
+    let gone = h.wt_run(move |session| session.stream(WtStreamId(uni)).is_none());
+    assert!(gone);
+
+    // A stream that closed while it waited for a session that does not open is forgotten.
+    let mut h = wt_harness(WtLimits::default());
+    h.wt.0.borrow_mut().refusal = Some(WtRefusal::NOT_FOUND);
+    peer_settings(&mut h, DRAFT02);
+    h.receive(session, b"", false);
+    h.receive(uni, &header, false);
+    h.ready_edge(uni, StreamReady::Closed);
+    h.receive(session, &wt_connect("webtransport"), false);
+    assert_eq!(h.conn.get(uni).stop_sending, None);
+    assert!(h.wt.events().is_empty());
+}
+
+/// The WT_STREAM signal as an HTTP/3 frame type, with an empty payload.
+const WT_SIGNAL_FRAME: &[u8] = b"\x40\x41\x00";
+
+#[test]
+fn the_wt_stream_signal_anywhere_but_at_the_start_of_a_bidirectional_stream_closes_the_connection()
+{
+    let unexpected = Some(H3ErrorCode::FRAME_UNEXPECTED.as_u64());
+    // After a request's head.
+    let mut h = wt_session(WtLimits::default(), &[]);
+    h.receive(
+        client_bidi(1),
+        &[headers_frame(GET), WT_SIGNAL_FRAME.to_vec()].concat(),
+        false,
+    );
+    assert_eq!(h.closed(), unexpected);
+    // After a session's head, on its CONNECT stream.
+    let mut h = wt_session(WtLimits::default(), &[]);
+    h.receive(client_bidi(0), WT_SIGNAL_FRAME, false);
+    assert_eq!(h.closed(), unexpected);
+    // After SETTINGS, on the control stream.
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    h.receive(client_uni(0), WT_SIGNAL_FRAME, false);
+    assert_eq!(h.closed(), unexpected);
+}
+
+#[test]
+fn the_wt_stream_signal_is_an_unknown_frame_where_webtransport_was_not_negotiated() {
+    // A server that does not serve WebTransport, and one whose peer did not enable it.
+    for serves in [false, true] {
+        let mut h = if serves {
+            wt_harness(WtLimits::default())
+        } else {
+            let mut h = Harness::new();
+            h.event(ConnEvent::Connected);
+            h
+        };
+        peer_settings(&mut h, &[]);
+        h.receive(client_uni(0), WT_SIGNAL_FRAME, false);
+        let id = client_bidi(0);
+        h.receive(
+            id,
+            &[headers_frame(GET), WT_SIGNAL_FRAME.to_vec()].concat(),
+            true,
+        );
+        assert_eq!(h.closed(), None, "serves {serves}");
+        assert!(delivered(&h, id), "serves {serves}");
+    }
+}
+
+#[test]
+fn a_session_draining_for_a_server_quiesce_can_still_open_streams_and_the_transport_shuts_down_after_it()
+ {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let session = client_bidi(0);
+    h.session.core.on_quiesce(&mut h.conn);
+    assert_eq!(drains(&h), 1);
+    // Draft-17 section 4.7: a draining session may still open streams, which a shut-down
+    // transport cannot.
+    assert!(
+        !h.conn.shutdown,
+        "the transport stays open while a session is open"
+    );
+    let opened = h.wt_run(|session| session.open_uni(WT_ORDER).is_ok());
+    assert!(opened);
+    // GOAWAY still bars new requests.
+    let late = client_bidi(1);
+    h.receive(late, &headers_frame(GET), true);
+    assert_eq!(
+        h.conn.get(late).reset,
+        Some(H3ErrorCode::REQUEST_REJECTED.as_u64())
+    );
+
+    // The transport shuts down once the session ends, and the connection closes after the
+    // session's stream, once the GOAWAY has had its time.
+    h.receive(session, b"", true);
+    assert!(h.conn.shutdown);
+    h.ready_edge(session, StreamReady::Closed);
+    assert_eq!(h.closed(), None);
+    h.conn.now = h
+        .session
+        .deadline()
+        .expect("the close waits for the GOAWAY");
+    h.poll_session();
+    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+}
+
+#[test]
+fn webtransport_stream_headers_mean_nothing_where_the_peer_did_not_enable_webtransport() {
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, &[]);
+    // RFC 9114 section 7.2.8: a request may start with a frame of an unknown type, as the
+    // WT_STREAM signal's type is here.
+    let request = client_bidi(0);
+    h.receive(
+        request,
+        &[WT_SIGNAL_FRAME.to_vec(), headers_frame(GET)].concat(),
+        true,
+    );
+    assert!(delivered(&h, request));
+    assert_eq!(h.conn.get(request).reset, None);
+    // RFC 9114 section 6.2.3: a stream of the WebTransport type is of an unknown type here. It is
+    // stopped as a server without WebTransport stops it, and is never a connection error,
+    // whatever session it names.
+    for (index, session) in [(4, 0), (5, 1), (6, 3)] {
+        let id = client_uni(index);
+        h.receive(id, &wt_uni(session, b"x"), false);
+        assert_eq!(
+            h.conn.get(id).stop_sending,
+            Some(H3ErrorCode::STREAM_CREATION_ERROR.as_u64()),
+            "session {session}"
+        );
+    }
+    assert_eq!(h.closed(), None);
+    assert!(h.wt.requests().is_empty() && h.wt.events().is_empty());
+}
+
+#[test]
+fn streams_taken_for_webtransport_before_the_peer_settings_wait_for_them() {
+    // The streams and their session's request all come before the SETTINGS that enable
+    // WebTransport.
+    let mut h = wt_harness(WtLimits::default());
+    let (session, bidi, uni) = (client_bidi(0), client_bidi(1), client_uni(4));
+    h.receive(uni, &wt_uni(0, b"early"), false);
+    h.receive(bidi, &wt_bidi(0, b"early"), false);
+    h.receive(session, &wt_connect("webtransport"), false);
+    assert!(h.wt.events().is_empty());
+    peer_settings(&mut h, DRAFT02);
+    for id in [uni, bidi] {
+        assert_eq!(
+            h.wt.edges(id),
+            [WtStreamReady::Opened, WtStreamReady::Readable],
+            "{id:?}"
+        );
+        assert_eq!(h.wt.received(id), b"early", "{id:?}");
+    }
+
+    // A session ID no client could open closes the connection once the SETTINGS show that
+    // WebTransport is on, not before.
+    let mut h = wt_harness(WtLimits::default());
+    h.receive(client_uni(4), &wt_uni(1, b""), false);
+    h.receive(client_bidi(1), &wt_bidi(3, b""), false);
+    assert_eq!(h.closed(), None);
+    peer_settings(&mut h, DRAFT02);
+    assert_eq!(h.closed(), Some(H3ErrorCode::ID_ERROR.as_u64()));
+}
+
+#[test]
+fn streams_taken_for_webtransport_before_the_peer_settings_are_let_go_if_they_do_not_enable_it() {
+    let mut h = wt_harness(WtLimits::default());
+    let (uni, stray) = (client_uni(4), client_uni(5));
+    let (bidi, split) = (client_bidi(1), client_bidi(2));
+    h.receive(uni, &wt_uni(0, b"x"), false);
+    h.receive(stray, &wt_uni(1, b"x"), false);
+    h.receive(bidi, &wt_bidi(0, b"x"), false);
+    // The first byte of a two-byte frame type or signal.
+    h.receive(split, &WT_SIGNAL_FRAME[..1], false);
+    peer_settings(&mut h, &[]);
+    // As a server without WebTransport would: a unidirectional stream of an unknown type is
+    // stopped, and a request whose first frame has the WT_STREAM signal's type is rejected as
+    // unprocessed, for the client to retry.
+    let creation = Some(H3ErrorCode::STREAM_CREATION_ERROR.as_u64());
+    assert_eq!(h.conn.get(uni).stop_sending, creation);
+    assert_eq!(h.conn.get(stray).stop_sending, creation);
+    let rejected = Some(H3ErrorCode::REQUEST_REJECTED.as_u64());
+    assert_eq!(h.conn.get(bidi).reset, rejected);
+    assert_eq!(h.conn.get(bidi).stop_sending, rejected);
+    assert_eq!(h.closed(), None);
+    // A stream whose first bytes had not all arrived is a request.
+    h.receive(
+        split,
+        &[WT_SIGNAL_FRAME[1..].to_vec(), headers_frame(GET)].concat(),
+        true,
+    );
+    assert!(delivered(&h, split));
+    assert!(h.wt.requests().is_empty() && h.wt.events().is_empty());
+}
+
+#[test]
+fn a_stream_that_finished_while_it_waited_for_its_session_reaches_the_handler_finished_once_reaped()
+{
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    let session = client_bidi(0);
+    h.receive(session, b"", false);
+    let header = wt_uni(0, b"");
+    // A stream whose FIN comes after its header is read, and one whose FIN comes before the rest
+    // of its header.
+    let (late, early) = (client_uni(4), client_uni(5));
+    h.receive(late, &header, true);
+    h.receive(early, &header[..1], false);
+    h.conn.receive(early, &header[1..]);
+    h.conn.get(early).peer_finished = true;
+    h.ready_edge(early, StreamReady::Finished);
+    // Each is read to its FIN, so it closes, and the transport reaps it after its Closed edge.
+    for id in [late, early] {
+        assert!(h.conn.get(id).readable.is_empty());
+        h.ready_edge(id, StreamReady::Closed);
+        h.conn.streams.remove(&id);
+    }
+    accepted_session(&mut h, session);
+    for id in [late, early] {
+        assert_eq!(
+            h.wt.edges(id),
+            [
+                WtStreamReady::Opened,
+                WtStreamReady::Finished,
+                WtStreamReady::Closed
+            ],
+            "{id:?}"
+        );
+        assert_eq!(
+            h.wt.0.borrow().peer_finished.get(&id),
+            Some(&true),
+            "{id:?}"
+        );
+    }
+}
+
+#[test]
+fn a_handler_gets_wakers_only_for_the_streams_of_its_session() {
+    let (mut h, uni, bidi, ours) = session_with_streams();
+    let session = client_bidi(0);
+    let found = h.wt_run(move |view| {
+        [uni, bidi, ours, session, client_uni(0), server_uni(9)]
+            .map(|id| view.stream_waker(WtStreamId(id)).is_some())
+    });
+    assert_eq!(found, [true, true, true, false, false, false]);
+    // A stream's waker puts the stream back on the pull-ready list.
+    h.conn.take_stream_wakes();
+    h.wt_run(move |view| view.stream_waker(WtStreamId(ours)).unwrap().wake());
+    assert_eq!(h.conn.take_stream_wakes(), [ours]);
+}
+
+#[test]
+fn a_session_accepted_after_the_connections_first_poll_gets_a_poll_of_its_own() {
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    // The driver polls a new connection once, before any request arrives.
+    h.poll_session();
+    let wakes = h.wakes();
+    accepted_session(&mut h, client_bidi(0));
+    assert_eq!(
+        h.wakes(),
+        wakes + 1,
+        "the new handler's first poll_session is scheduled"
+    );
+    h.poll_session();
+    assert_eq!(h.wt.0.borrow().polls.get(&0), Some(&1));
+
+    // A refused request has no handler to poll.
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    h.poll_session();
+    h.wt.0.borrow_mut().refusal = Some(WtRefusal::NOT_FOUND);
+    let wakes = h.wakes();
+    h.receive(client_bidi(0), &wt_connect("webtransport"), false);
+    assert!(asked(&h, client_bidi(0)));
+    assert_eq!(h.wakes(), wakes);
+}
+
+#[test]
+fn a_handler_holds_a_session_waker_that_schedules_its_poll() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let waker = h.wt_run(|session| session.session_waker());
+    let wakes = h.wakes();
+    waker.wake_by_ref();
+    assert_eq!(h.wakes(), wakes + 1);
+    // From another thread too.
+    std::thread::spawn(move || waker.wake()).join().unwrap();
+    assert_eq!(h.wakes(), wakes + 2);
+}
+
+/// Builds a harness with an accepted session whose peer grants streams but no data.
+fn session_without_data_credit() -> Harness {
+    wt_session(
+        LOCAL_CREDIT,
+        &[(SettingId::WT_INITIAL_MAX_STREAMS_UNI, 100)],
+    )
+}
+
+#[test]
+fn a_stream_that_only_finishes_is_not_held_back_by_session_credit() {
+    let mut h = session_without_data_credit();
+    let session = client_bidi(0);
+    for _ in 0..10 {
+        let id = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+        h.wt.send(id, b"", true);
+        let (poll, sink) = h.pull(id, 1 << 16);
+        assert!(poll.is_ready() && sink.finished);
+        assert_eq!(h.session.core.credit_blocked(session), Some(0));
+        h.ready_edge(id, StreamReady::Closed);
+        h.conn.streams.remove(&id);
+    }
+}
+
+#[test]
+fn a_stream_held_back_by_session_credit_leaves_the_list_when_it_ends() {
+    let mut h = session_without_data_credit();
+    let session = client_bidi(0);
+    for _ in 0..10 {
+        let id = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+        h.wt.send(id, b"x", false);
+        let (poll, sink) = h.pull(id, 1 << 16);
+        assert!(poll.is_pending() && sink.pushed.is_empty());
+        assert_eq!(h.session.core.credit_blocked(session), Some(1));
+        h.wt_run(move |session| {
+            session.stream(WtStreamId(id)).unwrap().reset(1).unwrap();
+        });
+        h.ready_edge(id, StreamReady::Closed);
+        h.conn.streams.remove(&id);
+        assert_eq!(h.session.core.credit_blocked(session), Some(0));
+    }
+}
+
+#[test]
+fn a_session_request_still_on_its_way_at_a_server_quiesce_is_refused_unprocessed() {
+    let rejected = Some(H3ErrorCode::REQUEST_REJECTED.as_u64());
+    // Held for the client's SETTINGS, with no session open, so that the transport shuts down at
+    // the quiesce.
+    let mut h = wt_harness(WtLimits::default());
+    let id = client_bidi(0);
+    h.receive(id, &wt_connect("webtransport"), false);
+    h.session.core.on_quiesce(&mut h.conn);
+    peer_settings(&mut h, DRAFT02);
+    assert!(!asked(&h, id));
+    assert_eq!(h.wt.0.borrow().refused, [(0, WtRefusalReason::GoingAway)]);
+    assert_eq!(h.conn.get(id).reset, rejected);
+    assert_eq!(h.session.core.webtransport(id), None);
+    // Nothing is left, so the connection closes once the GOAWAY has had its time.
+    h.conn.now = h
+        .session
+        .deadline()
+        .expect("the close waits for the GOAWAY");
+    h.poll_session();
+    assert_eq!(h.closed(), Some(H3ErrorCode::NO_ERROR.as_u64()));
+
+    // Below the GOAWAY's ID, with its head incomplete at the quiesce.
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    let connect = wt_connect("webtransport");
+    let (head, rest) = connect.split_at(connect.len() - 1);
+    h.receive(id, head, false);
+    h.session.core.on_quiesce(&mut h.conn);
+    h.receive(id, rest, false);
+    assert!(!asked(&h, id));
+    assert_eq!(h.wt.0.borrow().refused, [(0, WtRefusalReason::GoingAway)]);
+    assert_eq!(h.conn.get(id).reset, rejected);
+
+    // Beside a session open at the quiesce, which keeps the transport up: it alone drains.
+    let mut h = wt_session(LOCAL_CREDIT, PEER_CREDIT);
+    let late = client_bidi(1);
+    h.receive(late, head, false);
+    h.session.core.on_quiesce(&mut h.conn);
+    h.receive(late, rest, false);
+    assert!(!asked(&h, late));
+    assert_eq!(h.conn.get(late).reset, rejected);
+    assert_eq!(drains(&h), 1);
+    assert!(h.session.core.webtransport(client_bidi(0)).is_some());
+}
+
+#[test]
+fn webtransport_protocol_offers_may_carry_any_parameter_rfc9651_allows() {
+    // Draft-17 section 3.3: the field is a Structured Field of RFC 9651, whose Dates and Display
+    // Strings may appear as parameters, which are ignored.
+    let mut h = wt_protocols_harness(&["moqt-17"]);
+    let id = client_bidi(0);
+    let offer = [(
+        "wt-available-protocols",
+        r#""moqt-16";since=@1700000000, "moqt-17";name=%"caf%c3%a9 %22x%22";at=@-1"#,
+    )];
+    h.receive(id, &wt_connect_with("webtransport", &offer), false);
+    let request = &h.wt.requests()[0];
+    assert_eq!(request.offered, ["moqt-16", "moqt-17"]);
+    assert_eq!(request.protocol.as_deref(), Some("moqt-17"));
+
+    // A malformed Date or Display String still makes the whole field ignored.
+    for bad in [
+        r#""moqt-17";d=@1.5"#,
+        r#""moqt-17";d=@"#,
+        r#""moqt-17";d=%"caf%C3%A9""#,
+        r#""moqt-17";d=%"%ff""#,
+        r#""moqt-17";d=%"%c3""#,
+        r#""moqt-17";d=%"%"#,
+        r#""moqt-17";d=%"open"#,
+        r#""moqt-17";d=%x"#,
+    ] {
+        let mut h = wt_protocols_harness(&["moqt-17"]);
+        h.receive(
+            id,
+            &wt_connect_with("webtransport", &[("wt-available-protocols", bad)]),
+            false,
+        );
+        let request = &h.wt.requests()[0];
+        assert!(request.offered.is_empty(), "{bad}");
+        assert_eq!(request.protocol, None, "{bad}");
+    }
+}
+
+#[test]
+fn a_refused_session_request_is_stopped_only_once_its_response_is_staged() {
+    // Roxygen's 501 for a draft it does not serve, and an application's 400.
+    for (protocol, refuses, status) in [
+        ("webtransport-h3", false, "501"),
+        ("webtransport", true, "400"),
+    ] {
+        let mut h = wt_harness(WtLimits::default());
+        h.wt.0.borrow_mut().require_protocol = refuses;
+        peer_settings(&mut h, DRAFT02);
+        let id = client_bidi(0);
+        h.receive(id, &[], false);
+        h.conn.get(id).send_window = 1;
+        h.receive(id, &wt_connect(protocol), false);
+        assert_eq!(h.conn.get(id).sent.len(), 1, "{status}");
+        // RFC 9114 section 4.1: the request is stopped once the response is complete, so that the
+        // RESET_STREAM the client answers with cannot cut it short.
+        let mut writable = 0;
+        while !h.conn.get(id).finished {
+            assert_eq!(h.conn.get(id).stop_sending, None, "{status}");
+            h.ready_edge(id, StreamReady::Writable);
+            writable += 1;
+            assert!(writable < 100, "{status}: the response never finished");
+        }
+        assert_eq!(
+            h.conn.get(id).stop_sending,
+            Some(H3ErrorCode::NO_ERROR.as_u64()),
+            "{status}"
+        );
+        assert_eq!(
+            response_head(&mut h, id),
+            [(":status".to_owned(), status.to_owned())]
+        );
+        assert_eq!(h.conn.get(id).reset, None, "{status}");
+    }
+}
+
+#[test]
+fn a_peer_reset_after_the_servers_side_of_a_session_stream_is_complete_leaves_it_alone() {
+    let no_error = app(H3ErrorCode::NO_ERROR.as_u64());
+    // The RESET_STREAM a client answers a refusal's STOP_SENDING with, while the 501 or 400 is
+    // still in flight.
+    for (protocol, refuses, status) in [
+        ("webtransport-h3", false, "501"),
+        ("webtransport", true, "400"),
+    ] {
+        let mut h = wt_harness(WtLimits::default());
+        h.wt.0.borrow_mut().require_protocol = refuses;
+        peer_settings(&mut h, DRAFT02);
+        let id = client_bidi(0);
+        let connect = wt_connect(protocol);
+        h.receive(id, &connect, false);
+        assert_eq!(
+            h.conn.get(id).stop_sending,
+            Some(H3ErrorCode::NO_ERROR.as_u64())
+        );
+        h.conn.get(id).in_flight = true;
+        h.ready_edge(
+            id,
+            StreamReady::Reset {
+                code: no_error,
+                final_size: connect.len() as u64,
+            },
+        );
+        assert_eq!(h.conn.get(id).reset, None, "{status}");
+        assert_eq!(
+            response_head(&mut h, id),
+            [(":status".to_owned(), status.to_owned())]
+        );
+        h.ready_edge(id, StreamReady::Closed);
+        assert_eq!(h.closed(), None);
+    }
+
+    // A peer reset that crosses the close capsule of a handler that closed its session.
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let session = client_bidi(0);
+    let head = h.conn.get(session).sent.len();
+    h.wt_run(|session| session.close(7, "done"));
+    assert!(h.conn.get(session).finished);
+    h.conn.get(session).in_flight = true;
+    h.ready_edge(
+        session,
+        StreamReady::Reset {
+            code: no_error,
+            final_size: 0,
+        },
+    );
+    assert_eq!(h.conn.get(session).reset, None);
+    assert_eq!(
+        h.conn.get(session).sent[head..],
+        data_frame(&capsule(0x2843, &close_value(7, b"done")))
+    );
+}
+
+#[test]
+fn data_a_stopped_stream_drops_counts_against_the_grant_and_is_granted_again() {
+    let uni = client_uni(4);
+    let header = wt_uni(0, b"").len() as u64;
+    let stop = |id: StreamId| {
+        move |session: &mut WtSessionRef<'_>| {
+            session.stream(WtStreamId(id)).unwrap().stop_sending(7)
+        }
+    };
+    // The handler stops a stream with 3 bytes unread. The transport drops 4 more bytes and the
+    // FIN, with no edge, and the stream closes: all 7 bytes count, and the limit moves to 7 + 8.
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    h.wt.0.borrow_mut().unread = true;
+    let head = h.conn.get(client_bidi(0)).sent.len();
+    h.receive(uni, &wt_uni(0, b"012"), false);
+    assert_eq!(h.wt_run(stop(uni)), Ok(()));
+    assert_eq!(session_sent(&mut h, head), b"");
+    h.conn.get(uni).final_size = Some(header + 7);
+    h.ready_edge(uni, StreamReady::Closed);
+    assert_eq!(
+        session_sent(&mut h, head),
+        data_frame(&capsule(0x190b_4d3d, &varint(15)))
+    );
+    assert_eq!(h.conn.get(client_bidi(0)).reset, None);
+    assert_eq!(h.session.core.wt_stream_entries(), 0);
+
+    // The 6 unread bytes a stop drops return their credit at once: the limit moves to 6 + 8.
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    h.wt.0.borrow_mut().unread = true;
+    let head = h.conn.get(client_bidi(0)).sent.len();
+    h.receive(uni, &wt_uni(0, b"012345"), false);
+    assert_eq!(session_sent(&mut h, head), b"");
+    assert_eq!(h.wt_run(stop(uni)), Ok(()));
+    assert_eq!(
+        session_sent(&mut h, head),
+        data_frame(&capsule(0x190b_4d3d, &varint(14)))
+    );
+
+    // The same on a bidirectional stream the handler opened, which has no header to discount.
+    let mut h = wt_session(GRANTED, PEER_BIDI_CREDIT);
+    h.wt.0.borrow_mut().unread = true;
+    let head = h.conn.get(client_bidi(0)).sent.len();
+    let bidi = h.wt_run(|session| session.open_bidi(WT_ORDER).unwrap().stream());
+    h.receive(bidi, b"012", false);
+    assert_eq!(h.wt_run(stop(bidi)), Ok(()));
+    h.conn.get(bidi).final_size = Some(7);
+    h.ready_edge(bidi, StreamReady::Closed);
+    assert_eq!(
+        session_sent(&mut h, head),
+        data_frame(&capsule(0x190b_4d3d, &varint(15)))
+    );
+}
+
+#[test]
+fn a_stopped_stream_over_the_grant_resets_the_session() {
+    let flow_control_error = Some(H3ErrorCode::WT_FLOW_CONTROL_ERROR.as_u64());
+    let uni = client_uni(4);
+    let header = wt_uni(0, b"");
+    let stop = move |session: &mut WtSessionRef<'_>| {
+        session.stream(WtStreamId(uni)).unwrap().stop_sending(7)
+    };
+    // Bytes that arrived before the handler's stop, whose Readable edge the stop overtook.
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    h.wt.0.borrow_mut().unread = true;
+    h.receive(uni, &header, false);
+    h.conn.receive(uni, b"012345678");
+    assert_eq!(h.wt_run(stop), Ok(()));
+    assert_eq!(h.conn.get(client_bidi(0)).reset, flow_control_error);
+    assert_eq!(closes(&h), [(0, Bytes::new())]);
+
+    // A final size over the grant, which only the stream's close reveals.
+    let mut h = wt_session(GRANTED, PEER_CREDIT);
+    h.wt.0.borrow_mut().unread = true;
+    h.receive(uni, &wt_uni(0, b"012"), false);
+    assert_eq!(h.wt_run(stop), Ok(()));
+    h.conn.get(uni).final_size = Some(header.len() as u64 + 9);
+    h.ready_edge(uni, StreamReady::Closed);
+    assert_eq!(h.conn.get(client_bidi(0)).reset, flow_control_error);
+    assert_eq!(closes(&h), [(0, Bytes::new())]);
+    assert_eq!(h.session.core.wt_stream_entries(), 0);
+    assert_eq!(h.closed(), None);
 }

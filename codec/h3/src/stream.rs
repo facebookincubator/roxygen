@@ -10,10 +10,12 @@ use bytes::BufMut;
 
 use crate::DecodeError;
 use crate::EncodeError;
+use crate::FrameType;
 use crate::Role;
 use crate::varint;
 use crate::varint::VARINT_MAX;
 use crate::varint::VarIntReader;
+use crate::varint::decode_varint;
 use crate::varint::put_varint;
 
 /// A unidirectional stream type. Unknown peer-provided values stay representable.
@@ -28,6 +30,8 @@ impl StreamType {
     pub const QPACK_ENCODER: Self = Self(0x02);
     /// The QPACK decoder stream (RFC 9204).
     pub const QPACK_DECODER: Self = Self(0x03);
+    /// A WebTransport unidirectional stream (draft-ietf-webtrans-http3).
+    pub const WEBTRANSPORT: Self = Self(0x54);
 
     /// Returns the type `value`, or `None` if it does not fit a QUIC variable-length integer.
     pub const fn new(value: u64) -> Option<Self> {
@@ -69,6 +73,10 @@ pub enum UniStreamHeader {
     },
     QpackEncoder,
     QpackDecoder,
+    /// A WebTransport stream of the session whose ID is `session_id`.
+    WebTransport {
+        session_id: u64,
+    },
     /// A reserved or unknown type. The receiver discards the rest of the stream or stops reading
     /// it, and never treats it as a connection error.
     Unknown(StreamType),
@@ -81,20 +89,23 @@ impl UniStreamHeader {
     /// unchanged. Panics if `buf` is too small and cannot grow.
     pub fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), EncodeError> {
         match *self {
-            Self::Push { push_id } if push_id > VARINT_MAX => {
+            Self::Push { push_id: id } | Self::WebTransport { session_id: id }
+                if id > VARINT_MAX =>
+            {
                 return Err(EncodeError::ValueTooLarge);
             }
             Self::Unknown(
                 stream_type @ (StreamType::CONTROL
                 | StreamType::PUSH
                 | StreamType::QPACK_ENCODER
-                | StreamType::QPACK_DECODER),
+                | StreamType::QPACK_DECODER
+                | StreamType::WEBTRANSPORT),
             ) => return Err(EncodeError::KnownStreamType(stream_type)),
             _ => {}
         }
         put_varint(buf, self.stream_type().0);
-        if let Self::Push { push_id } = self {
-            put_varint(buf, *push_id);
+        if let Self::Push { push_id: id } | Self::WebTransport { session_id: id } = self {
+            put_varint(buf, *id);
         }
         Ok(())
     }
@@ -105,6 +116,7 @@ impl UniStreamHeader {
             Self::Push { .. } => StreamType::PUSH,
             Self::QpackEncoder => StreamType::QPACK_ENCODER,
             Self::QpackDecoder => StreamType::QPACK_DECODER,
+            Self::WebTransport { .. } => StreamType::WEBTRANSPORT,
             Self::Unknown(stream_type) => stream_type,
         }
     }
@@ -122,6 +134,7 @@ pub struct UniStreamHeaderDecoder {
 enum HeaderState {
     Type,
     PushId,
+    SessionId,
     Done,
     Failed(DecodeError),
 }
@@ -166,6 +179,10 @@ impl UniStreamHeaderDecoder {
                         }
                         StreamType::QPACK_ENCODER => UniStreamHeader::QpackEncoder,
                         StreamType::QPACK_DECODER => UniStreamHeader::QpackDecoder,
+                        StreamType::WEBTRANSPORT => {
+                            self.state = HeaderState::SessionId;
+                            continue;
+                        }
                         stream_type => UniStreamHeader::Unknown(stream_type),
                     }
                 }
@@ -175,9 +192,67 @@ impl UniStreamHeaderDecoder {
                     };
                     UniStreamHeader::Push { push_id }
                 }
+                HeaderState::SessionId => {
+                    let Some(session_id) = self.varint.read(input) else {
+                        return Ok(None);
+                    };
+                    UniStreamHeader::WebTransport { session_id }
+                }
             };
             self.state = HeaderState::Done;
             return Ok(Some(header));
+        }
+    }
+}
+
+/// The header of a WebTransport bidirectional stream: the WT_STREAM signal, where a request
+/// stream's first frame type would be, then the ID of the session the stream belongs to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WtBidiHeader {
+    pub session_id: u64,
+}
+
+/// How a bidirectional stream that the peer opened starts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BidiStart {
+    /// The bytes that tell have not all arrived.
+    Incomplete,
+    /// A request stream: its first frame type is not the WT_STREAM signal.
+    Request,
+    /// A WebTransport stream, whose header is the first `len` bytes.
+    WebTransport { header: WtBidiHeader, len: usize },
+}
+
+impl WtBidiHeader {
+    /// The WT_STREAM signal.
+    pub const SIGNAL: u64 = FrameType::WT_STREAM.as_u64();
+
+    /// Appends the encoded header to `buf`. Fails with [`EncodeError::ValueTooLarge`] for a
+    /// session ID above [`VARINT_MAX`], leaving `buf` unchanged.
+    pub fn encode<B: BufMut>(&self, buf: &mut B) -> Result<(), EncodeError> {
+        if self.session_id > VARINT_MAX {
+            return Err(EncodeError::ValueTooLarge);
+        }
+        put_varint(buf, Self::SIGNAL);
+        put_varint(buf, self.session_id);
+        Ok(())
+    }
+
+    /// Reads how a bidirectional stream the peer opened starts from its first bytes, which it
+    /// does not consume.
+    pub fn parse(bytes: &[u8]) -> BidiStart {
+        let Some((signal, used)) = decode_varint(bytes) else {
+            return BidiStart::Incomplete;
+        };
+        if signal != Self::SIGNAL {
+            return BidiStart::Request;
+        }
+        match decode_varint(&bytes[used..]) {
+            Some((session_id, len)) => BidiStart::WebTransport {
+                header: Self { session_id },
+                len: used + len,
+            },
+            None => BidiStart::Incomplete,
         }
     }
 }

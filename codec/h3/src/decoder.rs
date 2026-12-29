@@ -72,6 +72,8 @@ pub struct FrameDecoder {
     last_goaway: Option<u64>,
     /// The push ID in the last MAX_PUSH_ID frame.
     max_push_id: Option<u64>,
+    /// Whether the connection negotiated WebTransport.
+    webtransport: bool,
     /// The part of a buffered frame's payload that has arrived.
     payload: BytesMut,
 }
@@ -97,8 +99,16 @@ impl FrameDecoder {
             settings_seen: false,
             last_goaway: None,
             max_push_id: None,
+            webtransport: false,
             payload: BytesMut::new(),
         }
+    }
+
+    /// Sets whether the connection negotiated WebTransport, on which the WT_STREAM signal may
+    /// only start a bidirectional stream: as a frame type it is then an unexpected frame
+    /// (draft-ietf-webtrans-http3-17 section 4.3). Off by default.
+    pub fn set_webtransport(&mut self, negotiated: bool) {
+        self.webtransport = negotiated;
     }
 
     /// Consumes bytes from `input` up to the end of the next frame, or of the next part of a
@@ -200,6 +210,7 @@ impl FrameDecoder {
                 self.kind == StreamKind::Request && self.role == Role::Client
             }
             FrameType::MAX_PUSH_ID => control && self.role == Role::Server,
+            FrameType::WT_STREAM if self.webtransport => false,
             _ => !frame_type.is_http2_reserved(),
         };
         if permitted {

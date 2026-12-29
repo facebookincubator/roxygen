@@ -1165,6 +1165,30 @@ fn unknown_streams_frames_and_settings_are_ignored() {
 }
 
 #[test]
+fn a_webtransport_stream_is_discarded_once_its_session_id_arrives() {
+    // The client does not offer WebTransport, so a WebTransport stream is one of an unknown type
+    // to it, stopped once its whole header has arrived.
+    let mut h = Harness::connected();
+    let mut header = BytesMut::new();
+    UniStreamHeader::WebTransport { session_id: 0 }
+        .encode(&mut header)
+        .unwrap();
+    let (stream_type, session_id) = header.split_at(header.len() - 1);
+    h.receive(server_uni(1), stream_type, false);
+    assert_eq!(h.conn.get(server_uni(1)).stop_sending, None);
+    let mut rest = session_id.to_vec();
+    rest.extend_from_slice(b"payload");
+    h.receive(server_uni(1), &rest, false);
+    assert_eq!(h.closed(), None);
+    let stream = h.conn.get(server_uni(1));
+    assert_eq!(
+        stream.stop_sending,
+        Some(H3ErrorCode::STREAM_CREATION_ERROR.as_u64())
+    );
+    assert!(stream.readable.is_empty());
+}
+
+#[test]
 fn a_connection_that_did_not_negotiate_h3_fails_before_sending_anything() {
     for alpn in [Some(b"hq-interop".to_vec()), None] {
         let mut h = Harness::new();

@@ -7,6 +7,7 @@
 
 use bytes::BytesMut;
 
+use crate::BidiStart;
 use crate::DecodeError;
 use crate::EncodeError;
 use crate::H3ErrorCode;
@@ -15,6 +16,7 @@ use crate::StreamType;
 use crate::UniStreamHeader;
 use crate::UniStreamHeaderDecoder;
 use crate::VARINT_MAX;
+use crate::WtBidiHeader;
 
 #[test]
 fn unidirectional_stream_headers_round_trip() {
@@ -30,10 +32,10 @@ fn unidirectional_stream_headers_round_trip() {
         (UniStreamHeader::QpackEncoder, b"\x02"),
         (UniStreamHeader::QpackDecoder, b"\x03"),
         (UniStreamHeader::Unknown(StreamType::grease(0)), b"\x21"),
-        // WebTransport's stream type, unknown here.
+        // A WebTransport stream, with its session's ID.
         (
-            UniStreamHeader::Unknown(StreamType::new(0x54).unwrap()),
-            b"\x40\x54",
+            UniStreamHeader::WebTransport { session_id: 4 },
+            b"\x40\x54\x04",
         ),
     ];
     assert!(StreamType::grease(0).is_grease());
@@ -55,8 +57,18 @@ fn unidirectional_stream_headers_round_trip() {
 
 #[test]
 fn stream_headers_decode_when_split_at_every_byte() {
+    for header in [
+        UniStreamHeader::Push { push_id: 1 << 40 },
+        UniStreamHeader::WebTransport {
+            session_id: 1 << 40,
+        },
+    ] {
+        decodes_when_split(header);
+    }
+}
+
+fn decodes_when_split(header: UniStreamHeader) {
     let mut wire = BytesMut::new();
-    let header = UniStreamHeader::Push { push_id: 1 << 40 };
     header.encode(&mut wire).unwrap();
     let header_len = wire.len();
     wire.extend_from_slice(b"\x01\x00");
@@ -104,6 +116,10 @@ fn a_server_rejects_push_streams() {
         (b"\x02", UniStreamHeader::QpackEncoder),
         (b"\x03", UniStreamHeader::QpackDecoder),
         (b"\x21", UniStreamHeader::Unknown(StreamType::grease(0))),
+        (
+            b"\x40\x54\x00",
+            UniStreamHeader::WebTransport { session_id: 0 },
+        ),
     ] {
         let mut decoder = UniStreamHeaderDecoder::new(Role::Server);
         assert_eq!(decoder.decode(&mut &wire[..]), Ok(Some(header)));
@@ -131,10 +147,62 @@ fn stream_headers_that_would_not_decode_as_given_are_not_encoded() {
             UniStreamHeader::Unknown(StreamType::QPACK_DECODER),
             EncodeError::KnownStreamType(StreamType::QPACK_DECODER),
         ),
+        (
+            UniStreamHeader::Unknown(StreamType::WEBTRANSPORT),
+            EncodeError::KnownStreamType(StreamType::WEBTRANSPORT),
+        ),
+        (
+            UniStreamHeader::WebTransport {
+                session_id: VARINT_MAX + 1,
+            },
+            EncodeError::ValueTooLarge,
+        ),
     ];
     for (header, error) in cases {
         let mut buf = BytesMut::new();
         assert_eq!(header.encode(&mut buf), Err(error), "{header:?}");
         assert!(buf.is_empty(), "{header:?}");
     }
+}
+
+#[test]
+fn webtransport_bidirectional_streams_start_with_the_signal_and_the_session_id() {
+    let mut wire = BytesMut::new();
+    WtBidiHeader { session_id: 8 }.encode(&mut wire).unwrap();
+    assert_eq!(&wire[..], b"\x40\x41\x08");
+    wire.extend_from_slice(b"\x00\x01");
+    let header = WtBidiHeader { session_id: 8 };
+    assert_eq!(
+        WtBidiHeader::parse(&wire),
+        BidiStart::WebTransport { header, len: 3 }
+    );
+    for end in 0..3 {
+        assert_eq!(
+            WtBidiHeader::parse(&wire[..end]),
+            BidiStart::Incomplete,
+            "{end}"
+        );
+    }
+    // The signal in a longer encoding than it needs, and a session ID not yet complete.
+    assert_eq!(
+        WtBidiHeader::parse(b"\x80\x00\x00\x41\x04"),
+        BidiStart::WebTransport {
+            header: WtBidiHeader { session_id: 4 },
+            len: 5
+        }
+    );
+    assert_eq!(WtBidiHeader::parse(b"\x40\x41\x40"), BidiStart::Incomplete);
+    // A request stream starts with a frame type: HEADERS, DATA or a reserved type.
+    for start in [&b"\x01\x00"[..], b"\x00", b"\x21\x00", b"\x40\x40"] {
+        assert_eq!(WtBidiHeader::parse(start), BidiStart::Request, "{start:x?}");
+    }
+    let mut out = BytesMut::new();
+    assert_eq!(
+        WtBidiHeader {
+            session_id: VARINT_MAX + 1
+        }
+        .encode(&mut out),
+        Err(EncodeError::ValueTooLarge)
+    );
+    assert!(out.is_empty());
 }

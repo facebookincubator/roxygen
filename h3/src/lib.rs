@@ -35,6 +35,8 @@ mod fields;
 mod session;
 #[cfg(target_os = "linux")]
 mod transport;
+#[cfg(target_os = "linux")]
+pub mod webtransport;
 
 pub use roxygen_h3_codec as codec;
 #[cfg(target_os = "linux")]

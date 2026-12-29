@@ -376,6 +376,29 @@ fn frame_types_are_checked_against_the_stream_kind() {
 }
 
 #[test]
+fn the_wt_stream_signal_is_an_unexpected_frame_once_webtransport_is_negotiated() {
+    // 0x41 as a frame type, which takes a two-byte integer, with an empty payload.
+    let wire = b"\x40\x41\x00";
+    for role in [Role::Client, Role::Server] {
+        for kind in [StreamKind::Control, StreamKind::Request, StreamKind::Push] {
+            let context = format!("{kind:?} at the {role:?}");
+            // Without WebTransport it is an unknown frame type, which is skipped.
+            let mut decoder = started(kind, role);
+            assert_eq!(decode_all(&mut decoder, wire), Ok(vec![]), "{context}");
+            let mut decoder = started(kind, role);
+            decoder.set_webtransport(true);
+            let error = DecodeError::UnexpectedFrame(FrameType::WT_STREAM);
+            assert_eq!(decoder.decode(&mut &wire[..2]), Err(error), "{context}");
+            assert_eq!(error.code(), H3ErrorCode::FRAME_UNEXPECTED, "{context}");
+            let mut decoder = started(kind, role);
+            decoder.set_webtransport(true);
+            decoder.set_webtransport(false);
+            assert_eq!(decode_all(&mut decoder, wire), Ok(vec![]), "{context}");
+        }
+    }
+}
+
+#[test]
 fn http2_frame_types_are_unexpected_on_every_stream() {
     // PRIORITY, PING, WINDOW_UPDATE and CONTINUATION.
     for value in [0x02, 0x06, 0x08, 0x09] {

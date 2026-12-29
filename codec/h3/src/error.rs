@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use crate::CapsuleType;
 use crate::FrameType;
 use crate::SettingId;
 use crate::StreamType;
@@ -43,6 +44,10 @@ impl H3ErrorCode {
     pub const DATAGRAM_ERROR: Self = Self(0x33);
     /// A WebTransport session's flow-control limits were broken (draft-ietf-webtrans-http3-17).
     pub const WT_FLOW_CONTROL_ERROR: Self = Self(0x045d_4487);
+    /// The WebTransport session of a stream ended or never existed.
+    pub const WT_SESSION_GONE: Self = Self(0x170d_7b68);
+    /// A WebTransport stream was refused because too many streams waited for their sessions.
+    pub const WT_BUFFERED_STREAM_REJECTED: Self = Self(0x3994_bd84);
 
     /// Returns the code `value`, or `None` if it does not fit a QUIC variable-length integer.
     pub const fn new(value: u64) -> Option<Self> {
@@ -67,7 +72,28 @@ impl H3ErrorCode {
     pub const fn is_grease(self) -> bool {
         varint::is_grease(self.0)
     }
+
+    /// Returns the code that carries the WebTransport application error code `code` on a
+    /// stream reset or STOP_SENDING. The codes form a range that skips the reserved codes.
+    pub const fn webtransport(code: u32) -> Self {
+        let code = code as u64;
+        Self(WT_FIRST + code + code / 0x1e)
+    }
+
+    /// Returns the WebTransport application error code this code carries, or `None` if it is
+    /// outside their range or a reserved code.
+    pub const fn webtransport_code(self) -> Option<u32> {
+        if self.0 < WT_FIRST || self.0 > WT_LAST || self.is_grease() {
+            return None;
+        }
+        let shifted = self.0 - WT_FIRST;
+        Some((shifted - shifted / 0x1f) as u32)
+    }
 }
+
+/// The first and last codes of the range that carries WebTransport application error codes.
+const WT_FIRST: u64 = 0x52e4_a40f_a8db;
+const WT_LAST: u64 = 0x52e5_ac98_3162;
 
 /// Why received bytes are not valid HTTP/3. [`code`](Self::code) is the error code to close the
 /// connection or stream with.
@@ -169,6 +195,9 @@ pub enum EncodeError {
     /// A [`UniStreamHeader::Unknown`](crate::UniStreamHeader::Unknown) that holds one of the
     /// types this crate defines.
     KnownStreamType(StreamType),
+    /// A [`Capsule::Other`](crate::Capsule::Other) that holds one of the types this crate
+    /// decodes into another variant.
+    KnownCapsuleType(CapsuleType),
 }
 
 impl fmt::Display for EncodeError {
@@ -188,6 +217,13 @@ impl fmt::Display for EncodeError {
             }
             Self::KnownStreamType(stream_type) => {
                 write!(f, "stream type {:#x} is not unknown", stream_type.as_u64())
+            }
+            Self::KnownCapsuleType(capsule_type) => {
+                write!(
+                    f,
+                    "capsule type {:#x} has fields this crate encodes",
+                    capsule_type.as_u64()
+                )
             }
         }
     }

@@ -267,11 +267,11 @@ struct SessionWaker(Arc<WorkQueue>);
 
 impl Wake for SessionWaker {
     fn wake(self: Arc<Self>) {
-        self.0.wake();
+        WorkQueue::wake(&self.0);
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.wake();
+        WorkQueue::wake(&self.0);
     }
 }
 
@@ -467,7 +467,7 @@ impl OwnedH3UpstreamHandle {
                 b"owned upstream connection is draining",
             ),
         );
-        self.shared.work.wake();
+        WorkQueue::wake(&self.shared.work);
         Ok(started)
     }
 
@@ -476,7 +476,7 @@ impl OwnedH3UpstreamHandle {
     /// ones fail with `CORO_CANCELLED`.
     pub fn cancel(&self) {
         self.shared.cancelled.set(true);
-        self.shared.work.wake();
+        WorkQueue::wake(&self.shared.work);
     }
 }
 
@@ -617,7 +617,7 @@ impl OwnedH3UpstreamReservation {
             submission.refuse(error, shared.committed.get());
         } else {
             shared.queued.borrow_mut().push_back(submission);
-            shared.work.wake();
+            WorkQueue::wake(&shared.work);
         }
         OwnedH3ExclusiveSubmission {
             shared,
@@ -718,14 +718,14 @@ impl RequestStatus {
         };
         if !selected {
             if self.work.wake_lost() {
-                self.work.wake();
+                WorkQueue::wake(&self.work);
             }
             return;
         }
         let stream = self.stream.borrow().clone();
         match stream {
             Some(cell) => cell.wake_stream(),
-            None => self.work.wake(),
+            None => WorkQueue::wake(&self.work),
         }
     }
 

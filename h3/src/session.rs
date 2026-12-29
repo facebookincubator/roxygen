@@ -28,9 +28,11 @@
 
 #[cfg(test)]
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::mem;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Context;
@@ -39,6 +41,7 @@ use std::task::Waker;
 use std::time::Duration;
 use std::time::Instant;
 
+use bytes::Buf;
 use bytes::Bytes;
 use bytes::BytesMut;
 use mvfstr_driver::Conn;
@@ -85,6 +88,7 @@ use roxygen_session::owned::OwnedApplication;
 use roxygen_session::owned::OwnedExchange;
 use thiserror::Error;
 
+use crate::codec::BidiStart;
 use crate::codec::Capsule;
 use crate::codec::CapsuleDecoder;
 use crate::codec::Frame;
@@ -99,6 +103,7 @@ use crate::codec::StreamKind;
 use crate::codec::UniStreamHeader;
 use crate::codec::UniStreamHeaderDecoder;
 use crate::codec::VARINT_MAX;
+use crate::codec::WtBidiHeader;
 use crate::codec::encode_frame_header;
 use crate::codec::frame_header_len;
 use crate::codec::varint::decode_varint;
@@ -116,6 +121,24 @@ use crate::transport::PullSink;
 use crate::transport::StreamSink;
 use crate::transport::Transport;
 use crate::transport::TransportStream;
+use crate::webtransport::Grant;
+use crate::webtransport::MAX_BUFFERED_STREAMS;
+use crate::webtransport::NoWebTransport;
+use crate::webtransport::SessionLink;
+use crate::webtransport::SessionPhase;
+use crate::webtransport::StreamPhase;
+use crate::webtransport::WtApplication;
+use crate::webtransport::WtConnectRequest;
+use crate::webtransport::WtDraft;
+use crate::webtransport::WtHandler;
+use crate::webtransport::WtRefusal;
+use crate::webtransport::WtRefusalReason;
+use crate::webtransport::WtSessionRef;
+use crate::webtransport::WtSink;
+use crate::webtransport::WtStreamEntry;
+use crate::webtransport::WtStreamId;
+use crate::webtransport::WtStreamReady;
+use crate::webtransport::WtStreams;
 
 mod exchanges;
 #[cfg(test)]
@@ -171,7 +194,7 @@ const MAX_UNSENT_DECODER_BYTES: usize = 64 << 10;
 const QUIESCE_CLOSE_DELAY: Duration = Duration::from_secs(1);
 
 /// The most streams of one kind a WebTransport session can be granted: stream IDs end at 2^62.
-const MAX_WT_STREAMS: u64 = 1 << 60;
+pub(crate) const MAX_WT_STREAMS: u64 = 1 << 60;
 
 /// Why [`H3ApplicationBuilder`] or [`H3ClientSettingsBuilder`] refused its settings.
 ///
@@ -225,6 +248,8 @@ struct Config {
     datagrams: bool,
     transport: Arc<TransportConfig>,
     webtransport: Option<WtLimits>,
+    /// The WebTransport protocols served, most preferred first.
+    webtransport_protocols: Vec<String>,
 }
 
 /// A builder for an [`H3Application`].
@@ -238,6 +263,7 @@ pub struct H3ApplicationBuilder {
     datagrams: bool,
     transport: Option<Arc<TransportConfig>>,
     webtransport: Option<WtLimits>,
+    webtransport_protocols: Vec<String>,
 }
 
 impl Default for H3ApplicationBuilder {
@@ -251,6 +277,7 @@ impl Default for H3ApplicationBuilder {
             datagrams: false,
             transport: None,
             webtransport: None,
+            webtransport_protocols: Vec::new(),
         }
     }
 }
@@ -334,25 +361,63 @@ impl H3ApplicationBuilder {
         self
     }
 
-    /// Serves WebTransport over HTTP/3, in draft-ietf-webtrans-http3-17 and in draft-02, which
-    /// Chrome speaks. It turns on [`enable_extended_connect`](Self::enable_extended_connect),
-    /// which carries the sessions' requests. `limits` are the initial flow-control limits that
-    /// each session gets, advertised in SETTINGS. Session flow control is on only when these
-    /// limits and the peer's are not all zero; without it a connection carries one session at a
-    /// time. A session's request reaches the application once the peer's SETTINGS arrive, and
-    /// its body carries none of the capsules that follow: the session reads those after its 2xx
-    /// response. Off by default.
+    /// Serves WebTransport over HTTP/3 in draft-ietf-webtrans-http3-02, which Chrome speaks; a
+    /// request for a draft-17 session is refused with 501. It turns on
+    /// [`enable_extended_connect`](Self::enable_extended_connect), which carries the sessions'
+    /// requests. `limits` are the initial flow-control limits that each session gets, advertised
+    /// in SETTINGS. Session flow control is on only when these limits and the peer's are not all
+    /// zero; without it a connection carries one session at a time. Roxygen answers each session
+    /// request once the peer's SETTINGS arrive, after asking the WebTransport application of
+    /// [`build_webtransport`](Self::build_webtransport), and routes an accepted session's streams
+    /// to the handler that application returns. The owned application never receives a session
+    /// request; it sees only an exchange that is created and then cancelled. Datagrams are not
+    /// carried yet. A request with the draft-02 upgrade token from a peer whose SETTINGS did not
+    /// enable WebTransport asks for no session: it reaches the owned application as a plain
+    /// extended CONNECT. Off by default.
     pub fn webtransport(mut self, limits: WtLimits) -> Self {
         self.webtransport = Some(limits);
         self
     }
 
+    /// Sets the WebTransport protocols served, most preferred first. Roxygen chooses the first of
+    /// them that a session request offers in WT-Available-Protocols, and names it in the
+    /// session's WT-Protocol response field. Each is a String a structured field can carry: one
+    /// or more printable ASCII characters. None by default.
+    pub fn webtransport_protocols<I, S>(mut self, protocols: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.webtransport_protocols = protocols.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Builds the application. `make` creates the owned application of each accepted
-    /// connection, or refuses the connection; `host` runs the request bodies.
-    pub fn build<A, F>(self, host: Host, make: F) -> Result<H3Application<A>, H3ConfigError>
+    /// connection, or refuses the connection; `host` runs the request bodies. Every WebTransport
+    /// session request is refused; [`build_webtransport`](Self::build_webtransport) serves them.
+    pub fn build<A, F>(self, host: Host, mut make: F) -> Result<H3Application<A>, H3ConfigError>
     where
         A: OwnedApplication,
         F: FnMut(&ConnInfo) -> Result<A, Refusal> + 'static,
+    {
+        self.build_webtransport(host, move |info| {
+            make(info).map(|application| (application, NoWebTransport))
+        })
+    }
+
+    /// Builds the application of a server that serves WebTransport sessions, which
+    /// [`webtransport`](Self::webtransport) turns on. `make` creates the owned application and the
+    /// WebTransport application of each accepted connection, or refuses the connection; `host`
+    /// runs the request bodies.
+    pub fn build_webtransport<A, W, F>(
+        self,
+        host: Host,
+        make: F,
+    ) -> Result<H3Application<A, W>, H3ConfigError>
+    where
+        A: OwnedApplication,
+        W: WtApplication,
+        F: FnMut(&ConnInfo) -> Result<(A, W), Refusal> + 'static,
     {
         Ok(H3Application {
             settings: self.build_settings(host)?,
@@ -431,6 +496,12 @@ impl H3ApplicationBuilder {
             transport.max_streams_bidi() > 0,
             "transport.max_streams_bidi",
         )?;
+        check(
+            self.webtransport_protocols
+                .iter()
+                .all(|protocol| !protocol.is_empty() && fields::sf_string_value(protocol)),
+            "webtransport_protocols",
+        )?;
         if let Some(limits) = self.webtransport {
             check(limits.max_data <= VARINT_MAX, "webtransport.max_data")?;
             check(
@@ -454,6 +525,7 @@ impl H3ApplicationBuilder {
             datagrams: self.datagrams,
             transport,
             webtransport: self.webtransport,
+            webtransport_protocols: self.webtransport_protocols,
         })
     }
 }
@@ -473,39 +545,57 @@ impl H3Settings {
         application: A,
         options: &mut ConnOptions,
     ) -> H3Session<A> {
+        self.webtransport_session(application, NoWebTransport, options)
+    }
+
+    /// Creates the session of a connection being accepted, as [`session`](Self::session) does,
+    /// with `webtransport` deciding on the connection's WebTransport sessions.
+    pub fn webtransport_session<A: OwnedApplication, W: WtApplication>(
+        &self,
+        application: A,
+        webtransport: W,
+        options: &mut ConnOptions,
+    ) -> H3Session<A, W> {
         options.transport = Some(Arc::clone(&self.config.transport));
         H3Session {
-            core: Core::new(application, Rc::clone(&self.config), self.host.clone()),
+            core: Core::new(
+                application,
+                webtransport,
+                Rc::clone(&self.config),
+                self.host.clone(),
+            ),
         }
     }
 }
 
 /// The application of one endpoint driver serving HTTP/3: it creates an [`H3Session`] around a
-/// new owned application for each accepted connection.
-pub struct H3Application<A> {
+/// new owned application, and WebTransport application, for each accepted connection.
+pub struct H3Application<A, W = NoWebTransport> {
     settings: H3Settings,
-    make: Box<dyn FnMut(&ConnInfo) -> Result<A, Refusal>>,
+    make: Box<dyn FnMut(&ConnInfo) -> Result<(A, W), Refusal>>,
 }
 
-impl<A: OwnedApplication> QuicApplication for H3Application<A> {
-    type Session = H3Session<A>;
+impl<A: OwnedApplication, W: WtApplication> QuicApplication for H3Application<A, W> {
+    type Session = H3Session<A, W>;
 
     fn accept(
         &mut self,
         info: &ConnInfo,
         options: &mut ConnOptions,
-    ) -> Result<H3Session<A>, Refusal> {
-        let application = (self.make)(info)?;
-        Ok(self.settings.session(application, options))
+    ) -> Result<H3Session<A, W>, Refusal> {
+        let (application, webtransport) = (self.make)(info)?;
+        Ok(self
+            .settings
+            .webtransport_session(application, webtransport, options))
     }
 }
 
 /// The HTTP/3 state of one connection.
-pub struct H3Session<A: OwnedApplication> {
-    pub(crate) core: Core<A>,
+pub struct H3Session<A: OwnedApplication, W: WtApplication = NoWebTransport> {
+    pub(crate) core: Core<A, W>,
 }
 
-impl<A: OwnedApplication> H3Session<A> {
+impl<A: OwnedApplication, W: WtApplication> H3Session<A, W> {
     /// Returns whether the peer's SETTINGS frame has arrived, which completes the HTTP/3
     /// connection handshake on the server's side.
     pub fn handshake_complete(&self) -> bool {
@@ -513,7 +603,7 @@ impl<A: OwnedApplication> H3Session<A> {
     }
 }
 
-impl<A: OwnedApplication> QuicSession for H3Session<A> {
+impl<A: OwnedApplication, W: WtApplication> QuicSession for H3Session<A, W> {
     fn on_event(&mut self, conn: &mut Conn<'_>, event: ConnEvent) {
         self.core.on_event(conn, event);
     }
@@ -549,11 +639,45 @@ impl<A: OwnedApplication> QuicSession for H3Session<A> {
 }
 
 /// The session logic, generic over the transport seam.
-pub(crate) struct Core<A: OwnedApplication> {
+pub(crate) struct Core<A: OwnedApplication, W: WtApplication> {
     application: A,
+    webtransport: W,
     state: State,
     /// The exchanges of the request streams, until their streams close.
     exchanges: ExchangeTable<A::Exchange>,
+    /// The WebTransport sessions, sorted by the ID of their stream. A session stays until its
+    /// stream's `Closed` edge.
+    sessions: Vec<Session<W::Handler>>,
+    /// The WebTransport streams of every session.
+    wt_streams: WtStreams,
+    /// The peer streams held for sessions that have not opened yet, in arrival order.
+    wt_buffered: Vec<StreamId>,
+    /// New bidirectional streams whose first bytes, which tell a request stream from a
+    /// WebTransport stream, have not all arrived.
+    classifying: Vec<StreamId>,
+}
+
+/// A WebTransport session, on the stream of the extended CONNECT that opened it, which Roxygen
+/// answered. A refused request stays here until its stream closes, as a session that never opened.
+struct Session<H> {
+    id: StreamId,
+    /// The handler, until the session ends.
+    handler: Option<H>,
+    link: SessionLink,
+    /// The frames of the session's data stream, and the capsules their DATA carries.
+    decoder: FrameDecoder,
+    capsules: CapsuleDecoder,
+    /// Whether the peer's half of the stream has been read to its FIN.
+    ingress_done: bool,
+    /// The code and reason of the peer's WT_CLOSE_SESSION, after which its stream may carry
+    /// nothing more.
+    peer_close: Option<(u32, Bytes)>,
+    /// Whether the peer asked the session to drain, with WT_DRAIN_SESSION or with a GOAWAY that
+    /// came before the session opened, and the handler has not heard of it.
+    peer_drain: bool,
+    /// Whether STOP_SENDING(H3_NO_ERROR) is due once the response to a refused request is
+    /// staged whole.
+    stop_owed: bool,
 }
 
 /// The connection-level state.
@@ -567,8 +691,10 @@ struct State {
     control_out: Bytes,
     /// Whether opening the control stream waits for the peer's stream limit to rise.
     control_waiting: bool,
-    /// Whether a quiesce came while the control stream waited to open. The transport shuts down,
-    /// and the close delay starts, once the stream is open: a shut-down transport cannot open it.
+    /// Whether a quiesce asked for the transport to shut down and it has not yet. The close delay
+    /// starts once the control stream is open, and the transport shuts down once, also, no
+    /// WebTransport session is open: a shut-down transport opens no stream, and draft-17 section
+    /// 4.7 lets a draining session open streams.
     shutdown_owed: bool,
     /// The critical streams the peer has opened: control, QPACK encoder and QPACK decoder.
     peer_control: bool,
@@ -604,8 +730,15 @@ struct State {
     out: BytesMut,
     /// One more than the highest index of a client request stream that has arrived.
     next_request: u64,
+    /// The indices below `next_request` of the client's bidirectional streams that have not
+    /// arrived, as sorted, disjoint ranges. A stream opens every lower one implicitly, and the
+    /// transport reports each of those when a frame first names it. The ranges are bounded by the
+    /// streams the client may open.
+    unarrived: Vec<Range<u64>>,
     /// The stream ID our GOAWAY carries, once sent.
     goaway: Option<u64>,
+    /// Whether the peer's GOAWAY has arrived.
+    peer_goaway: bool,
     /// The earliest time the quiesced connection closes.
     close_at: Option<Instant>,
     /// The phase reading of the last fixed response staged at delivery, and the work charged to
@@ -649,6 +782,8 @@ struct UniStream {
     id: StreamId,
     kind: UniKind,
     fin: bool,
+    /// The bytes of the stream's header read so far.
+    header_len: u64,
 }
 
 enum UniKind {
@@ -658,6 +793,9 @@ enum UniKind {
     QpackDecoder,
     /// A reserved or unknown type: stopped and drained.
     Discard,
+    /// A WebTransport stream of the session with this ID, which leaves the list once its header
+    /// is read.
+    WebTransport(u64),
 }
 
 impl UniKind {
@@ -746,24 +884,26 @@ struct Exchange<E> {
     retired: bool,
     /// The datagram state of an Extended CONNECT delivered while the session offers datagrams.
     datagrams: Option<ExchangeDatagrams>,
-    /// Whether the final response head has gone to the transport whole.
-    head_sent: bool,
     wt: Wt,
 }
 
-/// The WebTransport drafts served, which the peer's SETTINGS choose between.
+/// What becomes of a peer stream of a session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WtVersion {
-    /// draft-ietf-webtrans-http3-02, which Chrome speaks, with the upgrade token `webtransport`.
-    Draft02,
-    /// draft-ietf-webtrans-http3-17, with the upgrade token `webtransport-h3`.
-    Draft17,
+enum Fate {
+    /// The session is open: its handler gets the stream.
+    Open,
+    /// The session may still open: the stream waits for it.
+    Wait,
+    /// The session ended or will not open.
+    Gone,
+    /// No client could open a session with that ID.
+    Invalid,
 }
 
 /// What the peer's SETTINGS decided for WebTransport on the connection.
 #[derive(Clone, Copy, Debug)]
 struct WtConnection {
-    version: WtVersion,
+    version: WtDraft,
     /// The peer's initial limits, when session flow control is on.
     flow_control: Option<WtLimits>,
 }
@@ -774,66 +914,73 @@ enum Wt {
     /// An extended CONNECT whose `:protocol` is the upgrade token of a WebTransport draft. It
     /// waits for the peer's SETTINGS, which say whether it opens a session.
     Candidate {
-        version: WtVersion,
+        version: WtDraft,
         /// Whether the request names a resource as a session's request must: an https URI with
         /// `:authority`.
         target: bool,
     },
-    Session(Box<WtSession>),
-}
-
-/// A WebTransport session, on the stream of the extended CONNECT that opened it.
-struct WtSession {
-    capsules: CapsuleDecoder,
-    /// The limits the peer grants the session, when session flow control is on.
-    credit: Option<WtLimits>,
-    /// Whether the 2xx response went out. Until then the session's capsules wait unread.
-    accepted: bool,
 }
 
 impl Wt {
     /// Returns whether the request stream's bytes after the head wait: those of a request that
-    /// waits for the peer's SETTINGS, or of a session before its 2xx response.
+    /// waits for the peer's SETTINGS.
     fn waits(&self) -> bool {
-        match self {
-            Wt::No => false,
-            Wt::Candidate { .. } => true,
-            Wt::Session(session) => !session.accepted,
-        }
+        matches!(self, Wt::Candidate { .. })
     }
 }
 
-impl WtSession {
-    /// Parses capsules from `data`, a part of the session's data stream, and applies the credit
-    /// they grant when session flow control is on. A limit that does not grow, or a stream count
-    /// above 2^60, closes the session with WT_FLOW_CONTROL_ERROR.
-    fn read_capsules(&mut self, mut data: Bytes) -> Verdict {
-        loop {
-            let capsule = match self.capsules.decode(&mut data) {
-                Ok(Some(capsule)) => capsule,
-                Ok(None) => return Verdict::Continue,
-                // RFC 9297: a capsule protocol error makes the message malformed.
-                Err(_) => return Verdict::Stream(H3ErrorCode::MESSAGE_ERROR),
-            };
-            let Some(credit) = &mut self.credit else {
+/// Parses capsules from `data`, a part of a session's data stream, and applies the credit they
+/// grant when session flow control is on. A limit that does not grow, or a stream count above
+/// 2^60, closes the session with WT_FLOW_CONTROL_ERROR.
+fn read_capsules(
+    capsules: &mut CapsuleDecoder,
+    credit: &mut Option<WtLimits>,
+    close: &mut Option<(u32, Bytes)>,
+    drain: &mut bool,
+    mut data: Bytes,
+) -> Verdict {
+    loop {
+        if close.is_some() && !data.is_empty() {
+            return Verdict::Stream(H3ErrorCode::MESSAGE_ERROR);
+        }
+        let capsule = match capsules.decode(&mut data) {
+            Ok(Some(capsule)) => capsule,
+            Ok(None) => return Verdict::Continue,
+            // RFC 9297: a capsule protocol error makes the message malformed.
+            Err(_) => return Verdict::Stream(H3ErrorCode::MESSAGE_ERROR),
+        };
+        match capsule {
+            Capsule::CloseSession { code, reason } => {
+                *close = Some((code, reason));
                 continue;
-            };
-            let valid = match capsule {
-                Capsule::MaxData(value) => raise(&mut credit.max_data, value, VARINT_MAX),
-                Capsule::MaxStreamsBidi(value) => {
-                    raise(&mut credit.max_streams_bidi, value, MAX_WT_STREAMS)
-                }
-                Capsule::MaxStreamsUni(value) => {
-                    raise(&mut credit.max_streams_uni, value, MAX_WT_STREAMS)
-                }
-                Capsule::StreamsBlockedBidi(value) | Capsule::StreamsBlockedUni(value) => {
-                    value <= MAX_WT_STREAMS
-                }
-                Capsule::DataBlocked(_) | Capsule::Other(_) => true,
-            };
-            if !valid {
-                return Verdict::Stream(H3ErrorCode::WT_FLOW_CONTROL_ERROR);
             }
+            Capsule::DrainSession => {
+                *drain = true;
+                continue;
+            }
+            _ => {}
+        }
+        let Some(credit) = credit else {
+            continue;
+        };
+        let valid = match capsule {
+            Capsule::MaxData(value) => raise(&mut credit.max_data, value, VARINT_MAX),
+            Capsule::MaxStreamsBidi(value) => {
+                raise(&mut credit.max_streams_bidi, value, MAX_WT_STREAMS)
+            }
+            Capsule::MaxStreamsUni(value) => {
+                raise(&mut credit.max_streams_uni, value, MAX_WT_STREAMS)
+            }
+            Capsule::StreamsBlockedBidi(value) | Capsule::StreamsBlockedUni(value) => {
+                value <= MAX_WT_STREAMS
+            }
+            Capsule::DataBlocked(_)
+            | Capsule::CloseSession { .. }
+            | Capsule::DrainSession
+            | Capsule::Other(_) => true,
+        };
+        if !valid {
+            return Verdict::Stream(H3ErrorCode::WT_FLOW_CONTROL_ERROR);
         }
     }
 }
@@ -857,18 +1004,6 @@ impl<E> Exchange<E> {
     /// Returns the producer of the ingress body, once the body is built.
     fn producer(&self) -> Option<&HttpStreamSourceProducer> {
         self.feed.as_ref().map(|feed| &feed.producer)
-    }
-
-    /// Notes that the final response head has gone to the transport whole: it was staged, and
-    /// no byte staged with it is pending.
-    fn note_head_sent(&mut self) {
-        self.head_sent |= self.egress != Egress::Headers && self.pending.is_empty();
-    }
-
-    /// Returns whether the exchange holds a WebTransport session that has not ended. A session
-    /// ends when its CONNECT stream closes on either side (draft-ietf-webtrans-http3-17).
-    fn open_session(&self) -> bool {
-        matches!(self.wt, Wt::Session(_)) && self.ingress.open() && !self.response_complete
     }
 }
 
@@ -919,13 +1054,14 @@ pub(crate) enum Verdict {
     Connection(H3ErrorCode),
 }
 
-impl<A: OwnedApplication> Core<A> {
-    fn new(application: A, config: Rc<Config>, host: Host) -> Self {
+impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
+    fn new(application: A, webtransport: W, config: Rc<Config>, host: Host) -> Self {
         let qpack_decoder =
             roxygen_qpack::Decoder::with_max_capacity(config.qpack_max_table_capacity);
         let datagrams = config.datagrams.then(|| Arc::new(DatagramQueue::default()));
         Self {
             application,
+            webtransport,
             state: State {
                 config,
                 host,
@@ -955,7 +1091,9 @@ impl<A: OwnedApplication> Core<A> {
                 names: Vec::new(),
                 out: BytesMut::new(),
                 next_request: 0,
+                unarrived: Vec::new(),
                 goaway: None,
+                peer_goaway: false,
                 close_at: None,
                 inline_at: None,
                 inline_work: 0,
@@ -966,16 +1104,29 @@ impl<A: OwnedApplication> Core<A> {
                 wt: None,
             },
             exchanges: ExchangeTable::new(),
+            sessions: Vec::new(),
+            wt_streams: WtStreams::new(),
+            wt_buffered: Vec::new(),
+            classifying: Vec::new(),
         }
     }
 
     pub(crate) fn on_event<T: Transport>(&mut self, t: &mut T, event: ConnEvent) {
         self.start(t);
         match event {
-            ConnEvent::StreamsAvailable { dir: Dir::Uni } => {
-                self.state.decoder_waiting = false;
-                if self.state.control_waiting {
-                    self.open_control(t);
+            ConnEvent::StreamsAvailable { dir } => {
+                if dir == Dir::Uni {
+                    self.state.decoder_waiting = false;
+                    if self.state.control_waiting {
+                        self.open_control(t);
+                    }
+                }
+                // A handler that met a stream limit opens its stream at its next poll.
+                let blocked = self.sessions.iter_mut().fold(false, |blocked, session| {
+                    mem::take(&mut session.link.streams_blocked) | blocked
+                });
+                if blocked {
+                    self.state.work.wake();
                 }
             }
             ConnEvent::DatagramsReadable => {
@@ -1001,6 +1152,10 @@ impl<A: OwnedApplication> Core<A> {
             match (id.initiator(), id.dir()) {
                 (Side::Client, Dir::Bi) => self.request_ready(t, id, ready),
                 (Side::Client, Dir::Uni) => self.uni_ready(t, id, ready),
+                // The streams WebTransport handlers opened.
+                (Side::Server, _) if self.wt_streams.contains_key(&id) => {
+                    self.wt_edge(t, id, ready);
+                }
                 (Side::Server, Dir::Uni) => self.own_stream_ready(t, id, ready),
                 (Side::Server, Dir::Bi) => {}
             }
@@ -1016,6 +1171,14 @@ impl<A: OwnedApplication> Core<A> {
         self.start(t);
         self.state.work.set_waker(cx.waker());
         self.service(t);
+        for index in 0..self.sessions.len() {
+            if self.state.closed {
+                break;
+            }
+            self.with_handler(t, index, |handler, view| {
+                let _ = handler.poll_session(cx, view);
+            });
+        }
         Poll::Pending
     }
 
@@ -1032,36 +1195,89 @@ impl<A: OwnedApplication> Core<A> {
             .encode(&mut out)
             .expect("a client stream ID fits a variable-length integer");
         self.queue_control(t, out.freeze());
-        if self.state.control.is_some() {
-            self.shut_down(t);
-        } else {
-            self.state.shutdown_owed = true;
+        self.state.shutdown_owed = true;
+        // Each open WebTransport session is asked to wind down, and its handler is told. Reading
+        // the peer's bytes once a head is staged can end the connection, which drops every
+        // session.
+        for index in 0..self.sessions.len() {
+            if self.state.closed {
+                break;
+            }
+            let link = &mut self.sessions[index].link;
+            if link.phase != SessionPhase::Open {
+                continue;
+            }
+            link.queue_capsule(&Capsule::DrainSession);
+            if flush_session(t, link) {
+                self.read_session(t, index);
+                if self.state.closed {
+                    break;
+                }
+            }
+            self.with_handler(t, index, |handler, view| handler.on_drain(view));
         }
         self.service(t);
     }
 
-    /// Shuts the transport down once GOAWAY is queued on the open control stream, and gives the
-    /// GOAWAY time to arrive before a connection without exchanges closes.
-    fn shut_down<T: Transport>(&mut self, t: &mut T) {
+    /// After a quiesce, once GOAWAY is queued on the open control stream, gives the GOAWAY time to
+    /// arrive before a connection without exchanges or sessions closes, and shuts the transport
+    /// down once no WebTransport session is open.
+    fn shut_down_when_due<T: Transport>(&mut self, t: &mut T) {
+        if !self.state.shutdown_owed || self.state.control.is_none() || self.state.closed {
+            return;
+        }
+        if self.state.close_at.is_none() {
+            self.state.close_at = Some(t.now() + QUIESCE_CLOSE_DELAY);
+        }
+        if self
+            .sessions
+            .iter()
+            .any(|session| session.link.phase == SessionPhase::Open)
+        {
+            return;
+        }
+        self.state.shutdown_owed = false;
         t.shutdown();
-        self.state.close_at = Some(t.now() + QUIESCE_CLOSE_DELAY);
     }
 
-    /// Returns the time a quiesced connection without exchanges closes.
+    /// Returns the earliest of the session handlers' deadlines and the time a quiesced
+    /// connection without exchanges or sessions closes.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.state
+        let close = self
+            .state
             .close_at
-            .filter(|_| !self.state.closed && self.exchanges.is_empty())
+            .filter(|_| !self.state.closed && self.idle());
+        self.sessions
+            .iter()
+            .filter_map(|session| session.handler.as_ref()?.deadline())
+            .chain(close)
+            .min()
     }
 
-    /// Returns the credit of the WebTransport session on stream `id`, `None` inside when session
-    /// flow control is off, or `None` if no session is on that stream.
+    /// Returns whether no exchange or session is left.
+    fn idle(&self) -> bool {
+        self.exchanges.is_empty() && self.sessions.is_empty()
+    }
+
+    /// Returns the credit of the open WebTransport session on stream `id`, `None` inside when
+    /// session flow control is off, or `None` if no open session is on that stream.
     #[cfg(test)]
     pub(crate) fn webtransport(&self, id: StreamId) -> Option<Option<WtLimits>> {
-        match &self.exchanges.find(id)?.wt {
-            Wt::Session(session) => Some(session.credit),
-            Wt::No | Wt::Candidate { .. } => None,
-        }
+        let session = &self.sessions[self.session_index(id)?];
+        (session.link.phase == SessionPhase::Open).then_some(session.link.credit)
+    }
+
+    /// Returns how many streams the WebTransport session on stream `id` lists as held back by its
+    /// data limit, or `None` if no session is on that stream.
+    #[cfg(test)]
+    pub(crate) fn credit_blocked(&self, id: StreamId) -> Option<usize> {
+        Some(self.sessions[self.session_index(id)?].link.blocked.len())
+    }
+
+    /// Returns how many WebTransport streams the connection keeps an entry for.
+    #[cfg(test)]
+    pub(crate) fn wt_stream_entries(&self) -> usize {
+        self.wt_streams.len()
     }
 
     pub(crate) fn poll_send<S: PullSink>(
@@ -1081,6 +1297,46 @@ impl<A: OwnedApplication> Core<A> {
         {
             return self.state.push_decoder(sink);
         }
+        if let Some(entry) = self.wt_streams.get(&id) {
+            if entry.phase != StreamPhase::Live {
+                return Poll::Pending;
+            }
+            let Some(index) = self.session_index(entry.session) else {
+                return Poll::Pending;
+            };
+            let session = &mut self.sessions[index];
+            let Some(handler) = session.handler.as_mut() else {
+                return Poll::Pending;
+            };
+            let Some(entry) = self.wt_streams.get_mut(&id) else {
+                return Poll::Pending;
+            };
+            // An allowance the stream's header fills would show the handler none, and nothing
+            // would poll the stream again: what fits of the header goes alone, and the stream
+            // stays pull-ready.
+            let room = sink.allowance();
+            if room > 0
+                && room <= entry.send_header.len()
+                && sink.push(entry.send_header.slice(..room)).is_ok()
+            {
+                entry.send_header.advance(room);
+                return Poll::Ready(());
+            }
+            let mut sink = WtSink {
+                sink,
+                header: &mut entry.send_header,
+                link: &mut session.link,
+                credit_refused: false,
+                finished: false,
+            };
+            let poll = handler.poll_send(cx, WtStreamId(id), &mut sink);
+            // The transport wakes a stream it refused, but not one the session's data limit
+            // held back: a WT_MAX_DATA raise does.
+            if sink.held_by_credit() && !mem::replace(&mut entry.credit_blocked, true) {
+                session.link.blocked.push(id);
+            }
+            return poll;
+        }
         let Some(mut entry) = self.exchanges.find_mut(id) else {
             return Poll::Pending;
         };
@@ -1095,20 +1351,6 @@ impl<A: OwnedApplication> Core<A> {
         }
         let mut progress = false;
         let produced = produce(state, exchange, cx, sink, &mut progress);
-        exchange.note_head_sent();
-        if produced.is_ok()
-            && let Wt::Session(session) = &mut exchange.wt
-            && !session.accepted
-            && exchange.head_sent
-        {
-            // The final response, now sent, decided the session; its data stream waited for it.
-            if exchange.tunnel {
-                session.accepted = true;
-            } else {
-                exchange.wt = Wt::No;
-            }
-            state.work.push(id);
-        }
         // A pending application has registered the waker, so a `Ready` after progress would only
         // add a poll that finds it still pending.
         let app_pending = matches!(produced, Ok(Stop::AppPending));
@@ -1237,9 +1479,7 @@ impl<A: OwnedApplication> Core<A> {
                 } else {
                     self.queue_control(t, queued);
                 }
-                if mem::take(&mut self.state.shutdown_owed) {
-                    self.shut_down(t);
-                }
+                self.shut_down_when_due(t);
             }
             Err(OpenError::StreamLimit) => self.state.control_waiting = true,
             Err(OpenError::Closed) => {}
@@ -1301,6 +1541,31 @@ impl<A: OwnedApplication> Core<A> {
     }
 
     fn request_ready<T: Transport>(&mut self, t: &mut T, id: StreamId, ready: StreamReady) {
+        if let Some(index) = self.session_index(id) {
+            return self.session_ready(t, index, ready);
+        }
+        if self.wt_streams.contains_key(&id) {
+            return self.wt_edge(t, id, ready);
+        }
+        let classifying = self.classifying.contains(&id);
+        if classifying
+            && matches!(
+                ready,
+                StreamReady::Reset { .. } | StreamReady::Stopped { .. } | StreamReady::Closed
+            )
+        {
+            return self.unclassified_end(t, id, ready);
+        }
+        // A new stream arrives with its Opened edge, also below `next_request` when a higher one
+        // came first.
+        if self.state.webtransport_possible()
+            && self.exchanges.find(id).is_none()
+            && (ready == StreamReady::Opened
+                || (matches!(ready, StreamReady::Readable | StreamReady::Finished)
+                    && (id.index() >= self.state.next_request || classifying)))
+        {
+            return self.classify(t, id);
+        }
         match ready {
             StreamReady::Opened => {
                 if self.exchanges.find(id).is_none() {
@@ -1328,9 +1593,68 @@ impl<A: OwnedApplication> Core<A> {
         }
     }
 
+    /// Reads how a new bidirectional stream starts, on a connection where WebTransport may run. A
+    /// WebTransport stream's header hands it to its session; any other start makes it a request
+    /// stream. A stream whose start has not all arrived waits, unless it has ended.
+    fn classify<T: Transport>(&mut self, t: &mut T, id: StreamId) {
+        self.state.arrive(id.index());
+        let Ok(stream) = t.stream(id) else {
+            return;
+        };
+        // The signal and a session ID take at most 16 bytes.
+        let mut first = [0u8; 16];
+        let mut filled = 0;
+        for segment in stream.readable().segments() {
+            let n = segment.len().min(first.len() - filled);
+            first[filled..filled + n].copy_from_slice(&segment[..n]);
+            filled += n;
+            if filled == first.len() {
+                break;
+            }
+        }
+        let fin = stream.peer_finished();
+        drop(stream);
+        let start = WtBidiHeader::parse(&first[..filled]);
+        if start == BidiStart::Incomplete && !fin {
+            if !self.classifying.contains(&id) {
+                self.classifying.push(id);
+            }
+            return;
+        }
+        self.classifying.retain(|&waiting| waiting != id);
+        match start {
+            BidiStart::WebTransport { header, len } => {
+                if let Ok(mut stream) = t.stream(id) {
+                    let _ = stream.consume(len);
+                }
+                self.wt_stream_opened(t, id, header.session_id, len as u64, fin);
+            }
+            BidiStart::Request | BidiStart::Incomplete => {
+                self.accept_request(t, id);
+                self.read_request(t, id);
+            }
+        }
+    }
+
+    /// Lets go of a stream that was reset, stopped or closed before its first bytes told whether it
+    /// is a request or a WebTransport stream. The server ends its side of a stream the peer reset
+    /// or stopped, as it would a request's.
+    fn unclassified_end<T: Transport>(&mut self, t: &mut T, id: StreamId, ready: StreamReady) {
+        self.classifying.retain(|&waiting| waiting != id);
+        match ready {
+            StreamReady::Reset { .. } => {
+                if let Ok(mut stream) = t.stream(id) {
+                    let _ = stream.reset(app_code(H3ErrorCode::REQUEST_CANCELLED));
+                }
+            }
+            StreamReady::Stopped { .. } => abort_stream(t, id, H3ErrorCode::REQUEST_CANCELLED),
+            _ => {}
+        }
+    }
+
     /// Creates the exchange for a new request stream, or rejects the stream.
     fn accept_request<T: Transport>(&mut self, t: &mut T, id: StreamId) {
-        self.state.next_request = self.state.next_request.max(id.index() + 1);
+        self.state.arrive(id.index());
         let live = self.exchanges.live();
         let going_away = self
             .state
@@ -1385,7 +1709,6 @@ impl<A: OwnedApplication> Core<A> {
             reset_owed: None,
             retired: false,
             datagrams: None,
-            head_sent: false,
             wt: Wt::No,
         });
         self.exchanges.insert(id, exchange);
@@ -1420,6 +1743,13 @@ impl<A: OwnedApplication> Core<A> {
                 held = true;
                 break entry;
             }
+            if version == WtDraft::Draft17 {
+                drop(entry);
+                if !target {
+                    return self.fail_stream(t, id, H3ErrorCode::MESSAGE_ERROR);
+                }
+                return self.open_session(t, id, version, None);
+            }
             let Some(wt) = self.state.wt.filter(|wt| wt.version == version) else {
                 // A plain extended CONNECT: parse the bytes that waited behind its head.
                 entry.wt = Wt::No;
@@ -1432,26 +1762,13 @@ impl<A: OwnedApplication> Core<A> {
             // Without session flow control a connection carries one session at a time.
             if wt.flow_control.is_none()
                 && self
-                    .exchanges
+                    .sessions
                     .iter()
-                    .any(|(_, exchange)| exchange.open_session())
+                    .any(|session| session.link.phase == SessionPhase::Open)
             {
                 return self.fail_stream(t, id, H3ErrorCode::REQUEST_REJECTED);
             }
-            let Some(mut entry) = self.exchanges.find_mut(id) else {
-                return;
-            };
-            entry.wt = Wt::Session(Box::new(WtSession {
-                // Without session flow control its capsules are ignored, however malformed.
-                capsules: if wt.flow_control.is_some() {
-                    CapsuleDecoder::new()
-                } else {
-                    CapsuleDecoder::skipping_flow_control()
-                },
-                credit: wt.flow_control,
-                accepted: false,
-            }));
-            break entry;
+            return self.open_session(t, id, version, Some(wt));
         };
         let state = &mut self.state;
         let exchange = &mut *entry;
@@ -1595,15 +1912,27 @@ impl<A: OwnedApplication> Core<A> {
                 cancel(&mut exchange, error, peer_reset);
             }
         }
+        for mut session in mem::take(&mut self.sessions) {
+            if let Some(mut handler) = session.handler.take() {
+                handler.on_close(0, Bytes::new());
+            }
+        }
     }
 
     /// Runs the work the exchanges queued: credit their applications returned, STOP_SENDING
-    /// after early responses and resets after failed responses. Then closes a quiesced
-    /// connection once every exchange is gone.
+    /// after early responses and resets after failed responses. Then shuts a quiesced connection's
+    /// transport down once no session is open, and closes the connection once every exchange and
+    /// session is gone.
     fn service<T: Transport>(&mut self, t: &mut T) {
         if self.state.work.take(&mut self.state.work_scratch) {
             self.run_queued(t);
         }
+        // A buffered stream's session may have turned out to be a request that ended since.
+        if !self.wt_buffered.is_empty() && !self.state.closed {
+            self.settle_buffered(t);
+        }
+        // The last open session may have ended since a quiesce.
+        self.shut_down_when_due(t);
         self.check_quiesced(t);
         self.wake_decoder_stream(t);
     }
@@ -1699,7 +2028,7 @@ impl<A: OwnedApplication> Core<A> {
     /// edge, so that CONNECTION_CLOSE does not cut off a response that is staged but not yet
     /// acknowledged (RFC 9000).
     fn check_quiesced<T: Transport>(&mut self, t: &mut T) {
-        if self.state.closed || !self.exchanges.is_empty() {
+        if self.state.closed || !self.idle() {
             return;
         }
         if self
@@ -1717,6 +2046,9 @@ impl<A: OwnedApplication> Core<A> {
     }
 
     fn uni_ready<T: Transport>(&mut self, t: &mut T, id: StreamId, ready: StreamReady) {
+        if self.wt_streams.contains_key(&id) {
+            return self.wt_edge(t, id, ready);
+        }
         match ready {
             StreamReady::Opened | StreamReady::Readable | StreamReady::Finished => {
                 let index = match self.uni_index(id) {
@@ -1726,6 +2058,7 @@ impl<A: OwnedApplication> Core<A> {
                             id,
                             kind: UniKind::Header(UniStreamHeaderDecoder::new(Role::Server)),
                             fin: false,
+                            header_len: 0,
                         });
                         self.state.uni.len() - 1
                     }
@@ -1761,9 +2094,22 @@ impl<A: OwnedApplication> Core<A> {
         }
     }
 
-    /// Reads a peer unidirectional stream: its type, then its frames or instructions.
+    /// Reads a peer unidirectional stream, and acts on the peer's SETTINGS and first GOAWAY if
+    /// this read found them.
     fn read_uni<T: Transport>(&mut self, t: &mut T, index: usize) {
         let settled = self.state.peer_settings;
+        let going = self.state.peer_goaway;
+        self.read_uni_stream(t, index);
+        if !settled && self.state.peer_settings && !self.state.closed {
+            self.settings_arrived(t);
+        }
+        if !going && self.state.peer_goaway && !self.state.closed {
+            self.peer_going_away(t);
+        }
+    }
+
+    /// Reads a peer unidirectional stream: its type, then its frames or instructions.
+    fn read_uni_stream<T: Transport>(&mut self, t: &mut T, index: usize) {
         loop {
             let id = self.state.uni[index].id;
             let (verdict, retyped) = read_uni_step(t, &mut self.state, index);
@@ -1773,14 +2119,15 @@ impl<A: OwnedApplication> Core<A> {
             if !retyped {
                 break;
             }
+            if let UniKind::WebTransport(session) = self.state.uni[index].kind {
+                let stream = self.state.uni.remove(index);
+                return self.wt_stream_opened(t, id, session, stream.header_len, stream.fin);
+            }
             if matches!(self.state.uni[index].kind, UniKind::Discard) {
                 if let Ok(mut stream) = t.stream(id) {
                     let _ = stream.stop_sending(app_code(H3ErrorCode::STREAM_CREATION_ERROR));
                 }
             }
-        }
-        if !settled && self.state.peer_settings {
-            self.release_held();
         }
         let stream = &self.state.uni[index];
         if !stream.fin {
@@ -1801,7 +2148,7 @@ impl<A: OwnedApplication> Core<A> {
 }
 
 #[cfg(test)]
-impl<A: OwnedApplication> Core<A> {
+impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
     /// Returns the work the exchange lookups have done.
     pub(crate) fn census(&self) -> Census {
         self.exchanges.census()
@@ -1862,7 +2209,689 @@ impl<A: OwnedApplication> Core<A> {
     }
 }
 
-impl<A: OwnedApplication> Core<A> {
+impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
+    fn session_index(&self, id: StreamId) -> Option<usize> {
+        self.sessions
+            .binary_search_by_key(&id, |session| session.id)
+            .ok()
+    }
+
+    /// Answers the session request on stream `id`. Its exchange is cancelled, never given the
+    /// request; the WebTransport application accepts the session, which Roxygen answers with 200
+    /// and opens, or refuses it, which Roxygen answers with the refusal's status. Without `wt`, the
+    /// draft the request asks for is not served: Roxygen refuses it with 501 and tells the
+    /// application. After GOAWAY, no session opens: Roxygen rejects the request unprocessed and
+    /// tells the application.
+    fn open_session<T: Transport>(
+        &mut self,
+        t: &mut T,
+        id: StreamId,
+        draft: WtDraft,
+        wt: Option<WtConnection>,
+    ) {
+        let mut exchange = self
+            .exchanges
+            .remove(id)
+            .expect("a session request has its exchange");
+        let going_away = self.state.goaway.is_some();
+        let error = if going_away {
+            HttpError::with_message(
+                HttpErrorCode::REFUSED_STREAM,
+                b"the connection is going away",
+            )
+        } else {
+            HttpError::with_message(
+                HttpErrorCode::CANCEL,
+                b"the request opened a WebTransport session",
+            )
+        };
+        cancel(&mut exchange, &error, false);
+        let head = exchange
+            .head
+            .take()
+            .expect("a session request's head is decoded");
+        let offered = fields::wt_available_protocols(&head);
+        let protocol = self
+            .state
+            .config
+            .webtransport_protocols
+            .iter()
+            .find(|protocol| offered.contains(protocol))
+            .cloned();
+        let request = WtConnectRequest {
+            session: id,
+            head,
+            draft,
+            offered,
+            protocol,
+        };
+        // Draft-17 section 4.7: GOAWAY asks every session to end, so a request that was still on
+        // its way opens none. RFC 9114 section 5.2 lets the server reject a request below the
+        // GOAWAY's ID unprocessed, and the client may retry it on a new connection.
+        if going_away {
+            self.webtransport
+                .refused(&request, WtRefusalReason::GoingAway);
+            abort_stream(t, id, H3ErrorCode::REQUEST_REJECTED);
+            self.settle_buffered(t);
+            return self.check_quiesced(t);
+        }
+        if let Ok(mut stream) = t.stream(id) {
+            stream.set_order(fields::request_order(&request.head));
+        }
+        let decision = if wt.is_some() {
+            self.webtransport.accept(&request)
+        } else {
+            self.webtransport
+                .refused(&request, WtRefusalReason::DraftNotServed);
+            Err(WtRefusal::NOT_IMPLEMENTED)
+        };
+        let (handler, status) = match decision {
+            Ok(handler) => (Some(handler), 200),
+            Err(refusal) => (None, refusal.status()),
+        };
+        let flow_control = wt.and_then(|wt| wt.flow_control);
+        let accepted = handler.is_some();
+        let mut extra = Vec::new();
+        // Chrome needs this header to accept a draft-02 session.
+        if accepted && draft == WtDraft::Draft02 {
+            extra.push(("sec-webtransport-http3-draft", "draft02"));
+        }
+        let protocol_field = request.protocol.as_deref().map(fields::sf_string);
+        if let Some(field) = protocol_field.as_deref().filter(|_| accepted) {
+            extra.push(("wt-protocol", field));
+        }
+        let head = self.state.response_head(status, &extra);
+        let head_left = head.len();
+        let mut decoder =
+            FrameDecoder::new(StreamKind::Request, Role::Server, FrameLimits::default());
+        decoder.set_webtransport(wt.is_some());
+        let session = Session {
+            id,
+            handler,
+            link: SessionLink {
+                id,
+                phase: if accepted {
+                    SessionPhase::Open
+                } else {
+                    SessionPhase::Refused
+                },
+                protocol: request.protocol,
+                credit: flow_control.filter(|_| accepted),
+                out: VecDeque::from([head]),
+                head_left,
+                fin_owed: !accepted,
+                fin_staged: false,
+                data_sent: 0,
+                opened_bidi: 0,
+                opened_uni: 0,
+                blocked: Vec::new(),
+                streams_blocked: false,
+                over_limit: false,
+                grant: flow_control
+                    .filter(|_| accepted)
+                    .and(self.state.config.webtransport)
+                    .map(Grant::new),
+            },
+            decoder,
+            // Without session flow control its capsules are ignored, however malformed.
+            capsules: if flow_control.is_some() {
+                CapsuleDecoder::new()
+            } else {
+                CapsuleDecoder::skipping_flow_control()
+            },
+            ingress_done: false,
+            peer_close: None,
+            peer_drain: self.state.peer_goaway,
+            stop_owed: !accepted,
+        };
+        let position = self
+            .sessions
+            .binary_search_by_key(&id, |session| session.id)
+            .unwrap_err();
+        self.sessions.insert(position, session);
+        flush_session(t, &mut self.sessions[position].link);
+        if accepted {
+            // The driver runs `poll_session` only when woken, and the new handler's first poll
+            // needs a wake.
+            self.state.work.wake();
+            self.read_session(t, position);
+        } else {
+            stop_refused_request(t, &mut self.sessions[position]);
+        }
+        self.settle_buffered(t);
+    }
+
+    /// Returns what becomes of a peer stream of the session on stream `session`, as of now.
+    fn session_fate(&self, session: StreamId) -> Fate {
+        // Until the peer's SETTINGS say whether WebTransport runs, every stream waits for them.
+        if !self.state.peer_settings {
+            return Fate::Wait;
+        }
+        // Draft-17 section 4: a session ID is the ID of a client-initiated bidirectional stream.
+        if session.initiator() != Side::Client || session.dir() != Dir::Bi {
+            return Fate::Invalid;
+        }
+        if let Some(index) = self.session_index(session) {
+            return if self.sessions[index].link.phase == SessionPhase::Open {
+                Fate::Open
+            } else {
+                Fate::Gone
+            };
+        }
+        let request = self
+            .exchanges
+            .find(session)
+            .is_some_and(|exchange| !exchange.retired);
+        if request || self.classifying.contains(&session) || !self.state.arrived(session.index()) {
+            Fate::Wait
+        } else {
+            Fate::Gone
+        }
+    }
+
+    /// Hands the buffered streams of sessions that opened to their handlers, and turns away
+    /// those of sessions that will not open.
+    fn settle_buffered<T: Transport>(&mut self, t: &mut T) {
+        let mut index = 0;
+        while index < self.wt_buffered.len() && !self.state.closed {
+            let id = self.wt_buffered[index];
+            let fate = self
+                .wt_streams
+                .get(&id)
+                .map_or(Fate::Gone, |entry| self.session_fate(entry.session));
+            match fate {
+                Fate::Wait => index += 1,
+                Fate::Open => {
+                    self.wt_buffered.remove(index);
+                    self.activate_stream(t, id);
+                }
+                Fate::Gone => {
+                    self.wt_buffered.remove(index);
+                    self.turn_away(t, id, H3ErrorCode::WT_SESSION_GONE);
+                }
+                Fate::Invalid => self.connection_error(t, H3ErrorCode::ID_ERROR),
+            }
+        }
+    }
+
+    /// Abandons a peer WebTransport stream with `code`. Its entry stays, so that its later edges
+    /// are dropped, until its `Closed` edge; the entry of a stream that already closed goes now.
+    fn turn_away<T: Transport>(&mut self, t: &mut T, id: StreamId, code: H3ErrorCode) {
+        let Some(entry) = self.wt_streams.get_mut(&id) else {
+            return;
+        };
+        if entry.held_closed {
+            self.wt_streams.remove(&id);
+            return;
+        }
+        entry.phase = StreamPhase::Gone;
+        abort_stream(t, id, code);
+    }
+
+    fn session_ready<T: Transport>(&mut self, t: &mut T, index: usize, ready: StreamReady) {
+        let id = self.sessions[index].id;
+        match ready {
+            StreamReady::Opened | StreamReady::Readable | StreamReady::Finished => {
+                self.read_session(t, index);
+            }
+            StreamReady::Writable => {
+                let session = &mut self.sessions[index];
+                let head_staged = flush_session(t, &mut session.link);
+                stop_refused_request(t, session);
+                if head_staged {
+                    self.read_session(t, index);
+                }
+            }
+            // Once the server's side is complete, a peer reset ends only the peer's side (RFC 9114
+            // section 4.1), so a refusal or a close still in flight is not discarded. A refusal's
+            // STOP_SENDING asks for this reset.
+            StreamReady::Reset { .. } if self.sessions[index].link.fin_staged => {}
+            // A session ends when its stream ends on either side; the rest of the server's side
+            // is abandoned.
+            StreamReady::Reset { .. } | StreamReady::Stopped { .. } => {
+                if let Ok(mut stream) = t.stream(id) {
+                    let _ = stream.reset(app_code(H3ErrorCode::REQUEST_CANCELLED));
+                    if matches!(ready, StreamReady::Stopped { .. }) {
+                        let _ = stream.stop_sending(app_code(H3ErrorCode::REQUEST_CANCELLED));
+                    }
+                }
+                let link = &mut self.sessions[index].link;
+                link.out.clear();
+                link.fin_owed = false;
+                self.end_session(t, index, 0, Bytes::new());
+            }
+            StreamReady::Closed => {
+                self.end_session(t, index, 0, Bytes::new());
+                self.sessions.remove(index);
+                self.check_quiesced(t);
+            }
+            StreamReady::Progress | StreamReady::Sent | StreamReady::CreditRaised => {}
+        }
+    }
+
+    /// Reads the capsules that the session's stream has received, and ends the session at the
+    /// stream's FIN or at an error in it. The bytes of a session that is not open are dropped.
+    fn read_session<T: Transport>(&mut self, t: &mut T, index: usize) {
+        let session = &mut self.sessions[index];
+        let id = session.id;
+        // After the peer's close, the stream is still read, as nothing may follow the close.
+        let reading = session.link.phase == SessionPhase::Open || session.peer_close.is_some();
+        if !reading || session.ingress_done {
+            release(t, id);
+            return;
+        }
+        // Draft-17 section 3.2: the peer's capsules are not processed until the 2xx response is
+        // sent. Its bytes wait until the whole head is staged.
+        if session.link.head_left > 0 {
+            return;
+        }
+        let before = session.link.credit;
+        let verdict = read_session_stream(t, &mut self.state.segments, session);
+        let link = &mut session.link;
+        if let (Some(before), Some(now)) = (before, link.credit) {
+            if now.max_data > before.max_data {
+                for id in link.blocked.drain(..) {
+                    if let Some(entry) = self.wt_streams.get_mut(&id) {
+                        entry.credit_blocked = false;
+                    }
+                    if let Ok(mut stream) = t.stream(id) {
+                        stream.wake_producer();
+                    }
+                }
+            }
+            let streams_raised = now.max_streams_bidi > before.max_streams_bidi
+                || now.max_streams_uni > before.max_streams_uni;
+            if streams_raised && mem::take(&mut link.streams_blocked) {
+                self.state.work.wake();
+            }
+        }
+        match verdict {
+            Verdict::Continue => {}
+            Verdict::Stream(code) => return self.session_error(t, index, code),
+            Verdict::Connection(code) => return self.connection_error(t, code),
+        }
+        let session = &mut self.sessions[index];
+        if session.link.phase == SessionPhase::Open && mem::take(&mut session.peer_drain) {
+            self.with_handler(t, index, |handler, view| handler.on_drain(view));
+        }
+        let session = &mut self.sessions[index];
+        if session.link.phase == SessionPhase::Open
+            && let Some((code, reason)) = session.peer_close.clone()
+        {
+            // Draft-17 section 6: the recipient of a close ends its side of the stream.
+            self.end_session(t, index, code, reason);
+            let link = &mut self.sessions[index].link;
+            link.fin_owed = true;
+            flush_session(t, link);
+        }
+        let session = &mut self.sessions[index];
+        if session.ingress_done && session.link.phase == SessionPhase::Open {
+            // A FIN closes the session as a close with code 0 would, and the server ends its side.
+            self.end_session(t, index, 0, Bytes::new());
+            let link = &mut self.sessions[index].link;
+            link.fin_owed = true;
+            flush_session(t, link);
+        }
+    }
+
+    /// Ends the session at `index` that the handler did not close, and tells the handler, with the
+    /// peer's `code` and `reason`.
+    fn end_session<T: Transport>(&mut self, t: &mut T, index: usize, code: u32, reason: Bytes) {
+        let session = &mut self.sessions[index];
+        if session.link.phase == SessionPhase::Open {
+            session.link.phase = SessionPhase::Ended;
+        }
+        let id = session.id;
+        if let Some(mut handler) = session.handler.take() {
+            handler.on_close(code, reason);
+        }
+        self.abandon_streams(t, id);
+    }
+
+    /// Resets the stream of the session at `index` with `code`, which ends the session.
+    fn session_error<T: Transport>(&mut self, t: &mut T, index: usize, code: H3ErrorCode) {
+        let session = &mut self.sessions[index];
+        abort_stream(t, session.id, code);
+        session.peer_close = None;
+        session.link.out.clear();
+        session.link.fin_owed = false;
+        self.end_session(t, index, 0, Bytes::new());
+    }
+
+    /// Resets and stops every stream of the session on stream `session` with WT_SESSION_GONE, as
+    /// draft-17 section 6 requires when a session ends.
+    fn abandon_streams<T: Transport>(&mut self, t: &mut T, session: StreamId) {
+        let code = app_code(H3ErrorCode::WT_SESSION_GONE);
+        self.wt_streams.retain(|&id, entry| {
+            if entry.session != session || entry.phase == StreamPhase::Gone {
+                return true;
+            }
+            // A stream that already closed has no edge to come.
+            if entry.held_closed {
+                return false;
+            }
+            entry.phase = StreamPhase::Gone;
+            if let Ok(mut stream) = t.stream(id) {
+                let _ = stream.reset(code);
+                let _ = stream.stop_sending(code);
+            }
+            true
+        });
+    }
+
+    /// Takes a WebTransport stream the peer opened, whose `header_len` bytes of header named the
+    /// session with ID `session`, and hands it to the session's handler. `fin` says whether the
+    /// stream's `Finished` edge came with its header.
+    fn wt_stream_opened<T: Transport>(
+        &mut self,
+        t: &mut T,
+        id: StreamId,
+        session: u64,
+        header_len: u64,
+        fin: bool,
+    ) {
+        let session = StreamId::from_varint(
+            VarInt::from_u64(session).expect("a decoded session ID fits a variable-length integer"),
+        );
+        self.wt_streams.insert(
+            id,
+            WtStreamEntry {
+                session,
+                phase: StreamPhase::Pending,
+                recv_header: header_len,
+                finished: false,
+                send_header: Bytes::new(),
+                send_header_len: 0,
+                received: 0,
+                consumed: 0,
+                held_finished: fin,
+                held_reset: None,
+                held_stop: None,
+                held_closed: false,
+                credit_blocked: false,
+            },
+        );
+        match self.session_fate(session) {
+            Fate::Open => self.activate_stream(t, id),
+            Fate::Gone => self.turn_away(t, id, H3ErrorCode::WT_SESSION_GONE),
+            // Draft-17 section 4.6: the number of buffered streams is limited.
+            Fate::Wait if self.wt_buffered.len() >= MAX_BUFFERED_STREAMS => {
+                self.turn_away(t, id, H3ErrorCode::WT_BUFFERED_STREAM_REJECTED);
+            }
+            Fate::Wait => self.wt_buffered.push(id),
+            Fate::Invalid => self.connection_error(t, H3ErrorCode::ID_ERROR),
+        }
+    }
+
+    /// Hands a peer stream to its session's handler, with the edges it has missed. A stream over
+    /// the session's stream limit resets the session instead.
+    fn activate_stream<T: Transport>(&mut self, t: &mut T, id: StreamId) {
+        let session = self.wt_streams.get(&id).map(|entry| entry.session);
+        if let Some(index) = session.and_then(|session| self.session_index(session))
+            && let Some(grant) = self.sessions[index].link.grant.as_mut()
+            && !grant.open(id.dir())
+        {
+            return self.session_error(t, index, H3ErrorCode::WT_FLOW_CONTROL_ERROR);
+        }
+        if let Some(entry) = self.wt_streams.get_mut(&id) {
+            entry.phase = StreamPhase::Live;
+        }
+        // What arrived while the stream waited counts against the session's limits before the
+        // handler can consume any of it.
+        if !self.account(t, id, StreamReady::Readable) {
+            return;
+        }
+        self.deliver_stream(t, id, WtStreamReady::Opened);
+        self.wt_stream_ready(t, id, StreamReady::Readable);
+        // The transport reaps a stream that closed once its Closed edge is out, so a FIN that came
+        // while the stream waited is held, not read from the stream.
+        let held_finished = self
+            .wt_streams
+            .get_mut(&id)
+            .is_some_and(|entry| mem::take(&mut entry.held_finished));
+        if held_finished || t.stream(id).is_ok_and(|stream| stream.peer_finished()) {
+            self.wt_stream_ready(t, id, StreamReady::Finished);
+        }
+        let held = self.wt_streams.get_mut(&id).map(|entry| {
+            let closed = mem::take(&mut entry.held_closed).then_some(StreamReady::Closed);
+            [entry.held_reset.take(), entry.held_stop.take(), closed]
+        });
+        for ready in held.into_iter().flatten().flatten() {
+            self.wt_stream_ready(t, id, ready);
+        }
+    }
+
+    /// Handles the transport's edge `ready` of WebTransport stream `id`. With coalesced data edges
+    /// an Opened or Readable edge can carry the stream's Finished edge, so the stream tells
+    /// whether the peer finished.
+    fn wt_edge<T: Transport>(&mut self, t: &mut T, id: StreamId, ready: StreamReady) {
+        if !matches!(ready, StreamReady::Opened | StreamReady::Readable) {
+            return self.wt_stream_ready(t, id, ready);
+        }
+        self.wt_stream_ready(t, id, StreamReady::Readable);
+        if t.stream(id).is_ok_and(|stream| stream.peer_finished()) {
+            self.wt_stream_ready(t, id, StreamReady::Finished);
+        }
+    }
+
+    /// Handles a readiness edge of a WebTransport stream: the handler of a live stream hears of
+    /// it, as an edge with the application's codes and with sizes past the header.
+    fn wt_stream_ready<T: Transport>(&mut self, t: &mut T, id: StreamId, ready: StreamReady) {
+        let Some(entry) = self.wt_streams.get_mut(&id) else {
+            return;
+        };
+        if entry.phase != StreamPhase::Live {
+            let pending = entry.phase == StreamPhase::Pending;
+            match ready {
+                StreamReady::Finished if pending => entry.held_finished = true,
+                StreamReady::Closed if pending => entry.held_closed = true,
+                StreamReady::Closed => self.forget_stream(id),
+                StreamReady::Reset { .. } if pending => entry.held_reset = Some(ready),
+                StreamReady::Stopped { .. } if pending => entry.held_stop = Some(ready),
+                _ => {}
+            }
+            return;
+        }
+        if !self.account(t, id, ready) {
+            // A stream whose close took the peer over its limits has no edge to come.
+            if ready == StreamReady::Closed {
+                self.forget_stream(id);
+            }
+            return;
+        }
+        let Some(entry) = self.wt_streams.get_mut(&id) else {
+            return;
+        };
+        let event = match ready {
+            StreamReady::Opened | StreamReady::Sent | StreamReady::CreditRaised => return,
+            StreamReady::Readable if Transport::readable(t, id).is_empty() => return,
+            StreamReady::Readable => WtStreamReady::Readable,
+            StreamReady::Finished if entry.finished => return,
+            StreamReady::Finished => {
+                entry.finished = true;
+                WtStreamReady::Finished
+            }
+            StreamReady::Writable => WtStreamReady::Writable,
+            StreamReady::Progress => WtStreamReady::Progress,
+            StreamReady::Stopped { code } => WtStreamReady::Stopped {
+                code: wt_code(code),
+            },
+            StreamReady::Reset { code, final_size } => WtStreamReady::Reset {
+                code: wt_code(code),
+                final_size: final_size.saturating_sub(entry.recv_header),
+            },
+            StreamReady::Closed => WtStreamReady::Closed,
+        };
+        self.deliver_stream(t, id, event);
+        if ready == StreamReady::Closed {
+            self.forget_stream(id);
+        }
+    }
+
+    /// Removes the entry of WebTransport stream `id`, which has no edge to come, also from its
+    /// session's list of the streams its data limit held back.
+    fn forget_stream(&mut self, id: StreamId) {
+        let Some(entry) = self.wt_streams.remove(&id) else {
+            return;
+        };
+        if entry.credit_blocked
+            && let Some(index) = self.session_index(entry.session)
+        {
+            self.sessions[index]
+                .link
+                .blocked
+                .retain(|&blocked| blocked != id);
+        }
+    }
+
+    /// Tells the handler of stream `id`'s session of an edge of the stream.
+    /// Counts what the edge `ready` of the peer's stream `id` tells of the data and streams the
+    /// peer used against the limits granted to its session, and raises the limits as the peer's
+    /// use ends. Returns false if the peer went over them, which resets the session.
+    fn account<T: Transport>(&mut self, t: &mut T, id: StreamId, ready: StreamReady) -> bool {
+        let Some(session) = self.wt_streams.get(&id).map(|entry| entry.session) else {
+            return true;
+        };
+        let Some(index) = self.session_index(session) else {
+            return true;
+        };
+        let link = &mut self.sessions[index].link;
+        let (Some(grant), Some(entry)) = (link.grant.as_mut(), self.wt_streams.get_mut(&id)) else {
+            return true;
+        };
+        // Data counts on every stream of the session; streams count only as the peer opens them.
+        let mut raises = [None, None];
+        let within = match ready {
+            StreamReady::Readable | StreamReady::Finished => {
+                let end = entry.consumed + Transport::readable(t, id).chain_length() as u64;
+                entry.count_received(grant, end)
+            }
+            // Draft-17 section 5.4: a reset stream used credit up to its final size.
+            StreamReady::Reset { final_size, .. } => {
+                let end = final_size.saturating_sub(entry.recv_header);
+                let within = entry.count_received(grant, end);
+                if within {
+                    raises[0] = entry.release_unread(grant);
+                }
+                within
+            }
+            // The stream used credit up to its final size, also for the bytes a stop dropped
+            // unread, which no edge reported.
+            StreamReady::Closed => {
+                let end = t
+                    .reaped_final_size(id)
+                    .map(|size| size.saturating_sub(entry.recv_header));
+                let within = end.is_none_or(|end| entry.count_received(grant, end));
+                if within {
+                    raises[0] = entry.release_unread(grant);
+                    if id.initiator() == Side::Client {
+                        raises[1] = grant.close(id.dir());
+                    }
+                }
+                within
+            }
+            _ => true,
+        };
+        if !within {
+            self.session_error(t, index, H3ErrorCode::WT_FLOW_CONTROL_ERROR);
+            return false;
+        }
+        if raises.iter().any(Option::is_some) {
+            let link = &mut self.sessions[index].link;
+            for capsule in raises.iter().flatten() {
+                link.queue_capsule(capsule);
+            }
+            if flush_session(t, link) {
+                self.read_session(t, index);
+            }
+        }
+        true
+    }
+
+    fn deliver_stream<T: Transport>(&mut self, t: &mut T, id: StreamId, ready: WtStreamReady) {
+        let Some(session) = self.wt_streams.get(&id).map(|entry| entry.session) else {
+            return;
+        };
+        let Some(index) = self.session_index(session) else {
+            return;
+        };
+        self.with_handler(t, index, |handler, view| {
+            handler.on_stream(view, WtStreamId(id), ready);
+        });
+    }
+
+    /// Calls `f` with the handler of the session at `index`, if it has one, and a view of the
+    /// session.
+    fn with_handler<T: Transport>(
+        &mut self,
+        t: &mut T,
+        index: usize,
+        f: impl FnOnce(&mut W::Handler, &mut WtSessionRef<'_>),
+    ) {
+        let session = &mut self.sessions[index];
+        let Some(handler) = session.handler.as_mut() else {
+            return;
+        };
+        let mut view = WtSessionRef {
+            conn: t,
+            link: &mut session.link,
+            streams: &mut self.wt_streams,
+            work: &self.state.work,
+        };
+        f(handler, &mut view);
+        // A session that ended with its handler still in place was closed by the handler.
+        let session = &mut self.sessions[index];
+        if session.link.phase == SessionPhase::Ended && session.handler.take().is_some() {
+            let id = session.id;
+            flush_session(t, &mut session.link);
+            self.abandon_streams(t, id);
+        } else if mem::take(&mut session.link.over_limit) {
+            self.session_error(t, index, H3ErrorCode::WT_FLOW_CONTROL_ERROR);
+        } else if !session.link.out.is_empty() && flush_session(t, &mut session.link) {
+            self.read_session(t, index);
+        }
+    }
+
+    /// Acts on the peer's SETTINGS. If the peer did not enable WebTransport, the streams taken for
+    /// WebTransport before them are let go as a server without WebTransport lets them go: a
+    /// unidirectional stream as one of an unknown type, and a bidirectional stream as a request
+    /// rejected unprocessed, which the client may retry. A bidirectional stream whose first bytes
+    /// have not all arrived becomes a request stream.
+    fn settings_arrived<T: Transport>(&mut self, t: &mut T) {
+        self.release_held();
+        if self.state.webtransport_possible() {
+            return;
+        }
+        for id in mem::take(&mut self.wt_buffered) {
+            let code = match id.dir() {
+                Dir::Uni => H3ErrorCode::STREAM_CREATION_ERROR,
+                Dir::Bi => H3ErrorCode::REQUEST_REJECTED,
+            };
+            self.turn_away(t, id, code);
+        }
+        for id in mem::take(&mut self.classifying) {
+            if self.state.closed {
+                break;
+            }
+            self.accept_request(t, id);
+            self.read_request(t, id);
+        }
+    }
+
+    /// Acts on the peer's first GOAWAY, which draft-17 section 4.7 makes a signal to end every
+    /// WebTransport session: each open session's handler hears of it, and a session that opens
+    /// later hears of it as it opens. No WT_DRAIN_SESSION goes back, as the peer asked.
+    fn peer_going_away<T: Transport>(&mut self, t: &mut T) {
+        for index in 0..self.sessions.len() {
+            if self.state.closed {
+                break;
+            }
+            if self.sessions[index].link.phase == SessionPhase::Open {
+                self.with_handler(t, index, |handler, view| handler.on_drain(view));
+            }
+        }
+    }
+
     /// Queues the WebTransport requests that waited for the peer's SETTINGS, which `service`
     /// then delivers.
     fn release_held(&self) {
@@ -1875,6 +2904,55 @@ impl<A: OwnedApplication> Core<A> {
 }
 
 impl State {
+    /// Returns whether a peer stream may be a WebTransport stream: the server serves WebTransport,
+    /// and the peer's SETTINGS enabled it or have not arrived.
+    fn webtransport_possible(&self) -> bool {
+        self.config.webtransport.is_some() && (self.wt.is_some() || !self.peer_settings)
+    }
+
+    /// Notes that the client's bidirectional stream with index `index` arrived.
+    fn arrive(&mut self, index: u64) {
+        if index >= self.next_request {
+            if index > self.next_request {
+                self.unarrived.push(self.next_request..index);
+            }
+            self.next_request = index + 1;
+            return;
+        }
+        let position = self.unarrived.partition_point(|range| range.end <= index);
+        let Some(range) = self
+            .unarrived
+            .get(position)
+            .filter(|range| range.contains(&index))
+        else {
+            return;
+        };
+        let (below, above) = (range.start..index, index + 1..range.end);
+        match (below.is_empty(), above.is_empty()) {
+            (true, true) => {
+                self.unarrived.remove(position);
+            }
+            (false, true) => self.unarrived[position] = below,
+            (true, false) => self.unarrived[position] = above,
+            (false, false) => {
+                self.unarrived[position] = below;
+                self.unarrived.insert(position + 1, above);
+            }
+        }
+    }
+
+    /// Returns whether the client's bidirectional stream with index `index` has arrived.
+    fn arrived(&self, index: u64) -> bool {
+        if index >= self.next_request {
+            return false;
+        }
+        let position = self.unarrived.partition_point(|range| range.end <= index);
+        !self
+            .unarrived
+            .get(position)
+            .is_some_and(|range| range.contains(&index))
+    }
+
     /// Returns the control stream's header and SETTINGS frame (RFC 9114).
     fn settings(&self) -> Bytes {
         let random = RandomState::new().hash_one(0u8);
@@ -1898,9 +2976,9 @@ impl State {
             .extended
             .then_some((SettingId::ENABLE_CONNECT_PROTOCOL, 1));
         let datagrams = config.datagrams.then_some((SettingId::H3_DATAGRAM, 1));
+        // Draft-17 sessions are not served, so SETTINGS_WT_ENABLED is left out.
         let webtransport = config.webtransport.into_iter().flat_map(|limits| {
             [
-                (SettingId::WT_ENABLED, 1),
                 (SettingId::ENABLE_WEBTRANSPORT, 1),
                 (SettingId::WT_INITIAL_MAX_DATA, limits.max_data),
                 (
@@ -1931,6 +3009,30 @@ impl State {
             .encode(&mut out)
             .expect("SETTINGS encodes");
         out.freeze()
+    }
+
+    /// Returns a HEADERS frame holding a response head with `status` and the fields `extra`.
+    fn response_head(&mut self, status: u16, extra: &[(&str, &str)]) -> Bytes {
+        let mut message = HttpMessage::new();
+        message
+            .set_status_code(status)
+            .expect("a session response status is valid");
+        for (name, value) in extra {
+            message.headers_mut().add(*name, *value);
+        }
+        fields::encode_response(
+            &self.qpack_encoder,
+            &message,
+            &mut self.names,
+            &mut self.out,
+        )
+        .expect("a final status encodes");
+        let block = self.out.split().freeze();
+        let header = self.frame_header(FrameType::HEADERS, block.len());
+        let mut frame = BytesMut::with_capacity(header.len() + block.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&block);
+        frame.freeze()
     }
 
     /// Pushes control stream bytes through the pull path.
@@ -2073,9 +3175,14 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
                                 verdict = Verdict::Connection(H3ErrorCode::STREAM_CREATION_ERROR);
                                 break;
                             }
-                            UniStreamHeader::Push { .. } | UniStreamHeader::Unknown(_) => {
-                                UniKind::Discard
+                            UniStreamHeader::WebTransport { session_id }
+                                if state.webtransport_possible() =>
+                            {
+                                UniKind::WebTransport(session_id)
                             }
+                            UniStreamHeader::Push { .. }
+                            | UniStreamHeader::WebTransport { .. }
+                            | UniStreamHeader::Unknown(_) => UniKind::Discard,
                         };
                         state.uni[index].kind = kind;
                         retyped = true;
@@ -2087,6 +3194,7 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
                     }
                 }
             }
+            state.uni[index].header_len += used as u64;
         }
         UniKind::Control(decoder) => {
             'segments: for segment in &state.segments {
@@ -2119,10 +3227,14 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
                             state.wt = state
                                 .config
                                 .webtransport
-                                .map(|local| wt_connection(local, &settings));
+                                .and_then(|local| wt_connection(local, &settings));
+                            decoder.set_webtransport(state.wt.is_some());
                         }
-                        // A client's GOAWAY limits pushes, and MAX_PUSH_ID permits them; the
-                        // server never pushes.
+                        // Draft-17 section 4.7: a GOAWAY also asks every WebTransport session
+                        // to end. What it says about pushes does not matter, as the server
+                        // never pushes.
+                        Ok(Some(Frame::Goaway(_))) => state.peer_goaway = true,
+                        // MAX_PUSH_ID permits pushes, which the server never sends.
                         Ok(Some(_)) => {}
                         Err(error) => {
                             verdict = Verdict::Connection(error.code());
@@ -2155,6 +3267,7 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
             }
         }
         UniKind::Discard => used = state.segments.iter().map(Bytes::len).sum(),
+        UniKind::WebTransport(_) => {}
     }
     state.segments.clear();
     drop(stream);
@@ -2247,6 +3360,9 @@ fn read_frames<T: Transport, E: OwnedExchange>(
 
     // Moved out of the state while the loop runs, since `on_headers` takes the whole state.
     let mut segments = mem::take(&mut state.segments);
+    // The WT_STREAM signal may start the stream but follow nothing, once the peer's SETTINGS
+    // negotiated WebTransport.
+    exchange.decoder.set_webtransport(state.wt.is_some());
     let mut verdict = Verdict::Continue;
     'segments: for segment in &segments {
         let mut position = 0;
@@ -2317,11 +3433,6 @@ fn on_data<E>(exchange: &mut Exchange<E>, data: Bytes) -> Verdict {
     }
     if len == 0 {
         return Verdict::Continue;
-    }
-    if let Wt::Session(session) = &mut exchange.wt {
-        // A WebTransport session's data stream carries capsules, which the session consumes.
-        exchange.overhead += len;
-        return session.read_capsules(data);
     }
     exchange.handed += len;
     exchange.body_events = true;
@@ -2418,34 +3529,32 @@ fn on_headers<E>(
     }
 }
 
-/// Returns what the peer's SETTINGS decide for WebTransport, given the server's `local` limits.
-/// A peer that sends the draft-17 codepoint, or neither codepoint, uses draft-17
-/// (draft-ietf-webtrans-http3-17). Session flow control is on only when both endpoints send a
-/// non-zero initial limit; a limit the peer omits is then 0.
-fn wt_connection(local: WtLimits, peer: &Settings) -> WtConnection {
+/// Returns what the peer's SETTINGS decide for WebTransport, given the server's `local` limits:
+/// draft-02 if the peer sends its codepoint, and otherwise nothing, since draft-02 is the one
+/// draft served. Session flow control is on only when both endpoints send a non-zero initial
+/// limit (draft-ietf-webtrans-http3-17); a limit the peer omits is then 0.
+fn wt_connection(local: WtLimits, peer: &Settings) -> Option<WtConnection> {
     let value = |id| peer.get(id).unwrap_or(0);
-    let version = if value(SettingId::ENABLE_WEBTRANSPORT) != 0 && value(SettingId::WT_ENABLED) == 0
-    {
-        WtVersion::Draft02
-    } else {
-        WtVersion::Draft17
-    };
+    if value(SettingId::ENABLE_WEBTRANSPORT) == 0 {
+        return None;
+    }
+    let version = WtDraft::Draft02;
     let peer_limits = WtLimits {
         max_data: value(SettingId::WT_INITIAL_MAX_DATA),
         max_streams_bidi: value(SettingId::WT_INITIAL_MAX_STREAMS_BIDI),
         max_streams_uni: value(SettingId::WT_INITIAL_MAX_STREAMS_UNI),
     };
-    WtConnection {
+    Some(WtConnection {
         version,
         flow_control: (local.opts_in() && peer_limits.opts_in()).then_some(peer_limits),
-    }
+    })
 }
 
 /// Returns the WebTransport draft whose upgrade token is `protocol`.
-fn wt_version(protocol: Option<&[u8]>) -> Option<WtVersion> {
+fn wt_version(protocol: Option<&[u8]>) -> Option<WtDraft> {
     match protocol? {
-        b"webtransport" => Some(WtVersion::Draft02),
-        b"webtransport-h3" => Some(WtVersion::Draft17),
+        b"webtransport" => Some(WtDraft::Draft02),
+        b"webtransport-h3" => Some(WtDraft::Draft17),
         _ => None,
     }
 }
@@ -2469,12 +3578,6 @@ fn end_ingress<E>(now: Instant, exchange: &mut Exchange<E>) -> Verdict {
         // RFC 9114: the stream ended before the request was complete.
         Ingress::Head => Verdict::Stream(H3ErrorCode::REQUEST_INCOMPLETE),
         Ingress::Body => {
-            // RFC 9297: a data stream that ends inside a capsule makes the message malformed.
-            if let Wt::Session(session) = &exchange.wt
-                && session.capsules.finish().is_err()
-            {
-                return Verdict::Stream(H3ErrorCode::MESSAGE_ERROR);
-            }
             if exchange
                 .content_length
                 .is_some_and(|expected| expected != exchange.received)
@@ -2514,6 +3617,114 @@ fn settle_credit<T: Transport, E>(t: &mut T, id: StreamId, exchange: &mut Exchan
             .is_ok()
     {
         exchange.consumed = target;
+    }
+}
+
+/// Parses the frames the session's stream has received and the capsules their DATA carries, and
+/// consumes every byte parsed: the session keeps none of them. Notes when the peer's half has been
+/// read to its FIN.
+fn read_session_stream<T: Transport, H>(
+    t: &mut T,
+    segments: &mut Vec<Bytes>,
+    session: &mut Session<H>,
+) -> Verdict {
+    let id = session.id;
+    let Ok(stream) = t.stream(id) else {
+        return Verdict::Continue;
+    };
+    let fin = stream.peer_finished();
+    segments.clear();
+    segments.extend(stream.readable().segments().cloned());
+    drop(stream);
+    let mut used = 0;
+    let mut verdict = Verdict::Continue;
+    'segments: for segment in segments.iter() {
+        let mut input = segment.clone();
+        while !input.is_empty() {
+            // Draft-17 section 6: nothing may follow WT_CLOSE_SESSION on the stream.
+            if session.peer_close.is_some() {
+                verdict = Verdict::Stream(H3ErrorCode::MESSAGE_ERROR);
+                break 'segments;
+            }
+            let before = input.len();
+            let frame = session.decoder.decode(&mut input);
+            used += before - input.len();
+            verdict = match frame {
+                Ok(None) => break,
+                Ok(Some(Frame::Data(data))) => read_capsules(
+                    &mut session.capsules,
+                    &mut session.link.credit,
+                    &mut session.peer_close,
+                    &mut session.peer_drain,
+                    data,
+                ),
+                // RFC 9114: a CONNECT stream carries only DATA after the head.
+                Ok(Some(Frame::Headers(_))) => Verdict::Connection(H3ErrorCode::FRAME_UNEXPECTED),
+                Ok(Some(_)) => Verdict::Continue,
+                Err(error) => Verdict::Connection(error.code()),
+            };
+            if verdict != Verdict::Continue {
+                break 'segments;
+            }
+        }
+    }
+    let total: usize = segments.iter().map(Bytes::len).sum();
+    if used > 0
+        && let Ok(mut stream) = t.stream(id)
+    {
+        let _ = stream.consume(used);
+    }
+    if verdict != Verdict::Continue || !fin || used < total {
+        return verdict;
+    }
+    if let Err(error) = session.decoder.finish() {
+        return Verdict::Connection(error.code());
+    }
+    // RFC 9297: a data stream that ends inside a capsule makes the message malformed.
+    if session.capsules.finish().is_err() {
+        return Verdict::Stream(H3ErrorCode::MESSAGE_ERROR);
+    }
+    session.ingress_done = true;
+    Verdict::Continue
+}
+
+/// Stages the session stream's pending bytes, then its FIN once they are all staged. Once the
+/// stream's send half has ended, nothing more goes out. Returns whether this staged the last byte
+/// of the response head.
+fn flush_session<T: Transport>(t: &mut T, link: &mut SessionLink) -> bool {
+    let head_left = link.head_left;
+    let sent = t.stream(link.id).ok().and_then(|mut stream| {
+        while let Some(front) = link.out.front_mut() {
+            let staged = stream.send(front).ok()?;
+            link.head_left = link.head_left.saturating_sub(staged);
+            if !front.is_empty() {
+                return Some(());
+            }
+            link.out.pop_front();
+        }
+        if link.fin_owed {
+            link.fin_staged = stream.finish().is_ok();
+            link.fin_owed = false;
+        }
+        Some(())
+    });
+    if sent.is_none() {
+        link.out.clear();
+        link.fin_owed = false;
+    }
+    head_left > 0 && link.head_left == 0
+}
+
+/// Stops the rest of a refused session request once its response is staged whole, as RFC 9114
+/// section 4.1 lets a server do with H3_NO_ERROR. The client's RESET_STREAM in answer then finds
+/// the response complete.
+fn stop_refused_request<T: Transport, H>(t: &mut T, session: &mut Session<H>) {
+    if !(session.stop_owed && session.link.fin_staged) {
+        return;
+    }
+    session.stop_owed = false;
+    if let Ok(mut stream) = t.stream(session.id) {
+        let _ = stream.stop_sending(app_code(H3ErrorCode::NO_ERROR));
     }
 }
 
@@ -2671,7 +3882,6 @@ fn produce<E: OwnedExchange, S: PullSink>(
                 return Ok(Stop::SinkLimited);
             }
         }
-        exchange.note_head_sent();
         let application = exchange
             .application
             .as_mut()
@@ -2960,6 +4170,11 @@ pub(crate) fn release<T: Transport>(t: &mut T, id: StreamId) {
             let _ = stream.consume(left);
         }
     }
+}
+
+/// Returns the WebTransport application error code that a peer's stream error code carries.
+fn wt_code(code: AppCode) -> Option<u32> {
+    H3ErrorCode::new(code.0.into_inner())?.webtransport_code()
 }
 
 pub(crate) fn app_code(code: H3ErrorCode) -> AppCode {

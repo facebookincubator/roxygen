@@ -303,6 +303,72 @@ pub(crate) fn request_order(message: &HttpMessage) -> SendOrder {
     }
 }
 
+/// Returns the protocols a WebTransport session request offers in its WT-Available-Protocols
+/// field, most preferred first. The field is a Structured Field List of Strings (RFC 9651), whose
+/// lines together make one list; parameters are ignored, and a member of another type, or a line
+/// that does not parse, makes the whole field ignored (draft-ietf-webtrans-http3-17).
+pub(crate) fn wt_available_protocols(message: &HttpMessage) -> Vec<String> {
+    let mut protocols = Vec::new();
+    let failed = message
+        .headers()
+        .for_each_value("wt-available-protocols", |line| {
+            !string_list(line, &mut protocols)
+        });
+    if failed {
+        protocols.clear();
+    }
+    protocols
+}
+
+/// Appends the members of one line of a Structured Field List of Strings to `out`. Returns false
+/// if the line does not parse or holds a member of another type.
+fn string_list(line: &[u8], out: &mut Vec<String>) -> bool {
+    let mut input = Sf { input: line, at: 0 };
+    input.skip(b" ");
+    if input.done() {
+        return true;
+    }
+    loop {
+        let Some(member) = input.string() else {
+            return false;
+        };
+        if input.parameters_with(Sf::rfc9651_bare_item).is_none() {
+            return false;
+        }
+        out.push(member);
+        input.skip(b" \t");
+        if input.done() {
+            return true;
+        }
+        if !input.eat(b',') {
+            return false;
+        }
+        input.skip(b" \t");
+        if input.done() {
+            return false;
+        }
+    }
+}
+
+/// Returns `value`, which holds printable ASCII alone, as a Structured Field String.
+pub(crate) fn sf_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+/// Returns whether `value` can be a Structured Field String: printable ASCII alone.
+pub(crate) fn sf_string_value(value: &str) -> bool {
+    value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+}
+
 /// The parameters of a `priority` field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Priority {
@@ -473,15 +539,90 @@ impl<'a> Sf<'a> {
         Some(item)
     }
 
+    /// Parses a String bare item and returns its value.
+    fn string(&mut self) -> Option<String> {
+        if !self.eat(b'"') {
+            return None;
+        }
+        let mut value = String::new();
+        loop {
+            match self.peek()? {
+                b'"' => {
+                    self.at += 1;
+                    return Some(value);
+                }
+                b'\\' => {
+                    self.at += 1;
+                    let escaped = self.peek()?;
+                    if !matches!(escaped, b'"' | b'\\') {
+                        return None;
+                    }
+                    value.push(char::from(escaped));
+                }
+                byte @ 0x20..=0x7e => value.push(char::from(byte)),
+                _ => return None,
+            }
+            self.at += 1;
+        }
+    }
+
     fn parameters(&mut self) -> Option<()> {
+        self.parameters_with(Self::bare_item)
+    }
+
+    /// Parses parameters whose values are bare items as `bare_item` parses them.
+    fn parameters_with(&mut self, bare_item: fn(&mut Self) -> Option<Item>) -> Option<()> {
         while self.eat(b';') {
             self.skip(b" ");
             self.key()?;
             if self.eat(b'=') {
-                self.bare_item()?;
+                bare_item(self)?;
             }
         }
         Some(())
+    }
+
+    /// Parses a bare item of RFC 9651, which adds Dates and Display Strings to RFC 8941's.
+    fn rfc9651_bare_item(&mut self) -> Option<Item> {
+        match self.peek()? {
+            b'@' => {
+                self.at += 1;
+                matches!(self.number()?, Item::Integer(_)).then_some(Item::Other)
+            }
+            b'%' => self.display_string(),
+            _ => self.bare_item(),
+        }
+    }
+
+    /// Parses a Display String: printable ASCII between `%"` and `"`, where `%` and two
+    /// lowercase hex digits stand for a byte, and the bytes are UTF-8 (RFC 9651).
+    fn display_string(&mut self) -> Option<Item> {
+        if !self.eat(b'%') || !self.eat(b'"') {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        loop {
+            match self.peek()? {
+                b'"' => {
+                    self.at += 1;
+                    return str::from_utf8(&bytes).is_ok().then_some(Item::Other);
+                }
+                b'%' => {
+                    let digits = self.input.get(self.at + 1..self.at + 3)?;
+                    let hex = |digit: u8| match digit {
+                        b'0'..=b'9' => Some(digit - b'0'),
+                        b'a'..=b'f' => Some(digit - b'a' + 10),
+                        _ => None,
+                    };
+                    bytes.push((hex(digits[0])? << 4) | hex(digits[1])?);
+                    self.at += 3;
+                    continue;
+                }
+                byte @ 0x20..=0x7e => bytes.push(byte),
+                _ => return None,
+            }
+            self.at += 1;
+        }
     }
 
     fn bare_item(&mut self) -> Option<Item> {

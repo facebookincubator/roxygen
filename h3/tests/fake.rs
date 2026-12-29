@@ -73,6 +73,16 @@ pub(crate) struct FakeStream {
     /// The allowance computations the session requested: `send_capacity` calls. A
     /// `send_parts_within` call carries an allowance and computes none.
     pub(crate) computations: Cell<usize>,
+    /// The offset below which the peer acknowledged every byte, as a test sets it.
+    pub(crate) acked: u64,
+    /// How many times the producer was woken through the stream.
+    pub(crate) producer_wakes: usize,
+    /// The final size of the receive half that the transport reports once the stream is reaped,
+    /// as a test sets it.
+    pub(crate) final_size: Option<u64>,
+    /// Whether the staged bytes and FIN are still unacknowledged, as in mvfstr's Data Sent.
+    /// `reset` does not consult it: it allows a reset after the FIN either way.
+    pub(crate) in_flight: bool,
 }
 
 impl FakeStream {
@@ -93,6 +103,10 @@ impl FakeStream {
             send_window: usize::MAX,
             capacity: usize::MAX,
             computations: Cell::new(0),
+            acked: 0,
+            producer_wakes: 0,
+            final_size: None,
+            in_flight: false,
         }
     }
 
@@ -159,6 +173,8 @@ pub(crate) struct FakeConn {
     pub(crate) max_datagram_size: usize,
     /// Datagram waker firings.
     pub(crate) datagram_wakes: Arc<AtomicUsize>,
+    /// The readable bytes of a stream that does not exist.
+    empty: BufQueue,
 }
 
 impl FakeConn {
@@ -186,6 +202,7 @@ impl FakeConn {
             datagrams: VecDeque::new(),
             max_datagram_size: 1200,
             datagram_wakes: Arc::new(AtomicUsize::new(0)),
+            empty: BufQueue::new(0),
         }
     }
 
@@ -329,6 +346,16 @@ impl Transport for FakeConn {
         self.streams.get_mut(&id).ok_or(StreamError::Closed)
     }
 
+    fn readable(&self, id: StreamId) -> &BufQueue {
+        self.streams
+            .get(&id)
+            .map_or(&self.empty, |stream| &stream.readable)
+    }
+
+    fn reaped_final_size(&self, id: StreamId) -> Option<u64> {
+        self.streams.get(&id).and_then(|stream| stream.final_size)
+    }
+
     fn stream_waker(&self, id: StreamId) -> Waker {
         self.stream_wakers.set(self.stream_wakers.get() + 1);
         self.stream_waker_for(id)
@@ -460,6 +487,18 @@ impl TransportStream for &mut FakeStream {
         }
         self.tracked = Some(offset);
         Ok(())
+    }
+
+    fn acked_end(&self) -> u64 {
+        self.acked
+    }
+
+    fn sent_end(&self) -> u64 {
+        self.sent.len() as u64
+    }
+
+    fn wake_producer(&mut self) {
+        self.producer_wakes += 1;
     }
 
     /// Stops the receive half and drops its readable bytes, unless every byte up to the FIN has

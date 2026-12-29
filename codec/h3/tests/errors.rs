@@ -61,3 +61,29 @@ fn reserved_error_codes_follow_0x1f_n_plus_0x21() {
         assert!(!H3ErrorCode::new(value).unwrap().is_grease(), "{value:#x}");
     }
 }
+
+#[test]
+fn webtransport_error_codes_map_into_their_reserved_range() {
+    assert_eq!(H3ErrorCode::WT_SESSION_GONE.as_u64(), 0x170d_7b68);
+    assert_eq!(
+        H3ErrorCode::WT_BUFFERED_STREAM_REJECTED.as_u64(),
+        0x3994_bd84
+    );
+    let first = 0x52e4_a40f_a8db;
+    let last = 0x52e5_ac98_3162;
+    assert_eq!(H3ErrorCode::webtransport(0).as_u64(), first);
+    assert_eq!(H3ErrorCode::webtransport(0x1d).as_u64(), first + 0x1d);
+    // The reserved code first + 0x1e is skipped, as is every 0x1f-th code after it.
+    assert_eq!(H3ErrorCode::webtransport(0x1e).as_u64(), first + 0x1f);
+    assert_eq!(H3ErrorCode::webtransport(u32::MAX).as_u64(), last);
+    for code in [0, 1, 0x1d, 0x1e, 0x1f, 1000, 0x7fff_ffff, u32::MAX] {
+        let mapped = H3ErrorCode::webtransport(code);
+        assert!(!mapped.is_grease(), "{code:#x}");
+        assert_eq!(mapped.webtransport_code(), Some(code), "{code:#x}");
+    }
+    // Codes outside the range, and the reserved codes inside it, carry no application code.
+    for value in [first - 1, last + 1, first + 0x1e, 0x0100, 0] {
+        let code = H3ErrorCode::new(value).unwrap();
+        assert_eq!(code.webtransport_code(), None, "{value:#x}");
+    }
+}
