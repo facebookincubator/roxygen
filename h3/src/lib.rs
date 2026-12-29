@@ -47,10 +47,16 @@ pub use session::H3ConfigError;
 pub use session::H3Session;
 #[cfg(target_os = "linux")]
 pub use session::H3Settings;
+#[cfg(target_os = "linux")]
+pub use session::WtLimits;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/allocations.rs"]
 mod allocations;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/capsule_helpers.rs"]
+mod capsule_helpers;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/fake.rs"]

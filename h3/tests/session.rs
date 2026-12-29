@@ -77,7 +77,10 @@ use roxygen_session::owned::OwnedExchange;
 use crate::H3ApplicationBuilder;
 use crate::H3ConfigError;
 use crate::H3Session;
+use crate::WtLimits;
 use crate::allocations::count_allocations;
+use crate::capsule_helpers::capsule;
+use crate::capsule_helpers::varint;
 use crate::codec::Frame;
 use crate::codec::FrameDecoder;
 use crate::codec::FrameLimits;
@@ -90,6 +93,7 @@ use crate::codec::StreamKind;
 use crate::codec::StreamType;
 use crate::codec::UniStreamHeader;
 use crate::codec::UniStreamHeaderDecoder;
+use crate::codec::VARINT_MAX;
 use crate::codec::encode_frame_header;
 use crate::fake::DataEdges;
 use crate::fake::FakeConn;
@@ -6523,6 +6527,14 @@ fn enable_datagrams_requires_extended_connect() {
         })
     );
     assert_eq!(datagram_builder().validate(), Ok(()));
+    // WebTransport turns on Extended CONNECT.
+    assert_eq!(
+        H3ApplicationBuilder::new()
+            .webtransport(WtLimits::default())
+            .enable_datagrams(true)
+            .validate(),
+        Ok(())
+    );
 }
 
 #[test]
@@ -7177,5 +7189,661 @@ fn a_quarter_stream_id_that_is_cut_short_or_out_of_range_is_a_datagram_error() {
         let mut h = datagram_harness();
         h.datagram(datagram);
         assert_eq!(h.closed(), closed, "{datagram:02x?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extended CONNECT and WebTransport.
+
+#[test]
+fn webtransport_settings_carry_the_draft17_and_draft02_codepoints() {
+    let limits = WtLimits {
+        max_data: 1 << 20,
+        max_streams_bidi: 0,
+        max_streams_uni: 16,
+    };
+    let (_, settings) = sent_settings(H3ApplicationBuilder::new().webtransport(limits));
+    assert_eq!(settings.get(SettingId::ENABLE_CONNECT_PROTOCOL), Some(1));
+    assert_eq!(settings.get(SettingId::WT_ENABLED), Some(1));
+    assert_eq!(settings.get(SettingId::ENABLE_WEBTRANSPORT), Some(1));
+    assert_eq!(settings.get(SettingId::WT_INITIAL_MAX_DATA), Some(1 << 20));
+    assert_eq!(
+        settings.get(SettingId::WT_INITIAL_MAX_STREAMS_UNI),
+        Some(16)
+    );
+    // A zero limit is the setting's default, and is left out.
+    assert_eq!(settings.get(SettingId::WT_INITIAL_MAX_STREAMS_BIDI), None);
+    // The QUIC connection has no datagrams, so SETTINGS_H3_DATAGRAM is not sent.
+    assert_eq!(settings.get(SettingId::H3_DATAGRAM), None);
+
+    let (_, settings) = sent_settings(H3ApplicationBuilder::new().enable_extended_connect(true));
+    assert_eq!(settings.get(SettingId::ENABLE_CONNECT_PROTOCOL), Some(1));
+    assert_eq!(settings.get(SettingId::WT_ENABLED), None);
+    assert_eq!(settings.get(SettingId::ENABLE_WEBTRANSPORT), None);
+
+    let (_, settings) = sent_settings(H3ApplicationBuilder::new());
+    assert_eq!(settings.get(SettingId::ENABLE_CONNECT_PROTOCOL), None);
+    assert_eq!(settings.get(SettingId::WT_ENABLED), None);
+}
+
+#[test]
+fn webtransport_limits_must_fit_their_capsules() {
+    let build = |limits: WtLimits| {
+        H3ApplicationBuilder::new()
+            .webtransport(limits)
+            .build(Host::tokio(), |_| Ok(TestApp::default()))
+            .err()
+    };
+    let out_of_range = |field| Some(H3ConfigError::OutOfRange { field });
+    // A stream count cannot exceed 2^60, and data must fit a variable-length integer.
+    assert_eq!(
+        build(WtLimits {
+            max_streams_bidi: (1 << 60) + 1,
+            ..WtLimits::default()
+        }),
+        out_of_range("webtransport.max_streams_bidi")
+    );
+    assert_eq!(
+        build(WtLimits {
+            max_streams_uni: (1 << 60) + 1,
+            ..WtLimits::default()
+        }),
+        out_of_range("webtransport.max_streams_uni")
+    );
+    assert_eq!(
+        build(WtLimits {
+            max_data: VARINT_MAX + 1,
+            ..WtLimits::default()
+        }),
+        out_of_range("webtransport.max_data")
+    );
+    let largest = WtLimits {
+        max_data: VARINT_MAX,
+        max_streams_bidi: 1 << 60,
+        max_streams_uni: 1 << 60,
+    };
+    assert_eq!(build(largest), None);
+}
+
+/// The response plan of a WebTransport session: a 200 head, then a body that never comes, so that
+/// the response stays open.
+fn wt_plan() -> Plan {
+    Plan {
+        headers: Vec::new(),
+        suspend: Some(Gate::default()),
+        ..Plan::default()
+    }
+}
+
+/// Builds a harness that serves WebTransport with `limits`, whose peer has not sent SETTINGS.
+fn wt_harness(limits: WtLimits) -> Harness {
+    let mut h = Harness::with_plan(H3ApplicationBuilder::new().webtransport(limits), wt_plan());
+    h.event(ConnEvent::Connected);
+    h
+}
+
+/// Opens the peer's control stream with SETTINGS holding `entries`.
+fn peer_settings(h: &mut Harness, entries: &[(SettingId, u64)]) {
+    let mut settings = Settings::new();
+    for &(id, value) in entries {
+        settings.set(id, value).unwrap();
+    }
+    h.receive(client_uni(0), &control_stream(&settings), false);
+}
+
+/// Returns the HEADERS frame of an extended CONNECT with `:protocol` `protocol`.
+fn wt_connect(protocol: &str) -> Vec<u8> {
+    headers_frame(&[
+        (":method", "CONNECT"),
+        (":protocol", protocol),
+        (":scheme", "https"),
+        (":authority", "example.com"),
+        (":path", "/moq"),
+    ])
+}
+
+/// Returns whether the application received the request on stream `id`.
+fn delivered(h: &Harness, id: StreamId) -> bool {
+    h.log().iter().any(
+        |event| matches!(event, Ev::Request { id: delivered, .. } if *delivered == http_id(id)),
+    )
+}
+
+#[test]
+fn webtransport_requests_wait_for_the_peer_settings() {
+    let mut h = wt_harness(WtLimits::default());
+    let (session, websocket) = (client_bidi(0), client_bidi(1));
+    h.receive(session, &wt_connect("webtransport-h3"), false);
+    // Another extended CONNECT does not wait.
+    h.receive(websocket, &wt_connect("websocket"), false);
+    assert!(!delivered(&h, session));
+    assert!(delivered(&h, websocket));
+    assert_eq!(h.session.core.webtransport(session), None);
+
+    peer_settings(&mut h, &[]);
+    assert!(delivered(&h, session));
+    assert_eq!(h.conn.get(session).reset, None);
+}
+
+#[test]
+fn the_peer_settings_choose_the_webtransport_draft() {
+    // Each draft's upgrade token opens a session when the peer's SETTINGS choose that draft: the
+    // draft-17 codepoint chooses draft-17, the draft-02 codepoint alone chooses draft-02, and
+    // neither chooses draft-17. The other token is a plain extended CONNECT.
+    let draft02 = &[(SettingId::ENABLE_WEBTRANSPORT, 1)][..];
+    let both = &[
+        (SettingId::ENABLE_WEBTRANSPORT, 1),
+        (SettingId::WT_ENABLED, 1),
+    ][..];
+    for (settings, token, other) in [
+        (draft02, "webtransport", "webtransport-h3"),
+        (both, "webtransport-h3", "webtransport"),
+        (&[][..], "webtransport-h3", "webtransport"),
+    ] {
+        let mut h = wt_harness(WtLimits::default());
+        peer_settings(&mut h, settings);
+        let (plain, session) = (client_bidi(0), client_bidi(1));
+        h.receive(plain, &wt_connect(other), false);
+        h.receive(session, &wt_connect(token), false);
+        assert!(
+            delivered(&h, plain) && delivered(&h, session),
+            "{settings:?}"
+        );
+        assert_eq!(h.session.core.webtransport(plain), None, "{settings:?}");
+        assert_eq!(
+            h.session.core.webtransport(session),
+            Some(None),
+            "{settings:?}"
+        );
+    }
+}
+
+/// Checks that the WebTransport request on `id` was reset with H3_REQUEST_REJECTED, as a request
+/// that was not processed.
+fn assert_rejected(h: &mut Harness, id: StreamId) {
+    let rejected = Some(H3ErrorCode::REQUEST_REJECTED.as_u64());
+    assert_eq!(h.conn.get(id).reset, rejected);
+    assert_eq!(h.conn.get(id).stop_sending, rejected);
+    assert!(!delivered(h, id));
+    assert!(h.log().contains(&Ev::Cancel {
+        id: http_id(id),
+        code: HttpErrorCode::REFUSED_STREAM,
+        peer: false
+    }));
+}
+
+#[test]
+fn omitted_webtransport_settings_leave_one_session_per_connection() {
+    // The server offers session flow control and the peer's SETTINGS omit it, so it is off.
+    let limits = WtLimits {
+        max_data: 1 << 16,
+        max_streams_bidi: 4,
+        max_streams_uni: 4,
+    };
+    let mut h = wt_harness(limits);
+    peer_settings(&mut h, &[(SettingId::WT_ENABLED, 1)]);
+    let (first, second, third) = (client_bidi(0), client_bidi(1), client_bidi(2));
+    h.receive(first, &wt_connect("webtransport-h3"), false);
+    assert_eq!(h.session.core.webtransport(first), Some(None));
+    assert!(h.pull(first, 1 << 16).0.is_pending());
+    assert!(matches!(&h.response(first)[..], [Part::Headers(_)]));
+
+    h.receive(second, &wt_connect("webtransport-h3"), false);
+    assert_rejected(&mut h, second);
+    assert_eq!(h.session.core.webtransport(second), None);
+
+    // Once the first session ends, the connection takes another.
+    h.ready_edge(
+        first,
+        StreamReady::Reset {
+            code: app(H3ErrorCode::REQUEST_CANCELLED.as_u64()),
+            final_size: 0,
+        },
+    );
+    h.receive(third, &wt_connect("webtransport-h3"), false);
+    assert_eq!(h.conn.get(third).reset, None);
+    assert_eq!(h.session.core.webtransport(third), Some(None));
+}
+
+#[test]
+fn only_one_side_opting_in_leaves_webtransport_flow_control_off() {
+    let offer = WtLimits {
+        max_data: 1 << 16,
+        ..WtLimits::default()
+    };
+    let peer_offer = [
+        (SettingId::WT_ENABLED, 1),
+        (SettingId::WT_INITIAL_MAX_DATA, 5000),
+        (SettingId::WT_INITIAL_MAX_STREAMS_BIDI, 3),
+    ];
+    // The server alone opts in, then the peer alone.
+    for (local, peer) in [
+        (offer, &[(SettingId::WT_ENABLED, 1)][..]),
+        (WtLimits::default(), &peer_offer[..]),
+    ] {
+        let mut h = wt_harness(local);
+        peer_settings(&mut h, peer);
+        h.receive(client_bidi(0), &wt_connect("webtransport-h3"), false);
+        assert_eq!(h.session.core.webtransport(client_bidi(0)), Some(None));
+        h.receive(client_bidi(1), &wt_connect("webtransport-h3"), false);
+        assert_rejected(&mut h, client_bidi(1));
+    }
+
+    // Both opt in: flow control is on, a limit the peer omitted is 0, and sessions share the
+    // connection.
+    let mut h = wt_harness(offer);
+    peer_settings(&mut h, &peer_offer);
+    let credit = WtLimits {
+        max_data: 5000,
+        max_streams_bidi: 3,
+        max_streams_uni: 0,
+    };
+    for id in [client_bidi(0), client_bidi(1)] {
+        h.receive(id, &wt_connect("webtransport-h3"), false);
+        assert_eq!(h.conn.get(id).reset, None);
+        assert_eq!(h.session.core.webtransport(id), Some(Some(credit)));
+    }
+}
+
+#[test]
+fn without_flow_control_capsules_are_ignored_and_kept_from_the_body() {
+    let mut h = wt_harness(WtLimits {
+        max_data: 1 << 16,
+        ..WtLimits::default()
+    });
+    peer_settings(&mut h, &[(SettingId::WT_ENABLED, 1)]);
+    let id = client_bidi(0);
+    let head = wt_connect("webtransport-h3");
+    h.receive(id, &head, false);
+    assert!(h.pull(id, 1 << 16).0.is_pending());
+    assert!(matches!(&h.response(id)[..], [Part::Headers(_)]));
+
+    // Credit capsules that lower a limit would be errors under flow control.
+    let capsules = [
+        capsule(0x190b_4d3d, &varint(0)),
+        capsule(0x190b_4d3f, &varint(0)),
+        capsule(0x190b_4d41, &varint(9)),
+        capsule(0x2843, &[0, 0, 0, 0]),
+    ]
+    .concat();
+    let data = data_frame(&capsules);
+    h.receive(id, &data, false);
+    assert_eq!(h.conn.get(id).reset, None);
+    assert_eq!(h.session.core.webtransport(id), Some(None));
+    // The session consumed the capsules, and the request body has nothing to read.
+    assert_eq!(h.conn.get(id).consumed, (head.len() + data.len()) as u64);
+    let Poll::Ready(Ok(event)) = h.read_body(id, 1 << 20) else {
+        panic!("the body read answers at once");
+    };
+    assert!(matches!(event.into_kind(), HttpBodyEventKind::Suspend(_)));
+}
+
+/// Opens a WebTransport session on `id` whose 200 response has gone out.
+fn accepted_session(h: &mut Harness, id: StreamId) {
+    h.receive(id, &wt_connect("webtransport-h3"), false);
+    assert!(h.pull(id, 1 << 16).0.is_pending());
+    assert!(matches!(&h.response(id)[..], [Part::Headers(_)]));
+}
+
+#[test]
+fn a_limit_the_peer_omitted_is_0_until_a_capsule_raises_it() {
+    let mut h = wt_harness(WtLimits {
+        max_data: 1 << 16,
+        ..WtLimits::default()
+    });
+    peer_settings(
+        &mut h,
+        &[
+            (SettingId::WT_ENABLED, 1),
+            (SettingId::WT_INITIAL_MAX_DATA, 5000),
+        ],
+    );
+    let id = client_bidi(0);
+    accepted_session(&mut h, id);
+    let mut credit = WtLimits {
+        max_data: 5000,
+        max_streams_bidi: 0,
+        max_streams_uni: 0,
+    };
+    assert_eq!(h.session.core.webtransport(id), Some(Some(credit)));
+
+    h.receive(id, &data_frame(&capsule(0x190b_4d40, &varint(5))), false);
+    credit.max_streams_uni = 5;
+    assert_eq!(h.session.core.webtransport(id), Some(Some(credit)));
+
+    // Capsules split across DATA frames.
+    let capsules = [
+        capsule(0x190b_4d3f, &varint(2)),
+        capsule(0x190b_4d3d, &varint(6000)),
+    ]
+    .concat();
+    let (first, second) = capsules.split_at(3);
+    h.receive(id, &data_frame(first), false);
+    h.receive(id, &data_frame(second), false);
+    credit.max_streams_bidi = 2;
+    credit.max_data = 6000;
+    assert_eq!(h.session.core.webtransport(id), Some(Some(credit)));
+
+    // The blocked capsules grant nothing.
+    let blocked = [
+        capsule(0x190b_4d41, &varint(6000)),
+        capsule(0x190b_4d43, &varint(2)),
+        capsule(0x190b_4d44, &varint(5)),
+    ]
+    .concat();
+    h.receive(id, &data_frame(&blocked), false);
+    assert_eq!(h.session.core.webtransport(id), Some(Some(credit)));
+    assert_eq!(h.conn.get(id).reset, None);
+}
+
+#[test]
+fn capsules_that_arrive_before_the_2xx_response_apply_only_after_it() {
+    let gate = Gate::default();
+    let plan = Plan {
+        head_gate: Some(gate.clone()),
+        ..wt_plan()
+    };
+    let limits = WtLimits {
+        max_data: 1 << 16,
+        ..WtLimits::default()
+    };
+    let mut h = Harness::with_plan(H3ApplicationBuilder::new().webtransport(limits), plan);
+    h.event(ConnEvent::Connected);
+    // The capsule comes with the request, ahead of the peer's SETTINGS.
+    let id = client_bidi(0);
+    let head = wt_connect("webtransport-h3");
+    let data = data_frame(&capsule(0x190b_4d3d, &varint(9000)));
+    h.receive(id, &[head.clone(), data.clone()].concat(), false);
+    peer_settings(
+        &mut h,
+        &[
+            (SettingId::WT_ENABLED, 1),
+            (SettingId::WT_INITIAL_MAX_DATA, 5000),
+        ],
+    );
+    let initial = WtLimits {
+        max_data: 5000,
+        ..WtLimits::default()
+    };
+    assert_eq!(h.session.core.webtransport(id), Some(Some(initial)));
+    assert_eq!(h.conn.get(id).consumed, head.len() as u64);
+    let Poll::Ready(Ok(event)) = h.read_body(id, 1 << 20) else {
+        panic!("the body read answers at once");
+    };
+    assert!(matches!(event.into_kind(), HttpBodyEventKind::Suspend(_)));
+
+    gate.open();
+    assert!(h.pull(id, 1 << 16).0.is_pending());
+    assert!(matches!(&h.response(id)[..], [Part::Headers(_)]));
+    h.poll_session();
+    let raised = WtLimits {
+        max_data: 9000,
+        ..initial
+    };
+    assert_eq!(h.session.core.webtransport(id), Some(Some(raised)));
+    assert_eq!(h.conn.get(id).consumed, (head.len() + data.len()) as u64);
+
+    // A session the application rejects is no session, and its capsules are not processed.
+    h.app.0.borrow_mut().plan = Plan {
+        status: 404,
+        headers: Vec::new(),
+        body: Bytes::new(),
+        ..Plan::default()
+    };
+    let rejected = client_bidi(1);
+    h.receive(rejected, &[head, data].concat(), false);
+    assert_eq!(h.session.core.webtransport(rejected), Some(Some(initial)));
+    h.pull_all(rejected, 1 << 16);
+    assert_eq!(h.session.core.webtransport(rejected), None);
+    h.poll_session();
+    assert_eq!(
+        h.conn.get(rejected).stop_sending,
+        Some(H3ErrorCode::NO_ERROR.as_u64())
+    );
+    assert_eq!(h.session.core.webtransport(id), Some(Some(raised)));
+}
+
+#[test]
+fn zero_limits_followed_by_credit_capsules() {
+    let mut h = wt_harness(WtLimits {
+        max_data: 1 << 16,
+        ..WtLimits::default()
+    });
+    // The peer opts in with one stream and sends its other limits as 0.
+    peer_settings(
+        &mut h,
+        &[
+            (SettingId::WT_ENABLED, 1),
+            (SettingId::WT_INITIAL_MAX_DATA, 0),
+            (SettingId::WT_INITIAL_MAX_STREAMS_BIDI, 1),
+            (SettingId::WT_INITIAL_MAX_STREAMS_UNI, 0),
+        ],
+    );
+    let id = client_bidi(0);
+    accepted_session(&mut h, id);
+    let capsules = [
+        capsule(0x190b_4d3d, &varint(1)),
+        capsule(0x190b_4d40, &varint(1 << 60)),
+        capsule(0x190b_4d44, &varint(1 << 60)),
+    ]
+    .concat();
+    h.receive(id, &data_frame(&capsules), false);
+    let credit = WtLimits {
+        max_data: 1,
+        max_streams_bidi: 1,
+        max_streams_uni: 1 << 60,
+    };
+    assert_eq!(h.session.core.webtransport(id), Some(Some(credit)));
+    assert_eq!(h.conn.get(id).reset, None);
+
+    // A limit that does not grow, a stream count above 2^60, or a blocked count above it closes
+    // the session with WT_FLOW_CONTROL_ERROR.
+    let flow_control_error = Some(0x045d_4487);
+    let raised = capsule(0x190b_4d3d, &varint(10));
+    for (index, bad) in [
+        capsule(0x190b_4d3d, &varint(0)),
+        [raised.clone(), capsule(0x190b_4d3d, &varint(10))].concat(),
+        [raised.clone(), capsule(0x190b_4d3d, &varint(9))].concat(),
+        capsule(0x190b_4d3f, &varint(1)),
+        capsule(0x190b_4d40, &varint(0)),
+        capsule(0x190b_4d40, &varint((1 << 60) + 1)),
+        capsule(0x190b_4d43, &varint((1 << 60) + 1)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session = client_bidi(1 + index as u64);
+        accepted_session(&mut h, session);
+        h.receive(session, &data_frame(&bad), false);
+        assert_eq!(h.conn.get(session).reset, flow_control_error, "{bad:x?}");
+        assert_eq!(h.session.core.webtransport(session), None, "{bad:x?}");
+    }
+    assert_eq!(h.session.core.webtransport(id), Some(Some(credit)));
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
+fn malformed_and_truncated_capsules_are_malformed_messages() {
+    let message_error = Some(H3ErrorCode::MESSAGE_ERROR.as_u64());
+    let malformed = data_frame(&capsule(0x190b_4d3d, &[0x05, 0x00]));
+    let whole = capsule(0x190b_4d3d, &varint(6000));
+    let truncated = data_frame(&whole[..whole.len() - 1]);
+
+    let mut h = wt_harness(WtLimits {
+        max_data: 1 << 16,
+        ..WtLimits::default()
+    });
+    peer_settings(
+        &mut h,
+        &[
+            (SettingId::WT_ENABLED, 1),
+            (SettingId::WT_INITIAL_MAX_DATA, 5000),
+        ],
+    );
+    let (first, second, third) = (client_bidi(0), client_bidi(1), client_bidi(2));
+    accepted_session(&mut h, first);
+    h.receive(first, &malformed, false);
+    assert_eq!(h.conn.get(first).reset, message_error);
+    accepted_session(&mut h, second);
+    h.receive(second, &truncated, true);
+    assert_eq!(h.conn.get(second).reset, message_error);
+    // A data stream may end between capsules.
+    accepted_session(&mut h, third);
+    h.receive(third, &data_frame(&whole), true);
+    assert_eq!(h.conn.get(third).reset, None);
+    let credit = WtLimits {
+        max_data: 6000,
+        ..WtLimits::default()
+    };
+    assert_eq!(h.session.core.webtransport(third), Some(Some(credit)));
+
+    // Without flow control its capsules are ignored even when malformed, but a data stream that
+    // ends inside a capsule is still a malformed message.
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, &[(SettingId::WT_ENABLED, 1)]);
+    let id = client_bidi(0);
+    accepted_session(&mut h, id);
+    h.receive(id, &malformed, false);
+    assert_eq!(h.conn.get(id).reset, None);
+    h.receive(id, &truncated, true);
+    assert_eq!(h.conn.get(id).reset, message_error);
+}
+
+#[test]
+fn a_session_closed_on_either_side_frees_the_connection_for_another() {
+    // A session ends when its CONNECT stream closes on either side, so without flow control the
+    // connection then takes the next one.
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, &[(SettingId::WT_ENABLED, 1)]);
+    let (first, second, third) = (client_bidi(0), client_bidi(1), client_bidi(2));
+    // The client closes the first session with its FIN, and the server's side stays open.
+    accepted_session(&mut h, first);
+    h.receive(first, &[], true);
+    assert!(!h.conn.get(first).finished);
+
+    // The second session's response ends at once: the server closes it with its FIN, and the
+    // client's side stays open.
+    h.app.0.borrow_mut().plan = Plan {
+        headers: Vec::new(),
+        body: Bytes::new(),
+        ..Plan::default()
+    };
+    h.receive(second, &wt_connect("webtransport-h3"), false);
+    assert_eq!(h.conn.get(second).reset, None);
+    assert_eq!(h.session.core.webtransport(second), Some(None));
+    h.pull_all(second, 1 << 16);
+    assert!(h.conn.get(second).finished);
+
+    h.receive(third, &wt_connect("webtransport-h3"), false);
+    assert_eq!(h.conn.get(third).reset, None);
+    assert_eq!(h.session.core.webtransport(third), Some(None));
+}
+
+#[test]
+fn a_held_request_that_opens_no_session_gets_the_bytes_behind_its_head() {
+    // The draft-02 token on a connection whose peer chooses draft-17 is a plain extended CONNECT.
+    // Its body and FIN arrived while it waited for the peer's SETTINGS, and reach the
+    // application once they come, with no other stream edge.
+    let mut h = wt_harness(WtLimits::default());
+    let id = client_bidi(0);
+    let request = [wt_connect("webtransport"), data_frame(b"early")].concat();
+    h.receive(id, &request, true);
+    assert!(!delivered(&h, id));
+    peer_settings(&mut h, &[(SettingId::WT_ENABLED, 1)]);
+    assert!(delivered(&h, id));
+    assert_eq!(h.session.core.webtransport(id), None);
+    assert_eq!(read_all(&mut h, id), (b"early".to_vec(), None));
+}
+
+#[test]
+fn capsules_wait_until_the_whole_2xx_head_has_gone_out() {
+    let mut h = wt_harness(WtLimits {
+        max_data: 1 << 16,
+        ..WtLimits::default()
+    });
+    peer_settings(
+        &mut h,
+        &[
+            (SettingId::WT_ENABLED, 1),
+            (SettingId::WT_INITIAL_MAX_DATA, 5000),
+        ],
+    );
+    let id = client_bidi(0);
+    let head = wt_connect("webtransport-h3");
+    let data = data_frame(&capsule(0x190b_4d3d, &varint(9000)));
+    h.receive(id, &[head.clone(), data.clone()].concat(), false);
+    let initial = WtLimits {
+        max_data: 5000,
+        ..WtLimits::default()
+    };
+    // A one-byte allowance takes only the first byte of the 200 response's HEADERS frame.
+    assert!(h.pull(id, 1).0.is_ready());
+    assert_eq!(h.conn.get(id).sent.len(), 1);
+    h.poll_session();
+    assert_eq!(h.session.core.webtransport(id), Some(Some(initial)));
+    assert_eq!(h.conn.get(id).consumed, head.len() as u64);
+
+    h.pull_all(id, 1 << 16);
+    assert!(matches!(&h.response(id)[..], [Part::Headers(_)]));
+    h.poll_session();
+    let raised = WtLimits {
+        max_data: 9000,
+        ..initial
+    };
+    assert_eq!(h.session.core.webtransport(id), Some(Some(raised)));
+    assert_eq!(h.conn.get(id).consumed, (head.len() + data.len()) as u64);
+}
+
+#[test]
+fn a_session_request_names_an_https_resource_with_an_authority() {
+    // Both drafts require a session's extended CONNECT to carry `:scheme` https and an
+    // `:authority`. A request for a session that breaks this is malformed.
+    let http = |protocol| {
+        headers_frame(&[
+            (":method", "CONNECT"),
+            (":protocol", protocol),
+            (":scheme", "http"),
+            (":authority", "example.com"),
+            (":path", "/moq"),
+        ])
+    };
+    let host_only = |protocol| {
+        headers_frame(&[
+            (":method", "CONNECT"),
+            (":protocol", protocol),
+            (":scheme", "https"),
+            (":path", "/moq"),
+            ("host", "example.com"),
+        ])
+    };
+    let message_error = Some(H3ErrorCode::MESSAGE_ERROR.as_u64());
+    let draft02 = &[(SettingId::ENABLE_WEBTRANSPORT, 1)][..];
+    let draft17 = &[(SettingId::WT_ENABLED, 1)][..];
+    for (settings, token, other) in [
+        (draft17, "webtransport-h3", "webtransport"),
+        (draft02, "webtransport", "webtransport-h3"),
+    ] {
+        let mut h = wt_harness(WtLimits::default());
+        // One request arrives before the peer's SETTINGS, and waits for them.
+        let held = client_bidi(0);
+        h.receive(held, &http(token), false);
+        peer_settings(&mut h, settings);
+        assert_eq!(h.conn.get(held).reset, message_error, "{token}");
+        for (index, request) in [host_only(token), http(token)].into_iter().enumerate() {
+            let id = client_bidi(1 + index as u64);
+            h.receive(id, &request, false);
+            assert_eq!(h.conn.get(id).reset, message_error, "{token}");
+        }
+        for id in [held, client_bidi(1), client_bidi(2)] {
+            assert!(!delivered(&h, id), "{token}");
+        }
+        // The other draft's token is a plain extended CONNECT, which the rule does not cover.
+        let plain = client_bidi(3);
+        h.receive(plain, &http(other), false);
+        assert!(delivered(&h, plain), "{token}");
+        assert_eq!(h.session.core.webtransport(plain), None, "{token}");
+        let session = client_bidi(4);
+        h.receive(session, &wt_connect(token), false);
+        assert_eq!(h.session.core.webtransport(session), Some(None), "{token}");
     }
 }

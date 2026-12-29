@@ -19,9 +19,11 @@
 //! - [`Settings`] holds the parameters of a SETTINGS frame, and [`H3ErrorCode`] the error codes.
 //! - [`varint`] reads and writes QUIC variable-length integers, such as the quarter stream ID that
 //!   starts an HTTP datagram.
+//! - [`CapsuleDecoder`] parses the capsules (RFC 9297) of a WebTransport session's data stream.
 //! - The `grease` constructors pick reserved values of the form `0x1f * N + 0x21`, which a peer
 //!   must ignore, for exercising its handling of unknown values.
 
+mod capsule;
 mod decoder;
 mod error;
 mod frame;
@@ -29,6 +31,10 @@ mod settings;
 mod stream;
 pub mod varint;
 
+pub use capsule::Capsule;
+pub use capsule::CapsuleDecoder;
+pub use capsule::CapsuleError;
+pub use capsule::CapsuleType;
 pub use decoder::FrameDecoder;
 pub use decoder::FrameLimits;
 pub use decoder::Role;
@@ -66,3 +72,7 @@ mod settings_contract;
 #[cfg(test)]
 #[path = "../tests/stream_types.rs"]
 mod stream_types_contract;
+
+#[cfg(test)]
+#[path = "../tests/capsules.rs"]
+mod capsules_contract;

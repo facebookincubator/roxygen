@@ -167,6 +167,21 @@ impl<E> ExchangeTable<E> {
         Some(exchange)
     }
 
+    /// Returns every exchange present with its stream, in ascending stream order.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (StreamId, &Exchange<E>)> {
+        let side = self
+            .side
+            .iter()
+            .map(|(index, exchange)| (*index, &**exchange));
+        let window = (self.base..)
+            .zip(&self.window)
+            .filter_map(|(index, slot)| Some((index, slot.as_deref()?)));
+        side.chain(window).map(|(index, exchange)| {
+            let id = StreamId::new(Side::Client, Dir::Bi, index).expect("a stream index fits");
+            (id, exchange)
+        })
+    }
+
     /// Takes every exchange out, in ascending stream order.
     pub(super) fn drain(&mut self) -> impl Iterator<Item = Box<Exchange<E>>> {
         self.occupied = 0;
@@ -333,6 +348,26 @@ impl<E> ExchangeTable<E> {
                 "a lookup of stream index {index} finds the exchange at its position"
             );
         }
+        let mut iterated = 0;
+        let mut last = None;
+        for (id, exchange) in self.iter() {
+            assert_eq!(
+                self.find(id).map(ptr::from_ref),
+                Some(ptr::from_ref(exchange)),
+                "iteration yields stream index {} with its exchange",
+                id.index()
+            );
+            assert!(
+                last < Some(id.index()),
+                "iteration goes in ascending stream order"
+            );
+            last = Some(id.index());
+            iterated += 1;
+        }
+        assert_eq!(
+            iterated, self.occupied,
+            "iteration yields every exchange present"
+        );
         self.census.set(census);
         assert!(
             self.window.len() <= self.bound,

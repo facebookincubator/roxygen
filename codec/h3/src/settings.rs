@@ -32,6 +32,20 @@ impl SettingId {
     pub const ENABLE_CONNECT_PROTOCOL: Self = Self(0x08);
     /// Whether the sender accepts HTTP Datagrams (RFC 9297). Defaults to 0.
     pub const H3_DATAGRAM: Self = Self(0x33);
+    /// WebTransport support, in the codepoint of draft-ietf-webtrans-http3-17. Defaults to 0.
+    pub const WT_ENABLED: Self = Self(0x20b8_933b);
+    /// WebTransport support, in the codepoint of draft-ietf-webtrans-http3-02, which Chrome
+    /// speaks. Defaults to 0.
+    pub const ENABLE_WEBTRANSPORT: Self = Self(0x2b60_3742);
+    /// The WebTransport session data limit the sender grants at the start of each session.
+    /// Defaults to 0.
+    pub const WT_INITIAL_MAX_DATA: Self = Self(0x2b61);
+    /// The unidirectional streams the sender lets each WebTransport session open at its start.
+    /// Defaults to 0.
+    pub const WT_INITIAL_MAX_STREAMS_UNI: Self = Self(0x2b64);
+    /// The bidirectional streams the sender lets each WebTransport session open at its start.
+    /// Defaults to 0.
+    pub const WT_INITIAL_MAX_STREAMS_BIDI: Self = Self(0x2b65);
 
     /// Returns whether this is one of the HTTP/2 settings that HTTP/3 reserves: ENABLE_PUSH,
     /// MAX_CONCURRENT_STREAMS, INITIAL_WINDOW_SIZE or MAX_FRAME_SIZE.

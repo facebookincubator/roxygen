@@ -426,6 +426,7 @@ mod reference {
                 content_length: self.content_length,
                 connect: self.method == Some(Method::Connect),
                 head_request: self.method == Some(Method::Head),
+                authority: self.authority == Some(false),
             })
         }
     }
@@ -516,6 +517,7 @@ enum Outcome {
         content_length: Option<u64>,
         connect: bool,
         head_request: bool,
+        authority: bool,
     },
     Refused(FieldError),
 }
@@ -536,6 +538,7 @@ fn outcome(result: Result<RequestHead, FieldError>) -> Outcome {
                 content_length: head.content_length,
                 connect: head.connect,
                 head_request: head.head_request,
+                authority: head.authority,
             }
         }
         Err(error) => Outcome::Refused(error),

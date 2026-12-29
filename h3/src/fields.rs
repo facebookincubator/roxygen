@@ -205,6 +205,8 @@ pub(crate) struct RequestHead {
     pub(crate) connect: bool,
     /// A HEAD request, whose response does not carry content (RFC 9110).
     pub(crate) head_request: bool,
+    /// Whether the request named its authority in `:authority`, not only in `host`.
+    pub(crate) authority: bool,
 }
 
 /// Decodes and validates the request head in `block`, sent on the request stream with QUIC stream
@@ -1242,6 +1244,7 @@ impl RequestBuilder {
             content_length: self.content_length,
             connect: self.method == Some(Method::Connect),
             head_request: self.method == Some(Method::Head),
+            authority: self.authority == Some(false),
         })
     }
 }

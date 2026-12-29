@@ -85,6 +85,8 @@ use roxygen_session::owned::OwnedApplication;
 use roxygen_session::owned::OwnedExchange;
 use thiserror::Error;
 
+use crate::codec::Capsule;
+use crate::codec::CapsuleDecoder;
 use crate::codec::Frame;
 use crate::codec::FrameDecoder;
 use crate::codec::FrameLimits;
@@ -168,6 +170,9 @@ const MAX_UNSENT_DECODER_BYTES: usize = 64 << 10;
 /// it is lost, before the connection closes.
 const QUIESCE_CLOSE_DELAY: Duration = Duration::from_secs(1);
 
+/// The most streams of one kind a WebTransport session can be granted: stream IDs end at 2^62.
+const MAX_WT_STREAMS: u64 = 1 << 60;
+
 /// Why [`H3ApplicationBuilder`] or [`H3ClientSettingsBuilder`] refused its settings.
 ///
 /// [`H3ClientSettingsBuilder`]: crate::client::H3ClientSettingsBuilder
@@ -192,6 +197,23 @@ pub enum H3ConfigError {
     },
 }
 
+/// The session flow-control limits of WebTransport over HTTP/3 (draft-ietf-webtrans-http3-17):
+/// the stream data one session may send, and the streams of each kind it may open.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WtLimits {
+    pub max_data: u64,
+    pub max_streams_bidi: u64,
+    pub max_streams_uni: u64,
+}
+
+impl WtLimits {
+    /// Returns whether any limit is non-zero, which is how an endpoint opts in to session flow
+    /// control.
+    fn opts_in(self) -> bool {
+        self.max_data != 0 || self.max_streams_bidi != 0 || self.max_streams_uni != 0
+    }
+}
+
 /// The limits of an HTTP/3 session.
 #[derive(Clone, Debug)]
 struct Config {
@@ -202,6 +224,7 @@ struct Config {
     connect: ConnectForms,
     datagrams: bool,
     transport: Arc<TransportConfig>,
+    webtransport: Option<WtLimits>,
 }
 
 /// A builder for an [`H3Application`].
@@ -214,6 +237,7 @@ pub struct H3ApplicationBuilder {
     connect: ConnectForms,
     datagrams: bool,
     transport: Option<Arc<TransportConfig>>,
+    webtransport: Option<WtLimits>,
 }
 
 impl Default for H3ApplicationBuilder {
@@ -226,6 +250,7 @@ impl Default for H3ApplicationBuilder {
             connect: ConnectForms::default(),
             datagrams: false,
             transport: None,
+            webtransport: None,
         }
     }
 }
@@ -272,7 +297,8 @@ impl H3ApplicationBuilder {
     /// SETTINGS_ENABLE_CONNECT_PROTOCOL and accepts a CONNECT request with `:protocol`, whose
     /// value [`HttpMessage::upgrade_protocol`] returns, as on HTTP/2. Such a request carries a
     /// token `:protocol`, an `http` or `https` `:scheme`, an origin-form `:path` and an
-    /// `:authority`. Off by default, and a request with `:protocol` is then malformed.
+    /// `:authority`. Off by default, and a request with `:protocol` is then malformed unless
+    /// [`webtransport`](Self::webtransport) turns Extended CONNECT on.
     pub fn enable_extended_connect(mut self, enable: bool) -> Self {
         self.connect.extended = enable;
         self
@@ -291,7 +317,8 @@ impl H3ApplicationBuilder {
     /// Extended CONNECT request's exchange receives its datagrams through
     /// [`OwnedExchange::datagram_received`] and sends them through
     /// [`OwnedExchange::poll_datagrams`]. It requires
-    /// [`enable_extended_connect`](Self::enable_extended_connect). The transport must take
+    /// [`enable_extended_connect`](Self::enable_extended_connect), or
+    /// [`webtransport`](Self::webtransport), which turns it on. The transport must take
     /// DATAGRAM frames (`max_datagram_frame_size` above 0); the default transport then takes
     /// 65,535-byte frames. Off by default.
     pub fn enable_datagrams(mut self, enable: bool) -> Self {
@@ -304,6 +331,19 @@ impl H3ApplicationBuilder {
     /// the request body buffer.
     pub fn transport(mut self, transport: Arc<TransportConfig>) -> Self {
         self.transport = Some(transport);
+        self
+    }
+
+    /// Serves WebTransport over HTTP/3, in draft-ietf-webtrans-http3-17 and in draft-02, which
+    /// Chrome speaks. It turns on [`enable_extended_connect`](Self::enable_extended_connect),
+    /// which carries the sessions' requests. `limits` are the initial flow-control limits that
+    /// each session gets, advertised in SETTINGS. Session flow control is on only when these
+    /// limits and the peer's are not all zero; without it a connection carries one session at a
+    /// time. A session's request reaches the application once the peer's SETTINGS arrive, and
+    /// its body carries none of the capsules that follow: the session reads those after its 2xx
+    /// response. Off by default.
+    pub fn webtransport(mut self, limits: WtLimits) -> Self {
+        self.webtransport = Some(limits);
         self
     }
 
@@ -360,7 +400,8 @@ impl H3ApplicationBuilder {
             (1..=i32::MAX as u32).contains(&self.request_body_buffer),
             "request_body_buffer",
         )?;
-        if self.datagrams && !self.connect.extended {
+        let extended_connect = self.connect.extended || self.webtransport.is_some();
+        if self.datagrams && !extended_connect {
             return Err(H3ConfigError::Requires {
                 option: "enable_datagrams",
                 requires: "enable_extended_connect",
@@ -390,14 +431,29 @@ impl H3ApplicationBuilder {
             transport.max_streams_bidi() > 0,
             "transport.max_streams_bidi",
         )?;
+        if let Some(limits) = self.webtransport {
+            check(limits.max_data <= VARINT_MAX, "webtransport.max_data")?;
+            check(
+                limits.max_streams_bidi <= MAX_WT_STREAMS,
+                "webtransport.max_streams_bidi",
+            )?;
+            check(
+                limits.max_streams_uni <= MAX_WT_STREAMS,
+                "webtransport.max_streams_uni",
+            )?;
+        }
         Ok(Config {
             max_field_section_size: self.max_field_section_size,
             qpack_max_table_capacity: self.qpack_max_table_capacity,
             max_concurrent_exchanges: self.max_concurrent_exchanges,
             request_body_buffer: self.request_body_buffer,
-            connect: self.connect,
+            connect: ConnectForms {
+                extended: extended_connect,
+                ..self.connect
+            },
             datagrams: self.datagrams,
             transport,
+            webtransport: self.webtransport,
         })
     }
 }
@@ -562,6 +618,8 @@ struct State {
     /// Whether the head cache is off, so that every head is encoded, for the tests.
     #[cfg(test)]
     head_cache_off: bool,
+    /// What the peer's SETTINGS decided, when WebTransport is served.
+    wt: Option<WtConnection>,
 }
 
 /// A response head encoded on this connection.
@@ -688,6 +746,105 @@ struct Exchange<E> {
     retired: bool,
     /// The datagram state of an Extended CONNECT delivered while the session offers datagrams.
     datagrams: Option<ExchangeDatagrams>,
+    /// Whether the final response head has gone to the transport whole.
+    head_sent: bool,
+    wt: Wt,
+}
+
+/// The WebTransport drafts served, which the peer's SETTINGS choose between.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WtVersion {
+    /// draft-ietf-webtrans-http3-02, which Chrome speaks, with the upgrade token `webtransport`.
+    Draft02,
+    /// draft-ietf-webtrans-http3-17, with the upgrade token `webtransport-h3`.
+    Draft17,
+}
+
+/// What the peer's SETTINGS decided for WebTransport on the connection.
+#[derive(Clone, Copy, Debug)]
+struct WtConnection {
+    version: WtVersion,
+    /// The peer's initial limits, when session flow control is on.
+    flow_control: Option<WtLimits>,
+}
+
+/// The WebTransport part of an exchange.
+enum Wt {
+    No,
+    /// An extended CONNECT whose `:protocol` is the upgrade token of a WebTransport draft. It
+    /// waits for the peer's SETTINGS, which say whether it opens a session.
+    Candidate {
+        version: WtVersion,
+        /// Whether the request names a resource as a session's request must: an https URI with
+        /// `:authority`.
+        target: bool,
+    },
+    Session(Box<WtSession>),
+}
+
+/// A WebTransport session, on the stream of the extended CONNECT that opened it.
+struct WtSession {
+    capsules: CapsuleDecoder,
+    /// The limits the peer grants the session, when session flow control is on.
+    credit: Option<WtLimits>,
+    /// Whether the 2xx response went out. Until then the session's capsules wait unread.
+    accepted: bool,
+}
+
+impl Wt {
+    /// Returns whether the request stream's bytes after the head wait: those of a request that
+    /// waits for the peer's SETTINGS, or of a session before its 2xx response.
+    fn waits(&self) -> bool {
+        match self {
+            Wt::No => false,
+            Wt::Candidate { .. } => true,
+            Wt::Session(session) => !session.accepted,
+        }
+    }
+}
+
+impl WtSession {
+    /// Parses capsules from `data`, a part of the session's data stream, and applies the credit
+    /// they grant when session flow control is on. A limit that does not grow, or a stream count
+    /// above 2^60, closes the session with WT_FLOW_CONTROL_ERROR.
+    fn read_capsules(&mut self, mut data: Bytes) -> Verdict {
+        loop {
+            let capsule = match self.capsules.decode(&mut data) {
+                Ok(Some(capsule)) => capsule,
+                Ok(None) => return Verdict::Continue,
+                // RFC 9297: a capsule protocol error makes the message malformed.
+                Err(_) => return Verdict::Stream(H3ErrorCode::MESSAGE_ERROR),
+            };
+            let Some(credit) = &mut self.credit else {
+                continue;
+            };
+            let valid = match capsule {
+                Capsule::MaxData(value) => raise(&mut credit.max_data, value, VARINT_MAX),
+                Capsule::MaxStreamsBidi(value) => {
+                    raise(&mut credit.max_streams_bidi, value, MAX_WT_STREAMS)
+                }
+                Capsule::MaxStreamsUni(value) => {
+                    raise(&mut credit.max_streams_uni, value, MAX_WT_STREAMS)
+                }
+                Capsule::StreamsBlockedBidi(value) | Capsule::StreamsBlockedUni(value) => {
+                    value <= MAX_WT_STREAMS
+                }
+                Capsule::DataBlocked(_) | Capsule::Other(_) => true,
+            };
+            if !valid {
+                return Verdict::Stream(H3ErrorCode::WT_FLOW_CONTROL_ERROR);
+            }
+        }
+    }
+}
+
+/// Raises `limit` to `value`, or returns false if `value` is not above `limit` or is above `max`.
+fn raise(limit: &mut u64, value: u64, max: u64) -> bool {
+    if value <= *limit || value > max {
+        return false;
+    }
+    *limit = value;
+    true
 }
 
 impl<E> Exchange<E> {
@@ -700,6 +857,18 @@ impl<E> Exchange<E> {
     /// Returns the producer of the ingress body, once the body is built.
     fn producer(&self) -> Option<&HttpStreamSourceProducer> {
         self.feed.as_ref().map(|feed| &feed.producer)
+    }
+
+    /// Notes that the final response head has gone to the transport whole: it was staged, and
+    /// no byte staged with it is pending.
+    fn note_head_sent(&mut self) {
+        self.head_sent |= self.egress != Egress::Headers && self.pending.is_empty();
+    }
+
+    /// Returns whether the exchange holds a WebTransport session that has not ended. A session
+    /// ends when its CONNECT stream closes on either side (draft-ietf-webtrans-http3-17).
+    fn open_session(&self) -> bool {
+        matches!(self.wt, Wt::Session(_)) && self.ingress.open() && !self.response_complete
     }
 }
 
@@ -794,6 +963,7 @@ impl<A: OwnedApplication> Core<A> {
                 head_encodes: 0,
                 #[cfg(test)]
                 head_cache_off: false,
+                wt: None,
             },
             exchanges: ExchangeTable::new(),
         }
@@ -884,6 +1054,16 @@ impl<A: OwnedApplication> Core<A> {
             .filter(|_| !self.state.closed && self.exchanges.is_empty())
     }
 
+    /// Returns the credit of the WebTransport session on stream `id`, `None` inside when session
+    /// flow control is off, or `None` if no session is on that stream.
+    #[cfg(test)]
+    pub(crate) fn webtransport(&self, id: StreamId) -> Option<Option<WtLimits>> {
+        match &self.exchanges.find(id)?.wt {
+            Wt::Session(session) => Some(session.credit),
+            Wt::No | Wt::Candidate { .. } => None,
+        }
+    }
+
     pub(crate) fn poll_send<S: PullSink>(
         &mut self,
         cx: &mut Context<'_>,
@@ -915,6 +1095,20 @@ impl<A: OwnedApplication> Core<A> {
         }
         let mut progress = false;
         let produced = produce(state, exchange, cx, sink, &mut progress);
+        exchange.note_head_sent();
+        if produced.is_ok()
+            && let Wt::Session(session) = &mut exchange.wt
+            && !session.accepted
+            && exchange.head_sent
+        {
+            // The final response, now sent, decided the session; its data stream waited for it.
+            if exchange.tunnel {
+                session.accepted = true;
+            } else {
+                exchange.wt = Wt::No;
+            }
+            state.work.push(id);
+        }
         // A pending application has registered the waker, so a `Ready` after progress would only
         // add a poll that finds it still pending.
         let app_pending = matches!(produced, Ok(Stop::AppPending));
@@ -1191,6 +1385,8 @@ impl<A: OwnedApplication> Core<A> {
             reset_owed: None,
             retired: false,
             datagrams: None,
+            head_sent: false,
+            wt: Wt::No,
         });
         self.exchanges.insert(id, exchange);
     }
@@ -1198,23 +1394,69 @@ impl<A: OwnedApplication> Core<A> {
     /// Parses what the request stream has received, applies the credit its application
     /// returned, ends ingress at the FIN, and delivers the request once its head is complete.
     fn read_request<T: Transport>(&mut self, t: &mut T, id: StreamId) {
-        let Some(mut entry) = self.exchanges.find_mut(id) else {
-            return;
+        let mut held = false;
+        let mut entry = loop {
+            let Some(mut entry) = self.exchanges.find_mut(id) else {
+                return;
+            };
+            let state = &mut self.state;
+            let exchange = &mut *entry;
+            match read_frames(t, state, id, exchange) {
+                Verdict::Continue => {}
+                Verdict::Stream(code) => {
+                    drop(entry);
+                    return self.fail_stream(t, id, code);
+                }
+                Verdict::Connection(code) => {
+                    drop(entry);
+                    return self.connection_error(t, code);
+                }
+            }
+            // The draft a WebTransport request uses is known once the peer's SETTINGS arrive.
+            let Wt::Candidate { version, target } = entry.wt else {
+                break entry;
+            };
+            if !self.state.peer_settings {
+                held = true;
+                break entry;
+            }
+            let Some(wt) = self.state.wt.filter(|wt| wt.version == version) else {
+                // A plain extended CONNECT: parse the bytes that waited behind its head.
+                entry.wt = Wt::No;
+                continue;
+            };
+            drop(entry);
+            if !target {
+                return self.fail_stream(t, id, H3ErrorCode::MESSAGE_ERROR);
+            }
+            // Without session flow control a connection carries one session at a time.
+            if wt.flow_control.is_none()
+                && self
+                    .exchanges
+                    .iter()
+                    .any(|(_, exchange)| exchange.open_session())
+            {
+                return self.fail_stream(t, id, H3ErrorCode::REQUEST_REJECTED);
+            }
+            let Some(mut entry) = self.exchanges.find_mut(id) else {
+                return;
+            };
+            entry.wt = Wt::Session(Box::new(WtSession {
+                // Without session flow control its capsules are ignored, however malformed.
+                capsules: if wt.flow_control.is_some() {
+                    CapsuleDecoder::new()
+                } else {
+                    CapsuleDecoder::skipping_flow_control()
+                },
+                credit: wt.flow_control,
+                accepted: false,
+            }));
+            break entry;
         };
         let state = &mut self.state;
         let exchange = &mut *entry;
-        match read_frames(t, state, id, exchange) {
-            Verdict::Continue => {}
-            Verdict::Stream(code) => {
-                drop(entry);
-                return self.fail_stream(t, id, code);
-            }
-            Verdict::Connection(code) => {
-                drop(entry);
-                return self.connection_error(t, code);
-            }
-        }
         if exchange.head.is_some()
+            && !held
             && let Err(error) = deliver(t, state, id, exchange)
         {
             drop(entry);
@@ -1521,6 +1763,7 @@ impl<A: OwnedApplication> Core<A> {
 
     /// Reads a peer unidirectional stream: its type, then its frames or instructions.
     fn read_uni<T: Transport>(&mut self, t: &mut T, index: usize) {
+        let settled = self.state.peer_settings;
         loop {
             let id = self.state.uni[index].id;
             let (verdict, retyped) = read_uni_step(t, &mut self.state, index);
@@ -1535,6 +1778,9 @@ impl<A: OwnedApplication> Core<A> {
                     let _ = stream.stop_sending(app_code(H3ErrorCode::STREAM_CREATION_ERROR));
                 }
             }
+        }
+        if !settled && self.state.peer_settings {
+            self.release_held();
         }
         let stream = &self.state.uni[index];
         if !stream.fin {
@@ -1616,6 +1862,18 @@ impl<A: OwnedApplication> Core<A> {
     }
 }
 
+impl<A: OwnedApplication> Core<A> {
+    /// Queues the WebTransport requests that waited for the peer's SETTINGS, which `service`
+    /// then delivers.
+    fn release_held(&self) {
+        for (id, exchange) in self.exchanges.iter() {
+            if matches!(exchange.wt, Wt::Candidate { .. }) {
+                self.state.work.push(id);
+            }
+        }
+    }
+}
+
 impl State {
     /// Returns the control stream's header and SETTINGS frame (RFC 9114).
     fn settings(&self) -> Bytes {
@@ -1634,13 +1892,33 @@ impl State {
             // A reserved setting, which the peer must ignore (RFC 9114).
             (SettingId::grease(random % 64), (random >> 32) & 0xff),
         ];
-        let extended_connect = self
-            .config
+        let config = &self.config;
+        let extended_connect = config
             .connect
             .extended
             .then_some((SettingId::ENABLE_CONNECT_PROTOCOL, 1));
-        let datagrams = self.config.datagrams.then_some((SettingId::H3_DATAGRAM, 1));
-        for (id, value) in entries.into_iter().chain(extended_connect).chain(datagrams) {
+        let datagrams = config.datagrams.then_some((SettingId::H3_DATAGRAM, 1));
+        let webtransport = config.webtransport.into_iter().flat_map(|limits| {
+            [
+                (SettingId::WT_ENABLED, 1),
+                (SettingId::ENABLE_WEBTRANSPORT, 1),
+                (SettingId::WT_INITIAL_MAX_DATA, limits.max_data),
+                (
+                    SettingId::WT_INITIAL_MAX_STREAMS_BIDI,
+                    limits.max_streams_bidi,
+                ),
+                (
+                    SettingId::WT_INITIAL_MAX_STREAMS_UNI,
+                    limits.max_streams_uni,
+                ),
+            ]
+        });
+        let extensions = extended_connect
+            .into_iter()
+            .chain(datagrams)
+            .chain(webtransport)
+            .filter(|&(_, value)| value != 0);
+        for (id, value) in entries.into_iter().chain(extensions) {
             settings
                 .set(id, value)
                 .expect("the settings are defined and their values fit");
@@ -1824,8 +2102,9 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
                         }
                         // The decoder validated the frame. SETTINGS_ENABLE_CONNECT_PROTOCOL and
                         // SETTINGS_H3_DATAGRAM may only be 0 or 1 (RFC 9220, RFC 9297). The
-                        // client's datagram offer gates datagram sending; its other settings do
-                        // not change what this server sends.
+                        // client's datagram offer gates datagram sending, and its settings decide
+                        // how WebTransport runs; its other settings do not change what this
+                        // server sends.
                         Ok(Some(Frame::Settings(settings))) => {
                             let above_one =
                                 |id: SettingId| settings.get(id).is_some_and(|value| value > 1);
@@ -1837,6 +2116,10 @@ fn read_uni_step<T: Transport>(t: &mut T, state: &mut State, index: usize) -> (V
                             }
                             state.peer_settings = true;
                             datagram_offer = Some(settings.h3_datagram());
+                            state.wt = state
+                                .config
+                                .webtransport
+                                .map(|local| wt_connection(local, &settings));
                         }
                         // A client's GOAWAY limits pushes, and MAX_PUSH_ID permits them; the
                         // server never pushes.
@@ -1968,7 +2251,11 @@ fn read_frames<T: Transport, E: OwnedExchange>(
     'segments: for segment in &segments {
         let mut position = 0;
         while position < segment.len() {
-            let room = exchange.room(buffer);
+            let room = if exchange.wt.waits() {
+                0
+            } else {
+                exchange.room(buffer)
+            };
             if room == 0 {
                 break 'segments;
             }
@@ -2031,6 +2318,11 @@ fn on_data<E>(exchange: &mut Exchange<E>, data: Bytes) -> Verdict {
     if len == 0 {
         return Verdict::Continue;
     }
+    if let Wt::Session(session) = &mut exchange.wt {
+        // A WebTransport session's data stream carries capsules, which the session consumes.
+        exchange.overhead += len;
+        return session.read_capsules(data);
+    }
     exchange.handed += len;
     exchange.body_events = true;
     let body = BufQueue::from_bytes(data, len as usize)
@@ -2069,6 +2361,14 @@ fn on_headers<E>(
             ) {
                 Ok(head) => {
                     let mut message = head.message;
+                    exchange.wt = state
+                        .config
+                        .webtransport
+                        .and(wt_version(message.upgrade_protocol()))
+                        .map_or(Wt::No, |version| Wt::Candidate {
+                            version,
+                            target: message.is_secure() && head.authority,
+                        });
                     // A request that is complete at its head carries no body event, so its body is
                     // built only for an application that took the completion. A CONNECT's body is the
                     // upload half of its tunnel and is always built.
@@ -2118,6 +2418,38 @@ fn on_headers<E>(
     }
 }
 
+/// Returns what the peer's SETTINGS decide for WebTransport, given the server's `local` limits.
+/// A peer that sends the draft-17 codepoint, or neither codepoint, uses draft-17
+/// (draft-ietf-webtrans-http3-17). Session flow control is on only when both endpoints send a
+/// non-zero initial limit; a limit the peer omits is then 0.
+fn wt_connection(local: WtLimits, peer: &Settings) -> WtConnection {
+    let value = |id| peer.get(id).unwrap_or(0);
+    let version = if value(SettingId::ENABLE_WEBTRANSPORT) != 0 && value(SettingId::WT_ENABLED) == 0
+    {
+        WtVersion::Draft02
+    } else {
+        WtVersion::Draft17
+    };
+    let peer_limits = WtLimits {
+        max_data: value(SettingId::WT_INITIAL_MAX_DATA),
+        max_streams_bidi: value(SettingId::WT_INITIAL_MAX_STREAMS_BIDI),
+        max_streams_uni: value(SettingId::WT_INITIAL_MAX_STREAMS_UNI),
+    };
+    WtConnection {
+        version,
+        flow_control: (local.opts_in() && peer_limits.opts_in()).then_some(peer_limits),
+    }
+}
+
+/// Returns the WebTransport draft whose upgrade token is `protocol`.
+fn wt_version(protocol: Option<&[u8]>) -> Option<WtVersion> {
+    match protocol? {
+        b"webtransport" => Some(WtVersion::Draft02),
+        b"webtransport-h3" => Some(WtVersion::Draft17),
+        _ => None,
+    }
+}
+
 pub(crate) fn field_verdict(error: FieldError) -> Verdict {
     match error {
         FieldError::Malformed => Verdict::Stream(H3ErrorCode::MESSAGE_ERROR),
@@ -2137,6 +2469,12 @@ fn end_ingress<E>(now: Instant, exchange: &mut Exchange<E>) -> Verdict {
         // RFC 9114: the stream ended before the request was complete.
         Ingress::Head => Verdict::Stream(H3ErrorCode::REQUEST_INCOMPLETE),
         Ingress::Body => {
+            // RFC 9297: a data stream that ends inside a capsule makes the message malformed.
+            if let Wt::Session(session) = &exchange.wt
+                && session.capsules.finish().is_err()
+            {
+                return Verdict::Stream(H3ErrorCode::MESSAGE_ERROR);
+            }
             if exchange
                 .content_length
                 .is_some_and(|expected| expected != exchange.received)
@@ -2333,6 +2671,7 @@ fn produce<E: OwnedExchange, S: PullSink>(
                 return Ok(Stop::SinkLimited);
             }
         }
+        exchange.note_head_sent();
         let application = exchange
             .application
             .as_mut()
