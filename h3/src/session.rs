@@ -107,6 +107,8 @@ use crate::codec::WtBidiHeader;
 use crate::codec::encode_frame_header;
 use crate::codec::frame_header_len;
 use crate::codec::varint::decode_varint;
+use crate::codec::varint::encode_varint;
+use crate::codec::varint::varint_len;
 use crate::credit::CreditCell;
 use crate::credit::IngressSignals;
 use crate::credit::WorkQueue;
@@ -121,8 +123,11 @@ use crate::transport::PullSink;
 use crate::transport::StreamSink;
 use crate::transport::Transport;
 use crate::transport::TransportStream;
+use crate::webtransport::DATAGRAM_WAIT_RTTS;
 use crate::webtransport::Grant;
+use crate::webtransport::MAX_BUFFERED_DATAGRAMS;
 use crate::webtransport::MAX_BUFFERED_STREAMS;
+use crate::webtransport::MIN_DATAGRAM_WAIT;
 use crate::webtransport::NoWebTransport;
 use crate::webtransport::SessionLink;
 use crate::webtransport::SessionPhase;
@@ -248,7 +253,6 @@ struct Config {
     datagrams: bool,
     transport: Arc<TransportConfig>,
     webtransport: Option<WtLimits>,
-    /// The WebTransport protocols served, most preferred first.
     webtransport_protocols: Vec<String>,
 }
 
@@ -355,7 +359,9 @@ impl H3ApplicationBuilder {
 
     /// Sets the transport settings of accepted connections. By default mvfstr's, with 100
     /// concurrent request streams, 8 unidirectional streams and request stream credit equal to
-    /// the request body buffer.
+    /// the request body buffer. With [`enable_datagrams`](Self::enable_datagrams) or
+    /// [`webtransport`](Self::webtransport), the default also has a max_datagram_frame_size of
+    /// 65535.
     pub fn transport(mut self, transport: Arc<TransportConfig>) -> Self {
         self.transport = Some(transport);
         self
@@ -370,10 +376,13 @@ impl H3ApplicationBuilder {
     /// request once the peer's SETTINGS arrive, after asking the WebTransport application of
     /// [`build_webtransport`](Self::build_webtransport), and routes an accepted session's streams
     /// to the handler that application returns. The owned application never receives a session
-    /// request; it sees only an exchange that is created and then cancelled. Datagrams are not
-    /// carried yet. A request with the draft-02 upgrade token from a peer whose SETTINGS did not
-    /// enable WebTransport asks for no session: it reaches the owned application as a plain
-    /// extended CONNECT. Off by default.
+    /// request; it sees only an exchange that is created and then cancelled. Sessions carry
+    /// datagrams (RFC 9297) once the QUIC connection negotiates them. The default transport offers
+    /// them, and the build fails if a transport given to [`transport`](Self::transport) does not;
+    /// a client that does not send SETTINGS_H3_DATAGRAM and a non-zero max_datagram_frame_size
+    /// gets each session request reset as malformed. A request with the
+    /// draft-02 upgrade token from a peer whose SETTINGS did not enable WebTransport asks for no
+    /// session: it reaches the owned application as a plain extended CONNECT. Off by default.
     pub fn webtransport(mut self, limits: WtLimits) -> Self {
         self.webtransport = Some(limits);
         self
@@ -474,11 +483,17 @@ impl H3ApplicationBuilder {
         }
         let transport = match self.transport {
             Some(transport) => transport,
+            // Datagrams, and WebTransport (draft-ietf-webtrans-http3-17 section 3.1), need QUIC
+            // datagrams, at the size RFC 9221 recommends.
             None => TransportConfig::builder()
                 .max_streams_bidi(100)
                 .max_streams_uni(8)
                 .max_stream_data_bidi_remote(u64::from(self.request_body_buffer))
-                .max_datagram_frame_size(if self.datagrams { 65_535 } else { 0 })
+                .max_datagram_frame_size(if self.datagrams || self.webtransport.is_some() {
+                    65_535
+                } else {
+                    0
+                })
                 .build()
                 .map_err(H3ConfigError::Transport)?,
         };
@@ -503,6 +518,11 @@ impl H3ApplicationBuilder {
             "webtransport_protocols",
         )?;
         if let Some(limits) = self.webtransport {
+            // Draft-17 section 3.1: WebTransport needs QUIC datagrams.
+            check(
+                transport.max_datagram_frame_size() > 0,
+                "transport.max_datagram_frame_size",
+            )?;
             check(limits.max_data <= VARINT_MAX, "webtransport.max_data")?;
             check(
                 limits.max_streams_bidi <= MAX_WT_STREAMS,
@@ -652,6 +672,8 @@ pub(crate) struct Core<A: OwnedApplication, W: WtApplication> {
     wt_streams: WtStreams,
     /// The peer streams held for sessions that have not opened yet, in arrival order.
     wt_buffered: Vec<StreamId>,
+    /// The datagrams held for sessions that have not opened yet, in arrival order.
+    wt_datagrams: VecDeque<ReceivedDatagram>,
     /// New bidirectional streams whose first bytes, which tell a request stream from a
     /// WebTransport stream, have not all arrived.
     classifying: Vec<StreamId>,
@@ -753,6 +775,10 @@ struct State {
     head_cache_off: bool,
     /// What the peer's SETTINGS decided, when WebTransport is served.
     wt: Option<WtConnection>,
+    /// Whether WebTransport carries datagrams on this connection: the server serves WebTransport
+    /// and the QUIC connection negotiated datagrams. Our SETTINGS then carry SETTINGS_H3_DATAGRAM,
+    /// as they also do with `enable_datagrams`.
+    h3_datagram: bool,
 }
 
 /// A response head encoded on this connection.
@@ -900,12 +926,23 @@ enum Fate {
     Invalid,
 }
 
+/// A received datagram without its Quarter Stream ID.
+struct ReceivedDatagram {
+    /// The stream of its session.
+    session: StreamId,
+    payload: Bytes,
+    /// When it is dropped if its session's stream has not been created by then.
+    until: Option<Instant>,
+}
+
 /// What the peer's SETTINGS decided for WebTransport on the connection.
 #[derive(Clone, Copy, Debug)]
 struct WtConnection {
     version: WtDraft,
     /// The peer's initial limits, when session flow control is on.
     flow_control: Option<WtLimits>,
+    /// Whether the peer sent SETTINGS_H3_DATAGRAM with 1.
+    datagrams: bool,
 }
 
 /// The WebTransport part of an exchange.
@@ -1102,11 +1139,13 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
                 #[cfg(test)]
                 head_cache_off: false,
                 wt: None,
+                h3_datagram: false,
             },
             exchanges: ExchangeTable::new(),
             sessions: Vec::new(),
             wt_streams: WtStreams::new(),
             wt_buffered: Vec::new(),
+            wt_datagrams: VecDeque::new(),
             classifying: Vec::new(),
         }
     }
@@ -1240,17 +1279,24 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
         t.shutdown();
     }
 
-    /// Returns the earliest of the session handlers' deadlines and the time a quiesced
-    /// connection without exchanges or sessions closes.
+    /// Returns the earliest of the session handlers' deadlines, the times held datagrams stop
+    /// waiting for their streams, and the time a quiesced connection without exchanges or
+    /// sessions closes.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         let close = self
             .state
             .close_at
             .filter(|_| !self.state.closed && self.idle());
+        let held = self
+            .wt_datagrams
+            .iter()
+            .filter_map(|datagram| datagram.until)
+            .filter(|_| !self.state.closed);
         self.sessions
             .iter()
             .filter_map(|session| session.handler.as_ref()?.deadline())
             .chain(close)
+            .chain(held)
             .min()
     }
 
@@ -1278,6 +1324,12 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
     #[cfg(test)]
     pub(crate) fn wt_stream_entries(&self) -> usize {
         self.wt_streams.len()
+    }
+
+    /// Returns how many datagrams the connection holds for sessions that have not opened yet.
+    #[cfg(test)]
+    pub(crate) fn wt_held_datagrams(&self) -> usize {
+        self.wt_datagrams.len()
     }
 
     pub(crate) fn poll_send<S: PullSink>(
@@ -1361,13 +1413,19 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
         }
     }
 
-    /// Hands each received datagram to the exchange of its Quarter Stream ID (RFC 9297). A
-    /// datagram is dropped unless its exchange carries datagrams, has not completed and still
-    /// receives its request. A datagram whose Quarter Stream ID does not decode or exceeds
-    /// 2^60 - 1 closes the connection with H3_DATAGRAM_ERROR.
+    /// Hands each received datagram (RFC 9297) by its Quarter Stream ID to the exchange that
+    /// carries datagrams or, when the connection carries WebTransport datagrams, to its
+    /// WebTransport session. A datagram for an exchange that carries datagrams is dropped once the
+    /// exchange completed or stopped receiving its request. A datagram whose Quarter Stream ID
+    /// does not decode or exceeds 2^60 - 1 closes the connection with H3_DATAGRAM_ERROR.
+    ///
+    /// With `enable_datagrams` and `webtransport` both on, a datagram whose stream has no exchange
+    /// that carries datagrams goes the WebTransport way when the connection carries WebTransport
+    /// datagrams: it reaches its open session, is held while its session may still open, resets a
+    /// plain request whose receive side is open with H3_DATAGRAM_ERROR, or is dropped.
     fn read_datagrams<T: Transport>(&mut self, t: &mut T) {
         while let Some(datagram) = t.read_datagram() {
-            if self.state.closed || self.state.datagrams.is_none() {
+            if self.state.closed || (self.state.datagrams.is_none() && !self.state.h3_datagram) {
                 continue;
             }
             let Some((quarter, prefix)) = decode_varint(&datagram) else {
@@ -1376,16 +1434,26 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
             let Some(id) = StreamId::new(Side::Client, Dir::Bi, quarter) else {
                 return self.connection_error(t, H3ErrorCode::DATAGRAM_ERROR);
             };
-            let Some(mut entry) = self.exchanges.find_mut(id) else {
-                continue;
-            };
-            let exchange = &mut *entry;
-            // RFC 9297: a datagram that arrives after the receive side closed is dropped.
-            if exchange.retired || exchange.datagrams.is_none() || !exchange.ingress.open() {
+            if let Some(mut entry) = self.exchanges.find_mut(id)
+                && entry.datagrams.is_some()
+            {
+                let exchange = &mut *entry;
+                // RFC 9297: a datagram that arrives after the receive side closed is dropped.
+                if !exchange.retired
+                    && exchange.ingress.open()
+                    && let Some(application) = exchange.application.as_mut()
+                {
+                    application.datagram_received(datagram.slice(prefix..));
+                }
                 continue;
             }
-            if let Some(application) = exchange.application.as_mut() {
-                application.datagram_received(datagram.slice(prefix..));
+            if self.state.h3_datagram {
+                let received = ReceivedDatagram {
+                    session: id,
+                    payload: datagram.slice(prefix..),
+                    until: None,
+                };
+                self.deliver_datagram(t, received);
             }
         }
     }
@@ -1471,6 +1539,11 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
             Ok(id) => {
                 self.state.control = Some(id);
                 self.state.control_waiting = false;
+                // The stream opens once the peer's transport parameters have brought its stream
+                // limits, so whether it takes datagrams is known. A server that serves
+                // WebTransport offers them.
+                self.state.h3_datagram = self.state.config.webtransport.is_some()
+                    && t.peer_max_datagram_frame_size() > 0;
                 // A GOAWAY queued while the stream waited for credit goes after SETTINGS.
                 let settings = self.state.settings();
                 let queued = mem::replace(&mut self.state.control_out, settings);
@@ -1756,7 +1829,9 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
                 continue;
             };
             drop(entry);
-            if !target {
+            // Draft-17 section 3.1: without SETTINGS_H3_DATAGRAM 1 and a non-zero
+            // max_datagram_frame_size from the client, every session request is malformed.
+            if !target || !wt.datagrams || t.peer_max_datagram_frame_size() == 0 {
                 return self.fail_stream(t, id, H3ErrorCode::MESSAGE_ERROR);
             }
             // Without session flow control a connection carries one session at a time.
@@ -1928,7 +2003,8 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
             self.run_queued(t);
         }
         // A buffered stream's session may have turned out to be a request that ended since.
-        if !self.wt_buffered.is_empty() && !self.state.closed {
+        let held = !self.wt_buffered.is_empty() || !self.wt_datagrams.is_empty();
+        if held && !self.state.closed {
             self.settle_buffered(t);
         }
         // The last open session may have ended since a quiesce.
@@ -2310,6 +2386,12 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
             handler,
             link: SessionLink {
                 id,
+                quarter: self.state.h3_datagram.then(|| {
+                    let mut quarter = BytesMut::with_capacity(varint_len(id.into_inner() / 4));
+                    encode_varint(&mut quarter, id.into_inner() / 4)
+                        .expect("a quarter stream ID fits a variable-length integer");
+                    quarter.freeze()
+                }),
                 phase: if accepted {
                     SessionPhase::Open
                 } else {
@@ -2361,6 +2443,59 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
         self.settle_buffered(t);
     }
 
+    /// Hands the payload of a datagram to the handler of its session, holds it for a session that
+    /// may still open, or drops it.
+    fn deliver_datagram<T: Transport>(&mut self, t: &mut T, datagram: ReceivedDatagram) {
+        let ReceivedDatagram {
+            session,
+            payload,
+            until,
+        } = datagram;
+        if let Some(exchange) = self.exchanges.find(session) {
+            // An exchange with owned datagram hooks takes only the datagrams that arrive
+            // once its request is delivered; one held from before is dropped.
+            if exchange.datagrams.is_some() {
+                return;
+            }
+            // RFC 9297 section 2: a request whose method has no datagram semantics is aborted,
+            // unless its receive side has closed.
+            if !exchange.wt.waits() && exchange.ingress != Ingress::Head {
+                let receiving = matches!(exchange.ingress, Ingress::Body | Ingress::Trailers);
+                if receiving && !exchange.retired {
+                    self.fail_stream(t, session, H3ErrorCode::DATAGRAM_ERROR);
+                }
+                return;
+            }
+        }
+        match self.session_fate(session) {
+            Fate::Open => {
+                let index = self
+                    .session_index(session)
+                    .expect("an open session is listed");
+                self.with_handler(t, index, |handler, _| handler.on_datagram(payload));
+            }
+            Fate::Wait => {
+                // RFC 9297 section 2.1: a datagram waits for its stream to be created on the order
+                // of a round trip. Once the stream exists, it waits for the session.
+                let created = self.state.arrived(session.index());
+                let until = (!created).then(|| {
+                    until.unwrap_or_else(|| {
+                        t.now() + (t.latest_rtt() * DATAGRAM_WAIT_RTTS).max(MIN_DATAGRAM_WAIT)
+                    })
+                });
+                if self.wt_datagrams.len() == MAX_BUFFERED_DATAGRAMS {
+                    self.wt_datagrams.pop_front();
+                }
+                self.wt_datagrams.push_back(ReceivedDatagram {
+                    session,
+                    payload,
+                    until,
+                });
+            }
+            Fate::Gone | Fate::Invalid => {}
+        }
+    }
+
     /// Returns what becomes of a peer stream of the session on stream `session`, as of now.
     fn session_fate(&self, session: StreamId) -> Fate {
         // Until the peer's SETTINGS say whether WebTransport runs, every stream waits for them.
@@ -2389,8 +2524,9 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
         }
     }
 
-    /// Hands the buffered streams of sessions that opened to their handlers, and turns away
-    /// those of sessions that will not open.
+    /// Hands the buffered streams and datagrams of sessions that opened to their handlers, turns
+    /// away the streams of sessions that will not open, and drops their datagrams and those that
+    /// waited too long for their streams.
     fn settle_buffered<T: Transport>(&mut self, t: &mut T) {
         let mut index = 0;
         while index < self.wt_buffered.len() && !self.state.closed {
@@ -2410,6 +2546,15 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
                     self.turn_away(t, id, H3ErrorCode::WT_SESSION_GONE);
                 }
                 Fate::Invalid => self.connection_error(t, H3ErrorCode::ID_ERROR),
+            }
+        }
+        let now = t.now();
+        for datagram in mem::take(&mut self.wt_datagrams) {
+            if self.state.closed {
+                break;
+            }
+            if datagram.until.is_none_or(|until| now < until) {
+                self.deliver_datagram(t, datagram);
             }
         }
     }
@@ -2744,7 +2889,6 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
         }
     }
 
-    /// Tells the handler of stream `id`'s session of an edge of the stream.
     /// Counts what the edge `ready` of the peer's stream `id` tells of the data and streams the
     /// peer used against the limits granted to its session, and raises the limits as the peer's
     /// use ends. Returns false if the peer went over them, which resets the session.
@@ -2808,6 +2952,7 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
         true
     }
 
+    /// Tells the handler of stream `id`'s session of an edge of the stream.
     fn deliver_stream<T: Transport>(&mut self, t: &mut T, id: StreamId, ready: WtStreamReady) {
         let Some(session) = self.wt_streams.get(&id).map(|entry| entry.session) else {
             return;
@@ -2975,7 +3120,10 @@ impl State {
             .connect
             .extended
             .then_some((SettingId::ENABLE_CONNECT_PROTOCOL, 1));
-        let datagrams = config.datagrams.then_some((SettingId::H3_DATAGRAM, 1));
+        // SETTINGS_H3_DATAGRAM goes out when the server offers datagrams on Extended CONNECT, or
+        // serves WebTransport on a connection that negotiated QUIC datagrams.
+        let datagrams =
+            (config.datagrams || self.h3_datagram).then_some((SettingId::H3_DATAGRAM, 1));
         // Draft-17 sessions are not served, so SETTINGS_WT_ENABLED is left out.
         let webtransport = config.webtransport.into_iter().flat_map(|limits| {
             [
@@ -3547,6 +3695,7 @@ fn wt_connection(local: WtLimits, peer: &Settings) -> Option<WtConnection> {
     Some(WtConnection {
         version,
         flow_control: (local.opts_in() && peer_limits.opts_in()).then_some(peer_limits),
+        datagrams: value(SettingId::H3_DATAGRAM) == 1,
     })
 }
 

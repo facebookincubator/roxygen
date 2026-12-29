@@ -41,6 +41,8 @@ impl H3ErrorCode {
     pub const MESSAGE_ERROR: Self = Self(0x010e);
     pub const CONNECT_ERROR: Self = Self(0x010f);
     pub const VERSION_FALLBACK: Self = Self(0x0110);
+    /// An HTTP/3 datagram was malformed or came for a stream without datagram semantics
+    /// (RFC 9297).
     pub const DATAGRAM_ERROR: Self = Self(0x33);
     /// A WebTransport session's flow-control limits were broken (draft-ietf-webtrans-http3-17).
     pub const WT_FLOW_CONTROL_ERROR: Self = Self(0x045d_4487);

@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Wake;
 use std::task::Waker;
+use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -133,6 +134,14 @@ pub(crate) enum DataEdges {
     Coalesced,
 }
 
+/// A datagram the session queued.
+#[derive(Debug)]
+pub(crate) struct FakeDatagram {
+    pub(crate) parts: Vec<Bytes>,
+    pub(crate) order: SendOrder,
+    pub(crate) expiry: Option<Instant>,
+}
+
 /// The fake connection.
 pub(crate) struct FakeConn {
     pub(crate) now: Instant,
@@ -173,6 +182,13 @@ pub(crate) struct FakeConn {
     pub(crate) max_datagram_size: usize,
     /// Datagram waker firings.
     pub(crate) datagram_wakes: Arc<AtomicUsize>,
+    /// The peer's max_datagram_frame_size transport parameter: by default 65535, as WebTransport
+    /// clients send.
+    pub(crate) peer_max_datagram_frame_size: u64,
+    /// The newest RTT sample.
+    pub(crate) rtt: Duration,
+    /// The datagrams the session queued through `send_datagram`.
+    pub(crate) sent_datagrams: Vec<FakeDatagram>,
     /// The readable bytes of a stream that does not exist.
     empty: BufQueue,
 }
@@ -202,6 +218,9 @@ impl FakeConn {
             datagrams: VecDeque::new(),
             max_datagram_size: 1200,
             datagram_wakes: Arc::new(AtomicUsize::new(0)),
+            peer_max_datagram_frame_size: 65535,
+            rtt: Duration::from_millis(20),
+            sent_datagrams: Vec::new(),
             empty: BufQueue::new(0),
         }
     }
@@ -359,6 +378,28 @@ impl Transport for FakeConn {
     fn stream_waker(&self, id: StreamId) -> Waker {
         self.stream_wakers.set(self.stream_wakers.get() + 1);
         self.stream_waker_for(id)
+    }
+
+    fn peer_max_datagram_frame_size(&self) -> u64 {
+        self.peer_max_datagram_frame_size
+    }
+
+    fn latest_rtt(&self) -> Duration {
+        self.rtt
+    }
+
+    fn send_datagram(
+        &mut self,
+        parts: &[Bytes],
+        order: SendOrder,
+        expiry: Option<Instant>,
+    ) -> Result<(), DatagramError> {
+        self.sent_datagrams.push(FakeDatagram {
+            parts: parts.to_vec(),
+            order,
+            expiry,
+        });
+        Ok(())
     }
 
     fn session_handle(&self) -> Box<dyn SessionWake> {

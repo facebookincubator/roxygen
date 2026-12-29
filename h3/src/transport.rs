@@ -15,6 +15,7 @@
 use std::cell::Cell;
 use std::fmt::Debug;
 use std::task::Waker;
+use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -75,6 +76,23 @@ pub(crate) trait Transport {
 
     /// Returns a waker that puts stream `id` back on the pull-ready list.
     fn stream_waker(&self, id: StreamId) -> Waker;
+
+    /// Returns the peer's max_datagram_frame_size (RFC 9221), 0 while it takes no DATAGRAM frame
+    /// or its transport parameters have not arrived.
+    fn peer_max_datagram_frame_size(&self) -> u64;
+
+    /// Returns the newest RTT sample, zero before the first.
+    fn latest_rtt(&self) -> Duration;
+
+    /// Queues a datagram whose data is `parts` in order, to be sent at `order` in the wire order
+    /// and dropped unsent once `expiry` passes. It queues all of it, the parts uncopied, or fails
+    /// without queuing any of it.
+    fn send_datagram(
+        &mut self,
+        parts: &[Bytes],
+        order: SendOrder,
+        expiry: Option<Instant>,
+    ) -> Result<(), DatagramError>;
 
     /// Returns a handle, usable from any thread, that makes the driver run the session's
     /// `poll_session`.
@@ -303,6 +321,23 @@ impl Transport for Conn<'_> {
         Conn::stream_waker(self, id)
     }
 
+    fn peer_max_datagram_frame_size(&self) -> u64 {
+        Connection::peer_max_datagram_frame_size(self)
+    }
+
+    fn latest_rtt(&self) -> Duration {
+        Connection::latest_rtt(self)
+    }
+
+    fn send_datagram(
+        &mut self,
+        parts: &[Bytes],
+        order: SendOrder,
+        expiry: Option<Instant>,
+    ) -> Result<(), DatagramError> {
+        Connection::send_datagram(self, parts, order, expiry)
+    }
+
     fn session_handle(&self) -> Box<dyn SessionWake> {
         Box::new(self.handle())
     }
@@ -457,6 +492,12 @@ pub(crate) trait WtConn {
     fn track(&mut self, id: StreamId, offset: u64) -> Result<(), SendError>;
     fn wake_producer(&mut self, id: StreamId);
     fn stream_waker(&self, id: StreamId) -> Waker;
+    fn send_datagram(
+        &mut self,
+        parts: &[Bytes],
+        order: SendOrder,
+        expiry: Option<Instant>,
+    ) -> Result<(), DatagramError>;
 }
 
 impl<T: Transport> WtConn for T {
@@ -523,5 +564,14 @@ impl<T: Transport> WtConn for T {
 
     fn stream_waker(&self, id: StreamId) -> Waker {
         Transport::stream_waker(self, id)
+    }
+
+    fn send_datagram(
+        &mut self,
+        parts: &[Bytes],
+        order: SendOrder,
+        expiry: Option<Instant>,
+    ) -> Result<(), DatagramError> {
+        Transport::send_datagram(self, parts, order, expiry)
     }
 }

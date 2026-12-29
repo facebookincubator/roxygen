@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
+use std::time::Duration;
 use std::time::Instant;
 
 use bytes::BufMut;
@@ -29,6 +30,7 @@ use bytes::BytesMut;
 use mvfstr_driver::SinkError;
 use mvfstr_proto::AppCode;
 use mvfstr_proto::BufQueue;
+use mvfstr_proto::DatagramError;
 use mvfstr_proto::Dir;
 use mvfstr_proto::OpenError;
 use mvfstr_proto::SendError;
@@ -96,8 +98,7 @@ pub trait WtHandler: 'static {
     /// [`deadline`](Self::deadline) passes.
     fn poll_session(&mut self, cx: &mut Context<'_>, session: &mut WtSessionRef<'_>) -> Poll<()>;
 
-    /// Receives a datagram of the session. Roxygen does not receive HTTP/3 datagrams until
-    /// mvfstr negotiates QUIC datagrams, so until then this is not called.
+    /// Receives a datagram of the session, without its Quarter Stream ID.
     fn on_datagram(&mut self, payload: Bytes);
 
     /// Learns that the session is asked to end soon, by the peer or by the server's shutdown. The
@@ -261,6 +262,15 @@ pub enum WtStreamReady {
     Reset { code: Option<u32>, final_size: u64 },
 }
 
+/// The part of a datagram that its recipients share, which goes out after each recipient's own
+/// prefix without a copy: a header and a payload in at most two segments. An empty part adds
+/// nothing.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DatagramPayload {
+    pub header: Bytes,
+    pub payload: [Bytes; 2],
+}
+
 /// The view of a session that its handler gets in a callback.
 pub struct WtSessionRef<'a> {
     pub(crate) conn: &'a mut dyn WtConn,
@@ -334,6 +344,37 @@ impl WtSessionRef<'_> {
         });
         self.link.fin_owed = true;
         self.link.phase = SessionPhase::Ended;
+    }
+
+    /// Sends a datagram of the session (draft-ietf-webtrans-http3-17 section 4.5) whose data is
+    /// `prefix`, then `payload`'s header and segments, at `order` in the wire order, dropped
+    /// unsent once `expiry` passes. Roxygen puts the session's Quarter Stream ID (RFC 9297) ahead
+    /// of them, and queues the whole datagram, its parts uncopied, or fails without queuing any
+    /// of it.
+    pub fn send_datagram(
+        &mut self,
+        order: SendOrder,
+        prefix: Bytes,
+        payload: &DatagramPayload,
+        expiry: Option<Instant>,
+    ) -> Result<(), DatagramError> {
+        if self.link.phase != SessionPhase::Open {
+            return Err(DatagramError::Closed);
+        }
+        let quarter = self
+            .link
+            .quarter
+            .clone()
+            .ok_or(DatagramError::Unsupported)?;
+        let [first, second] = &payload.payload;
+        let parts = [
+            quarter,
+            prefix,
+            payload.header.clone(),
+            first.clone(),
+            second.clone(),
+        ];
+        self.conn.send_datagram(&parts, order, expiry)
     }
 
     /// Opens a unidirectional stream of the session at `order` in the wire order. Its first
@@ -517,6 +558,19 @@ fn wt_app_code(code: u32) -> AppCode {
 /// section 4.6).
 pub(crate) const MAX_BUFFERED_STREAMS: usize = 16;
 
+/// The most datagrams a connection holds for sessions that have not opened yet (draft-17 section
+/// 4.6). Past it, the oldest is dropped.
+pub(crate) const MAX_BUFFERED_DATAGRAMS: usize = 16;
+
+/// How many round trips a datagram waits for its stream to be created. RFC 9297 section 2.1 lets
+/// it wait "on the order of a round trip"; three leave time to repair the loss of the packet that
+/// opens the stream.
+pub(crate) const DATAGRAM_WAIT_RTTS: u32 = 3;
+
+/// The least time a datagram waits for its stream to be created, RFC 9002's timer granularity, so
+/// that a datagram and its stream that arrive together meet before the first RTT sample.
+pub(crate) const MIN_DATAGRAM_WAIT: Duration = Duration::from_millis(1);
+
 /// The WebTransport streams of a connection.
 pub(crate) type WtStreams = BTreeMap<StreamId, WtStreamEntry>;
 
@@ -683,6 +737,9 @@ pub(crate) enum SessionPhase {
 pub(crate) struct SessionLink {
     /// The ID of the session's stream.
     pub(crate) id: StreamId,
+    /// The session's Quarter Stream ID (RFC 9297 section 2.1), encoded, which starts each of its
+    /// datagrams; `None` while the connection carries no HTTP/3 datagrams.
+    pub(crate) quarter: Option<Bytes>,
     pub(crate) phase: SessionPhase,
     pub(crate) protocol: Option<String>,
     /// The limits the peer grants the session, when session flow control is on.

@@ -106,6 +106,8 @@ use crate::session::Census;
 use crate::session::read_slices;
 use crate::transport::PullSink;
 use crate::transport::StreamSink;
+use crate::webtransport::DatagramPayload;
+use crate::webtransport::MAX_BUFFERED_DATAGRAMS;
 use crate::webtransport::MAX_BUFFERED_STREAMS;
 use crate::webtransport::NoWebTransport;
 use crate::webtransport::WtApplication;
@@ -577,6 +579,10 @@ enum WtEv {
     Drain {
         session: u64,
     },
+    Datagram {
+        session: u64,
+        payload: Bytes,
+    },
 }
 
 #[derive(Default)]
@@ -801,7 +807,12 @@ impl WtHandler for TestHandler {
         self.state.borrow().deadline
     }
 
-    fn on_datagram(&mut self, _payload: Bytes) {}
+    fn on_datagram(&mut self, payload: Bytes) {
+        self.state.borrow_mut().events.push(WtEv::Datagram {
+            session: self.session,
+            payload,
+        });
+    }
 
     fn on_drain(&mut self, _session: &mut WtSessionRef<'_>) {
         self.state.borrow_mut().events.push(WtEv::Drain {
@@ -1107,6 +1118,12 @@ impl<A: OwnedApplication> Harness<A> {
     fn event(&mut self, event: ConnEvent) {
         self.session.core.on_event(&mut self.conn, event);
         self.session.core.check_exchanges();
+    }
+
+    /// Delivers a datagram the peer sent.
+    fn receive_datagram(&mut self, datagram: Bytes) {
+        self.conn.datagrams.push_back(datagram);
+        self.event(ConnEvent::DatagramsReadable);
     }
 
     fn ready_edge(&mut self, id: StreamId, ready: StreamReady) {
@@ -6952,6 +6969,29 @@ fn a_datagram_before_request_delivery_is_dropped() {
 }
 
 #[test]
+fn a_datagram_held_for_webtransport_is_dropped_when_its_request_carries_owned_datagrams() {
+    // With WebTransport on as well, a datagram that comes before an Extended CONNECT's head is
+    // held as one that may belong to a session, and the request turns out to carry owned datagram
+    // hooks: the held datagram is dropped, as without WebTransport, and the request goes on.
+    let mut h = Harness::with(datagram_builder().webtransport(WtLimits::default()));
+    h.event(ConnEvent::Connected);
+    h.peer_settings(true);
+    let id = client_bidi(0);
+    let request = headers_frame(CONNECT_UDP);
+    let (head, rest) = request.split_at(request.len() / 2);
+    h.receive(id, head, false);
+    h.datagram(b"\x00\x00early");
+    h.receive(id, rest, false);
+    h.datagram(b"\x00\x00late");
+    assert_eq!(
+        h.received_datagrams(),
+        [(http_id(id), Bytes::from_static(b"\x00late"))]
+    );
+    assert_eq!(h.conn.get(id).reset, None);
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
 fn datagrams_reach_only_exchanges_that_carry_them() {
     // A GET and a CONNECT without `:protocol` do not carry datagrams, and neither does a stream
     // without an exchange, so they do not get a waker or a place in the queue.
@@ -7518,7 +7558,12 @@ fn webtransport_settings_carry_the_draft02_codepoint_alone() {
         max_streams_bidi: 0,
         max_streams_uni: 16,
     };
-    let (_, settings) = sent_settings(H3ApplicationBuilder::new().webtransport(limits));
+    let mut h = Harness::with(H3ApplicationBuilder::new().webtransport(limits));
+    h.conn.peer_max_datagram_frame_size = 0;
+    h.event(ConnEvent::Connected);
+    let Some(Frame::Settings(settings)) = h.control().1.into_iter().next() else {
+        panic!("the control stream starts with SETTINGS");
+    };
     assert_eq!(settings.get(SettingId::ENABLE_CONNECT_PROTOCOL), Some(1));
     // Draft-17 sessions are not served, so its codepoint is not sent.
     assert_eq!(settings.get(SettingId::WT_ENABLED), None);
@@ -7541,6 +7586,74 @@ fn webtransport_settings_carry_the_draft02_codepoint_alone() {
     let (_, settings) = sent_settings(H3ApplicationBuilder::new());
     assert_eq!(settings.get(SettingId::ENABLE_CONNECT_PROTOCOL), None);
     assert_eq!(settings.get(SettingId::WT_ENABLED), None);
+}
+
+#[test]
+fn webtransport_turns_quic_datagrams_on_in_the_default_transport() {
+    let datagram_frame_size = |builder: H3ApplicationBuilder| {
+        Harness::with(builder)
+            .options
+            .transport
+            .expect("accept sets the transport")
+            .max_datagram_frame_size()
+    };
+    let webtransport = || H3ApplicationBuilder::new().webtransport(WtLimits::default());
+    // RFC 9221 recommends 65535.
+    assert_eq!(datagram_frame_size(webtransport()), 65535);
+    assert_eq!(datagram_frame_size(H3ApplicationBuilder::new()), 0);
+    assert_eq!(
+        datagram_frame_size(H3ApplicationBuilder::new().enable_extended_connect(true)),
+        0
+    );
+    // A transport the builder is given keeps its own setting.
+    let given = mvfstr_proto::TransportConfig::builder()
+        .max_datagram_frame_size(1200)
+        .build()
+        .unwrap();
+    assert_eq!(datagram_frame_size(webtransport().transport(given)), 1200);
+}
+
+#[test]
+fn h3_datagram_is_sent_only_when_the_quic_connection_negotiated_datagrams() {
+    let sent = |builder: H3ApplicationBuilder, peer: u64| {
+        let mut h = Harness::with(builder);
+        h.conn.peer_max_datagram_frame_size = peer;
+        h.event(ConnEvent::Connected);
+        let Some(Frame::Settings(settings)) = h.control().1.into_iter().next() else {
+            panic!("the control stream starts with SETTINGS");
+        };
+        settings.get(SettingId::H3_DATAGRAM)
+    };
+    let webtransport = || H3ApplicationBuilder::new().webtransport(WtLimits::default());
+    assert_eq!(sent(webtransport(), 1200), Some(1));
+    // The peer takes no DATAGRAM frame.
+    assert_eq!(sent(webtransport(), 0), None);
+    // Without `enable_datagrams`, only WebTransport carries HTTP/3 datagrams.
+    let with = mvfstr_proto::TransportConfig::builder()
+        .max_datagram_frame_size(65535)
+        .build()
+        .unwrap();
+    let connect = H3ApplicationBuilder::new()
+        .enable_extended_connect(true)
+        .transport(with);
+    assert_eq!(sent(connect, 1200), None);
+}
+
+#[test]
+fn an_h3_datagram_setting_other_than_0_or_1_is_a_settings_error() {
+    // RFC 9297 section 2.1.1.
+    for (value, closed) in [
+        (0, None),
+        (1, None),
+        (2, Some(H3ErrorCode::SETTINGS_ERROR.as_u64())),
+    ] {
+        let mut h = Harness::new();
+        h.event(ConnEvent::Connected);
+        let mut settings = Settings::new();
+        settings.set(SettingId::H3_DATAGRAM, value).unwrap();
+        h.receive(client_uni(0), &control_stream(&settings), false);
+        assert_eq!(h.closed(), closed, "SETTINGS_H3_DATAGRAM {value}");
+    }
 }
 
 #[test]
@@ -7582,6 +7695,31 @@ fn webtransport_limits_must_fit_their_capsules() {
     assert_eq!(build(largest), None);
 }
 
+#[test]
+fn webtransport_needs_a_transport_that_takes_quic_datagrams() {
+    // Draft-17 section 3.1: a WebTransport server sends a max_datagram_frame_size above 0.
+    let build = |builder: H3ApplicationBuilder| {
+        builder
+            .build(Host::tokio(), |_| Ok(TestApp::default()))
+            .err()
+    };
+    let webtransport = || H3ApplicationBuilder::new().webtransport(WtLimits::default());
+    let without = mvfstr_proto::TransportConfig::builder().build().unwrap();
+    let with = mvfstr_proto::TransportConfig::builder()
+        .max_datagram_frame_size(1200)
+        .build()
+        .unwrap();
+    assert_eq!(
+        build(webtransport().transport(Arc::clone(&without))),
+        Some(H3ConfigError::OutOfRange {
+            field: "transport.max_datagram_frame_size"
+        })
+    );
+    assert_eq!(build(webtransport().transport(with)), None);
+    assert_eq!(build(webtransport()), None);
+    // Without WebTransport the transport need not take datagrams.
+    assert_eq!(build(H3ApplicationBuilder::new().transport(without)), None);
+}
 /// Builds a harness that serves WebTransport with `limits`, whose peer has not sent SETTINGS.
 fn wt_harness(limits: WtLimits) -> Harness {
     let mut h = Harness::with(H3ApplicationBuilder::new().webtransport(limits));
@@ -7589,8 +7727,12 @@ fn wt_harness(limits: WtLimits) -> Harness {
     h
 }
 
-/// The peer SETTINGS that choose draft-02.
-const DRAFT02: &[(SettingId, u64)] = &[(SettingId::ENABLE_WEBTRANSPORT, 1)];
+/// The peer SETTINGS that choose draft-02, with the SETTINGS_H3_DATAGRAM that WebTransport
+/// requires.
+const DRAFT02: &[(SettingId, u64)] = &[
+    (SettingId::ENABLE_WEBTRANSPORT, 1),
+    (SettingId::H3_DATAGRAM, 1),
+];
 
 /// Returns DRAFT02 with the peer's flow-control limits `limits`.
 fn draft02_with(limits: &[(SettingId, u64)]) -> Vec<(SettingId, u64)> {
@@ -7732,6 +7874,7 @@ fn the_peer_settings_choose_draft02_which_is_the_draft_served() {
     let both = &[
         (SettingId::ENABLE_WEBTRANSPORT, 1),
         (SettingId::WT_ENABLED, 1),
+        (SettingId::H3_DATAGRAM, 1),
     ][..];
     for settings in [DRAFT02, both] {
         let mut h = wt_harness(WtLimits::default());
@@ -7811,6 +7954,7 @@ fn a_server_without_a_webtransport_application_refuses_sessions() {
     let control = control_stream(&{
         let mut settings = Settings::new();
         settings.set(SettingId::ENABLE_WEBTRANSPORT, 1).unwrap();
+        settings.set(SettingId::H3_DATAGRAM, 1).unwrap();
         settings
     });
     receive(&mut conn, client_uni(0), &control);
@@ -8256,6 +8400,31 @@ fn a_session_request_names_an_https_resource_with_an_authority() {
     h.receive(plain, &http("webtransport"), false);
     assert!(delivered(&h, plain));
     assert_eq!(h.session.core.webtransport(plain), None);
+}
+
+#[test]
+fn session_requests_from_a_client_without_what_webtransport_requires_are_malformed() {
+    // Draft-17 section 3.1: a client sends SETTINGS_H3_DATAGRAM 1 and a non-zero
+    // max_datagram_frame_size, or every session request it makes is malformed.
+    let without_setting = &[(SettingId::ENABLE_WEBTRANSPORT, 1)][..];
+    let message_error = Some(H3ErrorCode::MESSAGE_ERROR.as_u64());
+    for (settings, peer_datagrams, opens) in [
+        (without_setting, 65535, false),
+        (DRAFT02, 0, false),
+        (DRAFT02, 65535, true),
+    ] {
+        let mut h = Harness::with(H3ApplicationBuilder::new().webtransport(WtLimits::default()));
+        h.conn.peer_max_datagram_frame_size = peer_datagrams;
+        h.event(ConnEvent::Connected);
+        peer_settings(&mut h, settings);
+        let id = client_bidi(0);
+        h.receive(id, &wt_connect("webtransport"), false);
+        let case = format!("{settings:?} {peer_datagrams}");
+        assert_eq!(asked(&h, id), opens, "{case}");
+        assert!(!delivered(&h, id), "{case}");
+        let reset = h.conn.get(id).reset;
+        assert_eq!(reset, if opens { None } else { message_error }, "{case}");
+    }
 }
 
 /// Builds a harness that serves WebTransport with the protocols `protocols`, whose peer chose
@@ -8842,7 +9011,7 @@ fn closes(h: &Harness) -> Vec<(u32, Bytes)> {
         .into_iter()
         .filter_map(|event| match event {
             WtEv::Close { code, reason, .. } => Some((code, reason)),
-            WtEv::Stream { .. } | WtEv::Drain { .. } => None,
+            WtEv::Stream { .. } | WtEv::Drain { .. } | WtEv::Datagram { .. } => None,
         })
         .collect()
 }
@@ -10203,4 +10372,393 @@ fn a_stopped_stream_over_the_grant_resets_the_session() {
     assert_eq!(closes(&h), [(0, Bytes::new())]);
     assert_eq!(h.session.core.wt_stream_entries(), 0);
     assert_eq!(h.closed(), None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP/3 datagrams.
+
+/// A shared datagram payload: a header and two segments.
+fn datagram_payload() -> DatagramPayload {
+    DatagramPayload {
+        header: Bytes::from_static(b"head"),
+        payload: [Bytes::from(vec![4; 100]), Bytes::from(vec![5; 50])],
+    }
+}
+
+#[test]
+fn a_datagram_the_handler_sends_carries_the_quarter_stream_id_and_its_parts_uncopied() {
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    // The session's stream is 400, whose Quarter Stream ID 100 takes two bytes.
+    accepted_session(&mut h, client_bidi(100));
+    let prefix = Bytes::from_static(&[0x05, 0x02]);
+    let payload = datagram_payload();
+    let order = SendOrder {
+        class: 2,
+        urgency: 1,
+        incremental: true,
+        order: 7,
+    };
+    let expiry = h.conn.now + Duration::from_millis(50);
+    let (sent_prefix, sent_payload) = (prefix.clone(), payload.clone());
+    let sent = h.wt_run(move |session| {
+        session.send_datagram(order, sent_prefix, &sent_payload, Some(expiry))
+    });
+    assert_eq!(sent, Ok(()));
+    let [datagram] = &h.conn.sent_datagrams[..] else {
+        panic!("one datagram: {:?}", h.conn.sent_datagrams);
+    };
+    assert_eq!(datagram.parts[0], [0x40, 0x64][..]);
+    let given = [
+        &prefix,
+        &payload.header,
+        &payload.payload[0],
+        &payload.payload[1],
+    ];
+    assert_eq!(datagram.parts.len(), 1 + given.len());
+    for (part, given) in datagram.parts[1..].iter().zip(given) {
+        assert_eq!(
+            (part.as_ptr(), part.len()),
+            (given.as_ptr(), given.len()),
+            "the part is the handler's, not a copy"
+        );
+    }
+    assert_eq!((datagram.order, datagram.expiry), (order, Some(expiry)));
+}
+
+#[test]
+fn a_session_opened_before_the_connection_carried_http3_datagrams_sends_none() {
+    // Our control stream, whose SETTINGS decide whether the connection carries HTTP/3
+    // datagrams, has not opened when the session does.
+    let mut h = Harness::with(H3ApplicationBuilder::new().webtransport(WtLimits::default()));
+    h.conn.uni_limit = 0;
+    h.event(ConnEvent::Connected);
+    peer_settings(&mut h, DRAFT02);
+    accepted_session(&mut h, client_bidi(0));
+    let sent = h
+        .wt_run(|session| session.send_datagram(WT_ORDER, Bytes::new(), &datagram_payload(), None));
+    assert_eq!(sent, Err(DatagramError::Unsupported));
+    assert!(h.conn.sent_datagrams.is_empty());
+}
+
+#[test]
+fn a_session_sends_no_datagram_once_it_has_ended() {
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    accepted_session(&mut h, client_bidi(0));
+    let sent = h.wt_run(|session| {
+        session.close(7, "done");
+        session.send_datagram(WT_ORDER, Bytes::new(), &datagram_payload(), None)
+    });
+    assert_eq!(sent, Err(DatagramError::Closed));
+    assert!(h.conn.sent_datagrams.is_empty());
+}
+
+/// Returns the datagrams the handlers received, with their sessions.
+fn handler_datagrams(h: &Harness) -> Vec<(u64, Bytes)> {
+    h.wt.events()
+        .into_iter()
+        .filter_map(|event| match event {
+            WtEv::Datagram { session, payload } => Some((session, payload)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_datagram_reaches_its_sessions_handler_without_the_quarter_stream_id_and_uncopied() {
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    accepted_session(&mut h, client_bidi(100));
+    let datagram = Bytes::from_static(b"\x40\x64hello");
+    h.receive_datagram(datagram.clone());
+    let received = handler_datagrams(&h);
+    assert_eq!(received, [(400, Bytes::from_static(b"hello"))]);
+    assert_eq!(
+        received[0].1.as_ptr(),
+        datagram[2..].as_ptr(),
+        "the payload is the received datagram's, not a copy"
+    );
+}
+
+#[test]
+fn a_datagram_without_a_valid_quarter_stream_id_is_a_datagram_error() {
+    // RFC 9297 section 2.1: too short for the ID, or an ID over 2^60 - 1, is H3_DATAGRAM_ERROR
+    // (0x33).
+    let datagram_error = Some(0x33);
+    for (datagram, closed) in [
+        (&b""[..], datagram_error),
+        (b"\x40", datagram_error),
+        (b"\xd0\x00\x00\x00\x00\x00\x00\x00data", datagram_error),
+        (b"\xcf\xff\xff\xff\xff\xff\xff\xffdata", None),
+    ] {
+        let mut h = wt_harness(WtLimits::default());
+        peer_settings(&mut h, DRAFT02);
+        accepted_session(&mut h, client_bidi(0));
+        h.receive_datagram(Bytes::copy_from_slice(datagram));
+        assert_eq!(h.closed(), closed, "{datagram:x?}");
+        assert_eq!(handler_datagrams(&h), []);
+    }
+}
+
+#[test]
+fn a_datagram_for_a_plain_request_aborts_it_until_its_receive_side_ends() {
+    // RFC 9297 section 2: a datagram for a request whose method has no datagram semantics
+    // aborts the request with H3_DATAGRAM_ERROR (0x33). Section 2.1: once the stream's
+    // receive side has closed, a datagram for it is dropped.
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    let open = client_bidi(0);
+    h.receive(open, &headers_frame(GET), false);
+    let ended = client_bidi(1);
+    h.receive(ended, &headers_frame(GET), true);
+    assert!(delivered(&h, open) && delivered(&h, ended));
+    h.receive_datagram(Bytes::from_static(b"\x00data"));
+    h.receive_datagram(Bytes::from_static(b"\x01data"));
+    let stream = h.conn.get(open);
+    assert_eq!(
+        (stream.reset, stream.stop_sending),
+        (Some(0x33), Some(0x33))
+    );
+    assert_eq!(h.conn.get(ended).reset, None);
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
+fn a_server_that_did_not_send_h3_datagram_ignores_datagrams() {
+    let transport = mvfstr_proto::TransportConfig::builder()
+        .max_datagram_frame_size(65535)
+        .build()
+        .unwrap();
+    let mut h = Harness::with(H3ApplicationBuilder::new().transport(transport));
+    h.event(ConnEvent::Connected);
+    peer_settings(&mut h, &[(SettingId::H3_DATAGRAM, 1)]);
+    let request = client_bidi(0);
+    h.receive(request, &headers_frame(GET), false);
+    assert!(delivered(&h, request));
+    h.receive_datagram(Bytes::from_static(b"\x00data"));
+    h.receive_datagram(Bytes::new());
+    assert_eq!(h.conn.get(request).reset, None);
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
+fn every_datagram_behind_one_readable_event_is_read() {
+    // The transport raises DatagramsReadable once for all the datagrams that arrived since the
+    // last read.
+    let burst = [&b"\x00one"[..], b"\x00two", b"\x00three"].map(Bytes::from_static);
+
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    accepted_session(&mut h, client_bidi(0));
+    h.conn.datagrams.extend(burst.clone());
+    h.event(ConnEvent::DatagramsReadable);
+    assert_eq!(
+        handler_datagrams(&h),
+        [
+            (0, Bytes::from_static(b"one")),
+            (0, Bytes::from_static(b"two")),
+            (0, Bytes::from_static(b"three")),
+        ]
+    );
+    assert!(h.conn.datagrams.is_empty());
+
+    // A server that did not send SETTINGS_H3_DATAGRAM reads them all too, and drops them.
+    let transport = mvfstr_proto::TransportConfig::builder()
+        .max_datagram_frame_size(65535)
+        .build()
+        .unwrap();
+    let mut h = Harness::with(H3ApplicationBuilder::new().transport(transport));
+    h.event(ConnEvent::Connected);
+    peer_settings(&mut h, &[(SettingId::H3_DATAGRAM, 1)]);
+    h.conn.datagrams.extend(burst);
+    h.event(ConnEvent::DatagramsReadable);
+    assert!(h.conn.datagrams.is_empty());
+    assert_eq!(h.closed(), None);
+}
+
+#[test]
+fn datagrams_that_come_before_their_session_wait_for_it() {
+    // Draft-17 section 4.6: datagrams are buffered until their session is established.
+    let mut h = wt_harness(WtLimits::default());
+    h.receive_datagram(Bytes::from_static(b"\x00before the settings"));
+    peer_settings(&mut h, DRAFT02);
+    h.receive_datagram(Bytes::from_static(b"\x00before the request"));
+    accepted_session(&mut h, client_bidi(0));
+    h.receive_datagram(Bytes::from_static(b"\x00after"));
+    assert_eq!(
+        handler_datagrams(&h),
+        [
+            (0, Bytes::from_static(b"before the settings")),
+            (0, Bytes::from_static(b"before the request")),
+            (0, Bytes::from_static(b"after")),
+        ]
+    );
+}
+
+#[test]
+fn held_datagrams_are_limited_and_the_oldest_goes_first() {
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    let held = MAX_BUFFERED_DATAGRAMS as u8;
+    for n in 0..=held {
+        h.receive_datagram(Bytes::from(vec![0, n]));
+    }
+    accepted_session(&mut h, client_bidi(0));
+    let received: Vec<u8> = handler_datagrams(&h)
+        .into_iter()
+        .map(|(_, payload)| payload[0])
+        .collect();
+    assert_eq!(received, (1..=held).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_datagram_waits_for_its_stream_on_the_order_of_a_round_trip() {
+    // RFC 9297 section 2.1: a datagram for a stream not yet created is dropped or buffered "on
+    // the order of a round trip". Here it waits three round trips.
+    let rtt = Duration::from_millis(20);
+    let in_time = || Bytes::from_static(b"\x00in time");
+
+    let mut h = wt_harness(WtLimits::default());
+    h.conn.rtt = rtt;
+    peer_settings(&mut h, DRAFT02);
+    h.receive_datagram(in_time());
+    h.conn.now += rtt * 2;
+    accepted_session(&mut h, client_bidi(0));
+    assert_eq!(handler_datagrams(&h), [(0, Bytes::from_static(b"in time"))]);
+
+    // Later, a datagram neither reaches the session nor aborts the request that comes.
+    let mut h = wt_harness(WtLimits::default());
+    h.conn.rtt = rtt;
+    peer_settings(&mut h, DRAFT02);
+    h.receive_datagram(Bytes::from_static(b"\x00late"));
+    h.receive_datagram(Bytes::from_static(b"\x01late"));
+    h.conn.now += rtt * 2;
+    h.poll_session();
+    assert_eq!(h.session.core.wt_held_datagrams(), 2);
+    h.conn.now += rtt;
+    h.poll_session();
+    assert_eq!(h.session.core.wt_held_datagrams(), 0);
+    accepted_session(&mut h, client_bidi(0));
+    let request = client_bidi(1);
+    h.receive(request, &headers_frame(GET), false);
+    assert!(delivered(&h, request));
+    assert_eq!(h.conn.get(request).reset, None);
+    assert_eq!(handler_datagrams(&h), []);
+
+    // Once its stream exists, a datagram waits for the session whatever the time.
+    let mut h = wt_harness(WtLimits::default());
+    h.conn.rtt = rtt;
+    peer_settings(&mut h, DRAFT02);
+    h.receive_datagram(in_time());
+    let session = client_bidi(0);
+    h.receive(session, b"", false);
+    h.conn.now += rtt * 10;
+    h.poll_session();
+    assert_eq!(h.session.core.wt_held_datagrams(), 1);
+    accepted_session(&mut h, session);
+    assert_eq!(handler_datagrams(&h), [(0, Bytes::from_static(b"in time"))]);
+
+    // Before the first RTT sample, a datagram and its stream that arrive together still meet.
+    let mut h = wt_harness(WtLimits::default());
+    h.conn.rtt = Duration::ZERO;
+    peer_settings(&mut h, DRAFT02);
+    h.receive_datagram(in_time());
+    accepted_session(&mut h, client_bidi(0));
+    assert_eq!(handler_datagrams(&h), [(0, Bytes::from_static(b"in time"))]);
+}
+
+#[test]
+fn a_connection_asks_to_be_polled_when_a_held_datagram_stops_waiting_for_its_stream() {
+    let rtt = Duration::from_millis(20);
+    let mut h = wt_harness(WtLimits::default());
+    h.conn.rtt = rtt;
+    peer_settings(&mut h, DRAFT02);
+    assert_eq!(h.session.deadline(), None);
+    let first = h.conn.now + rtt * 3;
+    h.receive_datagram(Bytes::from_static(b"\x00early"));
+    h.conn.now += rtt;
+    h.receive_datagram(Bytes::from_static(b"\x01later"));
+    assert_eq!(h.session.deadline(), Some(first), "the earliest wait ends");
+    h.conn.now = first;
+    h.poll_session();
+    assert_eq!(h.session.core.wt_held_datagrams(), 1);
+    assert_eq!(h.session.deadline(), Some(first + rtt));
+    h.conn.now = first + rtt;
+    h.poll_session();
+    assert_eq!(h.session.core.wt_held_datagrams(), 0);
+    assert_eq!(h.session.deadline(), None);
+
+    // A datagram whose stream exists waits for its session with no deadline.
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    h.receive(client_bidi(0), b"", false);
+    h.receive_datagram(Bytes::from_static(b"\x00data"));
+    assert_eq!(h.session.core.wt_held_datagrams(), 1);
+    assert_eq!(h.session.deadline(), None);
+
+    // A closed connection settles nothing, so it asks for no poll.
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    h.receive_datagram(Bytes::from_static(b"\x00data"));
+    h.event(ConnEvent::Closed {
+        reason: mvfstr_proto::CloseReason::Silent,
+        initiator: mvfstr_proto::Initiator::Peer,
+    });
+    assert_eq!(h.session.deadline(), None);
+}
+
+#[test]
+fn a_held_datagram_whose_stream_turns_out_a_plain_request_aborts_it() {
+    let mut h = wt_harness(WtLimits::default());
+    peer_settings(&mut h, DRAFT02);
+    let request = client_bidi(0);
+    h.receive(request, b"", false);
+    h.receive_datagram(Bytes::from_static(b"\x00data"));
+    assert_eq!(h.conn.get(request).reset, None);
+    h.receive(request, &headers_frame(GET), false);
+    assert_eq!(h.conn.get(request).reset, Some(0x33));
+    assert_eq!(handler_datagrams(&h), []);
+}
+
+#[test]
+fn datagrams_of_a_session_that_ended_or_was_refused_are_dropped() {
+    // RFC 9297 section 2.1: a datagram for a stream whose receive side has closed is dropped.
+    let datagram = || Bytes::from_static(b"\x00data");
+    let dropped = |h: &Harness, case: &str| {
+        assert_eq!(handler_datagrams(h), [], "{case}");
+        assert_eq!(h.session.core.wt_held_datagrams(), 0, "{case}");
+        assert_eq!(h.closed(), None, "{case}");
+    };
+
+    let mut h = wt_session(WtLimits::default(), &[]);
+    h.wt_run(|session| session.close(7, "done"));
+    h.receive_datagram(datagram());
+    dropped(&h, "the handler closed the session");
+
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let session = client_bidi(0);
+    h.receive(session, b"", true);
+    h.receive_datagram(datagram());
+    dropped(&h, "the peer ended the session");
+    h.ready_edge(session, StreamReady::Closed);
+    h.receive_datagram(datagram());
+    dropped(&h, "the session's stream is gone");
+
+    // Held datagrams of a session request that is refused, by the application or because the
+    // client did not send SETTINGS_H3_DATAGRAM.
+    let without_h3_datagram = &[(SettingId::ENABLE_WEBTRANSPORT, 1)][..];
+    for (settings, refusal, case) in [
+        (DRAFT02, Some(WtRefusal::NOT_FOUND), "refused"),
+        (without_h3_datagram, None, "malformed"),
+    ] {
+        let mut h = wt_harness(WtLimits::default());
+        h.wt.0.borrow_mut().refusal = refusal;
+        peer_settings(&mut h, settings);
+        h.receive_datagram(datagram());
+        assert_eq!(h.session.core.wt_held_datagrams(), 1, "{case}");
+        h.receive(session, &wt_connect("webtransport"), false);
+        assert!(h.session.core.webtransport(session).is_none(), "{case}");
+        dropped(&h, case);
+    }
 }
