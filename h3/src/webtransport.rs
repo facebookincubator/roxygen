@@ -79,6 +79,14 @@ pub trait WtHandler: 'static {
     /// reported `Opened` once its WebTransport header has been read, and its readable bytes start
     /// after that header. A stream the handler opened reports every edge but `Opened`. A stream's
     /// `Closed` edge is its last.
+    ///
+    /// A peer that ends a session resets and stops its streams with WT_SESSION_GONE, and those
+    /// errors can arrive before its close. So the peer's WT_SESSION_GONE reset or STOP_SENDING on
+    /// a stream, and the stream's `Closed` after it, wait for the session to end, which drops
+    /// them: the handler hears the close instead, and no edge of the stream after it. If the
+    /// session is still open a probe timeout after the stream's first such error (three smoothed
+    /// round trips and 25 ms), they arrive then, as errors with no application code. A connection
+    /// holds at most 256 streams that way; past that, such an error arrives at once.
     fn on_stream(&mut self, session: &mut WtSessionRef<'_>, id: WtStreamId, ready: WtStreamReady);
 
     /// Produces data for stream `id` into `sink` when the driver polls the stream, with the same
@@ -104,6 +112,12 @@ pub trait WtHandler: 'static {
     /// Learns that the session is asked to end soon, by the peer or by the server's shutdown. The
     /// session stays open, and the handler may still open streams, until the session ends.
     fn on_drain(&mut self, _session: &mut WtSessionRef<'_>) {}
+
+    /// Learns that the peer raised a limit on the streams of direction `dir` that the handler
+    /// opens: the connection's or, under session flow control, the session's. It is told of every
+    /// raise, whether or not an open failed at the limit; a handler that has work for it wakes
+    /// its `poll_session`.
+    fn on_streams_available(&mut self, _dir: Dir) {}
 
     /// Learns that the session ended without the handler closing it, with the peer's error code
     /// and reason. A session that ends without a close capsule reports code 0 and no reason.
@@ -241,6 +255,12 @@ pub enum WtRefusalReason {
 pub struct WtStreamId(pub(crate) StreamId);
 
 impl WtStreamId {
+    /// Returns the ID of the WebTransport stream that QUIC stream `stream` carries, whether or
+    /// not a session has such a stream.
+    pub fn new(stream: StreamId) -> Self {
+        Self(stream)
+    }
+
     /// Returns the QUIC stream ID.
     pub fn stream(self) -> StreamId {
         self.0
@@ -294,6 +314,11 @@ impl WtSessionRef<'_> {
     /// Returns the time the driver read when the current phase began.
     pub fn now(&self) -> Instant {
         self.conn.now()
+    }
+
+    /// Returns the connection's smoothed RTT (RFC 9002), its initial RTT before the first sample.
+    pub fn smoothed_rtt(&self) -> Duration {
+        self.conn.smoothed_rtt()
     }
 
     /// Gives access to one of the session's streams, while it is open.
@@ -375,6 +400,15 @@ impl WtSessionRef<'_> {
             second.clone(),
         ];
         self.conn.send_datagram(&parts, order, expiry)
+    }
+
+    /// Returns the most bytes that [`send_datagram`](Self::send_datagram) takes now, prefix and
+    /// payload: the longest datagram the connection sends less the session's Quarter Stream ID,
+    /// or 0 while the session sends no datagrams.
+    pub fn max_datagram_size(&self) -> usize {
+        self.link.quarter.as_ref().map_or(0, |quarter| {
+            self.conn.max_datagram_size().saturating_sub(quarter.len())
+        })
     }
 
     /// Opens a unidirectional stream of the session at `order` in the wire order. Its first
@@ -464,7 +498,7 @@ impl WtStream<'_> {
     }
 
     /// Returns whether the peer's FIN arrived with every byte before it.
-    pub fn peer_finished(&mut self) -> bool {
+    pub fn peer_finished(&self) -> bool {
         self.entry.finished || self.conn.peer_finished(self.id)
     }
 
@@ -520,15 +554,34 @@ impl WtStream<'_> {
     }
 
     /// Returns the offset below which the peer has acknowledged every byte the handler sent.
-    pub fn acked_end(&mut self) -> u64 {
+    pub fn acked_end(&self) -> u64 {
         let end = self.conn.acked_end(self.id);
         end.saturating_sub(self.entry.send_header_len)
     }
 
     /// Returns the offset after the highest byte the handler sent.
-    pub fn sent_end(&mut self) -> u64 {
+    pub fn sent_end(&self) -> u64 {
         let end = self.conn.sent_end(self.id);
         end.saturating_sub(self.entry.send_header_len)
+    }
+
+    /// Returns the bytes of the handler's that the send buffer pins: staged bytes and every entry
+    /// from the oldest one not yet wholly acknowledged on, less the stream's header while the
+    /// peer has not acknowledged all of it.
+    pub fn buffered(&self) -> u64 {
+        let buffered = self.conn.buffered(self.id) as u64;
+        let header = self.entry.send_header_len;
+        if self.conn.acked_end(self.id) < header {
+            buffered.saturating_sub(header)
+        } else {
+            buffered
+        }
+    }
+
+    /// Returns whether the stream's WebTransport header is staged, which Roxygen does ahead of
+    /// the first bytes the handler pushes. A stream the peer opened has no header to send.
+    pub fn header_staged(&self) -> bool {
+        self.entry.send_header.is_empty()
     }
 
     /// Asks for a [`Progress`](WtStreamReady::Progress) edge once the peer has acknowledged every
@@ -571,6 +624,19 @@ pub(crate) const DATAGRAM_WAIT_RTTS: u32 = 3;
 /// that a datagram and its stream that arrive together meet before the first RTT sample.
 pub(crate) const MIN_DATAGRAM_WAIT: Duration = Duration::from_millis(1);
 
+/// How many smoothed round trips a peer's WT_SESSION_GONE error on a live stream waits for the
+/// close of its session, with [`SESSION_GONE_ACK_DELAY`] added: RFC 9002's probe timeout with the
+/// RTT variance at its initial half of the smoothed RTT, by when a close whose packet was lost has
+/// been sent again.
+pub(crate) const SESSION_GONE_WAIT_RTTS: u32 = 3;
+
+/// RFC 9000's default max_ack_delay, which the probe timeout of [`SESSION_GONE_WAIT_RTTS`] adds.
+pub(crate) const SESSION_GONE_ACK_DELAY: Duration = Duration::from_millis(25);
+
+/// The most live streams whose peer WT_SESSION_GONE errors a connection holds for the close of
+/// their session. Past it, such an error reaches the handler at once.
+pub(crate) const MAX_SESSION_GONE_HELD: usize = 256;
+
 /// The WebTransport streams of a connection.
 pub(crate) type WtStreams = BTreeMap<StreamId, WtStreamEntry>;
 
@@ -603,7 +669,10 @@ pub(crate) struct WtStreamEntry {
     pub(crate) received: u64,
     pub(crate) consumed: u64,
     /// The peer's FIN, reset and STOP_SENDING, and the stream's end, that came while the stream
-    /// waited for its session, which the handler hears once it has the stream.
+    /// waited for its session, which the handler hears once it has the stream. On a live stream,
+    /// the peer's WT_SESSION_GONE reset and STOP_SENDING, and the end of the stream after them,
+    /// which wait for the session's close and go with it, or reach the handler once they have
+    /// waited their time.
     pub(crate) held_finished: bool,
     pub(crate) held_reset: Option<StreamReady>,
     pub(crate) held_stop: Option<StreamReady>,
@@ -649,11 +718,21 @@ pub struct WtSink<'a> {
 }
 
 impl WtSink<'_> {
+    /// Returns the time the driver read when the current phase began.
+    pub fn now(&self) -> Instant {
+        self.sink.now()
+    }
+
     /// Returns how many bytes the stream accepts now: what the stream and, with session flow
     /// control, the session's data limit allow.
     pub fn allowance(&self) -> usize {
         self.stream_allowance()
             .min(usize::try_from(self.link.data_credit()).unwrap_or(usize::MAX))
+    }
+
+    /// Returns whether the stream's WebTransport header is staged. An empty push stages it alone.
+    pub fn header_staged(&self) -> bool {
+        self.header.is_empty()
     }
 
     /// Returns what the stream alone accepts of the handler's bytes, after the unstaged header.
@@ -685,18 +764,18 @@ impl WtSink<'_> {
     }
 
     /// Stages a header and a shared payload without copying the payload. It stages both or fails
-    /// without staging either.
+    /// without staging either. The stream's WebTransport header, while not staged, goes first,
+    /// so a failed push may leave it staged, as a poll whose allowance it fills does.
     pub fn push_parts(&mut self, header: Bytes, shared: Bytes) -> Result<(), SinkError> {
         let len = self.check_credit(header.len() + shared.len())?;
-        if self.header.is_empty() {
-            self.sink.push_parts(header, shared)?;
-        } else {
-            let mut joined = BytesMut::with_capacity(self.header.len() + header.len());
-            joined.put_slice(self.header);
-            joined.put_slice(&header);
-            self.sink.push_parts(joined.freeze(), shared)?;
+        // The stream's header goes as an entry of its own, so that the peer's acknowledgement of
+        // it releases it. Each push the stream's allowance refuses reaches the transport, which
+        // marks the stream `Writable` once it has room.
+        if !self.header.is_empty() {
+            self.sink.push(self.header.clone())?;
             *self.header = Bytes::new();
         }
+        self.sink.push_parts(header, shared)?;
         self.link.data_sent += len;
         Ok(())
     }

@@ -109,6 +109,7 @@ use crate::transport::StreamSink;
 use crate::webtransport::DatagramPayload;
 use crate::webtransport::MAX_BUFFERED_DATAGRAMS;
 use crate::webtransport::MAX_BUFFERED_STREAMS;
+use crate::webtransport::MAX_SESSION_GONE_HELD;
 use crate::webtransport::NoWebTransport;
 use crate::webtransport::WtApplication;
 use crate::webtransport::WtConnectRequest;
@@ -583,6 +584,10 @@ enum WtEv {
         session: u64,
         payload: Bytes,
     },
+    StreamsAvailable {
+        session: u64,
+        dir: Dir,
+    },
 }
 
 #[derive(Default)]
@@ -599,6 +604,8 @@ struct WtState {
     unread: bool,
     /// Whether handlers also read a stream's bytes at its `Opened` edge.
     eager: bool,
+    /// Whether handlers close their session, with code 3, when a stream's reset reaches them.
+    close_at_reset: bool,
     /// The bytes handlers read from each stream.
     received: HashMap<StreamId, Vec<u8>>,
     /// What `peer_finished` said at each stream's `Finished` edge.
@@ -615,6 +622,10 @@ struct WtState {
     polls: HashMap<u64, usize>,
     /// The deadline every handler returns.
     deadline: Option<Instant>,
+    /// The time each pull's sink reads, when recorded.
+    pull_times: Option<Vec<Instant>>,
+    /// Whether the stream's header was staged as each pull began, when recorded.
+    header_staged: Option<Vec<bool>>,
 }
 
 type WtAction = Box<dyn FnOnce(&mut WtSessionRef<'_>)>;
@@ -724,6 +735,9 @@ impl WtHandler for TestHandler {
             id: id.stream(),
             ready,
         });
+        if state.close_at_reset && matches!(ready, WtStreamReady::Reset { .. }) {
+            session.close(3, "");
+        }
         let reads = matches!(ready, WtStreamReady::Readable | WtStreamReady::Finished)
             || (state.eager && ready == WtStreamReady::Opened);
         if state.unread || !reads {
@@ -754,6 +768,12 @@ impl WtHandler for TestHandler {
         let mut state = self.state.borrow_mut();
         let allowance = sink.allowance();
         state.allowances.push((id.stream(), allowance));
+        if let Some(times) = state.pull_times.as_mut() {
+            times.push(sink.now());
+        }
+        if let Some(staged) = state.header_staged.as_mut() {
+            staged.push(sink.header_staged());
+        }
         let push = state.push;
         let Some((data, fin)) = state.outgoing.get_mut(&id.stream()) else {
             return Poll::Pending;
@@ -817,6 +837,13 @@ impl WtHandler for TestHandler {
     fn on_drain(&mut self, _session: &mut WtSessionRef<'_>) {
         self.state.borrow_mut().events.push(WtEv::Drain {
             session: self.session,
+        });
+    }
+
+    fn on_streams_available(&mut self, dir: Dir) {
+        self.state.borrow_mut().events.push(WtEv::StreamsAvailable {
+            session: self.session,
+            dir,
         });
     }
 
@@ -1194,9 +1221,15 @@ impl<A: OwnedApplication> Harness<A> {
         let waker = self.conn.stream_waker_for(id);
         let mut cx = Context::from_waker(&waker);
         let mut sink = FakeSink::new(allowance);
+        sink.entries = Some(Vec::new());
         let poll = self.session.core.poll_send(&mut cx, id, &mut sink);
         self.session.core.check_exchanges();
         if let Some(stream) = self.conn.streams.get_mut(&id) {
+            let mut end = stream.sent.len() as u64;
+            for &len in sink.entries.iter().flatten() {
+                end += len as u64;
+                stream.entry_ends.push(end);
+            }
             stream.sent.extend_from_slice(&sink.pushed);
             stream.finished |= sink.finished;
         }
@@ -5317,7 +5350,8 @@ fn an_inline_response_computes_the_allowance_once() {
     assert_eq!(p.conn.take_stream_wakes(), [id]);
     let waker = p.conn.stream_waker_for(id);
     let mut cx = Context::from_waker(&waker);
-    let mut sink = StreamSink::new(p.conn.get(id));
+    let now = p.conn.now;
+    let mut sink = StreamSink::new(p.conn.get(id), now);
     assert!(p.session.core.poll_send(&mut cx, id, &mut sink).is_ready());
     p.session.core.check_exchanges();
     let polled = p.conn.get(id);
@@ -5336,7 +5370,8 @@ fn a_stream_sink_reads_the_allowance_once_and_offers_none_after_its_finish() {
     let id = client_bidi(0);
     conn.receive(id, b"");
     conn.get(id).capacity = 100;
-    let mut sink = StreamSink::new(conn.get(id));
+    let now = conn.now;
+    let mut sink = StreamSink::new(conn.get(id), now);
     assert_eq!(sink.allowance(), 100);
     sink.push(Bytes::from_static(b"0123456789"))
         .expect("within the allowance");
@@ -8761,7 +8796,7 @@ fn a_pull_whose_allowance_the_stream_header_fills_stages_the_header_and_stays_re
 /// Returns the acknowledged and sent ends of stream `id` as its handler sees them.
 fn handler_offsets(h: &mut Harness, id: StreamId) -> (u64, u64) {
     h.wt_run(move |session| {
-        let mut stream = session.stream(WtStreamId(id)).unwrap();
+        let stream = session.stream(WtStreamId(id)).unwrap();
         (stream.acked_end(), stream.sent_end())
     })
 }
@@ -8970,6 +9005,36 @@ fn a_push_the_session_credit_refuses_below_the_streams_allowance_is_woken_when_t
 }
 
 #[test]
+fn a_handlers_first_push_parts_past_the_streams_allowance_is_refused_by_the_transport() {
+    // Without session flow control, only the stream's allowance limits a push. The transport
+    // must see the refusal, since it marks the stream `Writable` only for a push it refused.
+    let mut h = wt_session(WtLimits::default(), &[]);
+    h.wt.0.borrow_mut().push = WtPush::Eager;
+    let id = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+    h.wt.send(id, b"0123456789", false);
+    let header = wt_uni(0, b"");
+
+    // No room: the stream's header is refused.
+    let (poll, sink) = h.pull(id, 0);
+    assert!(poll.is_pending());
+    assert_eq!(sink.refused, 1, "the transport refused the push");
+    assert!(sink.pushed.is_empty());
+
+    // Room for the header and less than the parts: the header goes as an entry of its own, and
+    // the parts are refused.
+    let (poll, sink) = h.pull(id, header.len() + 4);
+    assert!(poll.is_pending());
+    assert_eq!(sink.refused, 1, "the transport refused the parts");
+    assert_eq!(sink.pushed, header, "the header alone is staged");
+    assert!(sink.parts.is_empty(), "no part is staged");
+
+    let (poll, sink) = h.pull(id, 1 << 16);
+    assert!(poll.is_ready());
+    assert_eq!(sink.pushed, b"0123456789");
+    assert_eq!(h.conn.get(id).sent, wt_uni(0, b"0123456789"));
+}
+
+#[test]
 fn session_credit_does_not_limit_the_allowance_when_flow_control_is_off() {
     // Without local limits, the server does not opt in, and the peer's limits do not apply.
     let mut h = wt_session(WtLimits::default(), PEER_CREDIT);
@@ -9011,7 +9076,10 @@ fn closes(h: &Harness) -> Vec<(u32, Bytes)> {
         .into_iter()
         .filter_map(|event| match event {
             WtEv::Close { code, reason, .. } => Some((code, reason)),
-            WtEv::Stream { .. } | WtEv::Drain { .. } | WtEv::Datagram { .. } => None,
+            WtEv::Stream { .. }
+            | WtEv::Drain { .. }
+            | WtEv::Datagram { .. }
+            | WtEv::StreamsAvailable { .. } => None,
         })
         .collect()
 }
@@ -9080,6 +9148,256 @@ fn a_peer_close_capsule_ends_the_session_with_its_code_and_reason() {
     h.receive(session, b"", true);
     assert_eq!(closes(&h).len(), 1);
     assert_eq!(h.closed(), None);
+}
+
+// Draft-17 section 6: a peer that ends its session resets and stops the session's streams with
+// WT_SESSION_GONE, which tells of the session's end, not of its application giving up a stream.
+// Those errors can arrive before the close capsule. The handler hears none of them, nor the end
+// of a stream that closed meanwhile: it hears the peer's close, with its code and reason.
+#[test]
+fn a_peers_session_gone_errors_wait_for_its_close_and_go_with_the_session() {
+    let (mut h, uni, bidi, ours) = session_with_streams();
+    let session_gone = app(H3ErrorCode::WT_SESSION_GONE.as_u64());
+    let before = h.wt.events().len();
+    h.ready_edge(
+        uni,
+        StreamReady::Reset {
+            code: session_gone,
+            final_size: wt_uni(0, b"").len() as u64,
+        },
+    );
+    h.ready_edge(uni, StreamReady::Closed);
+    h.ready_edge(
+        bidi,
+        StreamReady::Reset {
+            code: session_gone,
+            final_size: wt_bidi(0, b"").len() as u64,
+        },
+    );
+    h.ready_edge(bidi, StreamReady::Stopped { code: session_gone });
+    h.ready_edge(ours, StreamReady::Stopped { code: session_gone });
+    assert!(
+        h.wt.events()[before..].is_empty(),
+        "no stream error reaches the handler: {:?}",
+        &h.wt.events()[before..]
+    );
+
+    let session = client_bidi(0);
+    h.receive(
+        session,
+        &data_frame(&capsule(0x2843, &close_value(9, b"bye"))),
+        false,
+    );
+    let after = h.wt.events()[before..].to_vec();
+    assert!(
+        after
+            .iter()
+            .all(|event| !matches!(event, WtEv::Stream { .. })),
+        "{after:?}"
+    );
+    assert_eq!(closes(&h), [(9, Bytes::from_static(b"bye"))]);
+    assert_eq!(
+        h.session.deadline(),
+        None,
+        "no error waits once the session ended"
+    );
+    // The streams still open end at this side as the session goes.
+    let gone = H3ErrorCode::WT_SESSION_GONE.as_u64();
+    assert_eq!(h.conn.get(bidi).stop_sending, Some(gone));
+    assert_eq!(h.conn.get(ours).reset, Some(gone));
+    // Their later edges reach no one.
+    h.ready_edge(bidi, StreamReady::Closed);
+    assert_eq!(h.wt.events().len(), before + after.len());
+    assert_eq!(h.closed(), None);
+}
+
+/// Returns the stream edges but `Opened` that the handler heard after its first `from` events.
+fn stream_edges_since(h: &Harness, from: usize) -> Vec<(StreamId, WtStreamReady)> {
+    h.wt.events()[from..]
+        .iter()
+        .filter_map(|event| match *event {
+            WtEv::Stream { id, ready, .. } if ready != WtStreamReady::Opened => Some((id, ready)),
+            _ => None,
+        })
+        .collect()
+}
+
+// A peer that resets and stops streams with WT_SESSION_GONE and keeps its session open sends no
+// close for those errors to wait for. Each waits a probe timeout (three smoothed round trips and
+// 25 ms) from its stream's first such error, and then reaches the handler as an error with no
+// application code (draft-17 section 4.4), with the end of the stream it ended, and the stream's
+// entry goes. Edges after the wait come at once.
+#[test]
+fn a_peers_session_gone_errors_reach_the_handler_without_a_code_once_no_close_came_in_time() {
+    let (mut h, uni, bidi, ours) = session_with_streams();
+    let rtt = Duration::from_millis(20);
+    h.conn.smoothed_rtt = rtt;
+    let wait = rtt * 3 + Duration::from_millis(25);
+    let session_gone = app(H3ErrorCode::WT_SESSION_GONE.as_u64());
+    let entries = h.session.core.wt_stream_entries();
+    let before = h.wt.events().len();
+    let first = h.conn.now + wait;
+    h.ready_edge(
+        uni,
+        StreamReady::Reset {
+            code: session_gone,
+            final_size: wt_uni(0, b"").len() as u64,
+        },
+    );
+    h.ready_edge(uni, StreamReady::Closed);
+    h.conn.now += Duration::from_millis(10);
+    let second = h.conn.now + wait;
+    h.ready_edge(
+        bidi,
+        StreamReady::Reset {
+            code: session_gone,
+            final_size: wt_bidi(0, b"").len() as u64,
+        },
+    );
+    h.ready_edge(ours, StreamReady::Stopped { code: session_gone });
+    h.conn.now += Duration::from_millis(10);
+    // A second error of a stream that waits waits with the first.
+    h.ready_edge(bidi, StreamReady::Stopped { code: session_gone });
+    assert_eq!(h.session.deadline(), Some(first), "the earliest wait ends");
+
+    h.conn.now = first - Duration::from_millis(1);
+    h.poll_session();
+    assert_eq!(stream_edges_since(&h, before), []);
+
+    h.conn.now = first;
+    h.poll_session();
+    assert_eq!(
+        stream_edges_since(&h, before),
+        [
+            (
+                uni,
+                WtStreamReady::Reset {
+                    code: None,
+                    final_size: 0
+                }
+            ),
+            (uni, WtStreamReady::Closed),
+        ]
+    );
+    assert_eq!(h.session.core.wt_stream_entries(), entries - 1);
+    assert_eq!(h.session.deadline(), Some(second));
+
+    h.conn.now = second;
+    h.poll_session();
+    assert_eq!(
+        stream_edges_since(&h, before)[2..],
+        [
+            (
+                bidi,
+                WtStreamReady::Reset {
+                    code: None,
+                    final_size: 0
+                }
+            ),
+            (bidi, WtStreamReady::Stopped { code: None }),
+            (ours, WtStreamReady::Stopped { code: None }),
+        ]
+    );
+    assert_eq!(h.session.deadline(), None);
+    h.ready_edge(bidi, StreamReady::Closed);
+    h.ready_edge(ours, StreamReady::Closed);
+    assert_eq!(
+        stream_edges_since(&h, before)[5..],
+        [(bidi, WtStreamReady::Closed), (ours, WtStreamReady::Closed)]
+    );
+    assert_eq!(h.session.core.wt_stream_entries(), entries - 3);
+    assert_eq!(closes(&h), []);
+    assert_eq!(h.closed(), None);
+}
+
+// A handler that ends its session when a held WT_SESSION_GONE error reaches it hears nothing more
+// of the stream, and the stream's end, which had come and waited with the error, takes the
+// stream's entry with it.
+#[test]
+fn a_session_its_handler_ends_at_a_released_session_gone_error_keeps_no_entry_of_the_stream() {
+    let (mut h, uni, _, _) = session_with_streams();
+    let session_gone = app(H3ErrorCode::WT_SESSION_GONE.as_u64());
+    let entries = h.session.core.wt_stream_entries();
+    let before = h.wt.events().len();
+    h.ready_edge(
+        uni,
+        StreamReady::Reset {
+            code: session_gone,
+            final_size: wt_uni(0, b"").len() as u64,
+        },
+    );
+    h.ready_edge(uni, StreamReady::Closed);
+    h.wt.0.borrow_mut().close_at_reset = true;
+    h.conn.now = h.session.deadline().expect("the error waits");
+    h.poll_session();
+    assert_eq!(
+        stream_edges_since(&h, before),
+        [(
+            uni,
+            WtStreamReady::Reset {
+                code: None,
+                final_size: 0
+            }
+        )]
+    );
+    assert_eq!(
+        h.session.core.wt_stream_entries(),
+        entries - 1,
+        "no entry is left of the session's streams but those whose end is to come"
+    );
+}
+
+// A peer that keeps opening streams and resetting them with WT_SESSION_GONE while its session
+// stays open gets back the credit of each, but the connection holds at most
+// MAX_SESSION_GONE_HELD of those streams for the session's close: past that, an error and the
+// stream's end reach the handler at once, without an application code, and the held ones follow
+// after their wait. The connection then keeps no entry for any of them.
+#[test]
+fn a_connection_holds_a_bounded_number_of_streams_for_the_close_of_their_session() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let session_gone = app(H3ErrorCode::WT_SESSION_GONE.as_u64());
+    let header = wt_uni(0, b"");
+    let reset = StreamReady::Reset {
+        code: session_gone,
+        final_size: header.len() as u64,
+    };
+    let released = WtStreamReady::Reset {
+        code: None,
+        final_size: 0,
+    };
+    let before = h.wt.events().len();
+    let streams: Vec<StreamId> = (0..=MAX_SESSION_GONE_HELD as u64)
+        .map(|index| client_uni(4 + index))
+        .collect();
+    for &id in &streams {
+        h.receive(id, &header, false);
+        h.ready_edge(id, reset);
+        h.ready_edge(id, StreamReady::Closed);
+    }
+    assert_eq!(
+        h.session.core.wt_stream_entries(),
+        MAX_SESSION_GONE_HELD,
+        "the held streams"
+    );
+    let last = streams[MAX_SESSION_GONE_HELD];
+    assert_eq!(
+        stream_edges_since(&h, before),
+        [(last, released), (last, WtStreamReady::Closed)],
+        "the stream past the bound"
+    );
+
+    let deadline = h.session.deadline().expect("the held streams wait");
+    h.conn.now = deadline;
+    h.poll_session();
+    let heard = stream_edges_since(&h, before);
+    let expected: Vec<(StreamId, WtStreamReady)> = streams[..MAX_SESSION_GONE_HELD]
+        .iter()
+        .flat_map(|&id| [(id, released), (id, WtStreamReady::Closed)])
+        .collect();
+    assert_eq!(heard[2..], expected[..]);
+    assert_eq!(h.session.core.wt_stream_entries(), 0);
+    assert_eq!(h.session.deadline(), None);
+    assert_eq!(closes(&h), []);
 }
 
 #[test]
@@ -9707,6 +10025,135 @@ fn a_handler_at_the_connections_stream_limit_is_woken_when_the_limit_rises() {
     assert_eq!(h.wakes(), wakes + 1);
     let opened = h.wt_run(|session| session.open_uni(WT_ORDER).is_ok());
     assert!(opened);
+}
+
+/// Returns the directions of the stream-limit raises the handler of session 0 heard, in order.
+fn streams_available(h: &Harness) -> Vec<Dir> {
+    h.wt.events()
+        .into_iter()
+        .filter_map(|event| match event {
+            WtEv::StreamsAvailable { session: 0, dir } => Some(dir),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_handler_hears_each_raise_of_the_connections_stream_limits() {
+    // A handler that met the unidirectional limit hears a raise of the bidirectional one too,
+    // with its direction, and then the raise it waits for.
+    let mut h = wt_session(WtLimits::default(), &[]);
+    h.conn.uni_limit = h.conn.next_uni;
+    let refused = h.wt_run(|session| session.open_uni(WT_ORDER).err());
+    assert_eq!(refused, Some(OpenError::StreamLimit));
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Bi });
+    h.conn.uni_limit += 1;
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Uni });
+    assert_eq!(streams_available(&h), [Dir::Bi, Dir::Uni]);
+}
+
+#[test]
+fn a_handler_hears_each_raise_of_its_sessions_stream_limits() {
+    let mut h = wt_session(LOCAL_CREDIT, PEER_CREDIT);
+    let session = client_bidi(0);
+    // WT_MAX_STREAMS raises the unidirectional limit from one to two; WT_MAX_DATA raises no stream
+    // limit; then WT_MAX_STREAMS raises the bidirectional limit from none to one.
+    for (kind, limit) in [(0x190b_4d40, 2), (0x190b_4d3d, 1 << 10), (0x190b_4d3f, 1)] {
+        h.receive(session, &data_frame(&capsule(kind, &varint(limit))), false);
+    }
+    assert_eq!(streams_available(&h), [Dir::Uni, Dir::Bi]);
+}
+
+#[test]
+fn a_handler_reads_the_connections_smoothed_rtt() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    assert_eq!(
+        h.wt_run(|session| session.smoothed_rtt()),
+        Duration::from_millis(30)
+    );
+    h.conn.smoothed_rtt = Duration::from_millis(7);
+    assert_eq!(
+        h.wt_run(|session| session.smoothed_rtt()),
+        Duration::from_millis(7)
+    );
+}
+
+#[test]
+fn the_bytes_a_handlers_stream_pins_do_not_count_the_stream_header() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    let id = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+    let buffered = move |h: &mut Harness| {
+        h.wt_run(move |session| session.stream(WtStreamId(id)).unwrap().buffered())
+    };
+    // Before the header is staged, the stream pins nothing.
+    assert_eq!(buffered(&mut h), 0);
+    h.wt.send(id, b"data", false);
+    assert!(h.pull(id, 1 << 16).0.is_ready());
+    let header = wt_uni(0, b"").len() as u64;
+    // The header is pinned until the peer acknowledges it, but it is not the handler's.
+    assert_eq!(buffered(&mut h), 4);
+    h.conn.get(id).acked = header;
+    assert_eq!(buffered(&mut h), 4);
+    h.conn.get(id).acked = header + 4;
+    assert_eq!(buffered(&mut h), 0);
+
+    // A handler's header and shared payload follow the stream's header as entries of their own,
+    // so the peer's acknowledgement of the stream's header releases it.
+    h.wt.0.borrow_mut().push = WtPush::Fitting;
+    let parts = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+    let pinned = move |h: &mut Harness| {
+        h.wt_run(move |session| session.stream(WtStreamId(parts)).unwrap().buffered())
+    };
+    h.wt.send(parts, b"data", false);
+    assert!(h.pull(parts, 1 << 16).0.is_ready());
+    assert_eq!(pinned(&mut h), 4);
+    h.conn.get(parts).acked = header;
+    assert_eq!(pinned(&mut h), 4);
+    h.conn.get(parts).acked = header + 1;
+    assert_eq!(pinned(&mut h), 3);
+}
+
+#[test]
+fn a_handlers_pull_reads_the_time_of_the_pull() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    h.wt.0.borrow_mut().pull_times = Some(Vec::new());
+    let id = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+    h.wt.send(id, b"data", false);
+    let (poll, sink) = h.pull(id, 1 << 16);
+    assert!(poll.is_ready());
+    assert_eq!(h.wt.0.borrow().pull_times, Some(vec![sink.now]));
+}
+
+// A handler can tell whether the WebTransport header of a stream it opened is staged: Roxygen
+// stages it ahead of the first bytes the handler pushes. A stream the peer opened has no header
+// to send.
+#[test]
+fn a_handler_tells_whether_a_streams_header_is_staged() {
+    let mut h = wt_session(WtLimits::default(), &[]);
+    h.wt.0.borrow_mut().header_staged = Some(Vec::new());
+    let id = h.wt_run(|session| session.open_uni(WT_ORDER).unwrap().stream());
+    let staged = |h: &mut Harness, id: StreamId| {
+        h.wt_run(move |session| {
+            session
+                .stream(WtStreamId(id))
+                .map(|stream| stream.header_staged())
+        })
+    };
+    assert_eq!(staged(&mut h, id), Some(false));
+    // A pull with nothing to send leaves the header unstaged.
+    assert!(h.pull(id, 1 << 16).0.is_pending());
+    h.wt.send(id, b"data", false);
+    assert!(h.pull(id, 1 << 16).0.is_ready());
+    assert_eq!(staged(&mut h, id), Some(true));
+    h.wt.send(id, b"more", false);
+    assert!(h.pull(id, 1 << 16).0.is_ready());
+    assert_eq!(
+        h.wt.0.borrow().header_staged,
+        Some(vec![false, false, true])
+    );
+    let peer = client_uni(4);
+    h.receive(peer, &wt_uni(0, b""), false);
+    assert_eq!(staged(&mut h, peer), Some(true));
 }
 
 #[test]
@@ -10427,9 +10874,10 @@ fn a_datagram_the_handler_sends_carries_the_quarter_stream_id_and_its_parts_unco
 }
 
 #[test]
-fn a_session_opened_before_the_connection_carried_http3_datagrams_sends_none() {
+fn a_session_opened_before_our_settings_sends_datagrams_once_they_go_out() {
     // Our control stream, whose SETTINGS decide whether the connection carries HTTP/3
-    // datagrams, has not opened when the session does.
+    // datagrams, has not opened when the session does, so the session sends none. Once the
+    // stream opens with datagrams on, the session sends them with its Quarter Stream ID.
     let mut h = Harness::with(H3ApplicationBuilder::new().webtransport(WtLimits::default()));
     h.conn.uni_limit = 0;
     h.event(ConnEvent::Connected);
@@ -10439,6 +10887,48 @@ fn a_session_opened_before_the_connection_carried_http3_datagrams_sends_none() {
         .wt_run(|session| session.send_datagram(WT_ORDER, Bytes::new(), &datagram_payload(), None));
     assert_eq!(sent, Err(DatagramError::Unsupported));
     assert!(h.conn.sent_datagrams.is_empty());
+
+    h.conn.uni_limit = 100;
+    h.event(ConnEvent::StreamsAvailable { dir: Dir::Uni });
+    let sent = h
+        .wt_run(|session| session.send_datagram(WT_ORDER, Bytes::new(), &datagram_payload(), None));
+    assert_eq!(sent, Ok(()));
+    let [datagram] = &h.conn.sent_datagrams[..] else {
+        panic!("one datagram: {:?}", h.conn.sent_datagrams);
+    };
+    assert_eq!(
+        datagram.parts[0],
+        [0x00][..],
+        "the Quarter Stream ID of session 0"
+    );
+}
+
+#[test]
+fn the_longest_datagram_a_session_sends_leaves_room_for_its_quarter_stream_id() {
+    // The Quarter Stream ID of session 400, 100, takes two bytes of the longest datagram the
+    // connection sends.
+    let mut h = wt_harness(WtLimits::default());
+    h.conn.max_datagram_size = 1200;
+    peer_settings(&mut h, DRAFT02);
+    accepted_session(&mut h, client_bidi(100));
+    assert_eq!(h.wt_run(|session| session.max_datagram_size()), 1198);
+    h.conn.max_datagram_size = 0;
+    assert_eq!(
+        h.wt_run(|session| session.max_datagram_size()),
+        0,
+        "the peer takes no datagram"
+    );
+}
+
+#[test]
+fn a_session_that_sends_no_datagrams_has_no_room_for_one() {
+    // Our SETTINGS have not gone out, so the connection does not carry HTTP/3 datagrams yet.
+    let mut h = Harness::with(H3ApplicationBuilder::new().webtransport(WtLimits::default()));
+    h.conn.uni_limit = 0;
+    h.event(ConnEvent::Connected);
+    peer_settings(&mut h, DRAFT02);
+    accepted_session(&mut h, client_bidi(0));
+    assert_eq!(h.wt_run(|session| session.max_datagram_size()), 0);
 }
 
 #[test]
@@ -10484,19 +10974,36 @@ fn a_datagram_reaches_its_sessions_handler_without_the_quarter_stream_id_and_unc
 #[test]
 fn a_datagram_without_a_valid_quarter_stream_id_is_a_datagram_error() {
     // RFC 9297 section 2.1: too short for the ID, or an ID over 2^60 - 1, is H3_DATAGRAM_ERROR
-    // (0x33).
+    // (0x33). The ID 2^60 - 1 itself is valid, but beyond the streams the connection lets the
+    // client open, which is H3_ID_ERROR (0x108).
     let datagram_error = Some(0x33);
     for (datagram, closed) in [
         (&b""[..], datagram_error),
         (b"\x40", datagram_error),
         (b"\xd0\x00\x00\x00\x00\x00\x00\x00data", datagram_error),
-        (b"\xcf\xff\xff\xff\xff\xff\xff\xffdata", None),
+        (b"\xcf\xff\xff\xff\xff\xff\xff\xffdata", Some(0x108)),
     ] {
         let mut h = wt_harness(WtLimits::default());
         peer_settings(&mut h, DRAFT02);
         accepted_session(&mut h, client_bidi(0));
         h.receive_datagram(Bytes::copy_from_slice(datagram));
         assert_eq!(h.closed(), closed, "{datagram:x?}");
+        assert_eq!(handler_datagrams(&h), []);
+    }
+}
+
+#[test]
+fn a_datagram_beyond_the_client_bidirectional_stream_limit_is_an_id_error() {
+    // RFC 9297 section 2.1: a Quarter Stream ID above the largest the connection permits is
+    // H3_ID_ERROR (0x108). With four client bidirectional streams permitted, stream 12 (ID 3)
+    // may still open, and stream 16 (ID 4) may not.
+    for (quarter, closed) in [(3, None), (4, Some(0x108))] {
+        let mut h = wt_harness(WtLimits::default());
+        h.conn.granted_bidi = 4;
+        peer_settings(&mut h, DRAFT02);
+        accepted_session(&mut h, client_bidi(0));
+        h.receive_datagram(Bytes::from(vec![quarter, b'x']));
+        assert_eq!(h.closed(), closed, "Quarter Stream ID {quarter}");
         assert_eq!(handler_datagrams(&h), []);
     }
 }

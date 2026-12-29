@@ -74,6 +74,21 @@ pub(crate) trait Transport {
     /// reaped it, while the transport keeps it.
     fn reaped_final_size(&self, id: StreamId) -> Option<u64>;
 
+    /// Returns whether the peer's FIN arrived on stream `id` with every byte before it, false for
+    /// a stream that is not open.
+    fn peer_finished(&self, id: StreamId) -> bool;
+
+    /// Returns the offset below which the peer has acknowledged every byte of stream `id`, zero
+    /// without a send half.
+    fn acked_end(&self, id: StreamId) -> u64;
+
+    /// Returns the offset after the highest byte sent on stream `id`, zero without a send half.
+    fn sent_end(&self, id: StreamId) -> u64;
+
+    /// Returns the bytes stream `id`'s send buffer pins: staged bytes and every entry from the
+    /// oldest one not yet wholly acknowledged on; zero without a send half.
+    fn buffered(&self, id: StreamId) -> usize;
+
     /// Returns a waker that puts stream `id` back on the pull-ready list.
     fn stream_waker(&self, id: StreamId) -> Waker;
 
@@ -83,6 +98,13 @@ pub(crate) trait Transport {
 
     /// Returns the newest RTT sample, zero before the first.
     fn latest_rtt(&self) -> Duration;
+
+    /// Returns the smoothed RTT (RFC 9002), the initial RTT before the first sample.
+    fn smoothed_rtt(&self) -> Duration;
+
+    /// Returns how many bidirectional streams the connection lets the client open in all: the
+    /// highest stream limit it advertised.
+    fn granted_bidi_streams(&self) -> u64;
 
     /// Queues a datagram whose data is `parts` in order, to be sent at `order` in the wire order
     /// and dropped unsent once `expiry` passes. It queues all of it, the parts uncopied, or fails
@@ -161,12 +183,6 @@ pub(crate) trait TransportStream {
     /// Abandons the send half with RESET_STREAM.
     fn reset(&mut self, code: AppCode) -> Result<(), SendError>;
 
-    /// Returns the offset below which the peer has acknowledged every byte.
-    fn acked_end(&self) -> u64;
-
-    /// Returns the offset after the highest byte sent.
-    fn sent_end(&self) -> u64;
-
     /// Tracks `offset`, for a `Progress` edge once the peer has acknowledged every byte below it.
     /// The FIN counts as the byte at the final size.
     fn track(&mut self, offset: u64) -> Result<(), SendError>;
@@ -183,6 +199,9 @@ pub(crate) trait TransportStream {
 
 /// The pull sink a response's frames are staged through.
 pub(crate) trait PullSink {
+    /// Returns the time the driver read when the current phase began.
+    fn now(&self) -> Instant;
+
     /// Returns how many bytes the stream accepts now.
     fn allowance(&self) -> usize;
 
@@ -221,6 +240,8 @@ pub(crate) trait DatagramPullSink {
 /// the bytes it staged.
 pub(crate) struct StreamSink<S> {
     stream: S,
+    /// The time the driver read when the current phase began.
+    now: Instant,
     staged: usize,
     /// The stream's allowance once read, less the bytes staged since, so that a response reads it
     /// once.
@@ -228,9 +249,11 @@ pub(crate) struct StreamSink<S> {
 }
 
 impl<S> StreamSink<S> {
-    pub(crate) fn new(stream: S) -> Self {
+    /// Creates a sink over `stream` in the phase that began at `now`.
+    pub(crate) fn new(stream: S, now: Instant) -> Self {
         Self {
             stream,
+            now,
             staged: 0,
             allowance: Cell::new(None),
         }
@@ -243,6 +266,10 @@ impl<S> StreamSink<S> {
 }
 
 impl<S: TransportStream> PullSink for StreamSink<S> {
+    fn now(&self) -> Instant {
+        self.now
+    }
+
     fn allowance(&self) -> usize {
         if let Some(allowance) = self.allowance.get() {
             return allowance;
@@ -317,6 +344,22 @@ impl Transport for Conn<'_> {
         Connection::reaped_final_size(self, id)
     }
 
+    fn peer_finished(&self, id: StreamId) -> bool {
+        Connection::peer_finished(self, id)
+    }
+
+    fn acked_end(&self, id: StreamId) -> u64 {
+        Connection::acked_end(self, id)
+    }
+
+    fn sent_end(&self, id: StreamId) -> u64 {
+        Connection::sent_end(self, id)
+    }
+
+    fn buffered(&self, id: StreamId) -> usize {
+        Connection::buffered(self, id)
+    }
+
     fn stream_waker(&self, id: StreamId) -> Waker {
         Conn::stream_waker(self, id)
     }
@@ -327,6 +370,14 @@ impl Transport for Conn<'_> {
 
     fn latest_rtt(&self) -> Duration {
         Connection::latest_rtt(self)
+    }
+
+    fn smoothed_rtt(&self) -> Duration {
+        Connection::stats(self).smoothed_rtt
+    }
+
+    fn granted_bidi_streams(&self) -> u64 {
+        Connection::local_max_streams(self, Dir::Bi)
     }
 
     fn send_datagram(
@@ -413,14 +464,6 @@ impl TransportStream for StreamMut<'_> {
         StreamMut::reset(self, code)
     }
 
-    fn acked_end(&self) -> u64 {
-        StreamMut::acked_end(self)
-    }
-
-    fn sent_end(&self) -> u64 {
-        StreamMut::sent_end(self)
-    }
-
     fn track(&mut self, offset: u64) -> Result<(), SendError> {
         StreamMut::track(self, offset)
     }
@@ -458,6 +501,10 @@ impl DatagramPullSink for DatagramSink<'_> {
 }
 
 impl PullSink for SendSink<'_> {
+    fn now(&self) -> Instant {
+        SendSink::now(self)
+    }
+
     fn allowance(&self) -> usize {
         SendSink::allowance(self)
     }
@@ -482,16 +529,19 @@ pub(crate) trait WtConn {
     fn now(&self) -> Instant;
     fn open(&mut self, dir: Dir, order: SendOrder) -> Result<StreamId, OpenError>;
     fn readable(&self, id: StreamId) -> &BufQueue;
-    fn peer_finished(&mut self, id: StreamId) -> bool;
+    fn peer_finished(&self, id: StreamId) -> bool;
     fn consume(&mut self, id: StreamId, n: usize) -> Result<(), StreamError>;
     fn stop_sending(&mut self, id: StreamId, code: AppCode) -> Result<(), StreamError>;
     fn reset(&mut self, id: StreamId, code: AppCode) -> Result<(), SendError>;
     fn set_order(&mut self, id: StreamId, order: SendOrder);
-    fn acked_end(&mut self, id: StreamId) -> u64;
-    fn sent_end(&mut self, id: StreamId) -> u64;
+    fn acked_end(&self, id: StreamId) -> u64;
+    fn sent_end(&self, id: StreamId) -> u64;
+    fn buffered(&self, id: StreamId) -> usize;
     fn track(&mut self, id: StreamId, offset: u64) -> Result<(), SendError>;
     fn wake_producer(&mut self, id: StreamId);
     fn stream_waker(&self, id: StreamId) -> Waker;
+    fn smoothed_rtt(&self) -> Duration;
+    fn max_datagram_size(&self) -> usize;
     fn send_datagram(
         &mut self,
         parts: &[Bytes],
@@ -516,8 +566,8 @@ impl<T: Transport> WtConn for T {
         Transport::readable(self, id)
     }
 
-    fn peer_finished(&mut self, id: StreamId) -> bool {
-        self.stream(id).is_ok_and(|stream| stream.peer_finished())
+    fn peer_finished(&self, id: StreamId) -> bool {
+        Transport::peer_finished(self, id)
     }
 
     fn consume(&mut self, id: StreamId, n: usize) -> Result<(), StreamError> {
@@ -541,12 +591,16 @@ impl<T: Transport> WtConn for T {
         }
     }
 
-    fn acked_end(&mut self, id: StreamId) -> u64 {
-        self.stream(id).map_or(0, |stream| stream.acked_end())
+    fn acked_end(&self, id: StreamId) -> u64 {
+        Transport::acked_end(self, id)
     }
 
-    fn sent_end(&mut self, id: StreamId) -> u64 {
-        self.stream(id).map_or(0, |stream| stream.sent_end())
+    fn sent_end(&self, id: StreamId) -> u64 {
+        Transport::sent_end(self, id)
+    }
+
+    fn buffered(&self, id: StreamId) -> usize {
+        Transport::buffered(self, id)
     }
 
     fn track(&mut self, id: StreamId, offset: u64) -> Result<(), SendError> {
@@ -564,6 +618,14 @@ impl<T: Transport> WtConn for T {
 
     fn stream_waker(&self, id: StreamId) -> Waker {
         Transport::stream_waker(self, id)
+    }
+
+    fn smoothed_rtt(&self) -> Duration {
+        Transport::smoothed_rtt(self)
+    }
+
+    fn max_datagram_size(&self) -> usize {
+        Transport::max_datagram_size(self)
     }
 
     fn send_datagram(

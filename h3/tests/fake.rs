@@ -59,6 +59,9 @@ pub(crate) struct FakeStream {
     pub(crate) unique_at_consume: Vec<bool>,
     /// Bytes the session sent, through `send` or the pull sink.
     pub(crate) sent: Vec<u8>,
+    /// The end in `sent` of each entry a harness pull staged, in order. The bytes after the last
+    /// one count as one entry.
+    pub(crate) entry_ends: Vec<u64>,
     pub(crate) finished: bool,
     pub(crate) reset: Option<u64>,
     /// The offset the session tracks for a `Progress` edge, until a reset cancels it.
@@ -95,6 +98,7 @@ impl FakeStream {
             received: None,
             unique_at_consume: Vec::new(),
             sent: Vec::new(),
+            entry_ends: Vec::new(),
             finished: false,
             reset: None,
             tracked: None,
@@ -187,6 +191,10 @@ pub(crate) struct FakeConn {
     pub(crate) peer_max_datagram_frame_size: u64,
     /// The newest RTT sample.
     pub(crate) rtt: Duration,
+    /// The smoothed RTT.
+    pub(crate) smoothed_rtt: Duration,
+    /// The bidirectional streams the connection lets the client open in all.
+    pub(crate) granted_bidi: u64,
     /// The datagrams the session queued through `send_datagram`.
     pub(crate) sent_datagrams: Vec<FakeDatagram>,
     /// The readable bytes of a stream that does not exist.
@@ -220,6 +228,8 @@ impl FakeConn {
             datagram_wakes: Arc::new(AtomicUsize::new(0)),
             peer_max_datagram_frame_size: 65535,
             rtt: Duration::from_millis(20),
+            smoothed_rtt: Duration::from_millis(30),
+            granted_bidi: 1000,
             sent_datagrams: Vec::new(),
             empty: BufQueue::new(0),
         }
@@ -371,6 +381,39 @@ impl Transport for FakeConn {
             .map_or(&self.empty, |stream| &stream.readable)
     }
 
+    fn peer_finished(&self, id: StreamId) -> bool {
+        self.streams
+            .get(&id)
+            .is_some_and(|stream| stream.peer_finished)
+    }
+
+    fn acked_end(&self, id: StreamId) -> u64 {
+        self.streams.get(&id).map_or(0, |stream| stream.acked)
+    }
+
+    fn sent_end(&self, id: StreamId) -> u64 {
+        self.streams
+            .get(&id)
+            .map_or(0, |stream| stream.sent.len() as u64)
+    }
+
+    /// The bytes sent from the oldest entry not wholly acknowledged on, a partly acknowledged
+    /// entry counting whole, as mvfstr's send buffer counts them.
+    fn buffered(&self, id: StreamId) -> usize {
+        self.streams.get(&id).map_or(0, |stream| {
+            let sent = stream.sent.len() as u64;
+            let released = stream
+                .entry_ends
+                .iter()
+                .copied()
+                .chain([sent])
+                .filter(|&end| end <= stream.acked)
+                .max()
+                .unwrap_or(0);
+            (sent - released) as usize
+        })
+    }
+
     fn reaped_final_size(&self, id: StreamId) -> Option<u64> {
         self.streams.get(&id).and_then(|stream| stream.final_size)
     }
@@ -386,6 +429,14 @@ impl Transport for FakeConn {
 
     fn latest_rtt(&self) -> Duration {
         self.rtt
+    }
+
+    fn smoothed_rtt(&self) -> Duration {
+        self.smoothed_rtt
+    }
+
+    fn granted_bidi_streams(&self) -> u64 {
+        self.granted_bidi
     }
 
     fn send_datagram(
@@ -530,14 +581,6 @@ impl TransportStream for &mut FakeStream {
         Ok(())
     }
 
-    fn acked_end(&self) -> u64 {
-        self.acked
-    }
-
-    fn sent_end(&self) -> u64 {
-        self.sent.len() as u64
-    }
-
     fn wake_producer(&mut self) {
         self.producer_wakes += 1;
     }
@@ -638,12 +681,20 @@ impl DatagramPullSink for FakeDatagramSink {
 /// A pull sink with a set allowance.
 #[derive(Debug)]
 pub(crate) struct FakeSink {
+    /// The time of the pull.
+    pub(crate) now: Instant,
     pub(crate) allowance: usize,
     pub(crate) pushed: Vec<u8>,
     /// The `push` calls that staged their bytes.
     pub(crate) pushes: usize,
     /// The `push_parts` calls, with the length of each shared payload.
     pub(crate) parts: Vec<usize>,
+    /// The length of each entry staged, when a test records them: a push stages one, and
+    /// `push_parts` one for each part that is not empty.
+    pub(crate) entries: Option<Vec<usize>>,
+    /// The pushes the allowance refused, each of which has mvfstr mark the stream `Writable` once
+    /// it has room.
+    pub(crate) refused: usize,
     pub(crate) finished: bool,
     pub(crate) closed: bool,
 }
@@ -651,20 +702,31 @@ pub(crate) struct FakeSink {
 impl FakeSink {
     pub(crate) fn new(allowance: usize) -> Self {
         Self {
+            now: Instant::now(),
             allowance,
             pushed: Vec::new(),
             pushes: 0,
             parts: Vec::new(),
+            entries: None,
+            refused: 0,
             finished: false,
             closed: false,
         }
     }
 
-    fn check(&self, len: usize) -> Result<(), SinkError> {
+    /// Records the entries of lengths `lens` that are not empty, if the test records entries.
+    fn record(&mut self, lens: &[usize]) {
+        if let Some(entries) = self.entries.as_mut() {
+            entries.extend(lens.iter().copied().filter(|&len| len > 0));
+        }
+    }
+
+    fn check(&mut self, len: usize) -> Result<(), SinkError> {
         if self.closed || self.finished {
             return Err(SinkError::Closed);
         }
         if len > self.allowance {
+            self.refused += 1;
             return Err(SinkError::OverAllowance);
         }
         Ok(())
@@ -672,6 +734,10 @@ impl FakeSink {
 }
 
 impl PullSink for FakeSink {
+    fn now(&self) -> Instant {
+        self.now
+    }
+
     fn allowance(&self) -> usize {
         if self.closed || self.finished {
             0
@@ -685,6 +751,7 @@ impl PullSink for FakeSink {
         self.allowance -= data.len();
         self.pushed.extend_from_slice(&data);
         self.pushes += 1;
+        self.record(&[data.len()]);
         Ok(())
     }
 
@@ -694,6 +761,7 @@ impl PullSink for FakeSink {
         self.pushed.extend_from_slice(&header);
         self.pushed.extend_from_slice(&shared);
         self.parts.push(shared.len());
+        self.record(&[header.len(), shared.len()]);
         Ok(())
     }
 

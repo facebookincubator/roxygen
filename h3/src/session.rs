@@ -127,8 +127,11 @@ use crate::webtransport::DATAGRAM_WAIT_RTTS;
 use crate::webtransport::Grant;
 use crate::webtransport::MAX_BUFFERED_DATAGRAMS;
 use crate::webtransport::MAX_BUFFERED_STREAMS;
+use crate::webtransport::MAX_SESSION_GONE_HELD;
 use crate::webtransport::MIN_DATAGRAM_WAIT;
 use crate::webtransport::NoWebTransport;
+use crate::webtransport::SESSION_GONE_ACK_DELAY;
+use crate::webtransport::SESSION_GONE_WAIT_RTTS;
 use crate::webtransport::SessionLink;
 use crate::webtransport::SessionPhase;
 use crate::webtransport::StreamPhase;
@@ -674,6 +677,9 @@ pub(crate) struct Core<A: OwnedApplication, W: WtApplication> {
     wt_buffered: Vec<StreamId>,
     /// The datagrams held for sessions that have not opened yet, in arrival order.
     wt_datagrams: VecDeque<ReceivedDatagram>,
+    /// The live streams whose peer WT_SESSION_GONE errors wait for the close of their session,
+    /// in arrival order, each with the time it stops waiting.
+    wt_gone: Vec<(StreamId, Instant)>,
     /// New bidirectional streams whose first bytes, which tell a request stream from a
     /// WebTransport stream, have not all arrived.
     classifying: Vec<StreamId>,
@@ -1146,6 +1152,7 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
             wt_streams: WtStreams::new(),
             wt_buffered: Vec::new(),
             wt_datagrams: VecDeque::new(),
+            wt_gone: Vec::new(),
             classifying: Vec::new(),
         }
     }
@@ -1166,6 +1173,13 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
                 });
                 if blocked {
                     self.state.work.wake();
+                }
+                for session in &mut self.sessions {
+                    if session.link.phase == SessionPhase::Open
+                        && let Some(handler) = session.handler.as_mut()
+                    {
+                        handler.on_streams_available(dir);
+                    }
                 }
             }
             ConnEvent::DatagramsReadable => {
@@ -1280,8 +1294,8 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
     }
 
     /// Returns the earliest of the session handlers' deadlines, the times held datagrams stop
-    /// waiting for their streams, and the time a quiesced connection without exchanges or
-    /// sessions closes.
+    /// waiting for their streams and held WT_SESSION_GONE errors for their sessions' close, and
+    /// the time a quiesced connection without exchanges or sessions closes.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         let close = self
             .state
@@ -1291,6 +1305,7 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
             .wt_datagrams
             .iter()
             .filter_map(|datagram| datagram.until)
+            .chain(self.wt_gone.iter().map(|&(_, until)| until))
             .filter(|_| !self.state.closed);
         self.sessions
             .iter()
@@ -1417,7 +1432,9 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
     /// carries datagrams or, when the connection carries WebTransport datagrams, to its
     /// WebTransport session. A datagram for an exchange that carries datagrams is dropped once the
     /// exchange completed or stopped receiving its request. A datagram whose Quarter Stream ID
-    /// does not decode or exceeds 2^60 - 1 closes the connection with H3_DATAGRAM_ERROR.
+    /// does not decode or exceeds 2^60 - 1 closes the connection with H3_DATAGRAM_ERROR. A datagram
+    /// that goes the WebTransport way closes the connection with H3_ID_ERROR when its Quarter
+    /// Stream ID is at or beyond the client bidirectional streams the connection permits.
     ///
     /// With `enable_datagrams` and `webtransport` both on, a datagram whose stream has no exchange
     /// that carries datagrams goes the WebTransport way when the connection carries WebTransport
@@ -1448,6 +1465,11 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
                 continue;
             }
             if self.state.h3_datagram {
+                // An ID beyond the client bidirectional streams the connection permits names a
+                // stream that cannot be created, which RFC 9297 section 2.1 makes H3_ID_ERROR.
+                if quarter >= t.granted_bidi_streams() {
+                    return self.connection_error(t, H3ErrorCode::ID_ERROR);
+                }
                 let received = ReceivedDatagram {
                     session: id,
                     payload: datagram.slice(prefix..),
@@ -1544,6 +1566,15 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
                 // WebTransport offers them.
                 self.state.h3_datagram = self.state.config.webtransport.is_some()
                     && t.peer_max_datagram_frame_size() > 0;
+                // Sessions that opened before the stream send datagrams from now on.
+                if self.state.h3_datagram {
+                    for session in &mut self.sessions {
+                        session
+                            .link
+                            .quarter
+                            .get_or_insert_with(|| quarter_stream_id(session.id));
+                    }
+                }
                 // A GOAWAY queued while the stream waited for credit goes after SETTINGS.
                 let settings = self.state.settings();
                 let queued = mem::replace(&mut self.state.control_out, settings);
@@ -2007,6 +2038,9 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
         if held && !self.state.closed {
             self.settle_buffered(t);
         }
+        if !self.wt_gone.is_empty() && !self.state.closed {
+            self.release_gone(t);
+        }
         // The last open session may have ended since a quiesce.
         self.shut_down_when_due(t);
         self.check_quiesced(t);
@@ -2386,12 +2420,7 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
             handler,
             link: SessionLink {
                 id,
-                quarter: self.state.h3_datagram.then(|| {
-                    let mut quarter = BytesMut::with_capacity(varint_len(id.into_inner() / 4));
-                    encode_varint(&mut quarter, id.into_inner() / 4)
-                        .expect("a quarter stream ID fits a variable-length integer");
-                    quarter.freeze()
-                }),
+                quarter: self.state.h3_datagram.then(|| quarter_stream_id(id)),
                 phase: if accepted {
                     SessionPhase::Open
                 } else {
@@ -2644,10 +2673,18 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
                     }
                 }
             }
-            let streams_raised = now.max_streams_bidi > before.max_streams_bidi
-                || now.max_streams_uni > before.max_streams_uni;
+            let raised = [
+                (Dir::Bi, now.max_streams_bidi > before.max_streams_bidi),
+                (Dir::Uni, now.max_streams_uni > before.max_streams_uni),
+            ];
+            let streams_raised = raised.iter().any(|&(_, up)| up);
             if streams_raised && mem::take(&mut link.streams_blocked) {
                 self.state.work.wake();
+            }
+            if let Some(handler) = session.handler.as_mut() {
+                for (dir, _) in raised.into_iter().filter(|&(_, up)| up) {
+                    handler.on_streams_available(dir);
+                }
             }
         }
         match verdict {
@@ -2721,6 +2758,13 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
                 let _ = stream.stop_sending(code);
             }
             true
+        });
+        // Their held WT_SESSION_GONE errors went with the session.
+        let streams = &self.wt_streams;
+        self.wt_gone.retain(|(id, _)| {
+            streams
+                .get(id)
+                .is_some_and(|entry| entry.phase == StreamPhase::Live)
         });
     }
 
@@ -2820,7 +2864,9 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
     }
 
     /// Handles a readiness edge of a WebTransport stream: the handler of a live stream hears of
-    /// it, as an edge with the application's codes and with sizes past the header.
+    /// it, as an edge with the application's codes and with sizes past the header, unless it is a
+    /// peer's WT_SESSION_GONE error, or a stream's end after one, which waits for the session's
+    /// close first.
     fn wt_stream_ready<T: Transport>(&mut self, t: &mut T, id: StreamId, ready: StreamReady) {
         let Some(entry) = self.wt_streams.get_mut(&id) else {
             return;
@@ -2844,6 +2890,73 @@ impl<A: OwnedApplication, W: WtApplication> Core<A, W> {
             }
             return;
         }
+        let Some(entry) = self.wt_streams.get_mut(&id) else {
+            return;
+        };
+        // Draft-17 section 6: a peer resets and stops a session's streams with WT_SESSION_GONE as
+        // the session ends, which its close capsule, often on its way still, tells the handler
+        // of. Those errors, and the end of a stream they ended, wait for the session's end, which
+        // drops them, for at most a probe timeout from the stream's first one; after that they go
+        // to the handler as errors with no application code (section 4.4). A connection holds at
+        // most MAX_SESSION_GONE_HELD streams that way, so that a peer that resets streams with
+        // WT_SESSION_GONE while its session stays open keeps no more state than that.
+        let session_gone = app_code(H3ErrorCode::WT_SESSION_GONE);
+        let waiting = entry.held_reset.is_some() || entry.held_stop.is_some();
+        let room = waiting || self.wt_gone.len() < MAX_SESSION_GONE_HELD;
+        match ready {
+            StreamReady::Reset { code, .. } if code == session_gone && room => {
+                entry.held_reset = Some(ready);
+            }
+            StreamReady::Stopped { code } if code == session_gone && room => {
+                entry.held_stop = Some(ready);
+            }
+            StreamReady::Closed if waiting => {
+                entry.held_closed = true;
+                return;
+            }
+            _ => return self.deliver_ready(t, id, ready),
+        }
+        if !waiting {
+            let wait = t.smoothed_rtt() * SESSION_GONE_WAIT_RTTS + SESSION_GONE_ACK_DELAY;
+            self.wt_gone.push((id, t.now() + wait));
+        }
+    }
+
+    /// Hands the handlers the WT_SESSION_GONE errors that have waited their time for the close
+    /// of their sessions, with the ends of the streams they ended.
+    fn release_gone<T: Transport>(&mut self, t: &mut T) {
+        let now = t.now();
+        let mut index = 0;
+        while index < self.wt_gone.len() && !self.state.closed {
+            let (id, until) = self.wt_gone[index];
+            if now < until {
+                index += 1;
+                continue;
+            }
+            self.wt_gone.remove(index);
+            let held = self.wt_streams.get_mut(&id).map(|entry| {
+                let closed = mem::take(&mut entry.held_closed).then_some(StreamReady::Closed);
+                [entry.held_reset.take(), entry.held_stop.take(), closed]
+            });
+            for ready in held.into_iter().flatten().flatten() {
+                // A handler that hears one edge may end the session, which drops the rest; the
+                // stream's end, which no edge repeats, still takes its entry.
+                let live = self
+                    .wt_streams
+                    .get(&id)
+                    .is_some_and(|entry| entry.phase == StreamPhase::Live);
+                if live {
+                    self.deliver_ready(t, id, ready);
+                } else if ready == StreamReady::Closed {
+                    self.forget_stream(id);
+                }
+            }
+        }
+    }
+
+    /// Tells the handler of live stream `id` of the edge `ready`, as an edge with the
+    /// application's codes and with sizes past the header, and forgets a stream that closed.
+    fn deliver_ready<T: Transport>(&mut self, t: &mut T, id: StreamId, ready: StreamReady) {
         let Some(entry) = self.wt_streams.get_mut(&id) else {
             return;
         };
@@ -3699,6 +3812,15 @@ fn wt_connection(local: WtLimits, peer: &Settings) -> Option<WtConnection> {
     })
 }
 
+/// Returns the encoded Quarter Stream ID (RFC 9297 section 2.1) of the session on stream `id`,
+/// which starts each of its datagrams.
+fn quarter_stream_id(id: StreamId) -> Bytes {
+    let mut quarter = BytesMut::with_capacity(varint_len(id.into_inner() / 4));
+    encode_varint(&mut quarter, id.into_inner() / 4)
+        .expect("a quarter stream ID fits a variable-length integer");
+    quarter.freeze()
+}
+
 /// Returns the WebTransport draft whose upgrade token is `protocol`.
 fn wt_version(protocol: Option<&[u8]>) -> Option<WtDraft> {
     match protocol? {
@@ -3952,7 +4074,7 @@ fn stage_fixed<T: Transport, E: OwnedExchange>(
         return false;
     };
     let mut sink = WholeBody {
-        sink: StreamSink::new(stream),
+        sink: StreamSink::new(stream, now),
         body,
     };
     let mut progress = false;
@@ -3977,6 +4099,10 @@ struct WholeBody<S> {
 }
 
 impl<S: PullSink> PullSink for WholeBody<S> {
+    fn now(&self) -> Instant {
+        self.sink.now()
+    }
+
     fn allowance(&self) -> usize {
         let allowance = self.sink.allowance();
         if body_maximum(allowance) >= self.body {
