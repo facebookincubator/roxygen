@@ -29,7 +29,7 @@ ferroxygen_core = { version = "0.2.0", path = "../core" }
 ferroxygen_runtime = { version = "0.2.0", path = "../runtime" }
 libc = "0.2.192"
 rustls = { version = "0.23.49", features = ["std", "tls12"], default-features = false }
-rustls-native-certs = "0.8.3"
+rustls-native-certs = "0.8.5"
 rustls-pemfile = "2.2.0"
 thiserror = "2.0.27"
 tokio = { version = "1.55.1", features = ["fs", "macros", "net", "rt", "sync", "time"] }
